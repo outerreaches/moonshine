@@ -23,17 +23,35 @@ typedef struct {
     const char *config_path;          /* optional override for config.json */
     const char *mzg2_store_path;      /* optional MZG2 sidecar file or directory */
     const char *mzg2_manifest_sha256; /* 64 lowercase hex required with mzg2_store_path */
+    const char *route_trace_path;     /* optional CSV trace file for offline replay */
     uint32_t    partial_shards;       /* 0 = full 65 shards; >0 = partial bring-up prefix */
     uint32_t    max_layers;           /* 0 = all available layers; >0 = cap for testing */
     uint64_t    max_context;          /* 0 -> default 65536 */
     uint32_t    chunk_tokens;         /* 0 -> default 128 */
     uint16_t    cache_slots;          /* routed expert cache slots/layer; 0 -> default 55 */
     uint16_t    io_qd;                /* io_uring queue depth; 0 -> default 2 */
+    uint32_t    min_headroom_gib;     /* startup headroom guard GiB (when check_headroom=true) */
+    bool        check_headroom;       /* fail-closed if MemAvailable < footprint + min_headroom */
+    bool        verify_bundle_sha256; /* verify model-static.safetensors SHA-256 on bundle open */
     bool        pre_touch;            /* touch KV + cache allocations at startup */
     bool        exact_mxfp4_prefill;  /* true = gemv_rows (bit-exact to decode), false = tiled-16 */
     bool        use_blas_prefill;     /* false = exact k3_rocm_bf16_gemm, true = rocBLAS */
     bool        skip_lm_head;         /* skip loading 4 GiB output.weight (layer-only tests) */
 } ergo_worker_config;
+
+typedef struct {
+    uint64_t mem_available_bytes;
+    uint64_t vm_rss_bytes;
+    uint64_t vm_swap_bytes;
+    uint64_t estimated_footprint_bytes;
+} ergo_memory_stats;
+
+typedef struct {
+    float    temperature; /* <= 0.0 => exact greedy argmax */
+    float    top_p;       /* (0, 1.0], 1.0 disables nucleus clipping */
+    uint32_t top_k;       /* 0 disables top-k clipping */
+    uint64_t rng_state;   /* updated in-place for deterministic sampling */
+} ergo_sample_params;
 
 typedef struct {
     uint64_t decode_steps;
@@ -119,8 +137,28 @@ bool ergo_worker_import_kv(ergo_worker *worker,
 /* Inspect state for parity, testing, and telemetry. */
 uint32_t ergo_worker_active_layers(const ergo_worker *worker);
 uint64_t ergo_worker_committed_len(const ergo_worker *worker);
+uint64_t ergo_worker_max_context(const ergo_worker *worker);
 uint64_t ergo_worker_kv_fingerprint(const ergo_worker *worker);
+bool     ergo_worker_using_mzg2(const ergo_worker *worker);
+bool     ergo_worker_using_bundle(const ergo_worker *worker);
 void     ergo_worker_get_stats(const ergo_worker *worker, ergo_worker_stats *stats);
+bool     ergo_worker_get_memory_stats(const ergo_worker *worker,
+                                      ergo_memory_stats *stats);
+
+/* Sample next token from last computed logits (greedy when temperature <= 0). */
+bool ergo_worker_sample_last_logits(ergo_worker        *worker,
+                                    ergo_sample_params *params,
+                                    uint32_t           *out_token,
+                                    float              *out_logit,
+                                    char               *error,
+                                    size_t              error_size);
+
+/* Open/close a route-trace CSV file (step,phase,layer,pos,e0..e7,hit_mask). */
+bool ergo_worker_open_route_trace(ergo_worker *worker,
+                                  const char  *path,
+                                  char        *error,
+                                  size_t       error_size);
+void ergo_worker_close_route_trace(ergo_worker *worker);
 
 /* Copy the last token's post-layer FP32 hidden state [ERGO_HIDDEN_SIZE] to host. */
 bool ergo_worker_copy_last_hidden(const ergo_worker *worker,

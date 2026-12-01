@@ -1,5 +1,6 @@
 #include "ergo_worker.h"
 
+#include "ergo_bundle.h"
 #include "ergo_mzg2.h"
 #include "ergo_ops.h"
 #include "ergo_rocm_ops.h"
@@ -132,6 +133,50 @@ double elapsed_sec(struct timespec a, struct timespec b)
 uint64_t align_up_u64(uint64_t v, uint64_t a)
 {
     return (v + a - 1u) / a * a;
+}
+
+bool read_proc_kb(const char *path, const char *key, uint64_t *out_bytes)
+{
+    if (out_bytes) *out_bytes = 0u;
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    char line[256];
+    const size_t klen = strlen(key);
+    bool found = false;
+    while (fgets(line, sizeof line, fp)) {
+        if (strncmp(line, key, klen) == 0) {
+            unsigned long long kb = 0u;
+            if (sscanf(line + klen, "%llu", &kb) == 1) {
+                if (out_bytes) *out_bytes = (uint64_t)kb * 1024u;
+                found = true;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+uint64_t splitmix64_next(uint64_t *state)
+{
+    uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
+    z = (z ^ (z >> 30u)) * UINT64_C(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27u)) * UINT64_C(0x94d049bb133111eb);
+    return z ^ (z >> 31u);
+}
+
+struct SamplePair {
+    uint32_t id;
+    float    val;
+};
+
+int compare_sample_desc(const void *a, const void *b)
+{
+    const SamplePair *sa = (const SamplePair *)a;
+    const SamplePair *sb = (const SamplePair *)b;
+    if (sa->val > sb->val) return -1;
+    if (sa->val < sb->val) return 1;
+    return (sa->id < sb->id) ? -1 : 1;
 }
 
 bool read_tensor_helper(const k3_st_model  *model,
@@ -419,7 +464,17 @@ struct ergo_worker {
 
     uint32_t           last_chunk_len;
     bool               logits_valid;
+    bool               using_bundle;
+    uint64_t           estimated_footprint_bytes;
     ergo_worker_stats  stats;
+
+    /* Optional route-trace CSV file for Phase 3 offline replay. */
+    FILE              *route_trace_fp;
+    uint64_t           trace_step_counter;
+
+    /* Reusable CPU logits buffer allocated lazily for temperature > 0 sampling. */
+    float             *sample_logits_host;
+    SamplePair        *sample_pairs_host;
 
     /* Deterministic fault injection for transactional rollback tests. */
     bool               fault_enabled;
@@ -754,8 +809,10 @@ static bool run_moe_decode(ergo_worker *w,
     bool any_mzg2 = false;
     bool any_raw = false;
 
+    uint32_t hit_mask = 0u;
     for (uint32_t r = 0u; r < ERGO_EXPERTS_PER_TOKEN; r++) {
         if (accesses[r].hit) {
+            hit_mask |= (1u << r);
             hit_ranks[hit_count++] = r;
         } else {
             DecodeMissPlan *m = &misses[miss_count++];
@@ -1027,6 +1084,19 @@ static bool run_moe_decode(ergo_worker *w,
             return false;
         }
         plan_active = false;
+    }
+
+    if (w->route_trace_fp) {
+        fprintf(w->route_trace_fp,
+                "%llu,decode,%u,%llu,%u,%u,%u,%u,%u,%u,%u,%u,0x%02x\n",
+                (unsigned long long)w->trace_step_counter,
+                layer,
+                (unsigned long long)w->kv->committed_len,
+                w->route_ids_host[0], w->route_ids_host[1],
+                w->route_ids_host[2], w->route_ids_host[3],
+                w->route_ids_host[4], w->route_ids_host[5],
+                w->route_ids_host[6], w->route_ids_host[7],
+                hit_mask);
     }
 
     /* Canonical ascending-rank reduce + shared norm add + FP32 residual blend. */
@@ -1731,6 +1801,9 @@ extern "C" void ergo_worker_config_init(ergo_worker_config *cfg)
     cfg->chunk_tokens = 128u;
     cfg->cache_slots = 55u;
     cfg->io_qd = 2u;
+    cfg->min_headroom_gib = 12u;
+    cfg->check_headroom = true;
+    cfg->verify_bundle_sha256 = true;
     cfg->pre_touch = true;
     cfg->exact_mxfp4_prefill = false;
     cfg->use_blas_prefill = false;
@@ -1739,6 +1812,12 @@ extern "C" void ergo_worker_config_init(ergo_worker_config *cfg)
 extern "C" void ergo_worker_destroy(ergo_worker *w)
 {
     if (!w) return;
+    if (w->route_trace_fp) {
+        fclose(w->route_trace_fp);
+        w->route_trace_fp = nullptr;
+    }
+    free(w->sample_logits_host);
+    free(w->sample_pairs_host);
     if (w->main_stream) (void)hipStreamSynchronize(w->main_stream);
     if (w->expert_stream) (void)hipStreamSynchronize(w->expert_stream);
 
@@ -1867,54 +1946,88 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
         }
     }
 
-    /* 2. Load & reconcile SafeTensors manifest + shards. */
-    const bool m_ok = w->cfg.index_path
-                          ? ergo_manifest_load_file(&w->manifest, w->cfg.index_path,
-                                                    error, error_size)
-                          : ergo_manifest_load(&w->manifest, w->cfg.model_root,
-                                               error, error_size);
-    if (!m_ok) {
-        ergo_worker_destroy(w);
-        return false;
+    /* 2. Detect standalone MZG2 bundle OR open SafeTensors shard tree. */
+    bool is_bundle = false;
+    if (w->cfg.partial_shards == 0u && !w->cfg.index_path) {
+        if (!ergo_bundle_detect(w->cfg.model_root, &is_bundle, error, error_size)) {
+            ergo_worker_destroy(w);
+            return false;
+        }
     }
-    w->manifest_loaded = true;
 
-    if (w->cfg.partial_shards > 0u) {
-        if (!ergo_manifest_open_shard_prefix(&w->manifest, w->cfg.model_root,
-                                             w->cfg.partial_shards, &w->st_model,
-                                             error, error_size)) {
+    if (is_bundle) {
+        ergo_bundle bundle;
+        if (!ergo_bundle_load(&bundle, w->cfg.model_root, error, error_size) ||
+            !ergo_bundle_open_static(&bundle, w->cfg.verify_bundle_sha256,
+                                     &w->st_model, error, error_size)) {
             ergo_worker_destroy(w);
             return false;
         }
         w->st_opened = true;
-        if (!ergo_manifest_reconcile_partial(&w->manifest, &w->st_model,
-                                             w->cfg.partial_shards, error, error_size)) {
-            ergo_worker_destroy(w);
-            return false;
-        }
-        ergo_architecture_report rep;
-        if (!ergo_architecture_validate_partial(&w->st_model, &rep, error, error_size)) {
-            ergo_worker_destroy(w);
-            return false;
-        }
-        w->active_layers = (uint32_t)(rep.dense_layers + rep.moe_layers);
-    } else {
-        if (!ergo_manifest_open_model(&w->manifest, w->cfg.model_root, &w->st_model,
-                                      error, error_size)) {
-            ergo_worker_destroy(w);
-            return false;
-        }
-        w->st_opened = true;
-        if (!ergo_manifest_reconcile(&w->manifest, &w->st_model, error, error_size)) {
-            ergo_worker_destroy(w);
-            return false;
-        }
-        ergo_architecture_report rep;
-        if (!ergo_architecture_validate(&w->st_model, &rep, error, error_size)) {
-            ergo_worker_destroy(w);
-            return false;
-        }
+        w->using_bundle = true;
         w->active_layers = ERGO_LAYER_COUNT;
+        const bool req_complete = (w->cfg.max_layers == 0u);
+        if (!ergo_mzg2_store_open_path(&w->mzg2_store, bundle.mzg2_path,
+                                       bundle.source_manifest_sha256,
+                                       req_complete, error, error_size)) {
+            ergo_worker_destroy(w);
+            return false;
+        }
+        w->owns_mzg2 = true;
+        if (ergo_mzg2_store_max_block_bytes(w->mzg2_store) > kStagingSlotBytes) {
+            set_error(error, error_size, "bundle MZG2 max block exceeds 36 MiB staging slot");
+            ergo_worker_destroy(w);
+            return false;
+        }
+    } else {
+        const bool m_ok = w->cfg.index_path
+                              ? ergo_manifest_load_file(&w->manifest, w->cfg.index_path,
+                                                        error, error_size)
+                              : ergo_manifest_load(&w->manifest, w->cfg.model_root,
+                                                   error, error_size);
+        if (!m_ok) {
+            ergo_worker_destroy(w);
+            return false;
+        }
+        w->manifest_loaded = true;
+
+        if (w->cfg.partial_shards > 0u) {
+            if (!ergo_manifest_open_shard_prefix(&w->manifest, w->cfg.model_root,
+                                                 w->cfg.partial_shards, &w->st_model,
+                                                 error, error_size)) {
+                ergo_worker_destroy(w);
+                return false;
+            }
+            w->st_opened = true;
+            if (!ergo_manifest_reconcile_partial(&w->manifest, &w->st_model,
+                                                 w->cfg.partial_shards, error, error_size)) {
+                ergo_worker_destroy(w);
+                return false;
+            }
+            ergo_architecture_report rep;
+            if (!ergo_architecture_validate_partial(&w->st_model, &rep, error, error_size)) {
+                ergo_worker_destroy(w);
+                return false;
+            }
+            w->active_layers = (uint32_t)(rep.dense_layers + rep.moe_layers);
+        } else {
+            if (!ergo_manifest_open_model(&w->manifest, w->cfg.model_root, &w->st_model,
+                                          error, error_size)) {
+                ergo_worker_destroy(w);
+                return false;
+            }
+            w->st_opened = true;
+            if (!ergo_manifest_reconcile(&w->manifest, &w->st_model, error, error_size)) {
+                ergo_worker_destroy(w);
+                return false;
+            }
+            ergo_architecture_report rep;
+            if (!ergo_architecture_validate(&w->st_model, &rep, error, error_size)) {
+                ergo_worker_destroy(w);
+                return false;
+            }
+            w->active_layers = ERGO_LAYER_COUNT;
+        }
     }
     if (w->cfg.max_layers > 0u && w->cfg.max_layers < w->active_layers) {
         w->active_layers = w->cfg.max_layers;
@@ -1926,8 +2039,42 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
     }
     w->moe_layers = (w->active_layers > 1u) ? (w->active_layers - 1u) : 0u;
 
-    /* 3. Open optional MZG2 store. */
-    if (w->cfg.mzg2_store_path && w->cfg.mzg2_store_path[0] != '\0') {
+    /* 2b. Startup memory headroom guard (zero-swap contract). */
+    {
+        const uint64_t emb_b = (uint64_t)ERGO_VOCAB_SIZE * ERGO_HIDDEN_SIZE * sizeof(float);
+        const uint64_t head_b = w->cfg.skip_lm_head
+                                    ? 0u
+                                    : (uint64_t)ERGO_VOCAB_SIZE * ERGO_HIDDEN_SIZE * sizeof(uint16_t);
+        const uint64_t l0_b = UINT64_C(1376256000); /* ~1.28 GiB */
+        const uint64_t moe_static_b = (uint64_t)w->moe_layers * UINT64_C(583270400); /* ~556 MiB/layer */
+        const uint64_t kv_swa_b = UINT64_C(48) * ERGO_LOCAL_WINDOW * ERGO_KV_TOKEN_BYTES;
+        const uint64_t kv_glb_b = UINT64_C(16) * w->cfg.max_context * ERGO_KV_TOKEN_BYTES;
+        const uint64_t cache_b = (uint64_t)w->moe_layers * w->cfg.cache_slots * ERGO_EXPERT_TOTAL_BYTES;
+        const uint64_t overhead_b = UINT64_C(1024) * 1024u * 1024u; /* staging + scratch + ROCm */
+        w->estimated_footprint_bytes =
+            emb_b + head_b + l0_b + moe_static_b + kv_swa_b + kv_glb_b + cache_b + overhead_b;
+        if (w->cfg.check_headroom) {
+            uint64_t mem_avail = 0u;
+            if (read_proc_kb("/proc/meminfo", "MemAvailable:", &mem_avail)) {
+                const uint64_t reserve = (uint64_t)w->cfg.min_headroom_gib *
+                                         UINT64_C(1024) * 1024u * 1024u;
+                if (mem_avail < w->estimated_footprint_bytes + reserve) {
+                    set_error(error, error_size,
+                              "insufficient memory headroom: MemAvailable=%.2f GiB < "
+                              "estimated=%.2f GiB + reserve=%u GiB "
+                              "(reduce --cache-slots or --context)",
+                              (double)mem_avail / (1024.0 * 1024.0 * 1024.0),
+                              (double)w->estimated_footprint_bytes / (1024.0 * 1024.0 * 1024.0),
+                              w->cfg.min_headroom_gib);
+                    ergo_worker_destroy(w);
+                    return false;
+                }
+            }
+        }
+    }
+
+    /* 3. Open optional explicit MZG2 store (when not already opened via bundle). */
+    if (!w->mzg2_store && w->cfg.mzg2_store_path && w->cfg.mzg2_store_path[0] != '\0') {
         const bool req_complete = (w->cfg.partial_shards == 0u && w->cfg.max_layers == 0u);
         if (!ergo_mzg2_store_open_path(&w->mzg2_store, w->cfg.mzg2_store_path,
                                        w->cfg.mzg2_manifest_sha256,
@@ -2185,6 +2332,13 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
         return false;
     }
 
+    if (w->cfg.route_trace_path && w->cfg.route_trace_path[0] != '\0') {
+        if (!ergo_worker_open_route_trace(w, w->cfg.route_trace_path, error, error_size)) {
+            ergo_worker_destroy(w);
+            return false;
+        }
+    }
+
     *out = w;
     return true;
 }
@@ -2246,6 +2400,7 @@ extern "C" bool ergo_worker_decode_token(ergo_worker      *w,
         return false;
     }
     w->stats.decode_steps++;
+    w->trace_step_counter++;
     return true;
 }
 
@@ -2340,9 +2495,24 @@ extern "C" uint64_t ergo_worker_committed_len(const ergo_worker *w)
     return (w && w->kv) ? w->kv->committed_len : 0u;
 }
 
+extern "C" uint64_t ergo_worker_max_context(const ergo_worker *w)
+{
+    return (w && w->kv) ? w->kv->max_context : 0u;
+}
+
 extern "C" uint64_t ergo_worker_kv_fingerprint(const ergo_worker *w)
 {
     return (w && w->kv) ? ergo_kv_fingerprint(w->kv) : 0u;
+}
+
+extern "C" bool ergo_worker_using_mzg2(const ergo_worker *w)
+{
+    return w && w->mzg2_store != nullptr;
+}
+
+extern "C" bool ergo_worker_using_bundle(const ergo_worker *w)
+{
+    return w && w->using_bundle;
 }
 
 extern "C" void ergo_worker_get_stats(const ergo_worker *w, ergo_worker_stats *stats)
@@ -2359,6 +2529,142 @@ extern "C" void ergo_worker_get_stats(const ergo_worker *w, ergo_worker_stats *s
         stats->cache_admissions = cs.admissions;
         stats->cache_evictions = cs.evictions;
     }
+}
+
+extern "C" bool ergo_worker_get_memory_stats(const ergo_worker *w,
+                                             ergo_memory_stats *stats)
+{
+    if (!stats) return false;
+    memset(stats, 0, sizeof *stats);
+    if (w) stats->estimated_footprint_bytes = w->estimated_footprint_bytes;
+    (void)read_proc_kb("/proc/meminfo", "MemAvailable:", &stats->mem_available_bytes);
+    (void)read_proc_kb("/proc/self/status", "VmRSS:", &stats->vm_rss_bytes);
+    (void)read_proc_kb("/proc/self/status", "VmSwap:", &stats->vm_swap_bytes);
+    return true;
+}
+
+extern "C" bool ergo_worker_sample_last_logits(ergo_worker        *w,
+                                               ergo_sample_params *params,
+                                               uint32_t           *out_token,
+                                               float              *out_logit,
+                                               char               *error,
+                                               size_t              error_size)
+{
+    if (!w || !out_token || !w->logits_valid) {
+        set_error(error, error_size, "no logits available to sample");
+        return false;
+    }
+    if (!params || params->temperature <= 0.0f) {
+        *out_token = *w->argmax_id_host;
+        if (out_logit) *out_logit = *w->argmax_val_host;
+        return true;
+    }
+    if (!w->sample_logits_host) {
+        w->sample_logits_host = (float *)malloc((size_t)ERGO_VOCAB_SIZE * sizeof(float));
+        w->sample_pairs_host = (SamplePair *)malloc((size_t)ERGO_VOCAB_SIZE * sizeof(SamplePair));
+        if (!w->sample_logits_host || !w->sample_pairs_host) {
+            set_error(error, error_size, "OOM allocating sampler scratch");
+            return false;
+        }
+    }
+    if (hipMemcpy(w->sample_logits_host, w->final_logits_dev,
+                  (size_t)ERGO_VOCAB_SIZE * sizeof(float),
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+        set_error(error, error_size, "hipMemcpy logits for sampling failed");
+        return false;
+    }
+
+    const float inv_temp = 1.0f / params->temperature;
+    const float top_p = (params->top_p > 0.0f && params->top_p <= 1.0f) ? params->top_p : 1.0f;
+    uint32_t keep = (params->top_k > 0u && params->top_k < ERGO_VOCAB_SIZE)
+                        ? params->top_k
+                        : ERGO_VOCAB_SIZE;
+
+    /* Fast pre-filter: find max logit, drop entries with (x - max)*inv_temp < -25
+     * (exp(-25) < 1.4e-11) before sorting so sorting is microseconds instead of ms! */
+    float max_l = w->sample_logits_host[0];
+    for (uint32_t i = 1u; i < ERGO_VOCAB_SIZE; i++) {
+        if (w->sample_logits_host[i] > max_l) max_l = w->sample_logits_host[i];
+    }
+    const float cutoff = max_l - 25.0f * params->temperature;
+    uint32_t cand = 0u;
+    for (uint32_t i = 0u; i < ERGO_VOCAB_SIZE; i++) {
+        const float v = w->sample_logits_host[i];
+        if (v >= cutoff && isfinite(v)) {
+            w->sample_pairs_host[cand].id = i;
+            w->sample_pairs_host[cand].val = v;
+            cand++;
+        }
+    }
+    if (cand == 0u) {
+        *out_token = *w->argmax_id_host;
+        if (out_logit) *out_logit = *w->argmax_val_host;
+        return true;
+    }
+    qsort(w->sample_pairs_host, cand, sizeof(SamplePair), compare_sample_desc);
+    if (keep < cand) cand = keep;
+
+    double sum_p = 0.0;
+    for (uint32_t i = 0u; i < cand; i++) {
+        const double p = exp(((double)w->sample_pairs_host[i].val - (double)max_l) * (double)inv_temp);
+        w->sample_pairs_host[i].val = (float)p;
+        sum_p += p;
+    }
+    if (top_p < 1.0f && sum_p > 0.0) {
+        const double target = sum_p * (double)top_p;
+        double cum = 0.0;
+        uint32_t new_cand = 0u;
+        for (uint32_t i = 0u; i < cand; i++) {
+            cum += (double)w->sample_pairs_host[i].val;
+            new_cand = i + 1u;
+            if (cum >= target) break;
+        }
+        cand = new_cand;
+        sum_p = cum;
+    }
+
+    const uint64_t rbits = splitmix64_next(&params->rng_state);
+    const double u = ((double)(rbits >> 11u) * (1.0 / 9007199254740992.0)) * sum_p;
+    double acc = 0.0;
+    uint32_t picked = w->sample_pairs_host[cand - 1u].id;
+    for (uint32_t i = 0u; i < cand; i++) {
+        acc += (double)w->sample_pairs_host[i].val;
+        if (acc >= u) {
+            picked = w->sample_pairs_host[i].id;
+            break;
+        }
+    }
+    *out_token = picked;
+    if (out_logit) *out_logit = w->sample_logits_host[picked];
+    return true;
+}
+
+extern "C" bool ergo_worker_open_route_trace(ergo_worker *w,
+                                             const char  *path,
+                                             char        *error,
+                                             size_t       error_size)
+{
+    if (!w || !path || path[0] == '\0') {
+        set_error(error, error_size, "invalid route trace path");
+        return false;
+    }
+    ergo_worker_close_route_trace(w);
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        set_error(error, error_size, "open route trace %s: %s", path, strerror(errno));
+        return false;
+    }
+    fprintf(fp, "step,phase,layer,pos,e0,e1,e2,e3,e4,e5,e6,e7,hit_mask\n");
+    w->route_trace_fp = fp;
+    w->trace_step_counter = 0u;
+    return true;
+}
+
+extern "C" void ergo_worker_close_route_trace(ergo_worker *w)
+{
+    if (!w || !w->route_trace_fp) return;
+    fclose(w->route_trace_fp);
+    w->route_trace_fp = nullptr;
 }
 
 extern "C" bool ergo_worker_copy_last_hidden(const ergo_worker *w,
