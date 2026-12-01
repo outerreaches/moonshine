@@ -33,6 +33,7 @@ typedef struct {
     uint16_t *k[ERGO_LAYER_COUNT];
     uint16_t *v[ERGO_LAYER_COUNT];
     uint32_t  capacity[ERGO_LAYER_COUNT]; /* 512 for SWA, max_context for global */
+    bool      owns_buffers;
 
     /* Active transaction rollback journal (for multi-token chunk prefill). */
     bool      tx_active;
@@ -50,6 +51,16 @@ bool ergo_kv_create(ergo_kv_cache **out,
                     bool            pre_touch,
                     char           *error,
                     size_t          error_size);
+
+/* Wrap caller-owned host-visible K/V buffers (e.g. hipHostMallocMapped).
+ * Caller retains ownership of k_ptrs/v_ptrs and must keep them valid until
+ * ergo_kv_destroy(). */
+bool ergo_kv_create_external(ergo_kv_cache **out,
+                             uint64_t        max_context,
+                             uint16_t       *k_ptrs[ERGO_LAYER_COUNT],
+                             uint16_t       *v_ptrs[ERGO_LAYER_COUNT],
+                             char           *error,
+                             size_t          error_size);
 
 void ergo_kv_destroy(ergo_kv_cache *kv);
 void ergo_kv_reset(ergo_kv_cache *kv);

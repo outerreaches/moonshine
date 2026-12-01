@@ -67,6 +67,7 @@ bool ergo_kv_create(ergo_kv_cache **out,
         return fail(error, error_size, "out of memory allocating KV cache");
     }
     kv->max_context = max_context;
+    kv->owns_buffers = true;
 
     for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
         const uint64_t cap = ergo_layer_is_global(l) ? max_context
@@ -95,14 +96,51 @@ bool ergo_kv_create(ergo_kv_cache **out,
     return true;
 }
 
+bool ergo_kv_create_external(ergo_kv_cache **out,
+                             uint64_t        max_context,
+                             uint16_t       *k_ptrs[ERGO_LAYER_COUNT],
+                             uint16_t       *v_ptrs[ERGO_LAYER_COUNT],
+                             char           *error,
+                             size_t          error_size)
+{
+    if (out != NULL) {
+        *out = NULL;
+    }
+    if (out == NULL || k_ptrs == NULL || v_ptrs == NULL ||
+        max_context == 0u || max_context > ERGO_MAX_POSITION_EMBEDDINGS) {
+        return fail(error, error_size, "invalid external KV arguments");
+    }
+    ergo_kv_cache *kv = calloc(1u, sizeof *kv);
+    if (kv == NULL) {
+        return fail(error, error_size, "out of memory allocating KV cache");
+    }
+    kv->max_context = max_context;
+    kv->owns_buffers = false;
+    for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+        if (k_ptrs[l] == NULL || v_ptrs[l] == NULL) {
+            ergo_kv_destroy(kv);
+            return fail(error, error_size, "NULL external KV buffer at layer %u", l);
+        }
+        kv->capacity[l] = (uint32_t)(ergo_layer_is_global(l)
+                                         ? max_context
+                                         : (uint64_t)ERGO_LOCAL_WINDOW);
+        kv->k[l] = k_ptrs[l];
+        kv->v[l] = v_ptrs[l];
+    }
+    *out = kv;
+    return true;
+}
+
 void ergo_kv_destroy(ergo_kv_cache *kv)
 {
     if (kv == NULL) {
         return;
     }
-    for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
-        free(kv->k[l]);
-        free(kv->v[l]);
+    if (kv->owns_buffers) {
+        for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+            free(kv->k[l]);
+            free(kv->v[l]);
+        }
     }
     free(kv->tx_saved_swa_k);
     free(kv->tx_saved_swa_v);

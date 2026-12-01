@@ -718,6 +718,34 @@ tools/ergo_m3_parity.o: HIPFLAGS += -fno-fast-math
 tools/ergo_m3_parity: tools/ergo_m3_parity.o ergo_rocm_ops.o k3_rocm_ops.o \
 		ergo_ops.o ergo_manifest.o ergo_architecture.o k3_safetensors.o k3_json.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+ergo_mzg2.o: ergo_mzg2.cu ergo_mzg2.h ergo_manifest.h ergo_architecture.h
+ergo_worker.o: ergo_worker.cu ergo_worker.h ergo_mzg2.h ergo_rocm_ops.h \
+	ergo_ops.h ergo_kv.h ergo_config.h ergo_manifest.h ergo_architecture.h \
+	k3_rocm_ops.h k3_expert_cache.h k3_io_uring.h k3_safetensors.h
+ergo_worker.o: HIPFLAGS += -fno-fast-math
+tests/ergo_m4_gate.o: tests/ergo_m4_gate.cu ergo_worker.h ergo_ops.h \
+	ergo_kv.h ergo_config.h ergo_manifest.h ergo_architecture.h
+tests/ergo_m4_gate.o: HIPFLAGS += -fno-fast-math
+tests/ergo_m4_gate: tests/ergo_m4_gate.o ergo_worker.o ergo_mzg2.o \
+		ergo_rocm_ops.o k3_rocm_ops.o ergo_ops.o ergo_kv.o ergo_config.o \
+		ergo_manifest.o ergo_architecture.o k3_expert_cache.o k3_io_uring.o \
+		k3_safetensors.o k3_json.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+tools/transcode_ergo_mzg2_layer.o: tools/transcode_ergo_mzg2_layer.cu \
+	ergo_mzg2.h ergo_manifest.h ergo_architecture.h k3_safetensors.h
+tools/transcode_ergo_mzg2_layer: tools/transcode_ergo_mzg2_layer.o \
+		ergo_mzg2.o ergo_manifest.o ergo_architecture.o \
+		k3_safetensors.o k3_json.o
+	$(HIPCC) $(HIPFLAGS) -o $@ $^ $(ROCM_LDLIBS)
+tools/ergo_mzg2_contention_gate.o: tools/ergo_mzg2_contention_gate.cu \
+	ergo_mzg2.h ergo_worker.h k3_io_uring.h k3_rocm_ops.h k3_safetensors.h
+tools/ergo_mzg2_contention_gate.o: HIPFLAGS += -fno-fast-math
+tools/ergo_mzg2_contention_gate: tools/ergo_mzg2_contention_gate.o \
+		ergo_worker.o ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o \
+		ergo_ops.o ergo_kv.o ergo_config.o ergo_manifest.o \
+		ergo_architecture.o k3_expert_cache.o k3_io_uring.o \
+		k3_safetensors.o k3_json.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tests/test_ergo_architecture.o: tests/test_ergo_architecture.c \
 	ergo_architecture.h k3_safetensors.h
 tests/test_ergo_config.o: tests/test_ergo_config.c ergo_config.h \
@@ -1653,6 +1681,9 @@ clean:
 		tools/bench_k31_dsa tools/bench_k31_dsa.o \
 		tools/screen_static_q8 tools/screen_static_q8.o \
 		tools/ergo_m3_parity tools/ergo_m3_parity.o \
+		tools/transcode_ergo_mzg2_layer tools/transcode_ergo_mzg2_layer.o \
+		tools/ergo_mzg2_contention_gate tools/ergo_mzg2_contention_gate.o \
+		tests/ergo_m4_gate tests/ergo_m4_gate.o \
 		tests/test_ergo_official tests/test_ergo_rocm_ops \
 		ergo_*.o $(ERGO_CPU_TESTS) \
 		$(K3_OBJS) $(GLM53_OBJS) tests/*.o $(ALL_TESTS)

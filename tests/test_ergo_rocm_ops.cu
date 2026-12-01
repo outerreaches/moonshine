@@ -275,6 +275,292 @@ int main(void)
         (void)hipFree(dlog); (void)hipFree(dbias); (void)hipFree(dw); (void)hipFree(dids);
     }
 
+    /* 6. Batched attention_prefill + kv_write_chunk across SWA-512 ring wrap
+     *    (508..519) with forced sub-batching, BIT-EXACT vs sequential decode. */
+    {
+        const uint64_t start_pos = 508u;
+        const uint32_t ntok = 12u;
+        ergo_kv_cache *kv_seq = nullptr;
+        ergo_kv_cache *kv_pre = nullptr;
+        char err[256];
+        CHECK(ergo_kv_create(&kv_seq, 1024u, false, err, sizeof err), "kv_seq");
+        CHECK(ergo_kv_create(&kv_pre, 1024u, false, err, sizeof err), "kv_pre");
+
+        uint16_t ktmp[ERGO_KV_TOKEN_ELEMS], vtmp[ERGO_KV_TOKEN_ELEMS];
+        CHECK(ergo_kv_tx_begin(kv_seq, start_pos, err, sizeof err), "tx_seq0");
+        CHECK(ergo_kv_tx_begin(kv_pre, start_pos, err, sizeof err), "tx_pre0");
+        for (uint64_t p = 0u; p < start_pos; p++) {
+            for (uint32_t i = 0u; i < ERGO_KV_TOKEN_ELEMS; i++) {
+                ktmp[i] = ergo_f32_to_bf16_rne(sinf((float)(p * 17u + i) * 0.013f));
+                vtmp[i] = ergo_f32_to_bf16_rne(cosf((float)(p * 23u + i) * 0.011f));
+            }
+            CHECK(ergo_kv_tx_write(kv_seq, 0u, p, ktmp, vtmp), "wseq0");
+            CHECK(ergo_kv_tx_write(kv_seq, 3u, p, ktmp, vtmp), "wseq3");
+            CHECK(ergo_kv_tx_write(kv_pre, 0u, p, ktmp, vtmp), "wpre0");
+            CHECK(ergo_kv_tx_write(kv_pre, 3u, p, ktmp, vtmp), "wpre3");
+        }
+        CHECK(ergo_kv_tx_commit(kv_seq), "commit_seq0");
+        CHECK(ergo_kv_tx_commit(kv_pre), "commit_pre0");
+
+        uint16_t *q_ch = (uint16_t *)malloc((size_t)ntok * ERGO_HIDDEN_SIZE * sizeof(uint16_t));
+        uint16_t *k_ch = (uint16_t *)malloc((size_t)ntok * ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
+        uint16_t *v_ch = (uint16_t *)malloc((size_t)ntok * ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
+        for (uint32_t t = 0u; t < ntok; t++) {
+            for (uint32_t i = 0u; i < ERGO_HIDDEN_SIZE; i++) {
+                q_ch[(size_t)t * ERGO_HIDDEN_SIZE + i] =
+                    ergo_f32_to_bf16_rne(sinf((float)(t * 31u + i) * 0.019f));
+            }
+            for (uint32_t i = 0u; i < ERGO_KV_TOKEN_ELEMS; i++) {
+                k_ch[(size_t)t * ERGO_KV_TOKEN_ELEMS + i] =
+                    ergo_f32_to_bf16_rne(cosf((float)((start_pos + t) * 19u + i) * 0.017f));
+                v_ch[(size_t)t * ERGO_KV_TOKEN_ELEMS + i] =
+                    ergo_f32_to_bf16_rne(sinf((float)((start_pos + t) * 29u + i) * 0.015f));
+            }
+        }
+
+        uint16_t *dq = nullptr, *dk = nullptr, *dv = nullptr;
+        uint16_t *dk_swa = nullptr, *dv_swa = nullptr, *dk_glb = nullptr, *dv_glb = nullptr;
+        uint16_t *dout_seq = nullptr, *dout_pre = nullptr;
+        float *dscr = nullptr;
+        const size_t swa_bytes = 512u * ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t);
+        const size_t glb_bytes = 1024u * ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t);
+        /* Deliberately tight scratch (3 tokens worth at span=520) to force sub-batching. */
+        const uint64_t tight_floats = 3u * ERGO_ATTENTION_HEADS * 520u;
+        HIP_OK(hipMalloc(&dq, (size_t)ntok * ERGO_HIDDEN_SIZE * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&dk, (size_t)ntok * ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&dv, (size_t)ntok * ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&dk_swa, swa_bytes));
+        HIP_OK(hipMalloc(&dv_swa, swa_bytes));
+        HIP_OK(hipMalloc(&dk_glb, glb_bytes));
+        HIP_OK(hipMalloc(&dv_glb, glb_bytes));
+        HIP_OK(hipMalloc(&dout_seq, (size_t)ntok * ERGO_HIDDEN_SIZE * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&dout_pre, (size_t)ntok * ERGO_HIDDEN_SIZE * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&dscr, tight_floats * sizeof(float)));
+
+        HIP_OK(hipMemcpy(dq, q_ch, (size_t)ntok * ERGO_HIDDEN_SIZE * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(dk, k_ch, (size_t)ntok * ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(dv, v_ch, (size_t)ntok * ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t), hipMemcpyHostToDevice));
+
+        uint16_t *h_seq = (uint16_t *)malloc((size_t)ntok * ERGO_HIDDEN_SIZE * sizeof(uint16_t));
+        uint16_t *h_pre = (uint16_t *)malloc((size_t)ntok * ERGO_HIDDEN_SIZE * sizeof(uint16_t));
+
+        /* Test SWA (layer 0) and Global (layer 3). */
+        for (int pass = 0; pass < 2; pass++) {
+            const bool is_glb = (pass == 1);
+            const uint32_t cap = is_glb ? 1024u : 512u;
+            uint16_t *dkc = is_glb ? dk_glb : dk_swa;
+            uint16_t *dvc = is_glb ? dv_glb : dv_swa;
+            const size_t kv_b = is_glb ? glb_bytes : swa_bytes;
+            const uint32_t layer = is_glb ? 3u : 0u;
+
+            /* Prefill chunk path */
+            HIP_OK(hipMemcpy(dkc, kv_pre->k[layer], kv_b, hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(dvc, kv_pre->v[layer], kv_b, hipMemcpyHostToDevice));
+            CHECK(ergo_rocm_attention_prefill(dout_pre, dq, dkc, dvc, dk, dv,
+                                              dscr, tight_floats, cap, is_glb,
+                                              start_pos, ntok, stream),
+                  "attention_prefill");
+            CHECK(ergo_rocm_kv_write_chunk(dkc, dvc, dk, dv, cap, is_glb,
+                                           start_pos, ntok, stream),
+                  "kv_write_chunk");
+            HIP_OK(hipStreamSynchronize(stream));
+            HIP_OK(hipMemcpy(h_pre, dout_pre, (size_t)ntok * ERGO_HIDDEN_SIZE * sizeof(uint16_t),
+                             hipMemcpyDeviceToHost));
+
+            /* Sequential decode path */
+            HIP_OK(hipMemcpy(dkc, kv_seq->k[layer], kv_b, hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(dvc, kv_seq->v[layer], kv_b, hipMemcpyHostToDevice));
+            for (uint32_t t = 0u; t < ntok; t++) {
+                CHECK(ergo_rocm_attention_decode(
+                          dout_seq + (size_t)t * ERGO_HIDDEN_SIZE,
+                          dq + (size_t)t * ERGO_HIDDEN_SIZE,
+                          dkc, dvc,
+                          dk + (size_t)t * ERGO_KV_TOKEN_ELEMS,
+                          dv + (size_t)t * ERGO_KV_TOKEN_ELEMS,
+                          dscr, cap, is_glb, start_pos + t, stream),
+                      "seq decode");
+                CHECK(ergo_rocm_kv_write_chunk(
+                          dkc, dvc,
+                          dk + (size_t)t * ERGO_KV_TOKEN_ELEMS,
+                          dv + (size_t)t * ERGO_KV_TOKEN_ELEMS,
+                          cap, is_glb, start_pos + t, 1u, stream),
+                      "seq kv write");
+            }
+            HIP_OK(hipStreamSynchronize(stream));
+            HIP_OK(hipMemcpy(h_seq, dout_seq, (size_t)ntok * ERGO_HIDDEN_SIZE * sizeof(uint16_t),
+                             hipMemcpyDeviceToHost));
+
+            CHECK(count_bf16_mismatches(h_seq, h_pre, (size_t)ntok * ERGO_HIDDEN_SIZE) == 0u,
+                  is_glb ? "Global prefill must be BIT-EXACT to sequential decode"
+                         : "SWA-512 wrapped prefill must be BIT-EXACT to sequential decode");
+        }
+
+        (void)hipFree(dq); (void)hipFree(dk); (void)hipFree(dv);
+        (void)hipFree(dk_swa); (void)hipFree(dv_swa);
+        (void)hipFree(dk_glb); (void)hipFree(dv_glb);
+        (void)hipFree(dout_seq); (void)hipFree(dout_pre); (void)hipFree(dscr);
+        free(q_ch); free(k_ch); free(v_ch); free(h_seq); free(h_pre);
+        ergo_kv_destroy(kv_seq); ergo_kv_destroy(kv_pre);
+    }
+
+    /* 7. ordered_bf16_gemm_f32 BIT-EXACT vs ordered_bf16_gemv_f32. */
+    {
+        const uint32_t ntok = 5u, rows = 64u, cols = 256u;
+        uint16_t *w = (uint16_t *)malloc((size_t)rows * cols * sizeof(uint16_t));
+        uint16_t *x = (uint16_t *)malloc((size_t)ntok * cols * sizeof(uint16_t));
+        for (size_t i = 0u; i < (size_t)rows * cols; i++) {
+            w[i] = ergo_f32_to_bf16_rne(sinf((float)i * 0.031f));
+        }
+        for (size_t i = 0u; i < (size_t)ntok * cols; i++) {
+            x[i] = ergo_f32_to_bf16_rne(cosf((float)i * 0.023f));
+        }
+        uint16_t *dw = nullptr, *dx = nullptr;
+        float *dy_m = nullptr, *dy_v = nullptr;
+        HIP_OK(hipMalloc(&dw, (size_t)rows * cols * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&dx, (size_t)ntok * cols * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&dy_m, (size_t)ntok * rows * sizeof(float)));
+        HIP_OK(hipMalloc(&dy_v, (size_t)ntok * rows * sizeof(float)));
+        HIP_OK(hipMemcpy(dw, w, (size_t)rows * cols * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(dx, x, (size_t)ntok * cols * sizeof(uint16_t), hipMemcpyHostToDevice));
+        CHECK(ergo_rocm_ordered_bf16_gemm_f32(dy_m, dw, dx, ntok, rows, cols, stream),
+              "ordered_bf16_gemm_f32");
+        for (uint32_t t = 0u; t < ntok; t++) {
+            CHECK(ergo_rocm_ordered_bf16_gemv_f32(dy_v + (size_t)t * rows, dw,
+                                                  dx + (size_t)t * cols, rows, cols, stream),
+                  "ordered_bf16_gemv_f32");
+        }
+        HIP_OK(hipStreamSynchronize(stream));
+        float *hm = (float *)malloc((size_t)ntok * rows * sizeof(float));
+        float *hv = (float *)malloc((size_t)ntok * rows * sizeof(float));
+        HIP_OK(hipMemcpy(hm, dy_m, (size_t)ntok * rows * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(hv, dy_v, (size_t)ntok * rows * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK(memcmp(hm, hv, (size_t)ntok * rows * sizeof(float)) == 0,
+              "ordered_bf16_gemm_f32 must be BIT-EXACT to gemv");
+        (void)hipFree(dw); (void)hipFree(dx); (void)hipFree(dy_m); (void)hipFree(dy_v);
+        free(w); free(x); free(hm); free(hv);
+    }
+
+    /* 8. scatter_expert_slots + fused experts_reduce_and_add_shared + argmax_f32. */
+    {
+        const uint32_t ntok = 3u, topk = ERGO_EXPERTS_PER_TOKEN, dim = ERGO_HIDDEN_SIZE;
+        uint32_t h_eids[3 * 8];
+        float h_ew[3 * 8];
+        for (uint32_t t = 0u; t < ntok; t++) {
+            for (uint32_t k = 0u; k < topk; k++) {
+                h_eids[t * topk + k] = (t * 11u + k * 7u) % 256u;
+                h_ew[t * topk + k] = 0.25f + 0.05f * (float)k;
+            }
+        }
+        uint16_t *h_raw = (uint16_t *)malloc((size_t)ntok * topk * dim * sizeof(uint16_t));
+        uint16_t *h_sh = (uint16_t *)malloc((size_t)ntok * dim * sizeof(uint16_t));
+        float *h_esc = (float *)malloc((size_t)256u * dim * sizeof(float));
+        float *h_ssc = (float *)malloc((size_t)dim * sizeof(float));
+        for (size_t i = 0u; i < (size_t)ntok * topk * dim; i++) {
+            h_raw[i] = ergo_f32_to_bf16_rne(sinf((float)i * 0.007f) * 2.0f);
+        }
+        for (size_t i = 0u; i < (size_t)ntok * dim; i++) {
+            h_sh[i] = ergo_f32_to_bf16_rne(cosf((float)i * 0.009f) * 1.5f);
+        }
+        for (size_t i = 0u; i < (size_t)256u * dim; i++) {
+            h_esc[i] = 0.8f + 0.2f * sinf((float)i * 0.013f);
+        }
+        for (uint32_t i = 0u; i < dim; i++) {
+            h_ssc[i] = 0.9f + 0.1f * cosf((float)i * 0.017f);
+        }
+
+        /* Scatter in reverse order to verify order independence. */
+        uint32_t h_tok_ids[24], h_rank_ids[24];
+        uint16_t *h_src = (uint16_t *)malloc(24u * dim * sizeof(uint16_t));
+        for (uint32_t idx = 0u; idx < ntok * topk; idx++) {
+            const uint32_t orig = (ntok * topk - 1u) - idx;
+            h_tok_ids[idx] = orig / topk;
+            h_rank_ids[idx] = orig % topk;
+            memcpy(h_src + (size_t)idx * dim, h_raw + (size_t)orig * dim, dim * sizeof(uint16_t));
+        }
+
+        uint16_t *d_src = nullptr, *d_slots = nullptr, *d_sh = nullptr;
+        uint16_t *d_out_fused = nullptr, *d_out_ref = nullptr;
+        uint32_t *d_tok = nullptr, *d_rank = nullptr, *d_eids = nullptr;
+        float *d_ew = nullptr, *d_esc = nullptr, *d_ssc = nullptr, *d_acc = nullptr;
+        HIP_OK(hipMalloc(&d_src, 24u * dim * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_slots, 24u * dim * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_sh, (size_t)ntok * dim * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_out_fused, (size_t)ntok * dim * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_out_ref, (size_t)ntok * dim * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_tok, 24u * sizeof(uint32_t)));
+        HIP_OK(hipMalloc(&d_rank, 24u * sizeof(uint32_t)));
+        HIP_OK(hipMalloc(&d_eids, 24u * sizeof(uint32_t)));
+        HIP_OK(hipMalloc(&d_ew, 24u * sizeof(float)));
+        HIP_OK(hipMalloc(&d_esc, (size_t)256u * dim * sizeof(float)));
+        HIP_OK(hipMalloc(&d_ssc, (size_t)dim * sizeof(float)));
+        HIP_OK(hipMalloc(&d_acc, (size_t)ntok * dim * sizeof(float)));
+
+        HIP_OK(hipMemcpy(d_src, h_src, 24u * dim * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_sh, h_sh, (size_t)ntok * dim * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_tok, h_tok_ids, 24u * sizeof(uint32_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_rank, h_rank_ids, 24u * sizeof(uint32_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_eids, h_eids, 24u * sizeof(uint32_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_ew, h_ew, 24u * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_esc, h_esc, (size_t)256u * dim * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_ssc, h_ssc, (size_t)dim * sizeof(float), hipMemcpyHostToDevice));
+
+        CHECK(ergo_rocm_scatter_expert_slots_bf16(d_slots, d_src, d_tok, d_rank,
+                                                  24u, topk, dim, stream),
+              "scatter_expert_slots");
+        CHECK(ergo_rocm_experts_reduce_and_add_shared_bf16(
+                  d_out_fused, d_slots, d_eids, d_ew, d_esc, d_sh, d_ssc,
+                  ntok, topk, dim, (float)ERGO_RMS_NORM_EPS, stream),
+              "experts_reduce_and_add_shared");
+
+        /* Reference sequential M3 sequence. */
+        CHECK(ergo_rocm_zero_f32(d_acc, (uint64_t)ntok * dim, stream), "zero_acc");
+        for (uint32_t t = 0u; t < ntok; t++) {
+            for (uint32_t k = 0u; k < topk; k++) {
+                CHECK(ergo_rocm_expert_norm_accum_f32(
+                          d_acc + (size_t)t * dim,
+                          d_slots + ((size_t)t * topk + k) * dim,
+                          d_esc + (size_t)h_eids[t * topk + k] * dim,
+                          h_ew[t * topk + k], dim, (float)ERGO_RMS_NORM_EPS, stream),
+                      "ref norm_accum");
+            }
+        }
+        CHECK(ergo_rocm_shared_norm_add_bf16(d_out_ref, d_acc, d_sh, d_ssc,
+                                             ntok, dim, (float)ERGO_RMS_NORM_EPS, stream),
+              "ref shared_norm_add");
+        HIP_OK(hipStreamSynchronize(stream));
+        uint16_t *hf = (uint16_t *)malloc((size_t)ntok * dim * sizeof(uint16_t));
+        uint16_t *hr = (uint16_t *)malloc((size_t)ntok * dim * sizeof(uint16_t));
+        HIP_OK(hipMemcpy(hf, d_out_fused, (size_t)ntok * dim * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(hr, d_out_ref, (size_t)ntok * dim * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        CHECK(count_bf16_mismatches(hf, hr, (size_t)ntok * dim) == 0u,
+              "fused experts_reduce_and_add_shared must be BIT-EXACT to sequential M3");
+
+        /* Argmax tie-break check: identical peak at indices 42 and 9001 -> must pick 42. */
+        float h_log[16384];
+        for (uint32_t i = 0u; i < 16384u; i++) h_log[i] = -10.0f + sinf((float)i);
+        h_log[42] = 7.75f;
+        h_log[9001] = 7.75f;
+        float *d_log = nullptr, *d_val = nullptr;
+        uint32_t *d_id = nullptr;
+        HIP_OK(hipMalloc(&d_log, sizeof h_log));
+        HIP_OK(hipMalloc(&d_id, sizeof(uint32_t)));
+        HIP_OK(hipMalloc(&d_val, sizeof(float)));
+        HIP_OK(hipMemcpy(d_log, h_log, sizeof h_log, hipMemcpyHostToDevice));
+        CHECK(ergo_rocm_argmax_f32(d_id, d_val, d_log, 16384u, stream), "argmax_f32");
+        HIP_OK(hipStreamSynchronize(stream));
+        uint32_t got_id = 0u; float got_val = 0.0f;
+        HIP_OK(hipMemcpy(&got_id, d_id, sizeof got_id, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(&got_val, d_val, sizeof got_val, hipMemcpyDeviceToHost));
+        CHECK(got_id == 42u && got_val == 7.75f, "argmax_f32 exact lower-ID tie-break");
+
+        (void)hipFree(d_log); (void)hipFree(d_id); (void)hipFree(d_val);
+        (void)hipFree(d_src); (void)hipFree(d_slots); (void)hipFree(d_sh);
+        (void)hipFree(d_out_fused); (void)hipFree(d_out_ref);
+        (void)hipFree(d_tok); (void)hipFree(d_rank); (void)hipFree(d_eids);
+        (void)hipFree(d_ew); (void)hipFree(d_esc); (void)hipFree(d_ssc); (void)hipFree(d_acc);
+        free(h_raw); free(h_sh); free(h_esc); free(h_ssc); free(h_src); free(hf); free(hr);
+    }
+
     HIP_OK(hipStreamDestroy(stream));
     if (fail_count != 0) {
         fprintf(stderr, "test_ergo_rocm_ops: %d failure(s)\n", fail_count);

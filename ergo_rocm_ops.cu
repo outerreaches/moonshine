@@ -23,6 +23,50 @@ __device__ static inline uint16_t f32_to_bf16_rne(float value)
     return (uint16_t)((bits + rounding) >> 16u);
 }
 
+__device__ static inline float block_inv_rms_f32(const float *x,
+                                                 uint32_t     dim,
+                                                 float        eps,
+                                                 double      *s_red)
+{
+    const uint32_t tid = threadIdx.x;
+    double local = 0.0;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        const double v = (double)x[i];
+        local += v * v;
+    }
+    s_red[tid] = local;
+    __syncthreads();
+    for (uint32_t w = blockDim.x / 2u; w > 0u; w >>= 1u) {
+        if (tid < w) {
+            s_red[tid] += s_red[tid + w];
+        }
+        __syncthreads();
+    }
+    return 1.0f / sqrtf((float)(s_red[0] / (double)dim) + eps);
+}
+
+__device__ static inline float block_inv_rms_bf16(const uint16_t *x,
+                                                  uint32_t        dim,
+                                                  float           eps,
+                                                  double         *s_red)
+{
+    const uint32_t tid = threadIdx.x;
+    double local = 0.0;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        const double v = (double)bf16_to_f32(x[i]);
+        local += v * v;
+    }
+    s_red[tid] = local;
+    __syncthreads();
+    for (uint32_t w = blockDim.x / 2u; w > 0u; w >>= 1u) {
+        if (tid < w) {
+            s_red[tid] += s_red[tid + w];
+        }
+        __syncthreads();
+    }
+    return 1.0f / sqrtf((float)(s_red[0] / (double)dim) + eps);
+}
+
 __global__ static void rmsnorm_f32_kernel(float       *out,
                                           const float *x,
                                           const float *weight,
@@ -33,18 +77,9 @@ __global__ static void rmsnorm_f32_kernel(float       *out,
     const uint32_t tid = threadIdx.x;
     const float *xr = x + (uint64_t)row * dim;
     float *orow = out + (uint64_t)row * dim;
-    __shared__ float inv_rms_s;
+    __shared__ double s_red[ERGO_ROCM_THREADS];
 
-    if (tid == 0u) {
-        double sum_sq = 0.0;
-        for (uint32_t i = 0u; i < dim; i++) {
-            const double v = (double)xr[i];
-            sum_sq += v * v;
-        }
-        inv_rms_s = 1.0f / sqrtf((float)(sum_sq / (double)dim) + eps);
-    }
-    __syncthreads();
-    const float inv_rms = inv_rms_s;
+    const float inv_rms = block_inv_rms_f32(xr, dim, eps, s_red);
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
         orow[i] = xr[i] * inv_rms * weight[i];
     }
@@ -60,18 +95,9 @@ __global__ static void rmsnorm_f32_to_bf16_kernel(uint16_t    *out,
     const uint32_t tid = threadIdx.x;
     const float *xr = x + (uint64_t)row * dim;
     uint16_t *orow = out + (uint64_t)row * dim;
-    __shared__ float inv_rms_s;
+    __shared__ double s_red[ERGO_ROCM_THREADS];
 
-    if (tid == 0u) {
-        double sum_sq = 0.0;
-        for (uint32_t i = 0u; i < dim; i++) {
-            const double v = (double)xr[i];
-            sum_sq += v * v;
-        }
-        inv_rms_s = 1.0f / sqrtf((float)(sum_sq / (double)dim) + eps);
-    }
-    __syncthreads();
-    const float inv_rms = inv_rms_s;
+    const float inv_rms = block_inv_rms_f32(xr, dim, eps, s_red);
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
         orow[i] = f32_to_bf16_rne(xr[i] * inv_rms * weight[i]);
     }
@@ -90,18 +116,9 @@ __global__ static void post_norm_residual_blend_kernel(
     const uint32_t tid = threadIdx.x;
     float *rr = residual + (uint64_t)row * dim;
     const uint16_t *br = branch + (uint64_t)row * dim;
-    __shared__ float inv_rms_s;
+    __shared__ double s_red[ERGO_ROCM_THREADS];
 
-    if (tid == 0u) {
-        double sum_sq = 0.0;
-        for (uint32_t i = 0u; i < dim; i++) {
-            const double v = (double)bf16_to_f32(br[i]);
-            sum_sq += v * v;
-        }
-        inv_rms_s = 1.0f / sqrtf((float)(sum_sq / (double)dim) + eps);
-    }
-    __syncthreads();
-    const float inv_rms = inv_rms_s;
+    const float inv_rms = block_inv_rms_bf16(br, dim, eps, s_red);
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
         const float normed = bf16_to_f32(br[i]) * inv_rms * post_norm_w[i];
         rr[i] = branch_coeff[i] * normed + residual_coeff[i] * rr[i];
@@ -242,21 +259,24 @@ __global__ static void attention_decode_kernel(uint16_t       *out_bf16,
     }
     const float max_score = red[0];
 
-    /* Pass 2: exp and sum (ordered by thread 0 for exactness if small, or tree).
-     * Match CPU ascending sum_exp on thread 0 for exact bit-identity! */
+    /* Pass 2: exp and parallel double-precision sum (fast at 128K, bit-exact
+     * between decode and prefill). */
+    __shared__ double sum_red[ERGO_ROCM_THREADS];
+    double local_sum = 0.0;
     for (uint64_t i = tid; i < span; i += blockDim.x) {
-        scores[i] = expf(scores[i] - max_score);
+        const float e = expf(scores[i] - max_score);
+        scores[i] = e;
+        local_sum += (double)e;
     }
+    sum_red[tid] = local_sum;
     __syncthreads();
-    if (tid == 0u) {
-        float sum = 0.0f;
-        for (uint64_t i = 0u; i < span; i++) {
-            sum += scores[i];
+    for (uint32_t w = blockDim.x / 2u; w > 0u; w >>= 1u) {
+        if (tid < w) {
+            sum_red[tid] += sum_red[tid + w];
         }
-        red[0] = 1.0f / sum;
+        __syncthreads();
     }
-    __syncthreads();
-    const float inv_sum = red[0];
+    const float inv_sum = 1.0f / (float)sum_red[0];
 
     /* Hoist BF16-rounded softmax probabilities (matching modeling_ergo.py:186). */
     for (uint64_t i = tid; i < span; i += blockDim.x) {
@@ -302,6 +322,166 @@ __global__ static void attention_decode_kernel(uint16_t       *out_bf16,
             acc += scores[i] * bf16_to_f32(v_tok[(uint64_t)kvh * ERGO_HEAD_DIM + tid]);
         }
         out_bf16[(uint64_t)qh * ERGO_HEAD_DIM + tid] = f32_to_bf16_rne(acc);
+    }
+}
+
+/* Grid: dim3(64, batch_tokens), 256 threads/block.
+ * Exact prefill counterpart to attention_decode_kernel: reads keys < chunk_start
+ * from k_cache/v_cache and keys >= chunk_start from k_chunk/v_chunk so SWA ring
+ * slots are never clobbered before attention completes. */
+__global__ static void attention_prefill_kernel(uint16_t       *out_bf16,
+                                                const uint16_t *q_bf16,
+                                                const uint16_t *k_cache,
+                                                const uint16_t *v_cache,
+                                                const uint16_t *k_chunk,
+                                                const uint16_t *v_chunk,
+                                                float          *scratch_scores,
+                                                uint64_t        score_stride,
+                                                uint32_t        kv_capacity,
+                                                int             is_global,
+                                                uint64_t        chunk_start,
+                                                uint32_t        batch_offset)
+{
+    const uint32_t qh = blockIdx.x;
+    const uint32_t tok_in_batch = blockIdx.y;
+    const uint32_t tok = batch_offset + tok_in_batch;
+    const uint32_t kvh = qh / ERGO_KV_GROUPS;
+    const uint32_t tid = threadIdx.x;
+
+    const uint64_t q_pos = chunk_start + (uint64_t)tok;
+    const uint64_t first_k =
+        is_global ? 0u
+                  : (q_pos >= (uint64_t)(ERGO_LOCAL_WINDOW - 1u)
+                         ? (q_pos - (uint64_t)(ERGO_LOCAL_WINDOW - 1u))
+                         : 0u);
+    const uint64_t span = q_pos - first_k + 1u;
+    float *scores = scratch_scores +
+                    ((uint64_t)tok_in_batch * ERGO_ATTENTION_HEADS + qh) * score_stride;
+
+    __shared__ float q_s[ERGO_HEAD_DIM];
+    __shared__ float red[ERGO_ROCM_THREADS];
+    __shared__ double sum_red[ERGO_ROCM_THREADS];
+    if (tid < ERGO_HEAD_DIM) {
+        q_s[tid] = bf16_to_f32(
+            q_bf16[(uint64_t)tok * ERGO_HIDDEN_SIZE + (uint64_t)qh * ERGO_HEAD_DIM + tid]);
+    }
+    __syncthreads();
+
+    const float scale = 1.0f / sqrtf((float)ERGO_HEAD_DIM);
+
+    float local_max = -INFINITY;
+    for (uint64_t i = tid; i < span; i += blockDim.x) {
+        const uint64_t k_pos = first_k + i;
+        const uint16_t *k_tok =
+            (k_pos >= chunk_start)
+                ? (k_chunk + (k_pos - chunk_start) * (ERGO_KV_HEADS * ERGO_HEAD_DIM))
+                : (k_cache +
+                   (is_global ? k_pos : (k_pos % kv_capacity)) *
+                       (ERGO_KV_HEADS * ERGO_HEAD_DIM));
+        const uint16_t *k_head = k_tok + (uint64_t)kvh * ERGO_HEAD_DIM;
+        float dot = 0.0f;
+        for (uint32_t d = 0u; d < ERGO_HEAD_DIM; d++) {
+            dot += q_s[d] * bf16_to_f32(k_head[d]);
+        }
+        const float s = dot * scale;
+        scores[i] = s;
+        if (s > local_max) {
+            local_max = s;
+        }
+    }
+    red[tid] = local_max;
+    __syncthreads();
+    for (uint32_t w = blockDim.x / 2u; w > 0u; w >>= 1u) {
+        if (tid < w && red[tid + w] > red[tid]) {
+            red[tid] = red[tid + w];
+        }
+        __syncthreads();
+    }
+    const float max_score = red[0];
+
+    double local_sum = 0.0;
+    for (uint64_t i = tid; i < span; i += blockDim.x) {
+        const float e = expf(scores[i] - max_score);
+        scores[i] = e;
+        local_sum += (double)e;
+    }
+    sum_red[tid] = local_sum;
+    __syncthreads();
+    for (uint32_t w = blockDim.x / 2u; w > 0u; w >>= 1u) {
+        if (tid < w) {
+            sum_red[tid] += sum_red[tid + w];
+        }
+        __syncthreads();
+    }
+    const float inv_sum = 1.0f / (float)sum_red[0];
+
+    for (uint64_t i = tid; i < span; i += blockDim.x) {
+        scores[i] = bf16_to_f32(f32_to_bf16_rne(scores[i] * inv_sum));
+    }
+    __syncthreads();
+
+    if (tid < ERGO_HEAD_DIM) {
+        float acc = 0.0f;
+        uint64_t i = 0u;
+        const uint64_t vec_end = span >= ERGO_VALUE_UNROLL
+                                     ? (span - (span % ERGO_VALUE_UNROLL))
+                                     : 0u;
+        for (; i < vec_end; i += ERGO_VALUE_UNROLL) {
+            float p_reg[ERGO_VALUE_UNROLL];
+            float v_reg[ERGO_VALUE_UNROLL];
+#pragma unroll
+            for (uint32_t u = 0u; u < ERGO_VALUE_UNROLL; u++) {
+                const uint64_t k_pos = first_k + i + u;
+                const uint16_t *v_tok =
+                    (k_pos >= chunk_start)
+                        ? (v_chunk +
+                           (k_pos - chunk_start) * (ERGO_KV_HEADS * ERGO_HEAD_DIM))
+                        : (v_cache +
+                           (is_global ? k_pos : (k_pos % kv_capacity)) *
+                               (ERGO_KV_HEADS * ERGO_HEAD_DIM));
+                p_reg[u] = scores[i + u];
+                v_reg[u] = bf16_to_f32(v_tok[(uint64_t)kvh * ERGO_HEAD_DIM + tid]);
+            }
+#pragma unroll
+            for (uint32_t u = 0u; u < ERGO_VALUE_UNROLL; u++) {
+                acc += p_reg[u] * v_reg[u];
+            }
+        }
+        for (; i < span; i++) {
+            const uint64_t k_pos = first_k + i;
+            const uint16_t *v_tok =
+                (k_pos >= chunk_start)
+                    ? (v_chunk + (k_pos - chunk_start) * (ERGO_KV_HEADS * ERGO_HEAD_DIM))
+                    : (v_cache +
+                       (is_global ? k_pos : (k_pos % kv_capacity)) *
+                           (ERGO_KV_HEADS * ERGO_HEAD_DIM));
+            acc += scores[i] * bf16_to_f32(v_tok[(uint64_t)kvh * ERGO_HEAD_DIM + tid]);
+        }
+        out_bf16[(uint64_t)tok * ERGO_HIDDEN_SIZE + (uint64_t)qh * ERGO_HEAD_DIM + tid] =
+            f32_to_bf16_rne(acc);
+    }
+}
+
+__global__ static void kv_write_chunk_kernel(uint16_t       *k_cache,
+                                             uint16_t       *v_cache,
+                                             const uint16_t *k_chunk,
+                                             const uint16_t *v_chunk,
+                                             uint32_t        kv_capacity,
+                                             int             is_global,
+                                             uint64_t        start_pos)
+{
+    const uint32_t tok = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t pos = start_pos + (uint64_t)tok;
+    const uint64_t slot = is_global ? pos : (pos % (uint64_t)kv_capacity);
+    const uint32_t elems = ERGO_KV_HEADS * ERGO_HEAD_DIM; /* 1024 */
+    uint16_t *kd = k_cache + slot * elems;
+    uint16_t *vd = v_cache + slot * elems;
+    const uint16_t *ks = k_chunk + (uint64_t)tok * elems;
+    const uint16_t *vs = v_chunk + (uint64_t)tok * elems;
+    for (uint32_t i = tid; i < elems; i += blockDim.x) {
+        kd[i] = ks[i];
+        vd[i] = vs[i];
     }
 }
 
@@ -400,17 +580,8 @@ __global__ static void expert_norm_accum_f32_kernel(float          *accum,
                                                     float           eps)
 {
     const uint32_t tid = threadIdx.x;
-    __shared__ float inv_rms_s;
-    if (tid == 0u) {
-        double sum_sq = 0.0;
-        for (uint32_t i = 0u; i < dim; i++) {
-            const double v = (double)bf16_to_f32(expert_out[i]);
-            sum_sq += v * v;
-        }
-        inv_rms_s = 1.0f / sqrtf((float)(sum_sq / (double)dim) + eps);
-    }
-    __syncthreads();
-    const float inv_rms = inv_rms_s;
+    __shared__ double s_red[ERGO_ROCM_THREADS];
+    const float inv_rms = block_inv_rms_bf16(expert_out, dim, eps, s_red);
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
         /* Match modeling_ergo.py:313 (cast normed expert output to BF16) + 364. */
         const float normed = bf16_to_f32(
@@ -431,18 +602,8 @@ __global__ static void shared_norm_add_bf16_kernel(uint16_t       *out,
     const float *ra = routed_accum + (uint64_t)row * dim;
     const uint16_t *so = shared_out + (uint64_t)row * dim;
     uint16_t *orow = out + (uint64_t)row * dim;
-    __shared__ float inv_rms_s;
-
-    if (tid == 0u) {
-        double sum_sq = 0.0;
-        for (uint32_t i = 0u; i < dim; i++) {
-            const double v = (double)bf16_to_f32(so[i]);
-            sum_sq += v * v;
-        }
-        inv_rms_s = 1.0f / sqrtf((float)(sum_sq / (double)dim) + eps);
-    }
-    __syncthreads();
-    const float inv_rms = inv_rms_s;
+    __shared__ double s_red[ERGO_ROCM_THREADS];
+    const float inv_rms = block_inv_rms_bf16(so, dim, eps, s_red);
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
         const float r_bf16 = bf16_to_f32(f32_to_bf16_rne(ra[i]));
         const float s_bf16 = bf16_to_f32(
@@ -467,6 +628,153 @@ __global__ static void ordered_bf16_gemv_f32_kernel(float          *out,
         acc += bf16_to_f32(wr[c]) * bf16_to_f32(input[c]);
     }
     out[row] = acc;
+}
+
+__global__ static void ordered_bf16_gemm_f32_kernel(float          *out,
+                                                    const uint16_t *weights,
+                                                    const uint16_t *input,
+                                                    uint32_t        rows,
+                                                    uint32_t        cols)
+{
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t tok = blockIdx.y;
+    if (row >= rows) {
+        return;
+    }
+    const uint16_t *wr = weights + (uint64_t)row * cols;
+    const uint16_t *in = input + (uint64_t)tok * cols;
+    float acc = 0.0f;
+    for (uint32_t c = 0u; c < cols; c++) {
+        acc += bf16_to_f32(wr[c]) * bf16_to_f32(in[c]);
+    }
+    out[(uint64_t)tok * rows + row] = acc;
+}
+
+__global__ static void scatter_expert_slots_bf16_kernel(uint16_t       *dst_slots,
+                                                        const uint16_t *src_rows,
+                                                        const uint32_t *tok_ids,
+                                                        const uint32_t *rank_ids,
+                                                        uint32_t        top_k,
+                                                        uint32_t        dim)
+{
+    const uint32_t h = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tok = tok_ids[h];
+    const uint32_t rank = rank_ids[h];
+    uint16_t *dst = dst_slots + ((uint64_t)tok * top_k + rank) * dim;
+    const uint16_t *src = src_rows + (uint64_t)h * dim;
+    if ((dim & 7u) == 0u) {
+        uint4 *d4 = (uint4 *)dst;
+        const uint4 *s4 = (const uint4 *)src;
+        const uint32_t n4 = dim >> 3u;
+        for (uint32_t i = tid; i < n4; i += blockDim.x) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (uint32_t i = tid; i < dim; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+__global__ static void experts_reduce_and_add_shared_bf16_kernel(
+    uint16_t       *out_bf16,
+    const uint16_t *expert_slots,
+    const uint32_t *expert_ids,
+    const float    *expert_weights,
+    const float    *expert_norm_scales,
+    const uint16_t *shared_out,
+    const float    *shared_norm_scale,
+    uint32_t        top_k,
+    uint32_t        dim,
+    float           eps)
+{
+    const uint32_t tok = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint16_t *tok_slots = expert_slots + (uint64_t)tok * top_k * dim;
+    const uint32_t *tok_eids = expert_ids + (uint64_t)tok * top_k;
+    const float *tok_ew = expert_weights + (uint64_t)tok * top_k;
+    const uint16_t *so = shared_out + (uint64_t)tok * dim;
+    uint16_t *orow = out_bf16 + (uint64_t)tok * dim;
+
+    __shared__ double s_red[ERGO_ROCM_THREADS];
+    __shared__ float inv_rms_k[ERGO_EXPERTS_PER_TOKEN];
+    __shared__ uint32_t eids_s[ERGO_EXPERTS_PER_TOKEN];
+    __shared__ float ew_s[ERGO_EXPERTS_PER_TOKEN];
+
+    if (tid < top_k) {
+        eids_s[tid] = tok_eids[tid];
+        ew_s[tid] = tok_ew[tid];
+    }
+    __syncthreads();
+
+    for (uint32_t k = 0u; k < top_k; k++) {
+        const float ir = block_inv_rms_bf16(tok_slots + (uint64_t)k * dim,
+                                            dim, eps, s_red);
+        if (tid == 0u) {
+            inv_rms_k[k] = ir;
+        }
+        __syncthreads();
+    }
+    const float shared_inv_rms = block_inv_rms_bf16(so, dim, eps, s_red);
+
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t k = 0u; k < top_k; k++) {
+            const uint32_t eid = eids_s[k];
+            const float x = bf16_to_f32(tok_slots[(uint64_t)k * dim + i]);
+            const float sc = expert_norm_scales[(uint64_t)eid * dim + i];
+            const float normed = bf16_to_f32(f32_to_bf16_rne(x * inv_rms_k[k] * sc));
+            acc += normed * ew_s[k];
+        }
+        const float r_bf16 = bf16_to_f32(f32_to_bf16_rne(acc));
+        const float s_bf16 = bf16_to_f32(
+            f32_to_bf16_rne(bf16_to_f32(so[i]) * shared_inv_rms * shared_norm_scale[i]));
+        orow[i] = f32_to_bf16_rne(r_bf16 + s_bf16);
+    }
+}
+
+__global__ static void argmax_f32_kernel(uint32_t    *out_id,
+                                         float       *out_val,
+                                         const float *logits,
+                                         uint32_t     count)
+{
+    const uint32_t tid = threadIdx.x;
+    __shared__ float s_val[ERGO_ROCM_THREADS];
+    __shared__ uint32_t s_id[ERGO_ROCM_THREADS];
+
+    float best_v = -INFINITY;
+    uint32_t best_i = UINT32_MAX;
+    for (uint32_t i = tid; i < count; i += blockDim.x) {
+        const float v = logits[i];
+        if (best_i == UINT32_MAX || v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    s_val[tid] = best_v;
+    s_id[tid] = best_i;
+    __syncthreads();
+    for (uint32_t w = blockDim.x / 2u; w > 0u; w >>= 1u) {
+        if (tid < w) {
+            const float rv = s_val[tid + w];
+            const uint32_t ri = s_id[tid + w];
+            const float lv = s_val[tid];
+            const uint32_t li = s_id[tid];
+            if (ri != UINT32_MAX &&
+                (li == UINT32_MAX || rv > lv || (rv == lv && ri < li))) {
+                s_val[tid] = rv;
+                s_id[tid] = ri;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        *out_id = s_id[0];
+        if (out_val) {
+            *out_val = s_val[0];
+        }
+    }
 }
 
 /* ---- C entry points ---- */
@@ -569,6 +877,80 @@ extern "C" bool ergo_rocm_attention_decode(uint16_t       *out_bf16,
     return hipGetLastError() == hipSuccess;
 }
 
+extern "C" bool ergo_rocm_attention_prefill(uint16_t       *out_bf16,
+                                            const uint16_t *q_bf16,
+                                            const uint16_t *k_cache,
+                                            const uint16_t *v_cache,
+                                            const uint16_t *k_chunk,
+                                            const uint16_t *v_chunk,
+                                            float          *scratch_scores,
+                                            uint64_t        scratch_floats,
+                                            uint32_t        kv_capacity,
+                                            bool            is_global,
+                                            uint64_t        start_pos,
+                                            uint32_t        num_tokens,
+                                            void           *stream)
+{
+    if (!out_bf16 || !q_bf16 || !k_chunk || !v_chunk || !scratch_scores ||
+        kv_capacity == 0u || num_tokens == 0u ||
+        (start_pos > 0u && (!k_cache || !v_cache))) {
+        return false;
+    }
+    const uint64_t last_pos = start_pos + (uint64_t)num_tokens - 1u;
+    const uint64_t max_span =
+        is_global ? (last_pos + 1u)
+                  : ((last_pos + 1u) < (uint64_t)ERGO_LOCAL_WINDOW
+                         ? (last_pos + 1u)
+                         : (uint64_t)ERGO_LOCAL_WINDOW);
+    const uint64_t floats_per_tok = (uint64_t)ERGO_ATTENTION_HEADS * max_span;
+    if (floats_per_tok == 0u || scratch_floats < floats_per_tok) {
+        return false;
+    }
+    uint32_t sub_batch = (uint32_t)(scratch_floats / floats_per_tok);
+    if (sub_batch == 0u) sub_batch = 1u;
+    if (sub_batch > num_tokens) sub_batch = num_tokens;
+
+    for (uint32_t off = 0u; off < num_tokens; off += sub_batch) {
+        const uint32_t cnt = (num_tokens - off < sub_batch)
+                                 ? (num_tokens - off)
+                                 : sub_batch;
+        hipLaunchKernelGGL(attention_prefill_kernel,
+                           dim3(ERGO_ATTENTION_HEADS, cnt),
+                           dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
+                           out_bf16, q_bf16, k_cache, v_cache, k_chunk, v_chunk,
+                           scratch_scores, max_span, kv_capacity,
+                           is_global ? 1 : 0, start_pos, off);
+        if (hipGetLastError() != hipSuccess) {
+            return false;
+        }
+    }
+    return true;
+}
+
+extern "C" bool ergo_rocm_kv_write_chunk(uint16_t       *k_cache,
+                                         uint16_t       *v_cache,
+                                         const uint16_t *k_chunk,
+                                         const uint16_t *v_chunk,
+                                         uint32_t        kv_capacity,
+                                         bool            is_global,
+                                         uint64_t        start_pos,
+                                         uint32_t        num_tokens,
+                                         void           *stream)
+{
+    if (!k_cache || !v_cache || !k_chunk || !v_chunk ||
+        kv_capacity == 0u || num_tokens == 0u) {
+        return false;
+    }
+    if (is_global && start_pos + (uint64_t)num_tokens > (uint64_t)kv_capacity) {
+        return false;
+    }
+    hipLaunchKernelGGL(kv_write_chunk_kernel, dim3(num_tokens),
+                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
+                       k_cache, v_cache, k_chunk, v_chunk, kv_capacity,
+                       is_global ? 1 : 0, start_pos);
+    return hipGetLastError() == hipSuccess;
+}
+
 extern "C" bool ergo_rocm_relu2_bf16(uint16_t       *out_bf16,
                                      const uint16_t *x_bf16,
                                      uint64_t        count,
@@ -668,5 +1050,85 @@ extern "C" bool ergo_rocm_ordered_bf16_gemv_f32(float          *out_f32,
     hipLaunchKernelGGL(ordered_bf16_gemv_f32_kernel, dim3(blocks), dim3(64u),
                        0, (hipStream_t)stream, out_f32, weights_bf16, input_bf16,
                        rows, cols);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool ergo_rocm_ordered_bf16_gemm_f32(float          *out_f32,
+                                                const uint16_t *weights_bf16,
+                                                const uint16_t *input_bf16,
+                                                uint32_t        num_tokens,
+                                                uint32_t        rows,
+                                                uint32_t        cols,
+                                                void           *stream)
+{
+    if (!out_f32 || !weights_bf16 || !input_bf16 ||
+        num_tokens == 0u || rows == 0u || cols == 0u) {
+        return false;
+    }
+    const uint32_t blocks = (rows + 63u) / 64u;
+    hipLaunchKernelGGL(ordered_bf16_gemm_f32_kernel, dim3(blocks, num_tokens),
+                       dim3(64u), 0, (hipStream_t)stream,
+                       out_f32, weights_bf16, input_bf16, rows, cols);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool ergo_rocm_scatter_expert_slots_bf16(uint16_t       *dst_slots,
+                                                    const uint16_t *src_rows,
+                                                    const uint32_t *tok_ids,
+                                                    const uint32_t *rank_ids,
+                                                    uint32_t        hit_count,
+                                                    uint32_t        top_k,
+                                                    uint32_t        dim,
+                                                    void           *stream)
+{
+    if (!dst_slots || !src_rows || !tok_ids || !rank_ids ||
+        hit_count == 0u || top_k == 0u || dim == 0u) {
+        return false;
+    }
+    hipLaunchKernelGGL(scatter_expert_slots_bf16_kernel, dim3(hit_count),
+                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
+                       dst_slots, src_rows, tok_ids, rank_ids, top_k, dim);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool ergo_rocm_experts_reduce_and_add_shared_bf16(
+    uint16_t       *out_bf16,
+    const uint16_t *expert_slots_bf16,
+    const uint32_t *expert_ids,
+    const float    *expert_weights,
+    const float    *expert_norm_scales_f32,
+    const uint16_t *shared_out_bf16,
+    const float    *shared_norm_scale_f32,
+    uint32_t        num_tokens,
+    uint32_t        top_k,
+    uint32_t        dim,
+    float           eps,
+    void           *stream)
+{
+    if (!out_bf16 || !expert_slots_bf16 || !expert_ids || !expert_weights ||
+        !expert_norm_scales_f32 || !shared_out_bf16 || !shared_norm_scale_f32 ||
+        num_tokens == 0u || top_k == 0u || top_k > ERGO_EXPERTS_PER_TOKEN ||
+        dim == 0u) {
+        return false;
+    }
+    hipLaunchKernelGGL(experts_reduce_and_add_shared_bf16_kernel,
+                       dim3(num_tokens), dim3(ERGO_ROCM_THREADS), 0,
+                       (hipStream_t)stream, out_bf16, expert_slots_bf16,
+                       expert_ids, expert_weights, expert_norm_scales_f32,
+                       shared_out_bf16, shared_norm_scale_f32, top_k, dim, eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool ergo_rocm_argmax_f32(uint32_t    *out_id,
+                                     float       *out_val,
+                                     const float *logits,
+                                     uint32_t     count,
+                                     void        *stream)
+{
+    if (!out_id || !logits || count == 0u) {
+        return false;
+    }
+    hipLaunchKernelGGL(argmax_f32_kernel, dim3(1u), dim3(ERGO_ROCM_THREADS), 0,
+                       (hipStream_t)stream, out_id, out_val, logits, count);
     return hipGetLastError() == hipSuccess;
 }

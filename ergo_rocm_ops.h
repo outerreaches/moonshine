@@ -86,6 +86,38 @@ bool ergo_rocm_attention_decode(uint16_t       *out_bf16,
                                 uint64_t        q_pos,
                                 void           *stream);
 
+/* Exact GQA prefill attention over `num_tokens` starting at `start_pos`.
+ * Reads committed keys (< start_pos) from k_cache/v_cache and uncommitted
+ * keys ([start_pos, start_pos + num_tokens)) from k_chunk/v_chunk, so SWA
+ * ring slots are never clobbered before attention completes.
+ * Dynamically sub-batches inside `scratch_floats` floats (minimum
+ * 64 * max_span_of_final_token) so memory stays bounded even at 128K+.
+ * Bit-identical to sequential ergo_rocm_attention_decode. */
+bool ergo_rocm_attention_prefill(uint16_t       *out_bf16,
+                                 const uint16_t *q_bf16,
+                                 const uint16_t *k_cache,
+                                 const uint16_t *v_cache,
+                                 const uint16_t *k_chunk,
+                                 const uint16_t *v_chunk,
+                                 float          *scratch_scores,
+                                 uint64_t        scratch_floats,
+                                 uint32_t        kv_capacity,
+                                 bool            is_global,
+                                 uint64_t        start_pos,
+                                 uint32_t        num_tokens,
+                                 void           *stream);
+
+/* Write [num_tokens, 8, 128] BF16 K/V chunk into KV cache at start_pos. */
+bool ergo_rocm_kv_write_chunk(uint16_t       *k_cache,
+                              uint16_t       *v_cache,
+                              const uint16_t *k_chunk,
+                              const uint16_t *v_chunk,
+                              uint32_t        kv_capacity,
+                              bool            is_global,
+                              uint64_t        start_pos,
+                              uint32_t        num_tokens,
+                              void           *stream);
+
 bool ergo_rocm_relu2_bf16(uint16_t       *out_bf16,
                           const uint16_t *x_bf16,
                           uint64_t        count,
@@ -133,6 +165,54 @@ bool ergo_rocm_ordered_bf16_gemv_f32(float          *out_f32,
                                      uint32_t        rows,
                                      uint32_t        cols,
                                      void           *stream);
+
+/* Exact batched ordered BF16 GEMM -> F32 (bit-identical to ordered_bf16_gemv_f32). */
+bool ergo_rocm_ordered_bf16_gemm_f32(float          *out_f32,
+                                     const uint16_t *weights_bf16,
+                                     const uint16_t *input_bf16,
+                                     uint32_t        num_tokens,
+                                     uint32_t        rows,
+                                     uint32_t        cols,
+                                     void           *stream);
+
+/* Scatter [hit_count, dim] BF16 expert down_proj outputs into canonical
+ * [num_tokens, top_k, dim] slot buffer at (tok_ids[h], rank_ids[h]). */
+bool ergo_rocm_scatter_expert_slots_bf16(uint16_t       *dst_slots,
+                                         const uint16_t *src_rows,
+                                         const uint32_t *tok_ids,
+                                         const uint32_t *rank_ids,
+                                         uint32_t        hit_count,
+                                         uint32_t        top_k,
+                                         uint32_t        dim,
+                                         void           *stream);
+
+/* Fused canonical-order MoE combine + shared expert output norm + sum:
+ * For each token t in 0..num_tokens-1:
+ *   1. For rank k = 0..top_k-1 in exact ascending order:
+ *        e = expert_ids[t, k], w = expert_weights[t, k]
+ *        acc += bf16(rmsnorm(expert_slots[t, k], expert_norm_scales[e], eps)) * w
+ *   2. out[t] = bf16(bf16(acc) + bf16(rmsnorm(shared_out[t], shared_norm_scale, eps)))
+ * Replaces 10 kernel launches with 1 and guarantees order-independent bit-identity. */
+bool ergo_rocm_experts_reduce_and_add_shared_bf16(
+    uint16_t       *out_bf16,
+    const uint16_t *expert_slots_bf16,
+    const uint32_t *expert_ids,
+    const float    *expert_weights,
+    const float    *expert_norm_scales_f32,
+    const uint16_t *shared_out_bf16,
+    const float    *shared_norm_scale_f32,
+    uint32_t        num_tokens,
+    uint32_t        top_k,
+    uint32_t        dim,
+    float           eps,
+    void           *stream);
+
+/* Greedy F32 argmax with exact lower-ID tie break. */
+bool ergo_rocm_argmax_f32(uint32_t    *out_id,
+                          float       *out_val,
+                          const float *logits,
+                          uint32_t     count,
+                          void        *stream);
 
 #ifdef __cplusplus
 }
