@@ -1,0 +1,141 @@
+#ifndef ERGO_ROCM_OPS_H
+#define ERGO_ROCM_OPS_H
+
+#include "ergo_architecture.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * ROCm/HIP kernels specific to Amazon-FMR/Ergo on gfx1151.
+ * Standard MXFP4 and BF16 matrix operations reuse k3_rocm_ops.h unmodified:
+ *   - k3_rocm_mxfp4_gemv_bf16 / k3_rocm_mxfp4_gemm_bf16 (routed experts)
+ *   - k3_rocm_bf16_gemv_bf16  / k3_rocm_bf16_gemm_bf16  (wqkv, wo, L0, shared)
+ *   - k3_rocm_bf16_gemv_f32                             (router, lm_head)
+ *
+ * All pointer arguments are device pointers; stream is an opaque hipStream_t.
+ */
+
+bool ergo_rocm_rmsnorm_f32(float       *out_f32,
+                           const float *x_f32,
+                           const float *weight_f32,
+                           uint32_t     rows,
+                           uint32_t     dim,
+                           float        eps,
+                           void        *stream);
+
+bool ergo_rocm_rmsnorm_f32_to_bf16(uint16_t    *out_bf16,
+                                   const float *x_f32,
+                                   const float *weight_f32,
+                                   uint32_t     rows,
+                                   uint32_t     dim,
+                                   float        eps,
+                                   void        *stream);
+
+/* Fused post-branch RMSNorm + variance-preserving FP32 residual blend:
+ *   normed = rmsnorm_f32(branch_bf16, post_norm_w, eps)
+ *   residual_f32 = branch_coeff * normed + residual_coeff * residual_f32 */
+bool ergo_rocm_post_norm_residual_blend(float          *residual_f32,
+                                        const uint16_t *branch_bf16,
+                                        const float    *post_norm_w_f32,
+                                        const float    *branch_coeff_f32,
+                                        const float    *residual_coeff_f32,
+                                        uint32_t        rows,
+                                        uint32_t        dim,
+                                        float           eps,
+                                        void           *stream);
+
+/* Fused QKV split + per-head F32 QK-RMSNorm + optional GPT-J interleaved RoPE.
+ * qkv_in:  [num_tokens, 10240] BF16
+ * q_out:   [num_tokens, 64, 128] BF16
+ * k_out:   [num_tokens, 8, 128] BF16
+ * v_out:   [num_tokens, 8, 128] BF16
+ * cos_half / sin_half: [num_tokens, 64] F32 (ignored when apply_rope == false) */
+bool ergo_rocm_qkv_norm_rope(uint16_t       *q_out,
+                             uint16_t       *k_out,
+                             uint16_t       *v_out,
+                             const uint16_t *qkv_in,
+                             const float    *q_norm_w,
+                             const float    *k_norm_w,
+                             const float    *cos_half,
+                             const float    *sin_half,
+                             bool            apply_rope,
+                             uint32_t        num_tokens,
+                             float           eps,
+                             void           *stream);
+
+/* Exact GQA decode attention (64 Q / 8 KV / 128 dim, SWA-512 ring or global).
+ * k_cache / v_cache: device pointers to this layer's KV buffer of `kv_capacity` slots
+ *   (512 for local SWA ring, max_context for global).
+ * k_cur / v_cur: uncommitted candidate K/V for position `q_pos`.
+ * scratch_scores: device F32 scratch with at least 64 * active_span floats. */
+bool ergo_rocm_attention_decode(uint16_t       *out_bf16,
+                                const uint16_t *q_bf16,
+                                const uint16_t *k_cache,
+                                const uint16_t *v_cache,
+                                const uint16_t *k_cur,
+                                const uint16_t *v_cur,
+                                float          *scratch_scores,
+                                uint32_t        kv_capacity,
+                                bool            is_global,
+                                uint64_t        q_pos,
+                                void           *stream);
+
+bool ergo_rocm_relu2_bf16(uint16_t       *out_bf16,
+                          const uint16_t *x_bf16,
+                          uint64_t        count,
+                          void           *stream);
+
+bool ergo_rocm_zero_f32(float    *dst,
+                        uint64_t  count,
+                        void     *stream);
+
+/* Exact DeepSeek-style sigmoid top-k router (ascending ID output order). */
+bool ergo_rocm_router_topk(uint32_t    *expert_ids,
+                           float       *expert_weights,
+                           const float *router_logits,
+                           const float *router_bias,
+                           uint32_t     num_tokens,
+                           uint32_t     num_experts,
+                           uint32_t     top_k,
+                           float        scaling_factor,
+                           bool         round_weights_bf16,
+                           void        *stream);
+
+/* Fused per-expert output RMSNorm -> BF16 round -> weighted F32 accumulate. */
+bool ergo_rocm_expert_norm_accum_f32(float          *accum_f32,
+                                     const uint16_t *expert_out_bf16,
+                                     const float    *expert_norm_scale_f32,
+                                     float           route_weight,
+                                     uint32_t        dim,
+                                     float           eps,
+                                     void           *stream);
+
+/* Shared expert RMSNorm -> BF16 round + routed_accum BF16 round -> sum BF16. */
+bool ergo_rocm_shared_norm_add_bf16(uint16_t       *out_bf16,
+                                    const float    *routed_accum_f32,
+                                    const uint16_t *shared_out_bf16,
+                                    const float    *shared_norm_scale_f32,
+                                    uint32_t        rows,
+                                    uint32_t        dim,
+                                    float           eps,
+                                    void           *stream);
+
+/* Exact ordered BF16 GEMV -> F32 (matches CPU dot order for router logits). */
+bool ergo_rocm_ordered_bf16_gemv_f32(float          *out_f32,
+                                     const uint16_t *weights_bf16,
+                                     const uint16_t *input_bf16,
+                                     uint32_t        rows,
+                                     uint32_t        cols,
+                                     void           *stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
