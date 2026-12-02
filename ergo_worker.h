@@ -3,6 +3,7 @@
 
 #include "ergo_architecture.h"
 #include "ergo_config.h"
+#include "ergo_expert_cache.h"
 #include "ergo_kv.h"
 #include "ergo_manifest.h"
 
@@ -27,15 +28,19 @@ typedef struct {
     uint32_t    partial_shards;       /* 0 = full 65 shards; >0 = partial bring-up prefix */
     uint32_t    max_layers;           /* 0 = all available layers; >0 = cap for testing */
     uint64_t    max_context;          /* 0 -> default 65536 */
-    uint32_t    chunk_tokens;         /* 0 -> default 128 */
+    uint32_t    chunk_tokens;         /* 0 -> default 512 */
     uint16_t    cache_slots;          /* routed expert cache slots/layer; 0 -> default 55 */
     uint16_t    io_qd;                /* io_uring queue depth; 0 -> default 2 */
+    ergo_cache_policy cache_policy;   /* cache replacement policy (default GLOBAL_DLFU) */
+    double      cache_half_life;      /* DLFU decay half-life in tokens (default 16.0) */
+    bool        prefill_warm_cache;   /* warm decode cache during prefill (default true) */
     uint32_t    min_headroom_gib;     /* startup headroom guard GiB (when check_headroom=true) */
     bool        check_headroom;       /* fail-closed if MemAvailable < footprint + min_headroom */
     bool        verify_bundle_sha256; /* verify model-static.safetensors SHA-256 on bundle open */
     bool        pre_touch;            /* touch KV + cache allocations at startup */
     bool        exact_mxfp4_prefill;  /* true = gemv_rows (bit-exact to decode), false = tiled-16 */
     bool        use_blas_prefill;     /* false = exact k3_rocm_bf16_gemm, true = rocBLAS */
+    bool        static_q8;            /* quantize static projections (wqkv/wo/shared/dense) to Q8_128 */
     bool        skip_lm_head;         /* skip loading 4 GiB output.weight (layer-only tests) */
 } ergo_worker_config;
 
@@ -172,6 +177,25 @@ bool ergo_worker_copy_logits(const ergo_worker *worker,
                              uint32_t           count,
                              char              *error,
                              size_t             error_size);
+
+typedef struct {
+    uint64_t tokens;
+    uint64_t zero_miss_layers;
+    uint64_t total_misses;
+    uint64_t total_hits;
+    double   wall_ms;
+    double   l0_plus_l1_wait_ms;     /* embed + L0 dense + L1 attn + L1 router */
+    double   attn_router_wait_ms;    /* L2..63: prev combine + attn + router + route_ready sync */
+    double   io_uring_loop_ms;       /* cache plan + io_uring submit/wait + hit/miss launches */
+    double   mzg2_launch_cpu_ms;     /* subset of io_uring_loop_ms: CPU time in ergo_mzg2_store_launch */
+    double   expert_tail_sync_ms;    /* hipStreamSynchronize(expert_stream) after last launch */
+    double   expert_tail_0miss_ms;   /* subset of expert_tail_sync_ms on 0-miss layers */
+    double   combine_enqueue_ms;     /* CPU enqueue of reduce_and_add_shared + post_norm_blend */
+    double   lm_head_ms;             /* L63 combine + final norm + lm_head + argmax + main_stream sync */
+} ergo_decode_profile;
+
+void ergo_worker_reset_profile(ergo_worker *worker);
+void ergo_worker_get_profile(const ergo_worker *worker, ergo_decode_profile *out);
 
 /* Deterministic active I/O fault injection for transactional rollback testing.
  * Triggers a simulated I/O error on `layer` once `after_reads` misses complete. */

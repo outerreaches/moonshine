@@ -11,6 +11,52 @@ static double elapsed_s(struct timespec a, struct timespec b)
     return (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) * 1e-9;
 }
 
+static uint64_t fnv1a_tokens(const uint32_t *ids, uint32_t count)
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t v = ids[i];
+        for (int b = 0; b < 4; b++) {
+            h ^= (uint8_t)(v & 0xffu);
+            h *= UINT64_C(1099511628211);
+            v >>= 8;
+        }
+    }
+    return h;
+}
+
+static void print_profile(const char *label, const ergo_decode_profile *p)
+{
+    if (!p || p->tokens == 0u) return;
+    const double n = (double)p->tokens;
+    const double misses_per_tok = (double)p->total_misses / n;
+    const double hit_pct = (p->total_hits + p->total_misses) > 0u
+                               ? (100.0 * (double)p->total_hits /
+                                  (double)(p->total_hits + p->total_misses))
+                               : 0.0;
+    fprintf(stderr,
+            "profile[%s] toks=%llu wall=%.2f ms/tok (%.2f tok/s) hit=%.1f%% "
+            "misses=%.1f/tok 0miss_layers=%.1f/tok\n"
+            "  l0+l1_wait=%.2f  attn+router_wait=%.2f  io_loop=%.2f "
+            "(mzg2_cpu=%.2f)  expert_tail=%.2f (0miss=%.2f)  "
+            "combine_enq=%.2f  lm_head=%.2f ms/tok\n",
+            label,
+            (unsigned long long)p->tokens,
+            p->wall_ms / n,
+            p->wall_ms > 0.0 ? (1000.0 * n / p->wall_ms) : 0.0,
+            hit_pct,
+            misses_per_tok,
+            (double)p->zero_miss_layers / n,
+            p->l0_plus_l1_wait_ms / n,
+            p->attn_router_wait_ms / n,
+            p->io_uring_loop_ms / n,
+            p->mzg2_launch_cpu_ms / n,
+            p->expert_tail_sync_ms / n,
+            p->expert_tail_0miss_ms / n,
+            p->combine_enqueue_ms / n,
+            p->lm_head_ms / n);
+}
+
 int main(int argc, char **argv)
 {
     ergo_worker_config cfg;
@@ -23,6 +69,8 @@ int main(int argc, char **argv)
     const char *user_prompt = "Write a concise one-line C function to compute popcount.";
     uint32_t max_tokens = 128u;
     bool enable_thinking = true;
+    bool print_prof = false;
+    uint32_t prof_split = 20u;
     ergo_sample_params sample = { 0.0f, 1.0f, 0u, UINT64_C(0x123456789abcdef0) };
 
     for (int i = 1; i < argc; i++) {
@@ -38,6 +86,15 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--context") == 0 && i + 1 < argc) cfg.max_context = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) cfg.chunk_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--cache-slots") == 0 && i + 1 < argc) cfg.cache_slots = (uint16_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--io-qd") == 0 && i + 1 < argc) cfg.io_qd = (uint16_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--cache-policy") == 0 && i + 1 < argc) {
+            if (!ergo_cache_policy_parse(argv[++i], &cfg.cache_policy)) {
+                fprintf(stderr, "invalid --cache-policy (use lru|dlfu|global-lru|global-dlfu)\n");
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--cache-half-life") == 0 && i + 1 < argc) cfg.cache_half_life = strtod(argv[++i], NULL);
+        else if (strcmp(argv[i], "--no-prefill-warm") == 0) cfg.prefill_warm_cache = false;
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) user_prompt = argv[++i];
         else if (strcmp(argv[i], "--system") == 0 && i + 1 < argc) system_prompt = argv[++i];
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -48,8 +105,15 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-thinking") == 0) enable_thinking = false;
         else if (strcmp(argv[i], "--pre-touch") == 0) cfg.pre_touch = true;
         else if (strcmp(argv[i], "--no-headroom-check") == 0) cfg.check_headroom = false;
+        else if (strcmp(argv[i], "--no-bundle-sha256") == 0) cfg.verify_bundle_sha256 = false;
         else if (strcmp(argv[i], "--exact-prefill") == 0) cfg.exact_mxfp4_prefill = true;
         else if (strcmp(argv[i], "--blas-prefill") == 0) cfg.use_blas_prefill = true;
+        else if (strcmp(argv[i], "--static-q8") == 0) cfg.static_q8 = true;
+        else if (strcmp(argv[i], "--profile") == 0) print_prof = true;
+        else if (strcmp(argv[i], "--profile-split") == 0 && i + 1 < argc) {
+            print_prof = true;
+            prof_split = (uint32_t)strtoul(argv[++i], NULL, 10);
+        }
         else {
             fprintf(stderr, "unknown arg: %s\n", argv[i]);
             return 2;
@@ -140,6 +204,11 @@ int main(int argc, char **argv)
         fflush(stdout);
     }
 
+    ergo_decode_profile prof_cold;
+    memset(&prof_cold, 0, sizeof prof_cold);
+    bool captured_cold = false;
+    ergo_worker_reset_profile(w);
+
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (uint32_t step = 0u; step < max_tokens; step++) {
         uint32_t next_id = 0u;
@@ -171,6 +240,11 @@ int main(int argc, char **argv)
                 fprintf(stderr, "\ndecode failed at step %u: %s\n", step, err);
                 break;
             }
+            if (print_prof && !captured_cold && step + 1u == prof_split) {
+                ergo_worker_get_profile(w, &prof_cold);
+                ergo_worker_reset_profile(w);
+                captured_cold = true;
+            }
         }
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -186,13 +260,24 @@ int main(int argc, char **argv)
     ergo_worker_get_memory_stats(w, &mem);
     fprintf(stderr,
             "decode %u tokens in %.3fs (%.2f tok/s) cache_hit=%.1f%% "
-            "(hits=%llu misses=%llu) ssd=%.2f GiB swap=%.2f MiB\n",
+            "(hits=%llu misses=%llu) ssd=%.2f GiB swap=%.2f MiB tok_fnv=0x%016llx\n",
             gen_count, dec_s, dec_s > 0.0 ? (double)gen_count / dec_s : 0.0,
             hit_pct,
             (unsigned long long)st.cache_hits,
             (unsigned long long)st.cache_misses,
             (double)st.ssd_bytes_read / (1024.0 * 1024.0 * 1024.0),
-            (double)mem.vm_swap_bytes / (1024.0 * 1024.0));
+            (double)mem.vm_swap_bytes / (1024.0 * 1024.0),
+            (unsigned long long)fnv1a_tokens(gen_ids, gen_count));
+    if (print_prof) {
+        ergo_decode_profile prof_warm;
+        ergo_worker_get_profile(w, &prof_warm);
+        if (captured_cold) {
+            print_profile("cold", &prof_cold);
+            print_profile("warm", &prof_warm);
+        } else {
+            print_profile("all", &prof_warm);
+        }
+    }
 
     free(gen_ids);
     ergo_token_buffer_free(&prompt_ids);

@@ -114,44 +114,21 @@ bool pread_full(int fd, void *buffer, size_t bytes, uint64_t offset)
     return true;
 }
 
-bool validate_model(const ergo_mzg2_model &m, bool expect_packed)
+bool quick_check_model(const ergo_mzg2_model &m, bool expect_packed)
 {
     const uint32_t count = m.symbol_count;
     if (m.is_packed != (expect_packed ? 1u : 0u)) return false;
     if (count == 0u || count > ERGO_MZG2_MAX_SYMBOLS) return false;
     if (expect_packed && count > 15u) return false;
-
-    bool seen[256] = {};
-    uint32_t total = 0u;
-    for (uint32_t sym = 0u; sym < count; ++sym) {
-        const uint32_t freq = m.frequency[sym];
-        if (m.cumulative[sym] != total || freq == 0u ||
-            freq > ERGO_MZG2_MODEL_TOTAL - total) {
-            return false;
-        }
-        const uint8_t val = m.values[sym];
-        if (expect_packed && (val > 15u || val == 8u)) return false;
-        if (seen[val]) return false;
-        seen[val] = true;
-        total += freq;
-    }
-    if (total != ERGO_MZG2_MODEL_TOTAL) return false;
-    for (uint32_t slot = 0u; slot < ERGO_MZG2_MODEL_TOTAL; ++slot) {
-        const uint32_t sym = m.decode[slot];
-        if (sym >= count || slot < m.cumulative[sym] ||
-            slot >= static_cast<uint32_t>(m.cumulative[sym]) + m.frequency[sym]) {
-            return false;
-        }
-    }
     return true;
 }
 
-bool validate_model_entry(const ergo_mzg2_model_entry &entry)
+bool quick_check_model_entry(const ergo_mzg2_model_entry &entry)
 {
-    return validate_model(entry.model[ERGO_MZG2_MODEL_UP_PACKED], true) &&
-           validate_model(entry.model[ERGO_MZG2_MODEL_UP_SCALE], false) &&
-           validate_model(entry.model[ERGO_MZG2_MODEL_DOWN_PACKED], true) &&
-           validate_model(entry.model[ERGO_MZG2_MODEL_DOWN_SCALE], false);
+    return quick_check_model(entry.model[ERGO_MZG2_MODEL_UP_PACKED], true) &&
+           quick_check_model(entry.model[ERGO_MZG2_MODEL_UP_SCALE], false) &&
+           quick_check_model(entry.model[ERGO_MZG2_MODEL_DOWN_PACKED], true) &&
+           quick_check_model(entry.model[ERGO_MZG2_MODEL_DOWN_SCALE], false);
 }
 
 __global__ void ergo_mzg2_decode_tiles_kernel(
@@ -163,31 +140,32 @@ __global__ void ergo_mzg2_decode_tiles_kernel(
     uint8_t                         *output,
     uint32_t                        *error_flags)
 {
-    /* Each workgroup covers 8 consecutive tiles, which are guaranteed to belong
-     * to a single plane/model -> load only ONE model into shared memory (5.6 KiB). */
+    /* Each workgroup covers 8 consecutive tiles belonging to a single plane/model.
+     * Pack (freq-1)[31:20] | (slot-cum)[19:8] | value[7:0] into one 16 KiB LDS
+     * table (fast_lut[4096]) in parallel across 256 threads so the hot rANS loop
+     * executes 1 LDS load instead of 4 dependent loads + zero symbol checks. */
     const uint32_t first_tile = blockIdx.x * kWavesPerBlock;
     const uint32_t block_model = tile_expected_model(first_tile);
+    const bool expect_packed = (block_model == ERGO_MZG2_MODEL_UP_PACKED ||
+                                block_model == ERGO_MZG2_MODEL_DOWN_PACKED);
     const ergo_mzg2_model *gm = &entry->model[block_model];
 
-    __shared__ uint8_t  decode_lut[ERGO_MZG2_MODEL_TOTAL];
-    __shared__ uint8_t  model_values[ERGO_MZG2_MAX_SYMBOLS];
-    __shared__ uint16_t frequency[ERGO_MZG2_MAX_SYMBOLS];
-    __shared__ uint16_t cumulative[ERGO_MZG2_MAX_SYMBOLS];
+    __shared__ uint32_t fast_lut[ERGO_MZG2_MODEL_TOTAL];
+    __shared__ uint32_t model_bad_s;
     __shared__ uint16_t sym_count_s;
     __shared__ uint8_t  is_packed_s;
     __shared__ ergo_mzg2_tile_descriptor tile_descriptors[kWavesPerBlock];
 
-    for (uint32_t idx = threadIdx.x; idx < ERGO_MZG2_MODEL_TOTAL; idx += blockDim.x) {
-        decode_lut[idx] = gm->decode[idx];
-    }
-    if (threadIdx.x < ERGO_MZG2_MAX_SYMBOLS) {
-        model_values[threadIdx.x] = gm->values[threadIdx.x];
-        frequency[threadIdx.x] = gm->frequency[threadIdx.x];
-        cumulative[threadIdx.x] = gm->cumulative[threadIdx.x];
-    }
     if (threadIdx.x == 0u) {
-        sym_count_s = gm->symbol_count;
-        is_packed_s = gm->is_packed;
+        const uint32_t sc = gm->symbol_count;
+        const uint8_t ip = gm->is_packed;
+        sym_count_s = static_cast<uint16_t>(sc);
+        is_packed_s = ip;
+        const bool hdr_ok =
+            (ip == (expect_packed ? 1u : 0u)) &&
+            sc > 0u && sc <= ERGO_MZG2_MAX_SYMBOLS &&
+            (!expect_packed || sc <= 15u);
+        model_bad_s = hdr_ok ? 0u : 1u;
     }
     if (threadIdx.x < kWavesPerBlock) {
         const uint32_t ti = first_tile + threadIdx.x;
@@ -196,6 +174,49 @@ __global__ void ergo_mzg2_decode_tiles_kernel(
         }
     }
     __syncthreads();
+
+    if (model_bad_s != 0u) {
+        if (threadIdx.x == 0u) atomicOr(error_flags, ERGO_MZG2_ERROR_STATE);
+        return;
+    }
+
+    const uint32_t sym_count = sym_count_s;
+    uint32_t local_bad = 0u;
+    if (threadIdx.x < sym_count) {
+        const uint32_t f = gm->frequency[threadIdx.x];
+        const uint32_t c = gm->cumulative[threadIdx.x];
+        const uint32_t v = gm->values[threadIdx.x];
+        if (f == 0u || c + f > ERGO_MZG2_MODEL_TOTAL ||
+            (expect_packed && (v > 15u || v == 8u))) {
+            local_bad = 1u;
+        }
+    }
+    for (uint32_t idx = threadIdx.x; idx < ERGO_MZG2_MODEL_TOTAL; idx += blockDim.x) {
+        const uint32_t sym = gm->decode[idx];
+        if (sym >= sym_count) {
+            local_bad = 1u;
+            fast_lut[idx] = 0u;
+        } else {
+            const uint32_t f = gm->frequency[sym];
+            const uint32_t c = gm->cumulative[sym];
+            if (f == 0u || idx < c || idx >= c + f) {
+                local_bad = 1u;
+                fast_lut[idx] = 0u;
+            } else {
+                const uint32_t v = gm->values[sym];
+                fast_lut[idx] = ((f - 1u) << 20u) | ((idx - c) << 8u) | v;
+            }
+        }
+    }
+    if (local_bad != 0u) {
+        atomicOr(&model_bad_s, 1u);
+    }
+    __syncthreads();
+
+    if (model_bad_s != 0u) {
+        if (threadIdx.x == 0u) atomicOr(error_flags, ERGO_MZG2_ERROR_STATE);
+        return;
+    }
 
     const uint32_t lane = threadIdx.x & (kWaveSize - 1u);
     const uint32_t wave = threadIdx.x / kWaveSize;
@@ -224,6 +245,7 @@ __global__ void ergo_mzg2_decode_tiles_kernel(
 
     const uint8_t *payload = block + desc.payload_offset;
     uint8_t *destination = output + desc.output_offset;
+    uint32_t *dst_u32 = reinterpret_cast<uint32_t *>(destination);
     uint32_t checksum = 0u;
 
     if (kind_flags & ERGO_MZG2_TILE_ZERO) {
@@ -262,51 +284,62 @@ __global__ void ergo_mzg2_decode_tiles_kernel(
         if (__ballot(state < kRansLowerBound)) valid = false;
 
         uint32_t cursor = 0u;
-        uint32_t assembled = 0u;
         const bool packed = (is_packed_s != 0u);
-        const uint32_t symbols_per_byte = packed ? 2u : 1u;
-        const uint32_t rounds = desc.output_bytes * symbols_per_byte / kWaveSize;
-        const uint32_t sym_count = sym_count_s;
-        const unsigned long long lane_mask =
-            (lane == 0u) ? 0ull : ((UINT64_C(1) << lane) - 1u);
+        const uint32_t dwords_per_lane = desc.output_bytes / (kWaveSize * 4u);
 
-        for (uint32_t round = 0u; round < rounds && valid; ++round) {
-            const uint32_t slot = state & (ERGO_MZG2_MODEL_TOTAL - 1u);
-            const uint32_t symbol = decode_lut[slot];
-            if (symbol >= sym_count) {
-                valid = false;
-                break;
-            }
-            state = static_cast<uint32_t>(frequency[symbol]) * (state >> kScaleBits) +
-                    slot - static_cast<uint32_t>(cumulative[symbol]);
-            const bool need = state < kRansLowerBound;
-            const unsigned long long mask = __ballot(need);
-            const uint32_t needed = __popcll(mask);
-            if (needed > word_count - cursor) {
-                valid = false;
-                break;
-            }
-            if (need) {
-                state = (state << 16u) | words[cursor + __popcll(mask & lane_mask)];
-            }
-            cursor += needed;
-            const uint32_t value = model_values[symbol];
-            if (packed) {
-                assembled |= value << ((round & 7u) * 4u);
-                if ((round & 7u) == 7u) {
-                    const uint32_t offset = ((round >> 3u) * kWaveSize + lane) * 4u;
-                    *reinterpret_cast<uint32_t *>(destination + offset) = assembled;
-                    checksum ^= word_checksum(assembled, offset / 4u);
-                    assembled = 0u;
+        if (valid && packed) {
+            for (uint32_t w = 0u; w < dwords_per_lane; ++w) {
+                uint32_t assembled = 0u;
+#pragma unroll
+                for (uint32_t sub = 0u; sub < 8u; ++sub) {
+                    const uint32_t e = fast_lut[state & (ERGO_MZG2_MODEL_TOTAL - 1u)];
+                    state = ((e >> 20u) + 1u) * (state >> kScaleBits) +
+                            ((e >> 8u) & 0xfffu);
+                    const bool need = state < kRansLowerBound;
+                    const uint32_t mask = static_cast<uint32_t>(__ballot(need));
+                    const uint32_t needed = __popc(mask);
+                    if (needed > word_count - cursor) {
+                        valid = false;
+                        break;
+                    }
+                    if (need) {
+                        state = (state << 16u) |
+                                words[cursor + __mbcnt_lo(mask, 0u)];
+                    }
+                    cursor += needed;
+                    assembled |= (e & 0xffu) << (sub * 4u);
                 }
-            } else {
-                assembled |= value << ((round & 3u) * 8u);
-                if ((round & 3u) == 3u) {
-                    const uint32_t offset = ((round >> 2u) * kWaveSize + lane) * 4u;
-                    *reinterpret_cast<uint32_t *>(destination + offset) = assembled;
-                    checksum ^= word_checksum(assembled, offset / 4u);
-                    assembled = 0u;
+                if (!valid) break;
+                const uint32_t dword_idx = w * kWaveSize + lane;
+                dst_u32[dword_idx] = assembled;
+                checksum ^= word_checksum(assembled, dword_idx);
+            }
+        } else if (valid) {
+            for (uint32_t w = 0u; w < dwords_per_lane; ++w) {
+                uint32_t assembled = 0u;
+#pragma unroll
+                for (uint32_t sub = 0u; sub < 4u; ++sub) {
+                    const uint32_t e = fast_lut[state & (ERGO_MZG2_MODEL_TOTAL - 1u)];
+                    state = ((e >> 20u) + 1u) * (state >> kScaleBits) +
+                            ((e >> 8u) & 0xfffu);
+                    const bool need = state < kRansLowerBound;
+                    const uint32_t mask = static_cast<uint32_t>(__ballot(need));
+                    const uint32_t needed = __popc(mask);
+                    if (needed > word_count - cursor) {
+                        valid = false;
+                        break;
+                    }
+                    if (need) {
+                        state = (state << 16u) |
+                                words[cursor + __mbcnt_lo(mask, 0u)];
+                    }
+                    cursor += needed;
+                    assembled |= (e & 0xffu) << (sub * 8u);
                 }
+                if (!valid) break;
+                const uint32_t dword_idx = w * kWaveSize + lane;
+                dst_u32[dword_idx] = assembled;
+                checksum ^= word_checksum(assembled, dword_idx);
             }
         }
         if (__ballot(!valid || cursor != word_count || state != kRansLowerBound)) {
@@ -612,9 +645,9 @@ extern "C" bool ergo_mzg2_store_launch(ergo_mzg2_store *store,
     }
     const auto *host_models = reinterpret_cast<const ergo_mzg2_model_entry *>(
         static_cast<const uint8_t *>(block_host) + hdr->model_offset);
-    if (!validate_model_entry(*host_models)) {
+    if (!quick_check_model_entry(*host_models)) {
         set_error(error, error_size,
-                  "Ergo MZG2 model validation failed layer %u expert %u",
+                  "Ergo MZG2 model header check failed layer %u expert %u",
                   layer, expert);
         return false;
     }

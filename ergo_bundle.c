@@ -4,11 +4,13 @@
 #include "k3_sha256.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static bool fail(char *error, size_t size, const char *fmt, ...)
 {
@@ -227,6 +229,18 @@ bool ergo_bundle_open_static(const ergo_bundle *bundle,
                                 error, error_size)) {
         return false;
     }
+#ifdef __linux__
+    if (verify_sha256) {
+        /* Evict the 47.5 GiB static file from Linux page cache right after
+         * SHA-256 verification so unified-memory GPU allocations never push
+         * anonymous host memory into swap under vm.swappiness > 0. */
+        int dfd = open(bundle->static_path, O_RDONLY | O_CLOEXEC);
+        if (dfd >= 0) {
+            (void)posix_fadvise(dfd, 0, 0, POSIX_FADV_DONTNEED);
+            close(dfd);
+        }
+    }
+#endif
     if (!k3_st_model_open_file(model, bundle->static_path, error, error_size)) {
         return false;
     }

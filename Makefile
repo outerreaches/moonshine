@@ -77,7 +77,8 @@ ERGO_CPU_TESTS := \
 	tests/test_ergo_tokenizer \
 	tests/test_ergo_ops \
 	tests/test_ergo_kv \
-	tests/test_ergo_attention
+	tests/test_ergo_attention \
+	tests/test_ergo_expert_cache
 
 GLM53_CPU_TESTS := \
 	tests/test_glm53_arch_math \
@@ -721,6 +722,11 @@ tools/ergo_m3_parity: tools/ergo_m3_parity.o ergo_rocm_ops.o k3_rocm_ops.o \
 		ergo_ops.o ergo_manifest.o ergo_architecture.o k3_safetensors.o k3_json.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 ergo_mzg2.o: ergo_mzg2.cu ergo_mzg2.h ergo_manifest.h ergo_architecture.h
+ergo_expert_cache.o: ergo_expert_cache.c ergo_expert_cache.h
+ergo_expert_cache.o: CFLAGS += -fno-fast-math
+tests/test_ergo_expert_cache.o: tests/test_ergo_expert_cache.c ergo_expert_cache.h
+tests/test_ergo_expert_cache: tests/test_ergo_expert_cache.o ergo_expert_cache.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
 ergo_bundle.o: ergo_bundle.c ergo_bundle.h ergo_architecture.h k3_json.h \
 	k3_sha256.h k3_safetensors.h
 tests/test_ergo_bundle.o: tests/test_ergo_bundle.c ergo_bundle.h
@@ -729,7 +735,7 @@ tests/test_ergo_bundle: tests/test_ergo_bundle.o ergo_bundle.o \
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 ergo_worker.o: ergo_worker.cu ergo_worker.h ergo_bundle.h ergo_mzg2.h \
 	ergo_rocm_ops.h ergo_ops.h ergo_kv.h ergo_config.h ergo_manifest.h \
-	ergo_architecture.h k3_rocm_ops.h k3_expert_cache.h k3_io_uring.h \
+	ergo_architecture.h ergo_expert_cache.h k3_rocm_ops.h k3_io_uring.h \
 	k3_safetensors.h
 ergo_worker.o: HIPFLAGS += -fno-fast-math
 tests/ergo_m4_gate.o: tests/ergo_m4_gate.cu ergo_worker.h ergo_ops.h \
@@ -737,7 +743,7 @@ tests/ergo_m4_gate.o: tests/ergo_m4_gate.cu ergo_worker.h ergo_ops.h \
 tests/ergo_m4_gate.o: HIPFLAGS += -fno-fast-math
 tests/ergo_m4_gate: tests/ergo_m4_gate.o ergo_worker.o ergo_bundle.o \
 		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_ops.o ergo_kv.o \
-		ergo_config.o ergo_manifest.o ergo_architecture.o k3_expert_cache.o \
+		ergo_config.o ergo_manifest.o ergo_architecture.o ergo_expert_cache.o \
 		k3_io_uring.o k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tools/transcode_ergo_mzg2_layer.o: tools/transcode_ergo_mzg2_layer.cu \
@@ -752,7 +758,7 @@ tools/ergo_mzg2_contention_gate.o: HIPFLAGS += -fno-fast-math
 tools/ergo_mzg2_contention_gate: tools/ergo_mzg2_contention_gate.o \
 		ergo_worker.o ergo_bundle.o ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o \
 		ergo_ops.o ergo_kv.o ergo_config.o ergo_manifest.o \
-		ergo_architecture.o k3_expert_cache.o k3_io_uring.o \
+		ergo_architecture.o ergo_expert_cache.o k3_io_uring.o \
 		k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tools/ergo_chat_cli.o: tools/ergo_chat_cli.cu ergo_worker.h ergo_tokenizer.h
@@ -760,7 +766,7 @@ tools/ergo_chat_cli.o: HIPFLAGS += -fno-fast-math
 tools/ergo_chat_cli: tools/ergo_chat_cli.o ergo_worker.o ergo_bundle.o \
 		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_tokenizer.o \
 		ergo_ops.o ergo_kv.o ergo_config.o ergo_manifest.o \
-		ergo_architecture.o k3_expert_cache.o k3_io_uring.o \
+		ergo_architecture.o ergo_expert_cache.o k3_io_uring.o \
 		k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 ergo_openai.o: ergo_openai.c ergo_openai.h ergo_tokenizer.h k3_json.h
@@ -774,7 +780,7 @@ tools/ergo_server.o: HIPFLAGS += -fno-fast-math
 tools/ergo_server: tools/ergo_server.o ergo_worker.o ergo_bundle.o \
 		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_tokenizer.o \
 		ergo_openai.o k3_server_slot.o ergo_ops.o ergo_kv.o ergo_config.o \
-		ergo_manifest.o ergo_architecture.o k3_expert_cache.o k3_io_uring.o \
+		ergo_manifest.o ergo_architecture.o ergo_expert_cache.o k3_io_uring.o \
 		k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tests/test_ergo_architecture.o: tests/test_ergo_architecture.c \
@@ -1507,6 +1513,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 	./tests/test_ergo_ops
 	./tests/test_ergo_kv
 	./tests/test_ergo_attention
+	./tests/test_ergo_expert_cache
 	./tests/test_k3_expert_cache
 	./tests/test_k3_bundle
 	./tests/test_k3_safetensors_file
@@ -1703,6 +1710,7 @@ test-ergo-schema: $(ERGO_CPU_TESTS)
 	./tests/test_ergo_ops
 	./tests/test_ergo_kv
 	./tests/test_ergo_attention
+	./tests/test_ergo_expert_cache
 	$(PYTHON) tools/ergo_budget.py
 
 test-ergo-checkpoint: tests/test_ergo_official

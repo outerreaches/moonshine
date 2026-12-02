@@ -514,61 +514,84 @@ __global__ static void router_topk_kernel(uint32_t    *expert_ids,
                                           int          round_weights_bf16)
 {
     const uint32_t tok = blockIdx.x;
-    if (threadIdx.x != 0u) {
-        return;
-    }
+    const uint32_t tid = threadIdx.x;
     const float *logits = router_logits + (uint64_t)tok * num_experts;
     uint32_t *out_ids = expert_ids + (uint64_t)tok * top_k;
     float *out_w = expert_weights + (uint64_t)tok * top_k;
 
-    float scores[ERGO_ROUTED_EXPERTS_PER_LAYER];
-    float biased[ERGO_ROUTED_EXPERTS_PER_LAYER];
-    uint8_t chosen[ERGO_ROUTED_EXPERTS_PER_LAYER];
-    for (uint32_t e = 0u; e < num_experts; e++) {
-        const float s = 1.0f / (1.0f + expf(-logits[e]));
-        scores[e] = s;
-        biased[e] = s + router_bias[e];
-        chosen[e] = 0u;
-    }
+    __shared__ float s_scores[ERGO_ROUTED_EXPERTS_PER_LAYER];
+    __shared__ float s_biased[ERGO_ROUTED_EXPERTS_PER_LAYER];
+    __shared__ uint8_t s_chosen[ERGO_ROUTED_EXPERTS_PER_LAYER];
+    __shared__ float s_max_val[ERGO_ROCM_THREADS];
+    __shared__ uint32_t s_max_idx[ERGO_ROCM_THREADS];
+    __shared__ uint32_t s_ids[ERGO_EXPERTS_PER_TOKEN];
 
-    uint32_t ids[ERGO_EXPERTS_PER_TOKEN];
+    if (tid < num_experts) {
+        const float s = 1.0f / (1.0f + expf(-logits[tid]));
+        s_scores[tid] = s;
+        s_biased[tid] = s + router_bias[tid];
+        s_chosen[tid] = 0u;
+    }
+    __syncthreads();
+
     for (uint32_t k = 0u; k < top_k; k++) {
-        uint32_t best = 0u;
-        bool have = false;
-        for (uint32_t e = 0u; e < num_experts; e++) {
-            if (chosen[e]) continue;
-            if (!have || biased[e] > biased[best]) {
-                best = e;
-                have = true;
+        float v = -INFINITY;
+        uint32_t idx = UINT32_MAX;
+        if (tid < num_experts && !s_chosen[tid]) {
+            v = s_biased[tid];
+            idx = tid;
+        }
+        s_max_val[tid] = v;
+        s_max_idx[tid] = idx;
+        __syncthreads();
+
+        for (uint32_t w = blockDim.x / 2u; w > 0u; w >>= 1u) {
+            if (tid < w) {
+                const uint32_t ri = s_max_idx[tid + w];
+                const float rv = s_max_val[tid + w];
+                const uint32_t li = s_max_idx[tid];
+                const float lv = s_max_val[tid];
+                if (ri != UINT32_MAX &&
+                    (li == UINT32_MAX || rv > lv || (rv == lv && ri < li))) {
+                    s_max_val[tid] = rv;
+                    s_max_idx[tid] = ri;
+                }
             }
+            __syncthreads();
         }
-        chosen[best] = 1u;
-        ids[k] = best;
+        if (tid == 0u) {
+            const uint32_t best = s_max_idx[0];
+            s_chosen[best] = 1u;
+            s_ids[k] = best;
+        }
+        __syncthreads();
     }
 
-    /* Sort selected IDs ascending for canonical expert accumulation order. */
-    for (uint32_t i = 1u; i < top_k; i++) {
-        const uint32_t key = ids[i];
-        uint32_t j = i;
-        while (j > 0u && ids[j - 1u] > key) {
-            ids[j] = ids[j - 1u];
-            j--;
+    if (tid == 0u) {
+        /* Sort selected IDs ascending for canonical expert accumulation order. */
+        for (uint32_t i = 1u; i < top_k; i++) {
+            const uint32_t key = s_ids[i];
+            uint32_t j = i;
+            while (j > 0u && s_ids[j - 1u] > key) {
+                s_ids[j] = s_ids[j - 1u];
+                j--;
+            }
+            s_ids[j] = key;
         }
-        ids[j] = key;
-    }
 
-    float sum = 0.0f;
-    for (uint32_t k = 0u; k < top_k; k++) {
-        sum += scores[ids[k]];
-    }
-    const float denom = sum + 1e-20f;
-    for (uint32_t k = 0u; k < top_k; k++) {
-        out_ids[k] = ids[k];
-        float w = (scores[ids[k]] / denom) * scaling_factor;
-        if (round_weights_bf16) {
-            w = bf16_to_f32(f32_to_bf16_rne(w));
+        float sum = 0.0f;
+        for (uint32_t k = 0u; k < top_k; k++) {
+            sum += s_scores[s_ids[k]];
         }
-        out_w[k] = w;
+        const float denom = sum + 1e-20f;
+        for (uint32_t k = 0u; k < top_k; k++) {
+            out_ids[k] = s_ids[k];
+            float w = (s_scores[s_ids[k]] / denom) * scaling_factor;
+            if (round_weights_bf16) {
+                w = bf16_to_f32(f32_to_bf16_rne(w));
+            }
+            out_w[k] = w;
+        }
     }
 }
 
@@ -612,42 +635,61 @@ __global__ static void shared_norm_add_bf16_kernel(uint16_t       *out,
     }
 }
 
-__global__ static void ordered_bf16_gemv_f32_kernel(float          *out,
-                                                    const uint16_t *weights,
-                                                    const uint16_t *input,
-                                                    uint32_t        rows,
-                                                    uint32_t        cols)
-{
-    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows) {
-        return;
-    }
-    const uint16_t *wr = weights + (uint64_t)row * cols;
-    float acc = 0.0f;
-    for (uint32_t c = 0u; c < cols; c++) {
-        acc += bf16_to_f32(wr[c]) * bf16_to_f32(input[c]);
-    }
-    out[row] = acc;
-}
-
+/* Parallel 256-thread/row deterministic double-precision BF16 GEMV/GEMM.
+ * Both gemv (gridDim.y == 1) and gemm (gridDim.y == num_tokens) execute this
+ * exact same kernel, guaranteeing bit-exact prefill==decode parity while
+ * saturating all CUs with coalesced 64-bit quad loads. */
 __global__ static void ordered_bf16_gemm_f32_kernel(float          *out,
                                                     const uint16_t *weights,
                                                     const uint16_t *input,
                                                     uint32_t        rows,
                                                     uint32_t        cols)
 {
-    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row = blockIdx.x;
     const uint32_t tok = blockIdx.y;
-    if (row >= rows) {
-        return;
-    }
+    const uint32_t tid = threadIdx.x;
     const uint16_t *wr = weights + (uint64_t)row * cols;
     const uint16_t *in = input + (uint64_t)tok * cols;
-    float acc = 0.0f;
-    for (uint32_t c = 0u; c < cols; c++) {
-        acc += bf16_to_f32(wr[c]) * bf16_to_f32(in[c]);
+    __shared__ double s_red[ERGO_ROCM_THREADS];
+
+    double acc = 0.0;
+    if ((cols & 3u) == 0u &&
+        (((uintptr_t)wr | (uintptr_t)in) & 7u) == 0u) {
+        const uint64_t *wq = (const uint64_t *)wr;
+        const uint64_t *iq = (const uint64_t *)in;
+        const uint32_t quads = cols >> 2u;
+        for (uint32_t q = tid; q < quads; q += blockDim.x) {
+            const uint64_t wv = wq[q];
+            const uint64_t iv = iq[q];
+            const uint32_t wl = (uint32_t)wv;
+            const uint32_t wh = (uint32_t)(wv >> 32u);
+            const uint32_t il = (uint32_t)iv;
+            const uint32_t ih = (uint32_t)(iv >> 32u);
+            acc += (double)(__uint_as_float((wl & 0x0000ffffu) << 16u) *
+                            __uint_as_float((il & 0x0000ffffu) << 16u)) +
+                   (double)(__uint_as_float(wl & 0xffff0000u) *
+                            __uint_as_float(il & 0xffff0000u)) +
+                   (double)(__uint_as_float((wh & 0x0000ffffu) << 16u) *
+                            __uint_as_float((ih & 0x0000ffffu) << 16u)) +
+                   (double)(__uint_as_float(wh & 0xffff0000u) *
+                            __uint_as_float(ih & 0xffff0000u));
+        }
+    } else {
+        for (uint32_t c = tid; c < cols; c += blockDim.x) {
+            acc += (double)(bf16_to_f32(wr[c]) * bf16_to_f32(in[c]));
+        }
     }
-    out[(uint64_t)tok * rows + row] = acc;
+    s_red[tid] = acc;
+    __syncthreads();
+    for (uint32_t w = blockDim.x / 2u; w > 0u; w >>= 1u) {
+        if (tid < w) {
+            s_red[tid] += s_red[tid + w];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        out[(uint64_t)tok * rows + row] = (float)s_red[0];
+    }
 }
 
 __global__ static void scatter_expert_slots_bf16_kernel(uint16_t       *dst_slots,
@@ -690,6 +732,8 @@ __global__ static void experts_reduce_and_add_shared_bf16_kernel(
     float           eps)
 {
     const uint32_t tok = blockIdx.x;
+    const uint32_t split = blockIdx.y;
+    const uint32_t n_splits = gridDim.y;
     const uint32_t tid = threadIdx.x;
     const uint16_t *tok_slots = expert_slots + (uint64_t)tok * top_k * dim;
     const uint32_t *tok_eids = expert_ids + (uint64_t)tok * top_k;
@@ -697,8 +741,12 @@ __global__ static void experts_reduce_and_add_shared_bf16_kernel(
     const uint16_t *so = shared_out + (uint64_t)tok * dim;
     uint16_t *orow = out_bf16 + (uint64_t)tok * dim;
 
-    __shared__ double s_red[ERGO_ROCM_THREADS];
+    /* Compute all (top_k + 1) double-precision RMS sums in ONE fused reduction
+     * pass (8 barriers total instead of 9 * 9 = 81!), preserving exact thread
+     * stride order so inv_rms is bit-identical to block_inv_rms_bf16. */
+    __shared__ double s_red[ERGO_EXPERTS_PER_TOKEN + 1u][ERGO_ROCM_THREADS];
     __shared__ float inv_rms_k[ERGO_EXPERTS_PER_TOKEN];
+    __shared__ float shared_inv_rms_s;
     __shared__ uint32_t eids_s[ERGO_EXPERTS_PER_TOKEN];
     __shared__ float ew_s[ERGO_EXPERTS_PER_TOKEN];
 
@@ -706,19 +754,44 @@ __global__ static void experts_reduce_and_add_shared_bf16_kernel(
         eids_s[tid] = tok_eids[tid];
         ew_s[tid] = tok_ew[tid];
     }
-    __syncthreads();
 
-    for (uint32_t k = 0u; k < top_k; k++) {
-        const float ir = block_inv_rms_bf16(tok_slots + (uint64_t)k * dim,
-                                            dim, eps, s_red);
-        if (tid == 0u) {
-            inv_rms_k[k] = ir;
+    double local[ERGO_EXPERTS_PER_TOKEN + 1u];
+    for (uint32_t k = 0u; k <= top_k; k++) {
+        local[k] = 0.0;
+    }
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        for (uint32_t k = 0u; k < top_k; k++) {
+            const double v = (double)bf16_to_f32(tok_slots[(uint64_t)k * dim + i]);
+            local[k] += v * v;
+        }
+        const double sv = (double)bf16_to_f32(so[i]);
+        local[top_k] += sv * sv;
+    }
+    for (uint32_t k = 0u; k <= top_k; k++) {
+        s_red[k][tid] = local[k];
+    }
+    __syncthreads();
+    for (uint32_t w = blockDim.x / 2u; w > 0u; w >>= 1u) {
+        if (tid < w) {
+            for (uint32_t k = 0u; k <= top_k; k++) {
+                s_red[k][tid] += s_red[k][tid + w];
+            }
         }
         __syncthreads();
     }
-    const float shared_inv_rms = block_inv_rms_bf16(so, dim, eps, s_red);
+    if (tid < top_k) {
+        inv_rms_k[tid] = 1.0f / sqrtf((float)(s_red[tid][0] / (double)dim) + eps);
+    } else if (tid == top_k) {
+        shared_inv_rms_s = 1.0f / sqrtf((float)(s_red[top_k][0] / (double)dim) + eps);
+    }
+    __syncthreads();
 
-    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+    const float shared_inv_rms = shared_inv_rms_s;
+    const uint32_t slice = (dim + n_splits - 1u) / n_splits;
+    const uint32_t start = split * slice;
+    const uint32_t end = (start + slice < dim) ? (start + slice) : dim;
+
+    for (uint32_t i = start + tid; i < end; i += blockDim.x) {
         float acc = 0.0f;
         for (uint32_t k = 0u; k < top_k; k++) {
             const uint32_t eid = eids_s[k];
@@ -991,10 +1064,11 @@ extern "C" bool ergo_rocm_router_topk(uint32_t    *expert_ids,
         top_k == 0u || top_k > ERGO_EXPERTS_PER_TOKEN) {
         return false;
     }
-    hipLaunchKernelGGL(router_topk_kernel, dim3(num_tokens), dim3(1u), 0,
-                       (hipStream_t)stream, expert_ids, expert_weights,
-                       router_logits, router_bias, num_experts, top_k,
-                       scaling_factor, round_weights_bf16 ? 1 : 0);
+    hipLaunchKernelGGL(router_topk_kernel, dim3(num_tokens),
+                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
+                       expert_ids, expert_weights, router_logits, router_bias,
+                       num_experts, top_k, scaling_factor,
+                       round_weights_bf16 ? 1 : 0);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -1046,10 +1120,9 @@ extern "C" bool ergo_rocm_ordered_bf16_gemv_f32(float          *out_f32,
     if (!out_f32 || !weights_bf16 || !input_bf16 || rows == 0u || cols == 0u) {
         return false;
     }
-    const uint32_t blocks = (rows + 63u) / 64u;
-    hipLaunchKernelGGL(ordered_bf16_gemv_f32_kernel, dim3(blocks), dim3(64u),
-                       0, (hipStream_t)stream, out_f32, weights_bf16, input_bf16,
-                       rows, cols);
+    hipLaunchKernelGGL(ordered_bf16_gemm_f32_kernel, dim3(rows, 1u),
+                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
+                       out_f32, weights_bf16, input_bf16, rows, cols);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -1065,9 +1138,8 @@ extern "C" bool ergo_rocm_ordered_bf16_gemm_f32(float          *out_f32,
         num_tokens == 0u || rows == 0u || cols == 0u) {
         return false;
     }
-    const uint32_t blocks = (rows + 63u) / 64u;
-    hipLaunchKernelGGL(ordered_bf16_gemm_f32_kernel, dim3(blocks, num_tokens),
-                       dim3(64u), 0, (hipStream_t)stream,
+    hipLaunchKernelGGL(ordered_bf16_gemm_f32_kernel, dim3(rows, num_tokens),
+                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
                        out_f32, weights_bf16, input_bf16, rows, cols);
     return hipGetLastError() == hipSuccess;
 }
@@ -1111,8 +1183,9 @@ extern "C" bool ergo_rocm_experts_reduce_and_add_shared_bf16(
         dim == 0u) {
         return false;
     }
+    const uint32_t splits = (num_tokens <= 4u && dim >= 2048u) ? 8u : 1u;
     hipLaunchKernelGGL(experts_reduce_and_add_shared_bf16_kernel,
-                       dim3(num_tokens), dim3(ERGO_ROCM_THREADS), 0,
+                       dim3(num_tokens, splits), dim3(ERGO_ROCM_THREADS), 0,
                        (hipStream_t)stream, out_bf16, expert_slots_bf16,
                        expert_ids, expert_weights, expert_norm_scales_f32,
                        shared_out_bf16, shared_norm_scale_f32, top_k, dim, eps);

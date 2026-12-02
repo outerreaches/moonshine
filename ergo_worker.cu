@@ -1,10 +1,10 @@
 #include "ergo_worker.h"
 
 #include "ergo_bundle.h"
+#include "ergo_expert_cache.h"
 #include "ergo_mzg2.h"
 #include "ergo_ops.h"
 #include "ergo_rocm_ops.h"
-#include "k3_expert_cache.h"
 #include "k3_io_uring.h"
 #include "k3_rocm_ops.h"
 #include "k3_safetensors.h"
@@ -12,11 +12,13 @@
 #include <hip/hip_runtime.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -83,6 +85,14 @@ struct LayerWeights {
     uint16_t *shared_up;          /* transposed [8192, 8192] */
     uint16_t *shared_down;        /* transposed [8192, 8192] */
     float    *shared_output_norm; /* [8192] */
+
+    /* Optional Q8_128 static projections (when cfg.static_q8=true). */
+    int8_t   *wqkv_q8;        float *wqkv_s;
+    int8_t   *wo_q8;          float *wo_s;
+    int8_t   *dense_up_q8;    float *dense_up_s;
+    int8_t   *dense_down_q8;  float *dense_down_s;
+    int8_t   *shared_up_q8;   float *shared_up_s;
+    int8_t   *shared_down_q8; float *shared_down_s;
 };
 
 struct RawSpanPlan {
@@ -396,7 +406,7 @@ struct ergo_worker {
     ergo_kv_cache     *kv;
 
     /* Routed expert cache (one hipMalloc per MoE layer to avoid single >100 GiB block). */
-    k3_expert_cache   *expert_cache;
+    ergo_expert_cache *expert_cache;
     uint16_t           cache_slots;
     uint8_t           *cache_layer_dev[ERGO_MOE_LAYER_COUNT];
 
@@ -404,8 +414,19 @@ struct ergo_worker {
     hipStream_t        main_stream;
     hipStream_t        expert_stream;
     hipEvent_t         route_ready_event;
+    hipEvent_t         expert_done_event;
     hipEvent_t         slot_done_events[kStagingSlots];
     k3_rocm_blas_context *blas_ctx;
+
+    /* Deferred per-layer MZG2 error check & cache commit (overlaps GPU tail
+     * of layer L with main_stream combine + L+1 attention/router!). */
+    bool               pending_decode_check;
+    uint32_t           pending_decode_layer;
+    uint16_t           pending_decode_cache_layer;
+    bool               pending_decode_plan_active;
+    uint32_t           pending_decode_mzg2_count;
+    uint32_t           pending_decode_mzg2_ranks[ERGO_EXPERTS_PER_TOKEN];
+    uint32_t           pending_decode_mzg2_eids[ERGO_EXPERTS_PER_TOKEN];
 
     /* Staging + io_uring (QD2 O_DIRECT). */
     void              *staging_host[kStagingSlots];
@@ -467,6 +488,7 @@ struct ergo_worker {
     bool               using_bundle;
     uint64_t           estimated_footprint_bytes;
     ergo_worker_stats  stats;
+    ergo_decode_profile decode_profile;
 
     /* Optional route-trace CSV file for Phase 3 offline replay. */
     FILE              *route_trace_fp;
@@ -509,6 +531,113 @@ static bool bf16_gemm_dispatch(ergo_worker    *w,
                                   stream);
 }
 
+static bool static_proj_dispatch(ergo_worker    *w,
+                                 void           *out,
+                                 const void     *bf16_weights,
+                                 const int8_t   *q8_weights,
+                                 const float    *q8_scales,
+                                 const void     *input,
+                                 uint32_t        num_tokens,
+                                 uint32_t        rows,
+                                 uint32_t        cols,
+                                 hipStream_t     stream)
+{
+    if (q8_weights && q8_scales) {
+        if (num_tokens == 1u) {
+            return k3_rocm_q8_128_gemv_bf16(out, q8_weights, q8_scales, input,
+                                            rows, cols, stream);
+        }
+        return k3_rocm_q8_128_gemm_bf16(out, q8_weights, q8_scales, input,
+                                        num_tokens, rows, cols, stream);
+    }
+    return bf16_gemm_dispatch(w, out, bf16_weights, input, num_tokens, rows,
+                              cols, stream);
+}
+
+static bool upload_static_proj(ergo_worker  *w,
+                               const char   *name,
+                               uint32_t      rows,
+                               uint32_t      cols,
+                               bool          transpose_src,
+                               uint16_t    **out_bf16,
+                               int8_t      **out_q8,
+                               float       **out_s,
+                               uint16_t     *q8_tmp_dev,
+                               char         *error,
+                               size_t        error_size)
+{
+    if (!w->cfg.static_q8) {
+        if (transpose_src) {
+            return upload_bf16_transposed(&w->st_model, name, cols, rows,
+                                          out_bf16, error, error_size);
+        }
+        return upload_tensor(&w->st_model, name, (void **)out_bf16,
+                             (size_t)rows * cols * sizeof(uint16_t),
+                             error, error_size);
+    }
+
+    const size_t bf16_bytes = (size_t)rows * cols * sizeof(uint16_t);
+    const k3_st_tensor *t = k3_st_find(&w->st_model, name);
+    if (!t || t->byte_length != bf16_bytes) {
+        set_error(error, error_size, "missing or wrong-sized tensor %s", name);
+        return false;
+    }
+    k3_st_read rd;
+    if (!read_tensor_helper(&w->st_model, t, &rd, error, error_size)) {
+        return false;
+    }
+    hipError_t st = hipSuccess;
+    if (transpose_src) {
+        uint16_t *tr = (uint16_t *)malloc(bf16_bytes);
+        if (!tr) {
+            k3_st_read_release(&rd);
+            set_error(error, error_size, "OOM transposing %s", name);
+            return false;
+        }
+        const uint16_t *src = (const uint16_t *)rd.data;
+        for (uint32_t r = 0u; r < cols; r++) {
+            for (uint32_t c = 0u; c < rows; c++) {
+                tr[(size_t)c * cols + r] = src[(size_t)r * rows + c];
+            }
+        }
+        k3_st_read_release(&rd);
+        st = hipMemcpy(q8_tmp_dev, tr, bf16_bytes, hipMemcpyHostToDevice);
+        free(tr);
+    } else {
+        st = hipMemcpy(q8_tmp_dev, rd.data, bf16_bytes, hipMemcpyHostToDevice);
+        k3_st_read_release(&rd);
+    }
+    if (st != hipSuccess) {
+        set_error(error, error_size, "hipMemcpy(%s) for Q8 failed: %s",
+                  name, hipGetErrorString(st));
+        return false;
+    }
+
+    const size_t q8_bytes = (size_t)rows * cols;
+    const size_t sc_bytes = (size_t)rows * (cols / 128u) * sizeof(float);
+    int8_t *dq = nullptr;
+    float *ds = nullptr;
+    st = hipMalloc(&dq, q8_bytes);
+    if (st == hipSuccess) st = hipMalloc(&ds, sc_bytes);
+    if (st != hipSuccess) {
+        (void)hipFree(dq);
+        (void)hipFree(ds);
+        set_error(error, error_size, "hipMalloc Q8(%s): %s",
+                  name, hipGetErrorString(st));
+        return false;
+    }
+    if (!k3_rocm_bf16_quantize_q8_128(dq, ds, q8_tmp_dev, rows, cols, w->main_stream) ||
+        hipStreamSynchronize(w->main_stream) != hipSuccess) {
+        (void)hipFree(dq);
+        (void)hipFree(ds);
+        set_error(error, error_size, "quantize Q8_128(%s) failed", name);
+        return false;
+    }
+    *out_q8 = dq;
+    *out_s = ds;
+    return true;
+}
+
 static bool mxfp4_prefill_dispatch(const ergo_worker *w,
                                    void              *out,
                                    const void        *packed,
@@ -546,6 +675,7 @@ static void drain_ring_ignore(k3_io_uring *ring)
 
 static bool load_layer_weights(ergo_worker *w,
                                uint32_t     layer,
+                               uint16_t    *q8_tmp_dev,
                                char        *error,
                                size_t       error_size)
 {
@@ -559,9 +689,9 @@ static bool load_layer_weights(ergo_worker *w,
                        error, error_size)) return false;
 
     snprintf(name, sizeof name, "layers.%u.attention.wqkv.weight", layer);
-    if (!upload_tensor(&w->st_model, name, (void **)&lw->wqkv,
-                       (size_t)ERGO_QKV_WIDTH * ERGO_HIDDEN_SIZE * sizeof(uint16_t),
-                       error, error_size)) return false;
+    if (!upload_static_proj(w, name, ERGO_QKV_WIDTH, ERGO_HIDDEN_SIZE, false,
+                            &lw->wqkv, &lw->wqkv_q8, &lw->wqkv_s, q8_tmp_dev,
+                            error, error_size)) return false;
 
     snprintf(name, sizeof name, "layers.%u.attention.q_norm.weight", layer);
     if (!upload_tensor(&w->st_model, name, (void **)&lw->q_norm, hd_f32,
@@ -572,9 +702,9 @@ static bool load_layer_weights(ergo_worker *w,
                        error, error_size)) return false;
 
     snprintf(name, sizeof name, "layers.%u.attention.wo.weight", layer);
-    if (!upload_tensor(&w->st_model, name, (void **)&lw->wo,
-                       (size_t)ERGO_HIDDEN_SIZE * ERGO_HIDDEN_SIZE * sizeof(uint16_t),
-                       error, error_size)) return false;
+    if (!upload_static_proj(w, name, ERGO_HIDDEN_SIZE, ERGO_HIDDEN_SIZE, false,
+                            &lw->wo, &lw->wo_q8, &lw->wo_s, q8_tmp_dev,
+                            error, error_size)) return false;
 
     snprintf(name, sizeof name, "layers.%u.post_attention_norm.weight", layer);
     if (!upload_tensor(&w->st_model, name, (void **)&lw->attn_post_norm, h_f32,
@@ -598,14 +728,17 @@ static bool load_layer_weights(ergo_worker *w,
 
     if (ergo_layer_is_dense(layer)) {
         snprintf(name, sizeof name, "layers.%u.feed_forward.up.weight", layer);
-        if (!upload_tensor(&w->st_model, name, (void **)&lw->dense_up,
-                           (size_t)ERGO_DENSE_INTERMEDIATE_SIZE * ERGO_HIDDEN_SIZE * sizeof(uint16_t),
-                           error, error_size)) return false;
+        if (!upload_static_proj(w, name, ERGO_DENSE_INTERMEDIATE_SIZE,
+                                ERGO_HIDDEN_SIZE, false, &lw->dense_up,
+                                &lw->dense_up_q8, &lw->dense_up_s, q8_tmp_dev,
+                                error, error_size)) return false;
 
         snprintf(name, sizeof name, "layers.%u.feed_forward.down.weight", layer);
-        if (!upload_tensor(&w->st_model, name, (void **)&lw->dense_down,
-                           (size_t)ERGO_HIDDEN_SIZE * ERGO_DENSE_INTERMEDIATE_SIZE * sizeof(uint16_t),
-                           error, error_size)) return false;
+        if (!upload_static_proj(w, name, ERGO_HIDDEN_SIZE,
+                                ERGO_DENSE_INTERMEDIATE_SIZE, false,
+                                &lw->dense_down, &lw->dense_down_q8,
+                                &lw->dense_down_s, q8_tmp_dev,
+                                error, error_size)) return false;
     } else {
         /* Checkpoint stores gate_kernel [8192, 256], shared_up [8192, 8192],
          * shared_down [8192, 8192] transposed as [in, out] -> transpose on load! */
@@ -625,14 +758,17 @@ static bool load_layer_weights(ergo_worker *w,
                            error, error_size)) return false;
 
         snprintf(name, sizeof name, "layers.%u.feed_forward.shared_up_proj", layer);
-        if (!upload_bf16_transposed(&w->st_model, name, ERGO_HIDDEN_SIZE,
-                                    ERGO_SHARED_INTERMEDIATE_SIZE,
-                                    &lw->shared_up, error, error_size)) return false;
+        if (!upload_static_proj(w, name, ERGO_SHARED_INTERMEDIATE_SIZE,
+                                ERGO_HIDDEN_SIZE, true, &lw->shared_up,
+                                &lw->shared_up_q8, &lw->shared_up_s, q8_tmp_dev,
+                                error, error_size)) return false;
 
         snprintf(name, sizeof name, "layers.%u.feed_forward.shared_down_proj", layer);
-        if (!upload_bf16_transposed(&w->st_model, name, ERGO_SHARED_INTERMEDIATE_SIZE,
-                                    ERGO_HIDDEN_SIZE,
-                                    &lw->shared_down, error, error_size)) return false;
+        if (!upload_static_proj(w, name, ERGO_HIDDEN_SIZE,
+                                ERGO_SHARED_INTERMEDIATE_SIZE, true,
+                                &lw->shared_down, &lw->shared_down_q8,
+                                &lw->shared_down_s, q8_tmp_dev,
+                                error, error_size)) return false;
 
         snprintf(name, sizeof name, "layers.%u.feed_forward.shared_expert_output_norm.scale", layer);
         if (!upload_tensor(&w->st_model, name, (void **)&lw->shared_output_norm,
@@ -663,6 +799,18 @@ static void free_layer_weights(LayerWeights *lw)
     (void)hipFree(lw->shared_up);
     (void)hipFree(lw->shared_down);
     (void)hipFree(lw->shared_output_norm);
+    (void)hipFree(lw->wqkv_q8);
+    (void)hipFree(lw->wqkv_s);
+    (void)hipFree(lw->wo_q8);
+    (void)hipFree(lw->wo_s);
+    (void)hipFree(lw->dense_up_q8);
+    (void)hipFree(lw->dense_up_s);
+    (void)hipFree(lw->dense_down_q8);
+    (void)hipFree(lw->dense_down_s);
+    (void)hipFree(lw->shared_up_q8);
+    (void)hipFree(lw->shared_up_s);
+    (void)hipFree(lw->shared_down_q8);
+    (void)hipFree(lw->shared_down_s);
     memset(lw, 0, sizeof *lw);
 }
 
@@ -724,10 +872,59 @@ static bool launch_decode_expert_from_raw_staging(ergo_worker       *w,
     return true;
 }
 
-static bool run_moe_decode(ergo_worker *w,
-                           uint32_t     layer,
-                           char        *error,
-                           size_t       error_size)
+static void abort_pending_decode_layer(ergo_worker *w)
+{
+    if (!w->pending_decode_check) return;
+    if (w->expert_stream) (void)hipStreamSynchronize(w->expert_stream);
+    if (w->pending_decode_plan_active && w->expert_cache) {
+        ergo_expert_cache_abort(w->expert_cache);
+    }
+    w->pending_decode_check = false;
+    w->pending_decode_plan_active = false;
+    w->pending_decode_mzg2_count = 0u;
+}
+
+static bool finalize_pending_decode_layer(ergo_worker *w,
+                                          char        *error,
+                                          size_t       error_size)
+{
+    if (!w->pending_decode_check) return true;
+    for (uint32_t i = 0u; i < w->pending_decode_mzg2_count; i++) {
+        const uint32_t r = w->pending_decode_mzg2_ranks[i];
+        if (w->mzg2_errors_host[r] != 0u) {
+            set_error(error, error_size,
+                      "layer-%u MZG2 integrity error expert-%u flags=0x%x",
+                      w->pending_decode_layer,
+                      w->pending_decode_mzg2_eids[i],
+                      w->mzg2_errors_host[r]);
+            if (w->pending_decode_plan_active && w->expert_cache) {
+                ergo_expert_cache_abort(w->expert_cache);
+            }
+            w->pending_decode_check = false;
+            w->pending_decode_plan_active = false;
+            w->pending_decode_mzg2_count = 0u;
+            return false;
+        }
+    }
+    if (w->pending_decode_plan_active && w->expert_cache) {
+        if (!ergo_expert_cache_commit(w->expert_cache, error, error_size)) {
+            w->pending_decode_check = false;
+            w->pending_decode_plan_active = false;
+            w->pending_decode_mzg2_count = 0u;
+            return false;
+        }
+    }
+    w->pending_decode_check = false;
+    w->pending_decode_plan_active = false;
+    w->pending_decode_mzg2_count = 0u;
+    return true;
+}
+
+static bool run_moe_decode(ergo_worker          *w,
+                           uint32_t              layer,
+                           const struct timespec *layer_t0,
+                           char                 *error,
+                           size_t                error_size)
 {
     const LayerWeights *lw = &w->layers[layer];
     const uint16_t cache_layer = (uint16_t)(layer - 1u);
@@ -753,14 +950,18 @@ static bool run_moe_decode(ergo_worker *w,
     }
 
     /* Enqueue shared expert right behind router on main_stream. */
-    if (!k3_rocm_bf16_gemv_bf16(w->shared_inter_dev, lw->shared_up,
-                                w->normed_bf16_dev, ERGO_SHARED_INTERMEDIATE_SIZE,
-                                ERGO_HIDDEN_SIZE, w->main_stream) ||
+    if (!static_proj_dispatch(w, w->shared_inter_dev, lw->shared_up,
+                              lw->shared_up_q8, lw->shared_up_s,
+                              w->normed_bf16_dev, 1u,
+                              ERGO_SHARED_INTERMEDIATE_SIZE,
+                              ERGO_HIDDEN_SIZE, w->main_stream) ||
         !ergo_rocm_relu2_bf16(w->shared_inter_dev, w->shared_inter_dev,
                               ERGO_SHARED_INTERMEDIATE_SIZE, w->main_stream) ||
-        !k3_rocm_bf16_gemv_bf16(w->shared_out_dev, lw->shared_down,
-                                w->shared_inter_dev, ERGO_HIDDEN_SIZE,
-                                ERGO_SHARED_INTERMEDIATE_SIZE, w->main_stream)) {
+        !static_proj_dispatch(w, w->shared_out_dev, lw->shared_down,
+                              lw->shared_down_q8, lw->shared_down_s,
+                              w->shared_inter_dev, 1u,
+                              ERGO_HIDDEN_SIZE,
+                              ERGO_SHARED_INTERMEDIATE_SIZE, w->main_stream)) {
         set_error(error, error_size, "layer-%u shared expert launch failed", layer);
         return false;
     }
@@ -770,6 +971,23 @@ static bool run_moe_decode(ergo_worker *w,
         set_error(error, error_size, "layer-%u wait route_ready failed", layer);
         return false;
     }
+    struct timespec t_route_ready;
+    clock_gettime(CLOCK_MONOTONIC, &t_route_ready);
+    const double wait_ms = elapsed_sec(*layer_t0, t_route_ready) * 1e3;
+    if (layer == 1u) {
+        w->decode_profile.l0_plus_l1_wait_ms += wait_ms;
+    } else {
+        w->decode_profile.attn_router_wait_ms += wait_ms;
+    }
+
+    /* Previous layer's expert_stream is guaranteed complete now (main_stream
+     * waited on expert_done_event before running this layer's router). Verify
+     * its MZG2 integrity flags and commit its cache plan before touching
+     * staging or mzg2_errors_dev for this layer. */
+    if (!finalize_pending_decode_layer(w, error, error_size)) {
+        return false;
+    }
+
     if (hipStreamWaitEvent(w->expert_stream, w->route_ready_event, 0u) != hipSuccess) {
         set_error(error, error_size, "layer-%u expert_stream wait failed", layer);
         return false;
@@ -780,13 +998,13 @@ static bool run_moe_decode(ergo_worker *w,
         ids16[k] = (uint16_t)w->route_ids_host[k];
     }
 
-    k3_expert_cache_access accesses[ERGO_EXPERTS_PER_TOKEN];
+    ergo_expert_cache_access accesses[ERGO_EXPERTS_PER_TOKEN];
     memset(accesses, 0, sizeof accesses);
     bool plan_active = false;
     if (w->expert_cache) {
-        if (!k3_expert_cache_plan(w->expert_cache, cache_layer, ids16,
-                                  ERGO_EXPERTS_PER_TOKEN, accesses,
-                                  error, error_size)) {
+        if (!ergo_expert_cache_plan(w->expert_cache, cache_layer, ids16,
+                                    ERGO_EXPERTS_PER_TOKEN, accesses,
+                                    error, error_size)) {
             return false;
         }
         plan_active = true;
@@ -797,7 +1015,7 @@ static bool run_moe_decode(ergo_worker *w,
         drain_ring_ignore(w->mzg2_ring);
         (void)hipStreamSynchronize(w->expert_stream);
         if (plan_active) {
-            k3_expert_cache_abort(w->expert_cache, cache_layer);
+            ergo_expert_cache_abort(w->expert_cache);
             plan_active = false;
         }
     };
@@ -967,12 +1185,18 @@ static bool run_moe_decode(ergo_worker *w,
             uint8_t *dest = accesses[m->rank].admit
                                 ? cache_slot_dev_ptr(w, accesses[m->rank].destination_slot)
                                 : w->mzg2_temp_dev[m->rank % kMzg2TempSlots];
-            if (!ergo_mzg2_store_launch(w->mzg2_store, layer, m->expert_id,
-                                        w->staging_host[m->rank],
-                                        w->staging_dev[m->rank],
-                                        m->mzg2_span.bytes, dest,
-                                        w->mzg2_errors_dev + m->rank,
-                                        w->expert_stream, error, error_size)) {
+            struct timespec ml_t0, ml_t1;
+            clock_gettime(CLOCK_MONOTONIC, &ml_t0);
+            const bool launched = ergo_mzg2_store_launch(
+                w->mzg2_store, layer, m->expert_id,
+                w->staging_host[m->rank],
+                w->staging_dev[m->rank],
+                m->mzg2_span.bytes, dest,
+                w->mzg2_errors_dev + m->rank,
+                w->expert_stream, error, error_size);
+            clock_gettime(CLOCK_MONOTONIC, &ml_t1);
+            w->decode_profile.mzg2_launch_cpu_ms += elapsed_sec(ml_t0, ml_t1) * 1e3;
+            if (!launched) {
                 abort_plan();
                 return false;
             }
@@ -1057,34 +1281,50 @@ static bool run_moe_decode(ergo_worker *w,
         }
     }
 
-    if (hipStreamSynchronize(w->expert_stream) != hipSuccess) {
-        set_error(error, error_size, "layer-%u expert_stream sync failed", layer);
+    struct timespec sync_t0, sync_t1, comb_t1;
+    clock_gettime(CLOCK_MONOTONIC, &sync_t0);
+    w->decode_profile.io_uring_loop_ms += elapsed_sec(t_route_ready, sync_t0) * 1e3;
+    w->decode_profile.total_hits += hit_count;
+    w->decode_profile.total_misses += miss_count;
+    if (miss_count == 0u) {
+        w->decode_profile.zero_miss_layers++;
+    }
+
+    /* GPU-side stream handoff: avoid blocking CPU on expert_stream so
+     * main_stream immediately queues combine + L+1 attention/router! */
+    if (hipEventRecord(w->expert_done_event, w->expert_stream) != hipSuccess ||
+        hipStreamWaitEvent(w->main_stream, w->expert_done_event, 0u) != hipSuccess) {
+        set_error(error, error_size, "layer-%u expert_done handoff failed", layer);
         abort_plan();
         return false;
     }
-    clock_gettime(CLOCK_MONOTONIC, &io_t1);
+    clock_gettime(CLOCK_MONOTONIC, &sync_t1);
+    io_t1 = sync_t1;
     w->stats.last_io_seconds += elapsed_sec(io_t0, io_t1);
+    const double tail_ms = elapsed_sec(sync_t0, sync_t1) * 1e3;
+    w->decode_profile.expert_tail_sync_ms += tail_ms;
+    if (miss_count == 0u) {
+        w->decode_profile.expert_tail_0miss_ms += tail_ms;
+    }
 
+    /* Defer MZG2 error check & cache commit until L+1's route_ready_event
+     * (or end-of-token main_stream sync for the last layer). */
+    w->pending_decode_check = true;
+    w->pending_decode_layer = layer;
+    w->pending_decode_cache_layer = cache_layer;
+    w->pending_decode_plan_active = plan_active;
+    w->pending_decode_mzg2_count = 0u;
     if (any_mzg2) {
         for (uint32_t mi = 0u; mi < miss_count; mi++) {
-            if (misses[mi].use_mzg2 && w->mzg2_errors_host[misses[mi].rank] != 0u) {
-                set_error(error, error_size,
-                          "layer-%u MZG2 integrity error expert-%u flags=0x%x",
-                          layer, misses[mi].expert_id,
-                          w->mzg2_errors_host[misses[mi].rank]);
-                abort_plan();
-                return false;
+            if (misses[mi].use_mzg2) {
+                const uint32_t idx = w->pending_decode_mzg2_count++;
+                w->pending_decode_mzg2_ranks[idx] = misses[mi].rank;
+                w->pending_decode_mzg2_eids[idx] = misses[mi].expert_id;
             }
         }
     }
+    plan_active = false;
     (void)any_raw;
-
-    if (plan_active) {
-        if (!k3_expert_cache_commit(w->expert_cache, cache_layer, error, error_size)) {
-            return false;
-        }
-        plan_active = false;
-    }
 
     if (w->route_trace_fp) {
         fprintf(w->route_trace_fp,
@@ -1109,9 +1349,12 @@ static bool run_moe_decode(ergo_worker *w,
             w->hidden_dev, w->branch_out_dev, lw->ffn_post_norm,
             lw->ffn_branch_coeff, lw->ffn_residual_coeff, 1u, ERGO_HIDDEN_SIZE,
             (float)ERGO_RMS_NORM_EPS, w->main_stream)) {
+        abort_pending_decode_layer(w);
         set_error(error, error_size, "layer-%u MoE combine failed", layer);
         return false;
     }
+    clock_gettime(CLOCK_MONOTONIC, &comb_t1);
+    w->decode_profile.combine_enqueue_ms += elapsed_sec(sync_t1, comb_t1) * 1e3;
     return true;
 }
 
@@ -1172,17 +1415,19 @@ static bool run_moe_prefill(ergo_worker *w,
     }
 
     /* Enqueue batched shared expert right behind router on main_stream. */
-    if (!bf16_gemm_dispatch(w, w->shared_inter_dev, lw->shared_up,
-                            w->normed_bf16_dev, num_tokens,
-                            ERGO_SHARED_INTERMEDIATE_SIZE, ERGO_HIDDEN_SIZE,
-                            w->main_stream) ||
+    if (!static_proj_dispatch(w, w->shared_inter_dev, lw->shared_up,
+                              lw->shared_up_q8, lw->shared_up_s,
+                              w->normed_bf16_dev, num_tokens,
+                              ERGO_SHARED_INTERMEDIATE_SIZE, ERGO_HIDDEN_SIZE,
+                              w->main_stream) ||
         !ergo_rocm_relu2_bf16(w->shared_inter_dev, w->shared_inter_dev,
                               (uint64_t)num_tokens * ERGO_SHARED_INTERMEDIATE_SIZE,
                               w->main_stream) ||
-        !bf16_gemm_dispatch(w, w->shared_out_dev, lw->shared_down,
-                            w->shared_inter_dev, num_tokens,
-                            ERGO_HIDDEN_SIZE, ERGO_SHARED_INTERMEDIATE_SIZE,
-                            w->main_stream)) {
+        !static_proj_dispatch(w, w->shared_out_dev, lw->shared_down,
+                              lw->shared_down_q8, lw->shared_down_s,
+                              w->shared_inter_dev, num_tokens,
+                              ERGO_HIDDEN_SIZE, ERGO_SHARED_INTERMEDIATE_SIZE,
+                              w->main_stream)) {
         set_error(error, error_size, "layer-%u prefill shared failed", layer);
         return false;
     }
@@ -1219,45 +1464,44 @@ static bool run_moe_prefill(ergo_worker *w,
         }
     }
 
-    /* Snapshot resident decode cache for this layer (non-evicting cache-aware prefill). */
+    /* O(1) resident lookup + optional transactional prefill-to-decode cache warming. */
     uint32_t cached_slot_of[ERGO_ROUTED_EXPERTS_PER_LAYER];
+    uint8_t protect_mask[ERGO_ROUTED_EXPERTS_PER_LAYER];
+    uint32_t warm_admit_slot[ERGO_ROUTED_EXPERTS_PER_LAYER];
+    memset(protect_mask, 0, sizeof protect_mask);
     for (uint32_t e = 0u; e < ERGO_ROUTED_EXPERTS_PER_LAYER; e++) {
-        cached_slot_of[e] = K3_EXPERT_CACHE_NO_SLOT;
+        cached_slot_of[e] = w->expert_cache
+                                ? ergo_expert_cache_lookup(w->expert_cache,
+                                                           cache_layer, (uint16_t)e)
+                                : ERGO_EXPERT_CACHE_NO_SLOT;
+        warm_admit_slot[e] = ERGO_EXPERT_CACHE_NO_SLOT;
+        if (counts[e] > 0u && cached_slot_of[e] != ERGO_EXPERT_CACHE_NO_SLOT) {
+            protect_mask[e] = 1u;
+        }
     }
-    if (w->expert_cache) {
-        uint16_t snap_ids[ERGO_ROUTED_EXPERTS_PER_LAYER];
-        uint16_t snap_cnt = 0u;
-        if (!k3_expert_cache_snapshot_layer(w->expert_cache, cache_layer, snap_ids,
-                                            ERGO_ROUTED_EXPERTS_PER_LAYER, &snap_cnt,
-                                            error, error_size)) {
+
+    bool prefill_warm_active = false;
+    if (w->expert_cache && w->cfg.prefill_warm_cache) {
+        double expert_scores[ERGO_ROUTED_EXPERTS_PER_LAYER];
+        memset(expert_scores, 0, sizeof expert_scores);
+        const double hl = (w->cfg.cache_half_life > 0.0) ? w->cfg.cache_half_life : 16.0;
+        const double decay = pow(0.5, 1.0 / hl);
+        double tok_w = 1.0;
+        for (uint32_t rev = 0u; rev < num_tokens; rev++) {
+            const uint32_t t = num_tokens - 1u - rev;
+            for (uint32_t k = 0u; k < ERGO_EXPERTS_PER_TOKEN; k++) {
+                const uint32_t eid = w->route_ids_host[t * ERGO_EXPERTS_PER_TOKEN + k];
+                expert_scores[eid] += tok_w;
+            }
+            tok_w *= decay;
+        }
+        if (!ergo_expert_cache_plan_prefill_warm(
+                w->expert_cache, cache_layer, expert_scores,
+                ERGO_ROUTED_EXPERTS_PER_LAYER, protect_mask,
+                warm_admit_slot, error, error_size)) {
             return false;
         }
-        /* Query physical slot for each resident expert via read-only plan/abort
-         * only when needed; wait — snapshot returns IDs only, so check via
-         * single-ID plan+abort? Even cleaner: avoid mutating cache by resolving
-         * resident slots in one non-mutating batch plan+abort if snap_cnt > 0! */
-        if (snap_cnt > 0u) {
-            uint16_t active_resident[ERGO_ROUTED_EXPERTS_PER_LAYER];
-            uint16_t ar_cnt = 0u;
-            for (uint16_t i = 0u; i < snap_cnt; i++) {
-                if (counts[snap_ids[i]] > 0u) {
-                    active_resident[ar_cnt++] = snap_ids[i];
-                }
-            }
-            if (ar_cnt > 0u) {
-                k3_expert_cache_access acc[ERGO_ROUTED_EXPERTS_PER_LAYER];
-                if (k3_expert_cache_plan(w->expert_cache, cache_layer,
-                                         active_resident, ar_cnt, acc,
-                                         error, error_size)) {
-                    for (uint16_t i = 0u; i < ar_cnt; i++) {
-                        if (acc[i].hit) {
-                            cached_slot_of[active_resident[i]] = acc[i].source_slot;
-                        }
-                    }
-                    k3_expert_cache_abort(w->expert_cache, cache_layer);
-                }
-            }
-        }
+        prefill_warm_active = true;
     }
 
     PrefillExpertJob hit_jobs[ERGO_ROUTED_EXPERTS_PER_LAYER];
@@ -1271,7 +1515,7 @@ static bool run_moe_prefill(ergo_worker *w,
         job.expert_id = e;
         job.offset = offsets[e];
         job.count = counts[e];
-        if (cached_slot_of[e] != K3_EXPERT_CACHE_NO_SLOT) {
+        if (cached_slot_of[e] != ERGO_EXPERT_CACHE_NO_SLOT) {
             job.in_cache = true;
             job.cache_slot = cached_slot_of[e];
             hit_jobs[hit_n++] = job;
@@ -1284,6 +1528,7 @@ static bool run_moe_prefill(ergo_worker *w,
                 ergo_expert_spans es;
                 if (!ergo_resolve_expert_spans(&w->st_model, layer, e, &es,
                                                error, error_size)) {
+                    if (prefill_warm_active) ergo_expert_cache_abort(w->expert_cache);
                     return false;
                 }
                 build_raw_span_plans(&w->st_model, &es, job.raw);
@@ -1335,6 +1580,10 @@ static bool run_moe_prefill(ergo_worker *w,
         drain_ring_ignore(w->mzg2_ring);
         drain_ring_ignore(w->raw_ring);
         (void)hipStreamSynchronize(w->expert_stream);
+        if (prefill_warm_active) {
+            ergo_expert_cache_abort(w->expert_cache);
+            prefill_warm_active = false;
+        }
     };
 
     /* 1. Stream MZG2 prefill misses (ring of kMzg2TempSlots=4 staging/decode pairs). */
@@ -1412,7 +1661,10 @@ static bool run_moe_prefill(ergo_worker *w,
                 w->stats.ssd_bytes_read += job->mzg2_span.bytes;
                 w->stats.mzg2_blocks_decoded++;
 
-                uint8_t *dest = w->mzg2_temp_dev[s];
+                const uint32_t admit_slot = warm_admit_slot[job->expert_id];
+                uint8_t *dest = (admit_slot != ERGO_EXPERT_CACHE_NO_SLOT)
+                                    ? cache_slot_dev_ptr(w, admit_slot)
+                                    : w->mzg2_temp_dev[s];
                 if (!ergo_mzg2_store_launch(w->mzg2_store, layer, job->expert_id,
                                             w->staging_host[s], w->staging_dev[s],
                                             job->mzg2_span.bytes, dest,
@@ -1548,15 +1800,38 @@ static bool run_moe_prefill(ergo_worker *w,
                     }
                     w->stats.raw_experts_read++;
                     const uint8_t *base = (const uint8_t *)w->staging_dev[s];
+                    const uint8_t *rp[4] = {
+                        base + kRawSubOff[0] + job->raw[0].head_pad,
+                        base + kRawSubOff[1] + job->raw[1].head_pad,
+                        base + kRawSubOff[2] + job->raw[2].head_pad,
+                        base + kRawSubOff[3] + job->raw[3].head_pad,
+                    };
                     if (!launch_prefill_expert_from_ptrs(
-                            w, job,
-                            base + kRawSubOff[0] + job->raw[0].head_pad,
-                            base + kRawSubOff[1] + job->raw[1].head_pad,
-                            base + kRawSubOff[2] + job->raw[2].head_pad,
-                            base + kRawSubOff[3] + job->raw[3].head_pad) ||
-                        hipEventRecord(w->slot_done_events[s], w->expert_stream) != hipSuccess) {
+                            w, job, rp[0], rp[1], rp[2], rp[3])) {
                         set_error(error, error_size,
                                   "layer-%u prefill raw launch failed expert-%u",
+                                  layer, job->expert_id);
+                        abort_prefill();
+                        return false;
+                    }
+                    const uint32_t admit_slot = warm_admit_slot[job->expert_id];
+                    if (admit_slot != ERGO_EXPERT_CACHE_NO_SLOT) {
+                        uint8_t *dst_slot = cache_slot_dev_ptr(w, admit_slot);
+                        for (uint32_t sp_i = 0u; sp_i < 4u; sp_i++) {
+                            if (hipMemcpyAsync(dst_slot + kCanonicalOff[sp_i], rp[sp_i],
+                                               kCanonicalBytes[sp_i],
+                                               hipMemcpyDeviceToDevice,
+                                               w->expert_stream) != hipSuccess) {
+                                set_error(error, error_size,
+                                          "layer-%u prefill raw warm copy failed", layer);
+                                abort_prefill();
+                                return false;
+                            }
+                        }
+                    }
+                    if (hipEventRecord(w->slot_done_events[s], w->expert_stream) != hipSuccess) {
+                        set_error(error, error_size,
+                                  "layer-%u prefill raw event failed expert-%u",
                                   layer, job->expert_id);
                         abort_prefill();
                         return false;
@@ -1581,6 +1856,13 @@ static bool run_moe_prefill(ergo_worker *w,
     }
     clock_gettime(CLOCK_MONOTONIC, &io_t1);
     w->stats.last_io_seconds += elapsed_sec(io_t0, io_t1);
+
+    if (prefill_warm_active) {
+        if (!ergo_expert_cache_commit(w->expert_cache, error, error_size)) {
+            return false;
+        }
+        prefill_warm_active = false;
+    }
 
     if (!ergo_rocm_experts_reduce_and_add_shared_bf16(
             w->branch_out_dev, w->expert_slots_dev, w->route_ids_dev,
@@ -1641,6 +1923,10 @@ static bool run_chunk_internal(ergo_worker      *w,
     }
 
     /* 2. Run active layers 0..active_layers-1. */
+    if (num_tokens > 1u && w->expert_cache && w->cfg.prefill_warm_cache) {
+        ergo_expert_cache_advance_prefill_epoch(w->expert_cache, num_tokens);
+    }
+    struct timespec decode_seg_t0 = t_start;
     for (uint32_t layer = 0u; layer < w->active_layers; layer++) {
         const LayerWeights *lw = &w->layers[layer];
         const bool is_global = ergo_layer_is_global(layer);
@@ -1652,14 +1938,16 @@ static bool run_chunk_internal(ergo_worker      *w,
                                            lw->attn_pre_norm, num_tokens,
                                            ERGO_HIDDEN_SIZE,
                                            (float)ERGO_RMS_NORM_EPS, w->main_stream) ||
-            !bf16_gemm_dispatch(w, w->qkv_dev, lw->wqkv, w->normed_bf16_dev,
-                                num_tokens, ERGO_QKV_WIDTH, ERGO_HIDDEN_SIZE,
-                                w->main_stream) ||
+            !static_proj_dispatch(w, w->qkv_dev, lw->wqkv, lw->wqkv_q8, lw->wqkv_s,
+                                  w->normed_bf16_dev, num_tokens,
+                                  ERGO_QKV_WIDTH, ERGO_HIDDEN_SIZE,
+                                  w->main_stream) ||
             !ergo_rocm_qkv_norm_rope(w->q_dev, w->k_chunk_dev, w->v_chunk_dev,
                                      w->qkv_dev, lw->q_norm, lw->k_norm,
                                      w->rope_cos_dev, w->rope_sin_dev,
                                      apply_rope, num_tokens,
                                      (float)ERGO_RMS_NORM_EPS, w->main_stream)) {
+            abort_pending_decode_layer(w);
             (void)hipStreamSynchronize(w->main_stream);
             ergo_kv_tx_rollback(w->kv);
             set_error(error, error_size, "layer-%u QKV failed", layer);
@@ -1684,13 +1972,15 @@ static bool run_chunk_internal(ergo_worker      *w,
                                       w->k_chunk_dev, w->v_chunk_dev, kv_cap,
                                       is_global, start_pos, num_tokens,
                                       w->main_stream) ||
-            !bf16_gemm_dispatch(w, w->branch_out_dev, lw->wo, w->attn_out_dev,
-                                num_tokens, ERGO_HIDDEN_SIZE, ERGO_HIDDEN_SIZE,
-                                w->main_stream) ||
+            !static_proj_dispatch(w, w->branch_out_dev, lw->wo, lw->wo_q8, lw->wo_s,
+                                  w->attn_out_dev, num_tokens,
+                                  ERGO_HIDDEN_SIZE, ERGO_HIDDEN_SIZE,
+                                  w->main_stream) ||
             !ergo_rocm_post_norm_residual_blend(
                 w->hidden_dev, w->branch_out_dev, lw->attn_post_norm,
                 lw->attn_branch_coeff, lw->attn_residual_coeff, num_tokens,
                 ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS, w->main_stream)) {
+            abort_pending_decode_layer(w);
             (void)hipStreamSynchronize(w->main_stream);
             ergo_kv_tx_rollback(w->kv);
             set_error(error, error_size, "layer-%u attention failed", layer);
@@ -1702,6 +1992,7 @@ static bool run_chunk_internal(ergo_worker      *w,
                                            lw->ffn_pre_norm, num_tokens,
                                            ERGO_HIDDEN_SIZE,
                                            (float)ERGO_RMS_NORM_EPS, w->main_stream)) {
+            abort_pending_decode_layer(w);
             (void)hipStreamSynchronize(w->main_stream);
             ergo_kv_tx_rollback(w->kv);
             set_error(error, error_size, "layer-%u FFN pre-norm failed", layer);
@@ -1709,21 +2000,24 @@ static bool run_chunk_internal(ergo_worker      *w,
         }
 
         if (ergo_layer_is_dense(layer)) {
-            if (!bf16_gemm_dispatch(w, w->dense_inter_dev, lw->dense_up,
-                                    w->normed_bf16_dev, num_tokens,
-                                    ERGO_DENSE_INTERMEDIATE_SIZE, ERGO_HIDDEN_SIZE,
-                                    w->main_stream) ||
+            if (!static_proj_dispatch(w, w->dense_inter_dev, lw->dense_up,
+                                      lw->dense_up_q8, lw->dense_up_s,
+                                      w->normed_bf16_dev, num_tokens,
+                                      ERGO_DENSE_INTERMEDIATE_SIZE, ERGO_HIDDEN_SIZE,
+                                      w->main_stream) ||
                 !ergo_rocm_relu2_bf16(w->dense_inter_dev, w->dense_inter_dev,
                                       (uint64_t)num_tokens * ERGO_DENSE_INTERMEDIATE_SIZE,
                                       w->main_stream) ||
-                !bf16_gemm_dispatch(w, w->branch_out_dev, lw->dense_down,
-                                    w->dense_inter_dev, num_tokens,
-                                    ERGO_HIDDEN_SIZE, ERGO_DENSE_INTERMEDIATE_SIZE,
-                                    w->main_stream) ||
+                !static_proj_dispatch(w, w->branch_out_dev, lw->dense_down,
+                                      lw->dense_down_q8, lw->dense_down_s,
+                                      w->dense_inter_dev, num_tokens,
+                                      ERGO_HIDDEN_SIZE, ERGO_DENSE_INTERMEDIATE_SIZE,
+                                      w->main_stream) ||
                 !ergo_rocm_post_norm_residual_blend(
                     w->hidden_dev, w->branch_out_dev, lw->ffn_post_norm,
                     lw->ffn_branch_coeff, lw->ffn_residual_coeff, num_tokens,
                     ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS, w->main_stream)) {
+                abort_pending_decode_layer(w);
                 (void)hipStreamSynchronize(w->main_stream);
                 ergo_kv_tx_rollback(w->kv);
                 set_error(error, error_size, "layer-%u dense FFN failed", layer);
@@ -1731,17 +2025,23 @@ static bool run_chunk_internal(ergo_worker      *w,
             }
         } else {
             const bool ok = (num_tokens == 1u)
-                                ? run_moe_decode(w, layer, error, error_size)
+                                ? run_moe_decode(w, layer, &decode_seg_t0, error, error_size)
                                 : run_moe_prefill(w, layer, num_tokens, error, error_size);
             if (!ok) {
+                abort_pending_decode_layer(w);
                 (void)hipStreamSynchronize(w->main_stream);
                 ergo_kv_tx_rollback(w->kv);
                 return false;
+            }
+            if (num_tokens == 1u) {
+                clock_gettime(CLOCK_MONOTONIC, &decode_seg_t0);
             }
         }
     }
 
     /* 3. Optional final norm + LM head + greedy argmax on last token of chunk. */
+    struct timespec lm_t0;
+    clock_gettime(CLOCK_MONOTONIC, &lm_t0);
     w->logits_valid = false;
     if (compute_logits && w->lm_head_dev && w->final_norm_dev) {
         const float *last_h = w->hidden_dev + (size_t)(num_tokens - 1u) * ERGO_HIDDEN_SIZE;
@@ -1755,6 +2055,7 @@ static bool run_chunk_internal(ergo_worker      *w,
             !ergo_rocm_argmax_f32(w->argmax_id_dev, w->argmax_val_dev,
                                   w->final_logits_dev, ERGO_VOCAB_SIZE,
                                   w->main_stream)) {
+            abort_pending_decode_layer(w);
             (void)hipStreamSynchronize(w->main_stream);
             ergo_kv_tx_rollback(w->kv);
             set_error(error, error_size, "final norm / LM head failed");
@@ -1764,8 +2065,13 @@ static bool run_chunk_internal(ergo_worker      *w,
     }
 
     if (hipStreamSynchronize(w->main_stream) != hipSuccess) {
+        abort_pending_decode_layer(w);
         ergo_kv_tx_rollback(w->kv);
         set_error(error, error_size, "main_stream sync failed");
+        return false;
+    }
+    if (!finalize_pending_decode_layer(w, error, error_size)) {
+        ergo_kv_tx_rollback(w->kv);
         return false;
     }
 
@@ -1778,6 +2084,11 @@ static bool run_chunk_internal(ergo_worker      *w,
 
     clock_gettime(CLOCK_MONOTONIC, &t_end);
     w->stats.last_step_seconds = elapsed_sec(t_start, t_end);
+    if (num_tokens == 1u) {
+        w->decode_profile.tokens++;
+        w->decode_profile.wall_ms += w->stats.last_step_seconds * 1e3;
+        w->decode_profile.lm_head_ms += elapsed_sec(lm_t0, t_end) * 1e3;
+    }
     w->stats.last_compute_seconds =
         w->stats.last_step_seconds > w->stats.last_io_seconds
             ? (w->stats.last_step_seconds - w->stats.last_io_seconds)
@@ -1798,9 +2109,12 @@ extern "C" void ergo_worker_config_init(ergo_worker_config *cfg)
     if (!cfg) return;
     memset(cfg, 0, sizeof *cfg);
     cfg->max_context = 65536u;
-    cfg->chunk_tokens = 128u;
+    cfg->chunk_tokens = 512u;
     cfg->cache_slots = 55u;
     cfg->io_qd = 2u;
+    cfg->cache_policy = ERGO_CACHE_POLICY_GLOBAL_DLFU;
+    cfg->cache_half_life = 16.0;
+    cfg->prefill_warm_cache = true;
     cfg->min_headroom_gib = 12u;
     cfg->check_headroom = true;
     cfg->verify_bundle_sha256 = true;
@@ -1826,7 +2140,7 @@ extern "C" void ergo_worker_destroy(ergo_worker *w)
     }
     k3_io_uring_destroy(w->raw_ring);
     k3_io_uring_destroy(w->mzg2_ring);
-    k3_expert_cache_destroy(w->expert_cache);
+    ergo_expert_cache_destroy(w->expert_cache);
     ergo_kv_destroy(w->kv);
     k3_rocm_blas_context_destroy(w->blas_ctx);
 
@@ -1847,10 +2161,17 @@ extern "C" void ergo_worker_destroy(ergo_worker *w)
     }
     if (w->mzg2_errors_host) (void)hipHostFree(w->mzg2_errors_host);
     if (w->route_ready_event) (void)hipEventDestroy(w->route_ready_event);
+    if (w->expert_done_event) (void)hipEventDestroy(w->expert_done_event);
     if (w->main_stream) (void)hipStreamDestroy(w->main_stream);
     if (w->expert_stream) (void)hipStreamDestroy(w->expert_stream);
 
-    free(w->tok_embeddings_host);
+    if (w->tok_embeddings_host) {
+#ifdef __linux__
+        (void)munlock(w->tok_embeddings_host,
+                      (size_t)ERGO_VOCAB_SIZE * ERGO_HIDDEN_SIZE * sizeof(float));
+#endif
+        free(w->tok_embeddings_host);
+    }
     (void)hipFree(w->final_norm_dev);
     (void)hipFree(w->lm_head_dev);
 
@@ -1906,7 +2227,7 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
     }
     w->cfg = *cfg_in;
     if (w->cfg.max_context == 0u) w->cfg.max_context = 65536u;
-    if (w->cfg.chunk_tokens == 0u) w->cfg.chunk_tokens = 128u;
+    if (w->cfg.chunk_tokens == 0u) w->cfg.chunk_tokens = 512u;
     if (w->cfg.io_qd == 0u) w->cfg.io_qd = 2u;
     if (w->cfg.io_qd > kStagingSlots) w->cfg.io_qd = kStagingSlots;
     ergo_rope_inv_freq(w->rope_inv_freq);
@@ -2045,8 +2366,11 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
         const uint64_t head_b = w->cfg.skip_lm_head
                                     ? 0u
                                     : (uint64_t)ERGO_VOCAB_SIZE * ERGO_HIDDEN_SIZE * sizeof(uint16_t);
-        const uint64_t l0_b = UINT64_C(1376256000); /* ~1.28 GiB */
-        const uint64_t moe_static_b = (uint64_t)w->moe_layers * UINT64_C(583270400); /* ~556 MiB/layer */
+        const uint64_t l0_b = w->cfg.static_q8 ? UINT64_C(709394432) /* ~0.66 GiB */
+                                               : UINT64_C(1376256000); /* ~1.28 GiB */
+        const uint64_t moe_static_b = (uint64_t)w->moe_layers *
+            (w->cfg.static_q8 ? UINT64_C(309592064) /* ~295 MiB/layer */
+                              : UINT64_C(583270400)); /* ~556 MiB/layer */
         const uint64_t kv_swa_b = UINT64_C(48) * ERGO_LOCAL_WINDOW * ERGO_KV_TOKEN_BYTES;
         const uint64_t kv_glb_b = UINT64_C(16) * w->cfg.max_context * ERGO_KV_TOKEN_BYTES;
         const uint64_t cache_b = (uint64_t)w->moe_layers * w->cfg.cache_slots * ERGO_EXPERT_TOTAL_BYTES;
@@ -2093,7 +2417,8 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
     /* 4. Create HIP streams, events, optional rocBLAS. */
     if (hipStreamCreate(&w->main_stream) != hipSuccess ||
         hipStreamCreate(&w->expert_stream) != hipSuccess ||
-        hipEventCreateWithFlags(&w->route_ready_event, hipEventDisableTiming) != hipSuccess) {
+        hipEventCreateWithFlags(&w->route_ready_event, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&w->expert_done_event, hipEventDisableTiming) != hipSuccess) {
         set_error(error, error_size, "HIP stream/event creation failed");
         ergo_worker_destroy(w);
         return false;
@@ -2113,31 +2438,9 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
         }
     }
 
-    /* 5. Load global static tensors (tok_embeddings on host; norm + optional output on GPU). */
-    {
-        const size_t emb_bytes = (size_t)ERGO_VOCAB_SIZE * ERGO_HIDDEN_SIZE * sizeof(float);
-        const k3_st_tensor *t = k3_st_find(&w->st_model, "tok_embeddings.weight");
-        if (!t || t->byte_length != emb_bytes) {
-            set_error(error, error_size, "missing tok_embeddings.weight");
-            ergo_worker_destroy(w);
-            return false;
-        }
-        k3_st_read rd;
-        if (!read_tensor_helper(&w->st_model, t, &rd, error, error_size)) {
-            ergo_worker_destroy(w);
-            return false;
-        }
-        w->tok_embeddings_host = (float *)malloc(emb_bytes);
-        if (!w->tok_embeddings_host) {
-            k3_st_read_release(&rd);
-            set_error(error, error_size, "OOM allocating 8 GiB host tok_embeddings");
-            ergo_worker_destroy(w);
-            return false;
-        }
-        memcpy(w->tok_embeddings_host, rd.data, emb_bytes);
-        k3_st_read_release(&rd);
-    }
-
+    /* 5. Load global GPU static tensors (norm + optional output).
+     *    Host tok_embeddings (8 GiB) is loaded in step 8b AFTER large GPU
+     *    allocations and mlock()'d so Linux kswapd never swaps cold embeddings. */
     if (k3_st_find(&w->st_model, "norm.weight")) {
         if (!upload_tensor(&w->st_model, "norm.weight", (void **)&w->final_norm_dev,
                            (size_t)ERGO_HIDDEN_SIZE * sizeof(float), error, error_size)) {
@@ -2154,13 +2457,43 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
         }
     }
 
-    /* 6. Load static weights for active_layers. */
-    for (uint32_t l = 0u; l < w->active_layers; l++) {
-        if (!load_layer_weights(w, l, error, error_size)) {
+    /* 6. Load static weights for active_layers (with optional GPU Q8_128 quant). */
+    uint16_t *q8_tmp_dev = nullptr;
+    if (w->cfg.static_q8) {
+        const size_t max_static =
+            (size_t)ERGO_DENSE_INTERMEDIATE_SIZE * ERGO_HIDDEN_SIZE * sizeof(uint16_t);
+        if (hipMalloc(&q8_tmp_dev, max_static) != hipSuccess) {
+            set_error(error, error_size, "hipMalloc Q8 staging buffer failed");
             ergo_worker_destroy(w);
             return false;
         }
     }
+    for (uint32_t l = 0u; l < w->active_layers; l++) {
+        if (!load_layer_weights(w, l, q8_tmp_dev, error, error_size)) {
+            (void)hipFree(q8_tmp_dev);
+            ergo_worker_destroy(w);
+            return false;
+        }
+#ifdef __linux__
+        if ((l & 7u) == 7u) {
+            for (uint32_t s = 0u; s < w->st_model.shard_count; s++) {
+                if (w->st_model.shards[s].fd >= 0) {
+                    (void)posix_fadvise(w->st_model.shards[s].fd, 0, 0, POSIX_FADV_DONTNEED);
+                }
+            }
+        }
+#endif
+    }
+    (void)hipFree(q8_tmp_dev);
+#ifdef __linux__
+    /* Evict static safetensors from Linux page cache before allocating KV and
+     * the routed expert cache so unified memory stays strictly swap-free. */
+    for (uint32_t s = 0u; s < w->st_model.shard_count; s++) {
+        if (w->st_model.shards[s].fd >= 0) {
+            (void)posix_fadvise(w->st_model.shards[s].fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+#endif
 
     /* 7. Allocate zero-copy HIP-mapped hybrid KV cache and wrap in ergo_kv_cache. */
     for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
@@ -2189,8 +2522,11 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
     /* 8. Allocate routed expert cache pool (per-MoE-layer hipMalloc). */
     w->cache_slots = w->cfg.cache_slots;
     if (w->moe_layers > 0u && w->cache_slots > 0u) {
-        if (!k3_expert_cache_create(&w->expert_cache, (uint16_t)w->moe_layers,
-                                    w->cache_slots, error, error_size)) {
+        const double hl = (w->cfg.cache_half_life > 0.0) ? w->cfg.cache_half_life : 16.0;
+        if (!ergo_expert_cache_create(&w->expert_cache, (uint16_t)w->moe_layers,
+                                      ERGO_ROUTED_EXPERTS_PER_LAYER,
+                                      w->cache_slots, w->cfg.cache_policy, hl,
+                                      true, error, error_size)) {
             ergo_worker_destroy(w);
             return false;
         }
@@ -2212,6 +2548,38 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
                 }
             }
         }
+    }
+
+    /* 8b. Load 8 GiB host tok_embeddings AFTER large GPU allocations and best-effort
+     *     mlock() it so Linux kswapd never pushes cold embedding pages to swap. */
+    {
+        const size_t emb_bytes = (size_t)ERGO_VOCAB_SIZE * ERGO_HIDDEN_SIZE * sizeof(float);
+        const k3_st_tensor *t = k3_st_find(&w->st_model, "tok_embeddings.weight");
+        if (!t || t->byte_length != emb_bytes) {
+            set_error(error, error_size, "missing tok_embeddings.weight");
+            ergo_worker_destroy(w);
+            return false;
+        }
+        k3_st_read rd;
+        if (!read_tensor_helper(&w->st_model, t, &rd, error, error_size)) {
+            ergo_worker_destroy(w);
+            return false;
+        }
+        w->tok_embeddings_host = (float *)malloc(emb_bytes);
+        if (!w->tok_embeddings_host) {
+            k3_st_read_release(&rd);
+            set_error(error, error_size, "OOM allocating 8 GiB host tok_embeddings");
+            ergo_worker_destroy(w);
+            return false;
+        }
+        memcpy(w->tok_embeddings_host, rd.data, emb_bytes);
+        k3_st_read_release(&rd);
+#ifdef __linux__
+        (void)mlock(w->tok_embeddings_host, emb_bytes);
+        if (w->st_model.shards[t->shard].fd >= 0) {
+            (void)posix_fadvise(w->st_model.shards[t->shard].fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
     }
 
     /* 9. Allocate HIP-mapped 36 MiB staging buffers and create raw + mzg2 io_uring rings. */
@@ -2382,7 +2750,7 @@ extern "C" bool ergo_worker_reset_expert_cache(ergo_worker *w,
         return false;
     }
     if (!w->expert_cache) return true;
-    return k3_expert_cache_reset(w->expert_cache, error, error_size);
+    return ergo_expert_cache_reset(w->expert_cache, error, error_size);
 }
 
 extern "C" bool ergo_worker_decode_token(ergo_worker      *w,
@@ -2522,8 +2890,8 @@ extern "C" void ergo_worker_get_stats(const ergo_worker *w, ergo_worker_stats *s
     if (!w) return;
     *stats = w->stats;
     if (w->expert_cache) {
-        k3_expert_cache_stats cs;
-        k3_expert_cache_get_stats(w->expert_cache, &cs);
+        ergo_expert_cache_stats cs;
+        ergo_expert_cache_get_stats(w->expert_cache, &cs);
         stats->cache_hits = cs.hits;
         stats->cache_misses = cs.misses;
         stats->cache_admissions = cs.admissions;
@@ -2699,6 +3067,21 @@ extern "C" bool ergo_worker_copy_logits(const ergo_worker *w,
         return false;
     }
     return true;
+}
+
+extern "C" void ergo_worker_reset_profile(ergo_worker *w)
+{
+    if (!w) return;
+    memset(&w->decode_profile, 0, sizeof w->decode_profile);
+}
+
+extern "C" void ergo_worker_get_profile(const ergo_worker *w,
+                                        ergo_decode_profile *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!w) return;
+    *out = w->decode_profile;
 }
 
 extern "C" void ergo_worker_set_fault_injection(ergo_worker *w,

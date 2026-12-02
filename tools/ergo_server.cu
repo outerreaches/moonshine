@@ -1045,6 +1045,16 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-bundle-sha256") == 0) cfg.worker.verify_bundle_sha256 = false;
         else if (strcmp(argv[i], "--exact-prefill") == 0) cfg.worker.exact_mxfp4_prefill = true;
         else if (strcmp(argv[i], "--blas-prefill") == 0) cfg.worker.use_blas_prefill = true;
+        else if (strcmp(argv[i], "--static-q8") == 0) cfg.worker.static_q8 = true;
+        else if (strcmp(argv[i], "--io-qd") == 0 && i + 1 < argc) cfg.worker.io_qd = (uint16_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--cache-policy") == 0 && i + 1 < argc) {
+            if (!ergo_cache_policy_parse(argv[++i], &cfg.worker.cache_policy)) {
+                fprintf(stderr, "invalid --cache-policy (use lru|dlfu|global-lru|global-dlfu)\n");
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--cache-half-life") == 0 && i + 1 < argc) cfg.worker.cache_half_life = strtod(argv[++i], NULL);
+        else if (strcmp(argv[i], "--no-prefill-warm") == 0) cfg.worker.prefill_warm_cache = false;
         else {
             fprintf(stderr, "unknown arg: %s\n", argv[i]);
             return 2;
