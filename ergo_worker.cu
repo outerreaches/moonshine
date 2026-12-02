@@ -449,9 +449,11 @@ struct ergo_worker {
     /* HIP streams, events, and optional rocBLAS context. */
     hipStream_t        main_stream;
     hipStream_t        expert_stream;
+    hipStream_t        demote_stream;
     hipEvent_t         route_ready_event;
     hipEvent_t         expert_done_event;
     hipEvent_t         slot_done_events[kStagingSlots];
+    hipEvent_t         demote_done_events[kStagingSlots];
     k3_rocm_blas_context *blas_ctx;
 
     /* Deferred per-layer MZG2 error check & cache commit (overlaps GPU tail
@@ -692,11 +694,12 @@ static bool tp_enqueue_fill(ergo_worker *w,
     bool wait_ev = false;
     if (payload_bytes > 0u) {
         if (is_dev_ptr) {
-            /* Async D2H copy on expert_stream (strictly ordered BEFORE MZG2 decode
-             * overwrites src) + event waited off-thread by tp_fill_thread_main! */
+            /* Async D2H copy on dedicated demote_stream (off expert_stream critical path!),
+             * synced off-thread by tp_fill_thread_main and per-slot before MZG2 overwrite. */
+            hipStream_t cstream = w->demote_stream ? w->demote_stream : w->expert_stream;
             if (hipMemcpyAsync(dst_buf, src, payload_bytes, hipMemcpyDeviceToHost,
-                               w->expert_stream) != hipSuccess ||
-                hipEventRecord(w->tp_fill_events[idx], w->expert_stream) != hipSuccess) {
+                               cstream) != hipSuccess ||
+                hipEventRecord(w->tp_fill_events[idx], cstream) != hipSuccess) {
                 return false;
             }
             wait_ev = true;
@@ -1228,20 +1231,18 @@ static bool launch_decode_expert_from_canonical(ergo_worker   *w,
 {
     uint16_t *inter = w->decode_inter_dev + (size_t)rank * ERGO_MOE_INTERMEDIATE_SIZE;
     uint16_t *out = w->expert_slots_dev + (size_t)rank * ERGO_HIDDEN_SIZE;
-    return k3_rocm_mxfp4_gemv_bf16(
+    return ergo_rocm_mxfp4_gemv_bf16_opt(
                inter,
                slot_dev + kCanonicalOff[0],
                slot_dev + kCanonicalOff[1],
                w->normed_bf16_dev,
-               ERGO_MOE_INTERMEDIATE_SIZE, ERGO_HIDDEN_SIZE, w->expert_stream) &&
-           ergo_rocm_relu2_bf16(inter, inter, ERGO_MOE_INTERMEDIATE_SIZE,
-                                w->expert_stream) &&
-           k3_rocm_mxfp4_gemv_bf16(
+               ERGO_MOE_INTERMEDIATE_SIZE, ERGO_HIDDEN_SIZE, true, w->expert_stream) &&
+           ergo_rocm_mxfp4_gemv_bf16_opt(
                out,
                slot_dev + kCanonicalOff[2],
                slot_dev + kCanonicalOff[3],
                inter,
-               ERGO_HIDDEN_SIZE, ERGO_MOE_INTERMEDIATE_SIZE, w->expert_stream);
+               ERGO_HIDDEN_SIZE, ERGO_MOE_INTERMEDIATE_SIZE, false, w->expert_stream);
 }
 
 static bool launch_decode_expert_from_raw_staging(ergo_worker       *w,
@@ -1258,14 +1259,12 @@ static bool launch_decode_expert_from_raw_staging(ergo_worker       *w,
     };
     uint16_t *inter = w->decode_inter_dev + (size_t)rank * ERGO_MOE_INTERMEDIATE_SIZE;
     uint16_t *out = w->expert_slots_dev + (size_t)rank * ERGO_HIDDEN_SIZE;
-    if (!k3_rocm_mxfp4_gemv_bf16(inter, p[0], p[1], w->normed_bf16_dev,
-                                 ERGO_MOE_INTERMEDIATE_SIZE, ERGO_HIDDEN_SIZE,
-                                 w->expert_stream) ||
-        !ergo_rocm_relu2_bf16(inter, inter, ERGO_MOE_INTERMEDIATE_SIZE,
-                              w->expert_stream) ||
-        !k3_rocm_mxfp4_gemv_bf16(out, p[2], p[3], inter,
-                                 ERGO_HIDDEN_SIZE, ERGO_MOE_INTERMEDIATE_SIZE,
-                                 w->expert_stream)) {
+    if (!ergo_rocm_mxfp4_gemv_bf16_opt(inter, p[0], p[1], w->normed_bf16_dev,
+                                       ERGO_MOE_INTERMEDIATE_SIZE, ERGO_HIDDEN_SIZE,
+                                       true, w->expert_stream) ||
+        !ergo_rocm_mxfp4_gemv_bf16_opt(out, p[2], p[3], inter,
+                                       ERGO_HIDDEN_SIZE, ERGO_MOE_INTERMEDIATE_SIZE,
+                                       false, w->expert_stream)) {
         return false;
     }
     if (admit_dest) {
@@ -1577,9 +1576,15 @@ static bool run_moe_decode(ergo_worker          *w,
     }
 
     /* Exclusive 2-tier victim demotion: enqueue async D2H copies of evicted L1
-     * victims onto expert_stream RIGHT NOW while NVMe is reading (~4.5 ms), so
-     * the 34 MiB copy completes before NVMe returns and hides 100% behind I/O! */
+     * victims onto dedicated demote_stream RIGHT NOW while NVMe is reading (~4.5 ms),
+     * completely off expert_stream! Per-slot demote_done_events guarantee safety
+     * before MZG2 decode overwrites destination_slot. */
+    bool has_demote_ev[kStagingSlots];
+    memset(has_demote_ev, 0, sizeof has_demote_ev);
     if (w->tp_enabled && w->tp_fill_running && miss_count > 0u) {
+        if (w->demote_stream) {
+            (void)hipStreamWaitEvent(w->demote_stream, w->route_ready_event, 0u);
+        }
         for (uint32_t mi = 0u; mi < miss_count; mi++) {
             const uint32_t r = misses[mi].rank;
             if (!accesses[r].admit || !accesses[r].evicted) continue;
@@ -1594,10 +1599,15 @@ static bool run_moe_decode(ergo_worker          *w,
                     accesses[r].victim_expert,
                     cache_layer, cur_active_mask, &rslot)) {
                 uint8_t *victim_dev = cache_slot_dev_ptr(w, accesses[r].destination_slot);
-                if (!tp_enqueue_fill(w, ERGO_TP_FILL_RAW, rslot,
-                                     (uint32_t)accesses[r].victim_layer + 1u,
-                                     accesses[r].victim_expert,
-                                     victim_dev, ERGO_EXPERT_TOTAL_BYTES, true, false)) {
+                if (tp_enqueue_fill(w, ERGO_TP_FILL_RAW, rslot,
+                                    (uint32_t)accesses[r].victim_layer + 1u,
+                                    accesses[r].victim_expert,
+                                    victim_dev, ERGO_EXPERT_TOTAL_BYTES, true, false)) {
+                    if (w->demote_stream &&
+                        hipEventRecord(w->demote_done_events[r], w->demote_stream) == hipSuccess) {
+                        has_demote_ev[r] = true;
+                    }
+                } else {
                     ergo_expert_cache_cancel_remote_fill(w->expert_cache, rslot);
                 }
             }
@@ -1656,6 +1666,10 @@ static bool run_moe_decode(ergo_worker          *w,
             uint8_t *dest = accesses[m->rank].admit
                                 ? cache_slot_dev_ptr(w, accesses[m->rank].destination_slot)
                                 : w->mzg2_temp_dev[m->rank % kMzg2TempSlots];
+            if (has_demote_ev[m->rank]) {
+                (void)hipStreamWaitEvent(w->expert_stream, w->demote_done_events[m->rank], 0u);
+                has_demote_ev[m->rank] = false;
+            }
             struct timespec ml_t0, ml_t1;
             clock_gettime(CLOCK_MONOTONIC, &ml_t0);
             const bool launched = ergo_mzg2_store_launch(
@@ -1741,6 +1755,10 @@ static bool run_moe_decode(ergo_worker          *w,
                     accesses[m->rank].admit
                         ? cache_slot_dev_ptr(w, accesses[m->rank].destination_slot)
                         : nullptr;
+                if (admit_dest && has_demote_ev[m->rank]) {
+                    (void)hipStreamWaitEvent(w->expert_stream, w->demote_done_events[m->rank], 0u);
+                    has_demote_ev[m->rank] = false;
+                }
                 if (!launch_decode_expert_from_raw_staging(w, m->rank, m->raw, admit_dest)) {
                     set_error(error, error_size,
                               "layer-%u raw expert-%u launch failed", layer, m->expert_id);
@@ -2710,16 +2728,18 @@ static bool run_chunk_internal(ergo_worker      *w,
             }
             clock_gettime(CLOCK_MONOTONIC, &wt1);
             w->stats.tp_wire_seconds += elapsed_sec(wt0, wt1);
-            if (!k3_rocm_add_bf16(w->branch_out_dev, w->tp_send_bf16_dev,
-                                  w->tp_recv_bf16_dev,
-                                  (uint64_t)num_tokens * ERGO_HIDDEN_SIZE,
-                                  w->main_stream)) {
+            if (!ergo_rocm_add_post_norm_residual_blend(
+                    w->hidden_dev, w->tp_send_bf16_dev, w->tp_recv_bf16_dev,
+                    lw->attn_post_norm, lw->attn_branch_coeff, lw->attn_residual_coeff,
+                    num_tokens, ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS,
+                    w->main_stream)) {
+                abort_pending_decode_layer(w);
+                (void)hipStreamSynchronize(w->main_stream);
                 ergo_kv_tx_rollback(w->kv);
-                set_error(error, error_size, "layer-%u TP wo add failed", layer);
+                set_error(error, error_size, "layer-%u TP attention blend failed", layer);
                 return false;
             }
-        }
-        if (!ergo_rocm_post_norm_residual_blend(
+        } else if (!ergo_rocm_post_norm_residual_blend(
                 w->hidden_dev, w->branch_out_dev, lw->attn_post_norm,
                 lw->attn_branch_coeff, lw->attn_residual_coeff, num_tokens,
                 ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS, w->main_stream)) {
@@ -2779,16 +2799,18 @@ static bool run_chunk_internal(ergo_worker      *w,
                 }
                 clock_gettime(CLOCK_MONOTONIC, &wt1);
                 w->stats.tp_wire_seconds += elapsed_sec(wt0, wt1);
-                if (!k3_rocm_add_bf16(w->branch_out_dev, w->tp_send_bf16_dev,
-                                      w->tp_recv_bf16_dev,
-                                      (uint64_t)num_tokens * ERGO_HIDDEN_SIZE,
-                                      w->main_stream)) {
+                if (!ergo_rocm_add_post_norm_residual_blend(
+                        w->hidden_dev, w->tp_send_bf16_dev, w->tp_recv_bf16_dev,
+                        lw->ffn_post_norm, lw->ffn_branch_coeff, lw->ffn_residual_coeff,
+                        num_tokens, ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS,
+                        w->main_stream)) {
+                    abort_pending_decode_layer(w);
+                    (void)hipStreamSynchronize(w->main_stream);
                     ergo_kv_tx_rollback(w->kv);
-                    set_error(error, error_size, "layer-0 TP dense add failed");
+                    set_error(error, error_size, "layer-%u TP dense blend failed", layer);
                     return false;
                 }
-            }
-            if (!ergo_rocm_post_norm_residual_blend(
+            } else if (!ergo_rocm_post_norm_residual_blend(
                     w->hidden_dev, w->branch_out_dev, lw->ffn_post_norm,
                     lw->ffn_branch_coeff, lw->ffn_residual_coeff, num_tokens,
                     ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS, w->main_stream)) {
@@ -3090,6 +3112,7 @@ extern "C" void ergo_worker_destroy(ergo_worker *w)
     free(w->tp_spec_r1_host);
     if (w->main_stream) (void)hipStreamSynchronize(w->main_stream);
     if (w->expert_stream) (void)hipStreamSynchronize(w->expert_stream);
+    if (w->demote_stream) (void)hipStreamSynchronize(w->demote_stream);
 
     if (w->owns_mzg2 && w->mzg2_store) {
         ergo_mzg2_store_destroy(w->mzg2_store);
@@ -3111,6 +3134,7 @@ extern "C" void ergo_worker_destroy(ergo_worker *w)
     for (uint32_t s = 0u; s < kStagingSlots; s++) {
         if (w->staging_host[s]) (void)hipHostFree(w->staging_host[s]);
         if (w->slot_done_events[s]) (void)hipEventDestroy(w->slot_done_events[s]);
+        if (w->demote_done_events[s]) (void)hipEventDestroy(w->demote_done_events[s]);
     }
     for (uint32_t s = 0u; s < kMzg2TempSlots; s++) {
         (void)hipFree(w->mzg2_temp_dev[s]);
@@ -3120,6 +3144,7 @@ extern "C" void ergo_worker_destroy(ergo_worker *w)
     if (w->expert_done_event) (void)hipEventDestroy(w->expert_done_event);
     if (w->main_stream) (void)hipStreamDestroy(w->main_stream);
     if (w->expert_stream) (void)hipStreamDestroy(w->expert_stream);
+    if (w->demote_stream) (void)hipStreamDestroy(w->demote_stream);
 
     if (w->tok_embeddings_host) {
 #ifdef __linux__
@@ -3445,6 +3470,7 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
     /* 4. Create HIP streams, events, optional rocBLAS. */
     if (hipStreamCreate(&w->main_stream) != hipSuccess ||
         hipStreamCreate(&w->expert_stream) != hipSuccess ||
+        hipStreamCreate(&w->demote_stream) != hipSuccess ||
         hipEventCreateWithFlags(&w->route_ready_event, hipEventDisableTiming) != hipSuccess ||
         hipEventCreateWithFlags(&w->expert_done_event, hipEventDisableTiming) != hipSuccess) {
         set_error(error, error_size, "HIP stream/event creation failed");
@@ -3452,7 +3478,8 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
         return false;
     }
     for (uint32_t s = 0u; s < kStagingSlots; s++) {
-        if (hipEventCreateWithFlags(&w->slot_done_events[s], hipEventDisableTiming) != hipSuccess) {
+        if (hipEventCreateWithFlags(&w->slot_done_events[s], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&w->demote_done_events[s], hipEventDisableTiming) != hipSuccess) {
             set_error(error, error_size, "HIP slot event creation failed");
             ergo_worker_destroy(w);
             return false;

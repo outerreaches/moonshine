@@ -293,6 +293,31 @@ bool ergo_rocm_mxfp4_gemm_wmma_bf16(void       *out_bf16,
                                     uint32_t    cols,
                                     void       *stream);
 
+/* Optimized gfx1151 wave32-shuffle MXFP4 decode GEMV (128 threads/row, factored
+ * E8M0 scale, optional fused BF16-rounded ReLU^2). Bit-exact reduction tree. */
+bool ergo_rocm_mxfp4_gemv_bf16_opt(void       *out_bf16,
+                                   const void *packed,
+                                   const void *scales,
+                                   const void *input_bf16,
+                                   uint32_t    rows,
+                                   uint32_t    cols,
+                                   bool        fuse_relu2,
+                                   void       *stream);
+
+/* Fused TP=2 BF16 all-reduce sum + post-norm + orthogonal residual blend:
+ *   branch = bf16(f32(a) + f32(b)), then exact ergo_rocm_post_norm_residual_blend.
+ * Bit-identical to k3_rocm_add_bf16 + ergo_rocm_post_norm_residual_blend. */
+bool ergo_rocm_add_post_norm_residual_blend(float          *residual_f32,
+                                            const uint16_t *a_bf16,
+                                            const uint16_t *b_bf16,
+                                            const float    *post_norm_w_f32,
+                                            const float    *branch_coeff_f32,
+                                            const float    *residual_coeff_f32,
+                                            uint32_t        rows,
+                                            uint32_t        dim,
+                                            float           eps,
+                                            void           *stream);
+
 #ifdef __cplusplus
 }
 #endif

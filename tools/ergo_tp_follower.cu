@@ -120,9 +120,12 @@ struct FollowerState {
     uint32_t  cache_chunk_count;
     uint8_t  *cache_chunks[kMaxCacheChunks];
 
-    /* Compute stream + fill stream. */
+    /* Compute stream + parallel MoE expert stream + fill stream. */
     hipStream_t main_stream;
+    hipStream_t expert_stream;
     hipStream_t fill_stream;
+    hipEvent_t  ffn_ready_event;
+    hipEvent_t  expert_done_event;
 
     /* HIP-mapped zero-copy wire & compute buffers. */
     float    *hidden_host;        /* [C, 8192] F32 */
@@ -581,14 +584,12 @@ bool run_step(FollowerState *f, int fd0, const ergo_tp_msg_hdr &start_hdr, char 
                                  bf16_bytes, error, error_size)) {
             return false;
         }
-        if (!k3_rocm_add_bf16(f->branch_out_dev, f->wire_send_bf16_dev,
-                              f->wire_recv_bf16_dev, (uint64_t)num_tokens * ERGO_HIDDEN_SIZE,
-                              f->main_stream) ||
-            !ergo_rocm_post_norm_residual_blend(f->hidden_dev, f->branch_out_dev,
-                                                lw->attn_post_norm, lw->attn_branch_coeff,
-                                                lw->attn_residual_coeff, num_tokens,
-                                                ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS,
-                                                f->main_stream) ||
+        if (!ergo_rocm_add_post_norm_residual_blend(f->hidden_dev, f->wire_send_bf16_dev,
+                                                    f->wire_recv_bf16_dev,
+                                                    lw->attn_post_norm, lw->attn_branch_coeff,
+                                                    lw->attn_residual_coeff, num_tokens,
+                                                    ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS,
+                                                    f->main_stream) ||
             !ergo_rocm_rmsnorm_f32_to_bf16(f->normed_bf16_dev, f->hidden_dev,
                                            lw->ffn_pre_norm, num_tokens,
                                            ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS,
@@ -613,18 +614,22 @@ bool run_step(FollowerState *f, int fd0, const ergo_tp_msg_hdr &start_hdr, char 
                                      bf16_bytes, error, error_size)) {
                 return false;
             }
-            if (!k3_rocm_add_bf16(f->branch_out_dev, f->wire_send_bf16_dev,
-                                  f->wire_recv_bf16_dev, (uint64_t)num_tokens * ERGO_HIDDEN_SIZE,
-                                  f->main_stream) ||
-                !ergo_rocm_post_norm_residual_blend(f->hidden_dev, f->branch_out_dev,
-                                                    lw->ffn_post_norm, lw->ffn_branch_coeff,
-                                                    lw->ffn_residual_coeff, num_tokens,
-                                                    ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS,
-                                                    f->main_stream)) {
+            if (!ergo_rocm_add_post_norm_residual_blend(f->hidden_dev, f->wire_send_bf16_dev,
+                                                        f->wire_recv_bf16_dev,
+                                                        lw->ffn_post_norm, lw->ffn_branch_coeff,
+                                                        lw->ffn_residual_coeff, num_tokens,
+                                                        ERGO_HIDDEN_SIZE, (float)ERGO_RMS_NORM_EPS,
+                                                        f->main_stream)) {
                 snprintf(error, error_size, "R1 layer-0 post-dense failed");
                 return false;
             }
         } else {
+            /* Record ffn_ready_event so expert_stream can run remote_hits in parallel
+             * with shared_r1 on main_stream once MOE_DISPATCH arrives! */
+            if (hipEventRecord(f->ffn_ready_event, f->main_stream) != hipSuccess) {
+                snprintf(error, error_size, "R1 layer-%u ffn_ready event failed", layer);
+                return false;
+            }
             /* Overlap shared_r1 launch immediately BEFORE blocking on MOE_DISPATCH! */
             if (!static_proj(f, f->shared_inter_dev, lw->shared_up, lw->shared_up_q8, lw->shared_up_s,
                              f->normed_bf16_dev, num_tokens, kR1SharedInter, ERGO_HIDDEN_SIZE) ||
@@ -656,6 +661,7 @@ bool run_step(FollowerState *f, int fd0, const ergo_tp_msg_hdr &start_hdr, char 
                 snprintf(error, error_size, "R1 bad MOE_DISPATCH exp=%u rows=%u", num_exp, total_rows);
                 return false;
             }
+            bool used_expert_stream = false;
             if (num_exp > 0u) {
                 if (!ergo_tp_recv_all(fd0, tasks, (size_t)num_exp * sizeof(ergo_tp_moe_task),
                                       error, error_size)) {
@@ -668,6 +674,13 @@ bool run_step(FollowerState *f, int fd0, const ergo_tp_msg_hdr &start_hdr, char 
                         return false;
                     }
                 }
+                if (num_tokens == 1u) {
+                    if (hipStreamWaitEvent(f->expert_stream, f->ffn_ready_event, 0u) != hipSuccess) {
+                        snprintf(error, error_size, "R1 layer-%u expert_stream wait failed", layer);
+                        return false;
+                    }
+                    used_expert_stream = true;
+                }
                 uint32_t row_off = 0u;
                 for (uint32_t ei = 0u; ei < num_exp; ++ei) {
                     const uint32_t slot = tasks[ei].sparky_slot;
@@ -679,20 +692,20 @@ bool run_step(FollowerState *f, int fd0, const ergo_tp_msg_hdr &start_hdr, char 
                     const uint8_t *sptr = r1_slot_dev_ptr(f, slot);
                     uint16_t *dst_rows = f->moe_send_bf16_dev + (size_t)row_off * ERGO_HIDDEN_SIZE;
                     if (num_tokens == 1u) {
-                        if (!k3_rocm_mxfp4_gemv_bf16(f->prefill_inter_dev,
-                                                     sptr + kCanonicalOff[0],
-                                                     sptr + kCanonicalOff[1],
-                                                     f->normed_bf16_dev,
-                                                     ERGO_MOE_INTERMEDIATE_SIZE,
-                                                     ERGO_HIDDEN_SIZE, f->main_stream) ||
-                            !ergo_rocm_relu2_bf16(f->prefill_inter_dev, f->prefill_inter_dev,
-                                                  ERGO_MOE_INTERMEDIATE_SIZE, f->main_stream) ||
-                            !k3_rocm_mxfp4_gemv_bf16(dst_rows,
-                                                     sptr + kCanonicalOff[2],
-                                                     sptr + kCanonicalOff[3],
-                                                     f->prefill_inter_dev,
-                                                     ERGO_HIDDEN_SIZE,
-                                                     ERGO_MOE_INTERMEDIATE_SIZE, f->main_stream)) {
+                        if (!ergo_rocm_mxfp4_gemv_bf16_opt(f->prefill_inter_dev,
+                                                           sptr + kCanonicalOff[0],
+                                                           sptr + kCanonicalOff[1],
+                                                           f->normed_bf16_dev,
+                                                           ERGO_MOE_INTERMEDIATE_SIZE,
+                                                           ERGO_HIDDEN_SIZE, true,
+                                                           f->expert_stream) ||
+                            !ergo_rocm_mxfp4_gemv_bf16_opt(dst_rows,
+                                                           sptr + kCanonicalOff[2],
+                                                           sptr + kCanonicalOff[3],
+                                                           f->prefill_inter_dev,
+                                                           ERGO_HIDDEN_SIZE,
+                                                           ERGO_MOE_INTERMEDIATE_SIZE, false,
+                                                           f->expert_stream)) {
                             snprintf(error, error_size, "R1 decode expert launch failed");
                             return false;
                         }
@@ -716,6 +729,13 @@ bool run_step(FollowerState *f, int fd0, const ergo_tp_msg_hdr &start_hdr, char 
                         }
                     }
                     row_off += cnt;
+                }
+            }
+            if (used_expert_stream) {
+                if (hipEventRecord(f->expert_done_event, f->expert_stream) != hipSuccess ||
+                    hipStreamWaitEvent(f->main_stream, f->expert_done_event, 0u) != hipSuccess) {
+                    snprintf(error, error_size, "R1 layer-%u expert_done handoff failed", layer);
+                    return false;
                 }
             }
             if (hipStreamSynchronize(f->main_stream) != hipSuccess) {
@@ -815,6 +835,7 @@ void destroy_follower(FollowerState *f)
 {
     if (!f) return;
     if (f->main_stream) (void)hipStreamSynchronize(f->main_stream);
+    if (f->expert_stream) (void)hipStreamSynchronize(f->expert_stream);
     if (f->fill_stream) (void)hipStreamSynchronize(f->fill_stream);
     for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; ++l) {
         R1LayerWeights *lw = &f->layers[l];
@@ -865,7 +886,10 @@ void destroy_follower(FollowerState *f)
     free(f->spec_swa_v);
     free(f->fill_stage_host); (void)hipFree(f->fill_stage_dev);
     if (f->fill_err_host) (void)hipHostFree(f->fill_err_host);
+    if (f->ffn_ready_event) (void)hipEventDestroy(f->ffn_ready_event);
+    if (f->expert_done_event) (void)hipEventDestroy(f->expert_done_event);
     if (f->main_stream) (void)hipStreamDestroy(f->main_stream);
+    if (f->expert_stream) (void)hipStreamDestroy(f->expert_stream);
     if (f->fill_stream) (void)hipStreamDestroy(f->fill_stream);
     if (f->st_opened) k3_st_model_close(&f->st_model);
     free(f);
@@ -963,7 +987,10 @@ int main(int argc, char **argv)
     f->st_opened = true;
 
     if (hipStreamCreate(&f->main_stream) != hipSuccess ||
-        hipStreamCreate(&f->fill_stream) != hipSuccess) {
+        hipStreamCreate(&f->expert_stream) != hipSuccess ||
+        hipStreamCreate(&f->fill_stream) != hipSuccess ||
+        hipEventCreateWithFlags(&f->ffn_ready_event, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&f->expert_done_event, hipEventDisableTiming) != hipSuccess) {
         fprintf(stderr, "[ergo-r1] HIP stream create failed\n");
         destroy_follower(f);
         return 1;

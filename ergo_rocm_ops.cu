@@ -1582,3 +1582,183 @@ extern "C" bool ergo_rocm_mxfp4_gemm_wmma_bf16(void       *out_bf16,
                        (const uint16_t *)input_bf16, num_tokens, rows, cols);
     return hipGetLastError() == hipSuccess;
 }
+
+/* ---- Optimized gfx1151 wave32-shuffle MXFP4 decode GEMV + fused add+blend ---- */
+
+namespace {
+
+__device__ __constant__ float kErgoFp4F32Lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+__device__ static inline float ergo_e8m0_to_f32(uint8_t e)
+{
+    const uint32_t bits = (e == 0u) ? UINT32_C(0x00400000) : ((uint32_t)e << 23u);
+    return __uint_as_float(bits);
+}
+
+__device__ static inline float ergo_dot8_fp4_unscaled(uint32_t pk, uint4 in4)
+{
+    float s = 0.0f;
+    s += kErgoFp4F32Lut[ pk        & 0xfu] * bf16_to_f32((uint16_t)(in4.x & 0xffffu));
+    s += kErgoFp4F32Lut[(pk >>  4) & 0xfu] * bf16_to_f32((uint16_t)(in4.x >> 16u));
+    s += kErgoFp4F32Lut[(pk >>  8) & 0xfu] * bf16_to_f32((uint16_t)(in4.y & 0xffffu));
+    s += kErgoFp4F32Lut[(pk >> 12) & 0xfu] * bf16_to_f32((uint16_t)(in4.y >> 16u));
+    s += kErgoFp4F32Lut[(pk >> 16) & 0xfu] * bf16_to_f32((uint16_t)(in4.z & 0xffffu));
+    s += kErgoFp4F32Lut[(pk >> 20) & 0xfu] * bf16_to_f32((uint16_t)(in4.z >> 16u));
+    s += kErgoFp4F32Lut[(pk >> 24) & 0xfu] * bf16_to_f32((uint16_t)(in4.w & 0xffffu));
+    s += kErgoFp4F32Lut[(pk >> 28) & 0xfu] * bf16_to_f32((uint16_t)(in4.w >> 16u));
+    return s;
+}
+
+__device__ static inline uint4 ergo_load_u4_safe(const uint8_t *src)
+{
+    if (((uintptr_t)src & 15u) == 0u) {
+        return *(const uint4 *)src;
+    }
+    const uint64_t *h = (const uint64_t *)src;
+    const uint64_t lo = h[0], hi = h[1];
+    return make_uint4((uint32_t)lo, (uint32_t)(lo >> 32u),
+                      (uint32_t)hi, (uint32_t)(hi >> 32u));
+}
+
+template <bool FuseRelu2>
+__global__ __launch_bounds__(128)
+void mxfp4_gemv_opt_kernel(uint16_t       *out,
+                           const uint8_t  *packed,
+                           const uint8_t  *scales,
+                           const uint16_t *input,
+                           uint32_t        columns)
+{
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t group_count = columns >> 5;
+    const uint8_t *pk_row = packed + (uint64_t)row * (columns >> 1);
+    const uint8_t *sc_row = scales + (uint64_t)row * group_count;
+    const uint4 *in_oct = (const uint4 *)input;
+
+    float partial = 0.0f;
+    for (uint32_t g = tid; g < group_count; g += 128u) {
+        const uint4 gw = ergo_load_u4_safe(pk_row + (size_t)g * sizeof(uint4));
+        const float sc = ergo_e8m0_to_f32(sc_row[g]);
+        const uint4 i0 = in_oct[g * 4u];
+        const uint4 i1 = in_oct[g * 4u + 1u];
+        const uint4 i2 = in_oct[g * 4u + 2u];
+        const uint4 i3 = in_oct[g * 4u + 3u];
+        const float gsum = ((ergo_dot8_fp4_unscaled(gw.x, i0) +
+                             ergo_dot8_fp4_unscaled(gw.y, i1)) +
+                            ergo_dot8_fp4_unscaled(gw.z, i2)) +
+                           ergo_dot8_fp4_unscaled(gw.w, i3);
+        partial += gsum * sc;
+    }
+
+    __shared__ float red[128];
+    red[tid] = partial;
+    __syncthreads();
+    if (tid < 32u) {
+        float v = (red[tid] + red[tid + 64u]) + (red[tid + 32u] + red[tid + 96u]);
+        v += __shfl_down(v, 16, 32);
+        v += __shfl_down(v, 8, 32);
+        v += __shfl_down(v, 4, 32);
+        v += __shfl_down(v, 2, 32);
+        v += __shfl_down(v, 1, 32);
+        if (tid == 0u) {
+            const uint16_t b = f32_to_bf16_rne(v);
+            if (FuseRelu2) {
+                float r = bf16_to_f32(b);
+                r = r > 0.0f ? r : 0.0f;
+                out[row] = f32_to_bf16_rne(r * r);
+            } else {
+                out[row] = b;
+            }
+        }
+    }
+}
+
+__global__ void add_post_norm_residual_blend_kernel(float          *residual_f32,
+                                                    const uint16_t *a_bf16,
+                                                    const uint16_t *b_bf16,
+                                                    const float    *post_norm_w,
+                                                    const float    *branch_coeff,
+                                                    const float    *residual_coeff,
+                                                    uint32_t        dim,
+                                                    float           eps)
+{
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    float *r = residual_f32 + (size_t)row * dim;
+    const uint16_t *a = a_bf16 + (size_t)row * dim;
+    const uint16_t *b = b_bf16 + (size_t)row * dim;
+
+    __shared__ double s_sum[ERGO_ROCM_THREADS];
+    double local_sq = 0.0;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        const uint16_t sum_b = f32_to_bf16_rne(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
+        const double v = (double)bf16_to_f32(sum_b);
+        local_sq += v * v;
+    }
+    s_sum[tid] = local_sq;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+        __syncthreads();
+    }
+    const float inv_rms = (float)(1.0 / sqrt(s_sum[0] / (double)dim + (double)eps));
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        const uint16_t sum_b = f32_to_bf16_rne(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
+        const float normed = bf16_to_f32(sum_b) * inv_rms * post_norm_w[i];
+        r[i] = branch_coeff[i] * normed + residual_coeff[i] * r[i];
+    }
+}
+
+}  // namespace
+
+extern "C" bool ergo_rocm_mxfp4_gemv_bf16_opt(void       *out_bf16,
+                                              const void *packed,
+                                              const void *scales,
+                                              const void *input_bf16,
+                                              uint32_t    rows,
+                                              uint32_t    cols,
+                                              bool        fuse_relu2,
+                                              void       *stream)
+{
+    if (!out_bf16 || !packed || !scales || !input_bf16 ||
+        rows == 0u || cols == 0u || (cols % 32u) != 0u) {
+        return false;
+    }
+    if (fuse_relu2) {
+        hipLaunchKernelGGL(mxfp4_gemv_opt_kernel<true>, dim3(rows), dim3(128u), 0,
+                           (hipStream_t)stream, (uint16_t *)out_bf16,
+                           (const uint8_t *)packed, (const uint8_t *)scales,
+                           (const uint16_t *)input_bf16, cols);
+    } else {
+        hipLaunchKernelGGL(mxfp4_gemv_opt_kernel<false>, dim3(rows), dim3(128u), 0,
+                           (hipStream_t)stream, (uint16_t *)out_bf16,
+                           (const uint8_t *)packed, (const uint8_t *)scales,
+                           (const uint16_t *)input_bf16, cols);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool ergo_rocm_add_post_norm_residual_blend(float          *residual_f32,
+                                                       const uint16_t *a_bf16,
+                                                       const uint16_t *b_bf16,
+                                                       const float    *post_norm_w_f32,
+                                                       const float    *branch_coeff_f32,
+                                                       const float    *residual_coeff_f32,
+                                                       uint32_t        rows,
+                                                       uint32_t        dim,
+                                                       float           eps,
+                                                       void           *stream)
+{
+    if (!residual_f32 || !a_bf16 || !b_bf16 || !post_norm_w_f32 ||
+        !branch_coeff_f32 || !residual_coeff_f32 || rows == 0u || dim == 0u) {
+        return false;
+    }
+    hipLaunchKernelGGL(add_post_norm_residual_blend_kernel, dim3(rows),
+                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
+                       residual_f32, a_bf16, b_bf16, post_norm_w_f32,
+                       branch_coeff_f32, residual_coeff_f32, dim, eps);
+    return hipGetLastError() == hipSuccess;
+}
