@@ -69,6 +69,64 @@ bool ergo_rocm_qkv_norm_rope(uint16_t       *q_out,
                              float           eps,
                              void           *stream);
 
+/* TP-parameterized variants supporting arbitrary local (q_heads, kv_heads)
+ * such as (32, 4) for TP=2 while keeping exact head_dim=128 and GQA 8:1. */
+bool ergo_rocm_qkv_norm_rope_tp(uint16_t       *q_out,
+                                uint16_t       *k_out,
+                                uint16_t       *v_out,
+                                const uint16_t *qkv_in,
+                                const float    *q_norm_w,
+                                const float    *k_norm_w,
+                                const float    *cos_half,
+                                const float    *sin_half,
+                                bool            apply_rope,
+                                uint32_t        num_tokens,
+                                uint32_t        q_heads,
+                                uint32_t        kv_heads,
+                                float           eps,
+                                void           *stream);
+
+bool ergo_rocm_attention_decode_tp(uint16_t       *out_bf16,
+                                   const uint16_t *q_bf16,
+                                   const uint16_t *k_cache,
+                                   const uint16_t *v_cache,
+                                   const uint16_t *k_cur,
+                                   const uint16_t *v_cur,
+                                   float          *scratch_scores,
+                                   uint32_t        kv_capacity,
+                                   uint32_t        q_heads,
+                                   uint32_t        kv_heads,
+                                   bool            is_global,
+                                   uint64_t        q_pos,
+                                   void           *stream);
+
+bool ergo_rocm_attention_prefill_tp(uint16_t       *out_bf16,
+                                    const uint16_t *q_bf16,
+                                    const uint16_t *k_cache,
+                                    const uint16_t *v_cache,
+                                    const uint16_t *k_chunk,
+                                    const uint16_t *v_chunk,
+                                    float          *scratch_scores,
+                                    uint64_t        scratch_floats,
+                                    uint32_t        kv_capacity,
+                                    uint32_t        q_heads,
+                                    uint32_t        kv_heads,
+                                    bool            is_global,
+                                    uint64_t        start_pos,
+                                    uint32_t        num_tokens,
+                                    void           *stream);
+
+bool ergo_rocm_kv_write_chunk_tp(uint16_t       *k_cache,
+                                 uint16_t       *v_cache,
+                                 const uint16_t *k_chunk,
+                                 const uint16_t *v_chunk,
+                                 uint32_t        kv_capacity,
+                                 uint32_t        kv_heads,
+                                 bool            is_global,
+                                 uint64_t        start_pos,
+                                 uint32_t        num_tokens,
+                                 void           *stream);
+
 /* Exact GQA decode attention (64 Q / 8 KV / 128 dim, SWA-512 ring or global).
  * k_cache / v_cache: device pointers to this layer's KV buffer of `kv_capacity` slots
  *   (512 for local SWA ring, max_context for global).
@@ -213,6 +271,27 @@ bool ergo_rocm_argmax_f32(uint32_t    *out_id,
                           const float *logits,
                           uint32_t     count,
                           void        *stream);
+
+/* RDNA 3.5 (gfx1151) WMMA 16x16x16 BF16->F32 prefill GEMMs (cols % 128 == 0 for Q8,
+ * cols % 64 == 0 for MXFP4). Measured 6.0x faster on Q8_128 (cos=0.9999968) and
+ * 1.4-1.6x faster on MXFP4 (cos=1.0000000) vs scalar VALU tiled GEMMs. */
+bool ergo_rocm_q8_128_gemm_wmma_bf16(void       *out_bf16,
+                                     const void *q8_weights,
+                                     const void *q8_scales,
+                                     const void *input_bf16,
+                                     uint32_t    num_tokens,
+                                     uint32_t    rows,
+                                     uint32_t    cols,
+                                     void       *stream);
+
+bool ergo_rocm_mxfp4_gemm_wmma_bf16(void       *out_bf16,
+                                    const void *packed,
+                                    const void *scales,
+                                    const void *input_bf16,
+                                    uint32_t    num_tokens,
+                                    uint32_t    rows,
+                                    uint32_t    cols,
+                                    void       *stream);
 
 #ifdef __cplusplus
 }

@@ -125,7 +125,7 @@ __global__ static void post_norm_residual_blend_kernel(
     }
 }
 
-/* Grid: dim3(Q_HEADS + 2 * KV_HEADS, num_tokens) = dim3(80, num_tokens);
+/* Grid: dim3(q_heads + 2 * kv_heads, num_tokens);
  * Block: 128 threads (1 thread per head_dim element). */
 __global__ static void qkv_norm_rope_kernel(uint16_t       *q_out,
                                             uint16_t       *k_out,
@@ -135,26 +135,32 @@ __global__ static void qkv_norm_rope_kernel(uint16_t       *q_out,
                                             const float    *k_norm_w,
                                             const float    *cos_half,
                                             const float    *sin_half,
+                                            uint32_t        q_heads,
+                                            uint32_t        kv_heads,
                                             int             apply_rope,
                                             float           eps)
 {
-    const uint32_t h_idx = blockIdx.x; /* 0..63 Q, 64..71 K, 72..79 V */
+    const uint32_t h_idx = blockIdx.x;
     const uint32_t tok = blockIdx.y;
     const uint32_t d = threadIdx.x; /* 0..127 */
 
-    const uint16_t *src = qkv_in + (uint64_t)tok * ERGO_QKV_WIDTH +
+    const uint32_t qkv_width = (q_heads + 2u * kv_heads) * ERGO_HEAD_DIM;
+    const uint32_t q_stride = q_heads * ERGO_HEAD_DIM;
+    const uint32_t kv_stride = kv_heads * ERGO_HEAD_DIM;
+
+    const uint16_t *src = qkv_in + (uint64_t)tok * qkv_width +
                           (uint64_t)h_idx * ERGO_HEAD_DIM;
 
-    if (h_idx >= ERGO_ATTENTION_HEADS + ERGO_KV_HEADS) {
+    if (h_idx >= q_heads + kv_heads) {
         /* V head: pure copy. */
-        const uint32_t vh = h_idx - (ERGO_ATTENTION_HEADS + ERGO_KV_HEADS);
-        uint16_t *dst = v_out + (uint64_t)tok * (ERGO_KV_HEADS * ERGO_HEAD_DIM) +
+        const uint32_t vh = h_idx - (q_heads + kv_heads);
+        uint16_t *dst = v_out + (uint64_t)tok * kv_stride +
                         (uint64_t)vh * ERGO_HEAD_DIM;
         dst[d] = src[d];
         return;
     }
 
-    const bool is_q = h_idx < ERGO_ATTENTION_HEADS;
+    const bool is_q = h_idx < q_heads;
     const float *nw = is_q ? q_norm_w : k_norm_w;
     __shared__ float vals[ERGO_HEAD_DIM];
     __shared__ float inv_rms_s;
@@ -188,14 +194,14 @@ __global__ static void qkv_norm_rope_kernel(uint16_t       *q_out,
     }
 
     uint16_t *dst = is_q
-                        ? (q_out + (uint64_t)tok * ERGO_HIDDEN_SIZE +
+                        ? (q_out + (uint64_t)tok * q_stride +
                            (uint64_t)h_idx * ERGO_HEAD_DIM)
-                        : (k_out + (uint64_t)tok * (ERGO_KV_HEADS * ERGO_HEAD_DIM) +
-                           (uint64_t)(h_idx - ERGO_ATTENTION_HEADS) * ERGO_HEAD_DIM);
+                        : (k_out + (uint64_t)tok * kv_stride +
+                           (uint64_t)(h_idx - q_heads) * ERGO_HEAD_DIM);
     dst[d] = out_bf16;
 }
 
-/* Grid: 64 blocks (one per Q head), 256 threads/block. */
+/* Grid: q_heads blocks (one per Q head), 256 threads/block. */
 __global__ static void attention_decode_kernel(uint16_t       *out_bf16,
                                                const uint16_t *q_bf16,
                                                const uint16_t *k_cache,
@@ -204,12 +210,14 @@ __global__ static void attention_decode_kernel(uint16_t       *out_bf16,
                                                const uint16_t *v_cur,
                                                float          *scratch_scores,
                                                uint32_t        kv_capacity,
+                                               uint32_t        kv_heads,
                                                int             is_global,
                                                uint64_t        q_pos)
 {
     const uint32_t qh = blockIdx.x;
     const uint32_t kvh = qh / ERGO_KV_GROUPS;
     const uint32_t tid = threadIdx.x;
+    const uint64_t kv_stride = (uint64_t)kv_heads * ERGO_HEAD_DIM;
 
     const uint64_t first_k =
         is_global ? 0u
@@ -236,8 +244,7 @@ __global__ static void attention_decode_kernel(uint16_t       *out_bf16,
             (k_pos == q_pos)
                 ? k_cur
                 : (k_cache +
-                   (is_global ? k_pos : (k_pos % kv_capacity)) *
-                       (ERGO_KV_HEADS * ERGO_HEAD_DIM));
+                   (is_global ? k_pos : (k_pos % kv_capacity)) * kv_stride);
         const uint16_t *k_head = k_tok + (uint64_t)kvh * ERGO_HEAD_DIM;
         float dot = 0.0f;
         for (uint32_t d = 0u; d < ERGO_HEAD_DIM; d++) {
@@ -301,8 +308,7 @@ __global__ static void attention_decode_kernel(uint16_t       *out_bf16,
                     (k_pos == q_pos)
                         ? v_cur
                         : (v_cache +
-                           (is_global ? k_pos : (k_pos % kv_capacity)) *
-                               (ERGO_KV_HEADS * ERGO_HEAD_DIM));
+                           (is_global ? k_pos : (k_pos % kv_capacity)) * kv_stride);
                 p_reg[u] = scores[i + u];
                 v_reg[u] = bf16_to_f32(v_tok[(uint64_t)kvh * ERGO_HEAD_DIM + tid]);
             }
@@ -317,18 +323,14 @@ __global__ static void attention_decode_kernel(uint16_t       *out_bf16,
                 (k_pos == q_pos)
                     ? v_cur
                     : (v_cache +
-                       (is_global ? k_pos : (k_pos % kv_capacity)) *
-                           (ERGO_KV_HEADS * ERGO_HEAD_DIM));
+                       (is_global ? k_pos : (k_pos % kv_capacity)) * kv_stride);
             acc += scores[i] * bf16_to_f32(v_tok[(uint64_t)kvh * ERGO_HEAD_DIM + tid]);
         }
         out_bf16[(uint64_t)qh * ERGO_HEAD_DIM + tid] = f32_to_bf16_rne(acc);
     }
 }
 
-/* Grid: dim3(64, batch_tokens), 256 threads/block.
- * Exact prefill counterpart to attention_decode_kernel: reads keys < chunk_start
- * from k_cache/v_cache and keys >= chunk_start from k_chunk/v_chunk so SWA ring
- * slots are never clobbered before attention completes. */
+/* Grid: dim3(q_heads, batch_tokens), 256 threads/block. */
 __global__ static void attention_prefill_kernel(uint16_t       *out_bf16,
                                                 const uint16_t *q_bf16,
                                                 const uint16_t *k_cache,
@@ -338,6 +340,8 @@ __global__ static void attention_prefill_kernel(uint16_t       *out_bf16,
                                                 float          *scratch_scores,
                                                 uint64_t        score_stride,
                                                 uint32_t        kv_capacity,
+                                                uint32_t        q_heads,
+                                                uint32_t        kv_heads,
                                                 int             is_global,
                                                 uint64_t        chunk_start,
                                                 uint32_t        batch_offset)
@@ -347,6 +351,8 @@ __global__ static void attention_prefill_kernel(uint16_t       *out_bf16,
     const uint32_t tok = batch_offset + tok_in_batch;
     const uint32_t kvh = qh / ERGO_KV_GROUPS;
     const uint32_t tid = threadIdx.x;
+    const uint64_t q_stride = (uint64_t)q_heads * ERGO_HEAD_DIM;
+    const uint64_t kv_stride = (uint64_t)kv_heads * ERGO_HEAD_DIM;
 
     const uint64_t q_pos = chunk_start + (uint64_t)tok;
     const uint64_t first_k =
@@ -356,14 +362,14 @@ __global__ static void attention_prefill_kernel(uint16_t       *out_bf16,
                          : 0u);
     const uint64_t span = q_pos - first_k + 1u;
     float *scores = scratch_scores +
-                    ((uint64_t)tok_in_batch * ERGO_ATTENTION_HEADS + qh) * score_stride;
+                    ((uint64_t)tok_in_batch * q_heads + qh) * score_stride;
 
     __shared__ float q_s[ERGO_HEAD_DIM];
     __shared__ float red[ERGO_ROCM_THREADS];
     __shared__ double sum_red[ERGO_ROCM_THREADS];
     if (tid < ERGO_HEAD_DIM) {
         q_s[tid] = bf16_to_f32(
-            q_bf16[(uint64_t)tok * ERGO_HIDDEN_SIZE + (uint64_t)qh * ERGO_HEAD_DIM + tid]);
+            q_bf16[(uint64_t)tok * q_stride + (uint64_t)qh * ERGO_HEAD_DIM + tid]);
     }
     __syncthreads();
 
@@ -374,10 +380,9 @@ __global__ static void attention_prefill_kernel(uint16_t       *out_bf16,
         const uint64_t k_pos = first_k + i;
         const uint16_t *k_tok =
             (k_pos >= chunk_start)
-                ? (k_chunk + (k_pos - chunk_start) * (ERGO_KV_HEADS * ERGO_HEAD_DIM))
+                ? (k_chunk + (k_pos - chunk_start) * kv_stride)
                 : (k_cache +
-                   (is_global ? k_pos : (k_pos % kv_capacity)) *
-                       (ERGO_KV_HEADS * ERGO_HEAD_DIM));
+                   (is_global ? k_pos : (k_pos % kv_capacity)) * kv_stride);
         const uint16_t *k_head = k_tok + (uint64_t)kvh * ERGO_HEAD_DIM;
         float dot = 0.0f;
         for (uint32_t d = 0u; d < ERGO_HEAD_DIM; d++) {
@@ -434,11 +439,9 @@ __global__ static void attention_prefill_kernel(uint16_t       *out_bf16,
                 const uint64_t k_pos = first_k + i + u;
                 const uint16_t *v_tok =
                     (k_pos >= chunk_start)
-                        ? (v_chunk +
-                           (k_pos - chunk_start) * (ERGO_KV_HEADS * ERGO_HEAD_DIM))
+                        ? (v_chunk + (k_pos - chunk_start) * kv_stride)
                         : (v_cache +
-                           (is_global ? k_pos : (k_pos % kv_capacity)) *
-                               (ERGO_KV_HEADS * ERGO_HEAD_DIM));
+                           (is_global ? k_pos : (k_pos % kv_capacity)) * kv_stride);
                 p_reg[u] = scores[i + u];
                 v_reg[u] = bf16_to_f32(v_tok[(uint64_t)kvh * ERGO_HEAD_DIM + tid]);
             }
@@ -451,13 +454,12 @@ __global__ static void attention_prefill_kernel(uint16_t       *out_bf16,
             const uint64_t k_pos = first_k + i;
             const uint16_t *v_tok =
                 (k_pos >= chunk_start)
-                    ? (v_chunk + (k_pos - chunk_start) * (ERGO_KV_HEADS * ERGO_HEAD_DIM))
+                    ? (v_chunk + (k_pos - chunk_start) * kv_stride)
                     : (v_cache +
-                       (is_global ? k_pos : (k_pos % kv_capacity)) *
-                           (ERGO_KV_HEADS * ERGO_HEAD_DIM));
+                       (is_global ? k_pos : (k_pos % kv_capacity)) * kv_stride);
             acc += scores[i] * bf16_to_f32(v_tok[(uint64_t)kvh * ERGO_HEAD_DIM + tid]);
         }
-        out_bf16[(uint64_t)tok * ERGO_HIDDEN_SIZE + (uint64_t)qh * ERGO_HEAD_DIM + tid] =
+        out_bf16[(uint64_t)tok * q_stride + (uint64_t)qh * ERGO_HEAD_DIM + tid] =
             f32_to_bf16_rne(acc);
     }
 }
@@ -467,6 +469,7 @@ __global__ static void kv_write_chunk_kernel(uint16_t       *k_cache,
                                              const uint16_t *k_chunk,
                                              const uint16_t *v_chunk,
                                              uint32_t        kv_capacity,
+                                             uint32_t        kv_heads,
                                              int             is_global,
                                              uint64_t        start_pos)
 {
@@ -474,7 +477,7 @@ __global__ static void kv_write_chunk_kernel(uint16_t       *k_cache,
     const uint32_t tid = threadIdx.x;
     const uint64_t pos = start_pos + (uint64_t)tok;
     const uint64_t slot = is_global ? pos : (pos % (uint64_t)kv_capacity);
-    const uint32_t elems = ERGO_KV_HEADS * ERGO_HEAD_DIM; /* 1024 */
+    const uint32_t elems = kv_heads * ERGO_HEAD_DIM;
     uint16_t *kd = k_cache + slot * elems;
     uint16_t *vd = v_cache + slot * elems;
     const uint16_t *ks = k_chunk + (uint64_t)tok * elems;
@@ -902,6 +905,35 @@ extern "C" bool ergo_rocm_post_norm_residual_blend(float          *residual_f32,
     return hipGetLastError() == hipSuccess;
 }
 
+extern "C" bool ergo_rocm_qkv_norm_rope_tp(uint16_t       *q_out,
+                                           uint16_t       *k_out,
+                                           uint16_t       *v_out,
+                                           const uint16_t *qkv_in,
+                                           const float    *q_norm_w,
+                                           const float    *k_norm_w,
+                                           const float    *cos_half,
+                                           const float    *sin_half,
+                                           bool            apply_rope,
+                                           uint32_t        num_tokens,
+                                           uint32_t        q_heads,
+                                           uint32_t        kv_heads,
+                                           float           eps,
+                                           void           *stream)
+{
+    if (!q_out || !k_out || !v_out || !qkv_in || !q_norm_w || !k_norm_w ||
+        num_tokens == 0u || q_heads == 0u || kv_heads == 0u ||
+        (apply_rope && (!cos_half || !sin_half))) {
+        return false;
+    }
+    const uint32_t total_heads = q_heads + 2u * kv_heads;
+    hipLaunchKernelGGL(qkv_norm_rope_kernel, dim3(total_heads, num_tokens),
+                       dim3(ERGO_HEAD_DIM), 0, (hipStream_t)stream,
+                       q_out, k_out, v_out, qkv_in, q_norm_w, k_norm_w,
+                       cos_half, sin_half, q_heads, kv_heads,
+                       apply_rope ? 1 : 0, eps);
+    return hipGetLastError() == hipSuccess;
+}
+
 extern "C" bool ergo_rocm_qkv_norm_rope(uint16_t       *q_out,
                                         uint16_t       *k_out,
                                         uint16_t       *v_out,
@@ -915,15 +947,36 @@ extern "C" bool ergo_rocm_qkv_norm_rope(uint16_t       *q_out,
                                         float           eps,
                                         void           *stream)
 {
-    if (!q_out || !k_out || !v_out || !qkv_in || !q_norm_w || !k_norm_w ||
-        num_tokens == 0u || (apply_rope && (!cos_half || !sin_half))) {
+    return ergo_rocm_qkv_norm_rope_tp(q_out, k_out, v_out, qkv_in, q_norm_w,
+                                      k_norm_w, cos_half, sin_half, apply_rope,
+                                      num_tokens, ERGO_ATTENTION_HEADS,
+                                      ERGO_KV_HEADS, eps, stream);
+}
+
+extern "C" bool ergo_rocm_attention_decode_tp(uint16_t       *out_bf16,
+                                              const uint16_t *q_bf16,
+                                              const uint16_t *k_cache,
+                                              const uint16_t *v_cache,
+                                              const uint16_t *k_cur,
+                                              const uint16_t *v_cur,
+                                              float          *scratch_scores,
+                                              uint32_t        kv_capacity,
+                                              uint32_t        q_heads,
+                                              uint32_t        kv_heads,
+                                              bool            is_global,
+                                              uint64_t        q_pos,
+                                              void           *stream)
+{
+    if (!out_bf16 || !q_bf16 || !k_cur || !v_cur || !scratch_scores ||
+        kv_capacity == 0u || q_heads == 0u || kv_heads == 0u ||
+        (q_pos > 0u && (!k_cache || !v_cache))) {
         return false;
     }
-    const uint32_t total_heads = ERGO_ATTENTION_HEADS + 2u * ERGO_KV_HEADS;
-    hipLaunchKernelGGL(qkv_norm_rope_kernel, dim3(total_heads, num_tokens),
-                       dim3(ERGO_HEAD_DIM), 0, (hipStream_t)stream,
-                       q_out, k_out, v_out, qkv_in, q_norm_w, k_norm_w,
-                       cos_half, sin_half, apply_rope ? 1 : 0, eps);
+    hipLaunchKernelGGL(attention_decode_kernel, dim3(q_heads),
+                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
+                       out_bf16, q_bf16, k_cache, v_cache, k_cur, v_cur,
+                       scratch_scores, kv_capacity, kv_heads,
+                       is_global ? 1 : 0, q_pos);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -939,15 +992,62 @@ extern "C" bool ergo_rocm_attention_decode(uint16_t       *out_bf16,
                                            uint64_t        q_pos,
                                            void           *stream)
 {
-    if (!out_bf16 || !q_bf16 || !k_cur || !v_cur || !scratch_scores ||
-        kv_capacity == 0u || (q_pos > 0u && (!k_cache || !v_cache))) {
+    return ergo_rocm_attention_decode_tp(out_bf16, q_bf16, k_cache, v_cache,
+                                         k_cur, v_cur, scratch_scores,
+                                         kv_capacity, ERGO_ATTENTION_HEADS,
+                                         ERGO_KV_HEADS, is_global, q_pos, stream);
+}
+
+extern "C" bool ergo_rocm_attention_prefill_tp(uint16_t       *out_bf16,
+                                               const uint16_t *q_bf16,
+                                               const uint16_t *k_cache,
+                                               const uint16_t *v_cache,
+                                               const uint16_t *k_chunk,
+                                               const uint16_t *v_chunk,
+                                               float          *scratch_scores,
+                                               uint64_t        scratch_floats,
+                                               uint32_t        kv_capacity,
+                                               uint32_t        q_heads,
+                                               uint32_t        kv_heads,
+                                               bool            is_global,
+                                               uint64_t        start_pos,
+                                               uint32_t        num_tokens,
+                                               void           *stream)
+{
+    if (!out_bf16 || !q_bf16 || !k_chunk || !v_chunk || !scratch_scores ||
+        kv_capacity == 0u || q_heads == 0u || kv_heads == 0u || num_tokens == 0u ||
+        (start_pos > 0u && (!k_cache || !v_cache))) {
         return false;
     }
-    hipLaunchKernelGGL(attention_decode_kernel, dim3(ERGO_ATTENTION_HEADS),
-                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
-                       out_bf16, q_bf16, k_cache, v_cache, k_cur, v_cur,
-                       scratch_scores, kv_capacity, is_global ? 1 : 0, q_pos);
-    return hipGetLastError() == hipSuccess;
+    const uint64_t last_pos = start_pos + (uint64_t)num_tokens - 1u;
+    const uint64_t max_span =
+        is_global ? (last_pos + 1u)
+                  : ((last_pos + 1u) < (uint64_t)ERGO_LOCAL_WINDOW
+                         ? (last_pos + 1u)
+                         : (uint64_t)ERGO_LOCAL_WINDOW);
+    const uint64_t floats_per_tok = (uint64_t)q_heads * max_span;
+    if (floats_per_tok == 0u || scratch_floats < floats_per_tok) {
+        return false;
+    }
+    uint32_t sub_batch = (uint32_t)(scratch_floats / floats_per_tok);
+    if (sub_batch == 0u) sub_batch = 1u;
+    if (sub_batch > num_tokens) sub_batch = num_tokens;
+
+    for (uint32_t off = 0u; off < num_tokens; off += sub_batch) {
+        const uint32_t cnt = (num_tokens - off < sub_batch)
+                                 ? (num_tokens - off)
+                                 : sub_batch;
+        hipLaunchKernelGGL(attention_prefill_kernel,
+                           dim3(q_heads, cnt),
+                           dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
+                           out_bf16, q_bf16, k_cache, v_cache, k_chunk, v_chunk,
+                           scratch_scores, max_span, kv_capacity, q_heads,
+                           kv_heads, is_global ? 1 : 0, start_pos, off);
+        if (hipGetLastError() != hipSuccess) {
+            return false;
+        }
+    }
+    return true;
 }
 
 extern "C" bool ergo_rocm_attention_prefill(uint16_t       *out_bf16,
@@ -964,40 +1064,36 @@ extern "C" bool ergo_rocm_attention_prefill(uint16_t       *out_bf16,
                                             uint32_t        num_tokens,
                                             void           *stream)
 {
-    if (!out_bf16 || !q_bf16 || !k_chunk || !v_chunk || !scratch_scores ||
-        kv_capacity == 0u || num_tokens == 0u ||
-        (start_pos > 0u && (!k_cache || !v_cache))) {
-        return false;
-    }
-    const uint64_t last_pos = start_pos + (uint64_t)num_tokens - 1u;
-    const uint64_t max_span =
-        is_global ? (last_pos + 1u)
-                  : ((last_pos + 1u) < (uint64_t)ERGO_LOCAL_WINDOW
-                         ? (last_pos + 1u)
-                         : (uint64_t)ERGO_LOCAL_WINDOW);
-    const uint64_t floats_per_tok = (uint64_t)ERGO_ATTENTION_HEADS * max_span;
-    if (floats_per_tok == 0u || scratch_floats < floats_per_tok) {
-        return false;
-    }
-    uint32_t sub_batch = (uint32_t)(scratch_floats / floats_per_tok);
-    if (sub_batch == 0u) sub_batch = 1u;
-    if (sub_batch > num_tokens) sub_batch = num_tokens;
+    return ergo_rocm_attention_prefill_tp(out_bf16, q_bf16, k_cache, v_cache,
+                                          k_chunk, v_chunk, scratch_scores,
+                                          scratch_floats, kv_capacity,
+                                          ERGO_ATTENTION_HEADS, ERGO_KV_HEADS,
+                                          is_global, start_pos, num_tokens, stream);
+}
 
-    for (uint32_t off = 0u; off < num_tokens; off += sub_batch) {
-        const uint32_t cnt = (num_tokens - off < sub_batch)
-                                 ? (num_tokens - off)
-                                 : sub_batch;
-        hipLaunchKernelGGL(attention_prefill_kernel,
-                           dim3(ERGO_ATTENTION_HEADS, cnt),
-                           dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
-                           out_bf16, q_bf16, k_cache, v_cache, k_chunk, v_chunk,
-                           scratch_scores, max_span, kv_capacity,
-                           is_global ? 1 : 0, start_pos, off);
-        if (hipGetLastError() != hipSuccess) {
-            return false;
-        }
+extern "C" bool ergo_rocm_kv_write_chunk_tp(uint16_t       *k_cache,
+                                            uint16_t       *v_cache,
+                                            const uint16_t *k_chunk,
+                                            const uint16_t *v_chunk,
+                                            uint32_t        kv_capacity,
+                                            uint32_t        kv_heads,
+                                            bool            is_global,
+                                            uint64_t        start_pos,
+                                            uint32_t        num_tokens,
+                                            void           *stream)
+{
+    if (!k_cache || !v_cache || !k_chunk || !v_chunk ||
+        kv_capacity == 0u || kv_heads == 0u || num_tokens == 0u) {
+        return false;
     }
-    return true;
+    if (is_global && start_pos + (uint64_t)num_tokens > (uint64_t)kv_capacity) {
+        return false;
+    }
+    hipLaunchKernelGGL(kv_write_chunk_kernel, dim3(num_tokens),
+                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
+                       k_cache, v_cache, k_chunk, v_chunk, kv_capacity,
+                       kv_heads, is_global ? 1 : 0, start_pos);
+    return hipGetLastError() == hipSuccess;
 }
 
 extern "C" bool ergo_rocm_kv_write_chunk(uint16_t       *k_cache,
@@ -1010,18 +1106,9 @@ extern "C" bool ergo_rocm_kv_write_chunk(uint16_t       *k_cache,
                                          uint32_t        num_tokens,
                                          void           *stream)
 {
-    if (!k_cache || !v_cache || !k_chunk || !v_chunk ||
-        kv_capacity == 0u || num_tokens == 0u) {
-        return false;
-    }
-    if (is_global && start_pos + (uint64_t)num_tokens > (uint64_t)kv_capacity) {
-        return false;
-    }
-    hipLaunchKernelGGL(kv_write_chunk_kernel, dim3(num_tokens),
-                       dim3(ERGO_ROCM_THREADS), 0, (hipStream_t)stream,
-                       k_cache, v_cache, k_chunk, v_chunk, kv_capacity,
-                       is_global ? 1 : 0, start_pos);
-    return hipGetLastError() == hipSuccess;
+    return ergo_rocm_kv_write_chunk_tp(k_cache, v_cache, k_chunk, v_chunk,
+                                       kv_capacity, ERGO_KV_HEADS, is_global,
+                                       start_pos, num_tokens, stream);
 }
 
 extern "C" bool ergo_rocm_relu2_bf16(uint16_t       *out_bf16,
@@ -1203,5 +1290,295 @@ extern "C" bool ergo_rocm_argmax_f32(uint32_t    *out_id,
     }
     hipLaunchKernelGGL(argmax_f32_kernel, dim3(1u), dim3(ERGO_ROCM_THREADS), 0,
                        (hipStream_t)stream, out_id, out_val, logits, count);
+    return hipGetLastError() == hipSuccess;
+}
+
+/* ---- RDNA 3.5 (gfx1151) WMMA 16x16x16 BF16->F32 Prefill GEMMs ---- */
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__)
+#define ERGO_HAVE_GFX11_WMMA 1
+#endif
+
+namespace {
+
+typedef __bf16 ergo_bf16_t;
+typedef ergo_bf16_t ergo_bf16x16_t __attribute__((ext_vector_type(16)));
+typedef float ergo_f32x8_t __attribute__((ext_vector_type(8)));
+
+__device__ __constant__ uint16_t kErgoFp4Bf16Lut[16] = {
+    0x0000, 0x3f00, 0x3f80, 0x3fc0, 0x4000, 0x4040, 0x4080, 0x40c0,
+    0x8000, 0xbf00, 0xbf80, 0xbfc0, 0xc000, 0xc040, 0xc080, 0xc0c0
+};
+
+static __device__ __forceinline__ uint16_t ergo_fp4_scaled_bf16(uint8_t nib,
+                                                                int32_t exp_delta_shifted)
+{
+    const uint16_t u = kErgoFp4Bf16Lut[nib];
+    if ((u & 0x7fffu) == 0u) return u;
+    int32_t mag = (int32_t)(u & 0x7fffu) + exp_delta_shifted;
+    if (mag <= 0x007f) return (uint16_t)(u & 0x8000u);
+    if (mag >= 0x7f80) mag = 0x7f7f;
+    return (uint16_t)((u & 0x8000u) | (uint16_t)mag);
+}
+
+static __device__ __forceinline__ ergo_bf16x16_t ergo_load_bf16x16_lds(const ergo_bf16_t *p)
+{
+    ergo_bf16x16_t v;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = p[i];
+    return v;
+}
+
+__global__ __launch_bounds__(128)
+void q8_128_wmma_64x64_k64_kernel(uint16_t       *out,
+                                  const int8_t   *q8,
+                                  const float    *scales,
+                                  const uint16_t *input,
+                                  uint32_t        M,
+                                  uint32_t        N,
+                                  uint32_t        K)
+{
+#ifdef ERGO_HAVE_GFX11_WMMA
+    __shared__ ergo_bf16_t smA[64][72];
+    __shared__ ergo_bf16_t smB[64][72];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t half_w = lane >> 4;
+    const uint32_t sub = lane & 15u;
+    const uint32_t wy = wid >> 1;
+    const uint32_t wx = wid & 1u;
+    const uint32_t m_blk = blockIdx.y * 64u;
+    const uint32_t n_blk = blockIdx.x * 64u;
+    if (m_blk >= M || n_blk >= N) return;
+
+    ergo_f32x8_t acc[2][2];
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            acc[im][in] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    const uint32_t blocks_k = K >> 7;
+    const uint32_t ld_row = tid >> 1;
+    const uint32_t ld_col = (tid & 1u) << 5;
+    const uint32_t gm_row = m_blk + ld_row;
+    const uint32_t gn_row = n_blk + ld_row;
+    const bool gm_ok = (gm_row < M);
+    const bool gn_ok = (gn_row < N);
+
+    for (uint32_t b = 0u; b < blocks_k; ++b) {
+        const float sc = gn_ok ? scales[(size_t)gn_row * blocks_k + b] : 0.0f;
+        const uint32_t k_blk = b << 7;
+
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 128u; ks += 64u) {
+            const uint32_t k0 = k_blk + ks + ld_col;
+            if (gm_ok) {
+                const uint4 *src = (const uint4 *)(input + (size_t)gm_row * K + k0);
+                uint4 *dst = (uint4 *)&smA[ld_row][ld_col];
+                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+            } else {
+                uint4 *dst = (uint4 *)&smA[ld_row][ld_col];
+                dst[0] = dst[1] = dst[2] = dst[3] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            if (gn_ok) {
+                const uint4 *wsrc = (const uint4 *)(q8 + (size_t)gn_row * K + k0);
+                const uint4 w0 = wsrc[0], w1 = wsrc[1];
+                const int8_t *p0 = (const int8_t *)&w0;
+                const int8_t *p1 = (const int8_t *)&w1;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    smB[ld_row][ld_col + i]      = (ergo_bf16_t)((float)p0[i] * sc);
+                    smB[ld_row][ld_col + 16 + i] = (ergo_bf16_t)((float)p1[i] * sc);
+                }
+            } else {
+                uint4 *dst = (uint4 *)&smB[ld_row][ld_col];
+                dst[0] = dst[1] = dst[2] = dst[3] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (uint32_t kk = 0u; kk < 64u; kk += 16u) {
+                ergo_bf16x16_t a_f[2], b_f[2];
+                #pragma unroll
+                for (int im = 0; im < 2; ++im) {
+                    a_f[im] = ergo_load_bf16x16_lds(&smA[wy * 32u + im * 16u + sub][kk]);
+                }
+                #pragma unroll
+                for (int in = 0; in < 2; ++in) {
+                    b_f[in] = ergo_load_bf16x16_lds(&smB[wx * 32u + in * 16u + sub][kk]);
+                }
+                #pragma unroll
+                for (int im = 0; im < 2; ++im) {
+                    #pragma unroll
+                    for (int in = 0; in < 2; ++in) {
+                        acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                            b_f[in], a_f[im], acc[im][in]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        const uint32_t m_row = m_blk + wy * 32u + im * 16u + sub;
+        if (m_row < M) {
+            #pragma unroll
+            for (int in = 0; in < 2; ++in) {
+                const uint32_t n_base = n_blk + wx * 32u + in * 16u;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    const uint32_t c = n_base + i * 2u + half_w;
+                    if (c < N) {
+                        out[(size_t)m_row * N + c] = f32_to_bf16_rne(acc[im][in][i]);
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)out; (void)q8; (void)scales; (void)input; (void)M; (void)N; (void)K;
+#endif
+}
+
+__global__ __launch_bounds__(128)
+void mxfp4_wmma_32x32_k64_kernel(uint16_t       *out,
+                                 const uint8_t  *packed,
+                                 const uint8_t  *scales,
+                                 const uint16_t *input,
+                                 uint32_t        M,
+                                 uint32_t        N,
+                                 uint32_t        K)
+{
+#ifdef ERGO_HAVE_GFX11_WMMA
+    __shared__ ergo_bf16_t smA[32][72];
+    __shared__ ergo_bf16_t smB[32][72];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t half_w = lane >> 4;
+    const uint32_t sub = lane & 15u;
+    const uint32_t wy = wid >> 1;
+    const uint32_t wx = wid & 1u;
+    const uint32_t m_blk = blockIdx.y * 32u;
+    const uint32_t n_blk = blockIdx.x * 32u;
+    if (m_blk >= M || n_blk >= N) return;
+
+    ergo_f32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const uint32_t blocks_k = K >> 5;
+    const uint32_t half_k = K >> 1;
+    const uint32_t row = tid >> 2;
+    const uint32_t qtr = tid & 3u;
+    const uint32_t col0 = qtr << 4;
+    const uint32_t gm_row = m_blk + row;
+    const uint32_t gn_row = n_blk + row;
+    const bool gm_ok = (gm_row < M);
+    const bool gn_ok = (gn_row < N);
+
+    for (uint32_t blk = 0u; blk < blocks_k; blk += 2u) {
+        const uint32_t k0 = (blk << 5) + col0;
+        if (gm_ok) {
+            const uint4 *src = (const uint4 *)(input + (size_t)gm_row * K + k0);
+            uint4 *dst = (uint4 *)&smA[row][col0];
+            dst[0] = src[0]; dst[1] = src[1];
+        } else {
+            uint4 *dst = (uint4 *)&smA[row][col0];
+            dst[0] = dst[1] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (gn_ok) {
+            const uint32_t sub_blk = blk + (qtr >> 1);
+            const uint8_t sc_u8 = scales[(size_t)gn_row * blocks_k + sub_blk];
+            const int32_t exp_delta = ((int32_t)sc_u8 - 127) << 7;
+            const uint2 pv = *(const uint2 *)(packed + (size_t)gn_row * half_k + (k0 >> 1));
+            const uint8_t *pb = (const uint8_t *)&pv;
+            uint16_t *bdst = (uint16_t *)&smB[row][col0];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint8_t byte = pb[i];
+                bdst[2 * i]     = ergo_fp4_scaled_bf16(byte & 0xfu, exp_delta);
+                bdst[2 * i + 1] = ergo_fp4_scaled_bf16(byte >> 4, exp_delta);
+            }
+        } else {
+            uint4 *dst = (uint4 *)&smB[row][col0];
+            dst[0] = dst[1] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 64u; kk += 16u) {
+            ergo_bf16x16_t a_f = ergo_load_bf16x16_lds(&smA[wy * 16u + sub][kk]);
+            ergo_bf16x16_t b_f = ergo_load_bf16x16_lds(&smB[wx * 16u + sub][kk]);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b_f, a_f, acc);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t m_row = m_blk + wy * 16u + sub;
+    if (m_row < M) {
+        const uint32_t n_base = n_blk + wx * 16u;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t c = n_base + i * 2u + half_w;
+            if (c < N) {
+                out[(size_t)m_row * N + c] = f32_to_bf16_rne(acc[i]);
+            }
+        }
+    }
+#else
+    (void)out; (void)packed; (void)scales; (void)input; (void)M; (void)N; (void)K;
+#endif
+}
+
+}  // namespace
+
+extern "C" bool ergo_rocm_q8_128_gemm_wmma_bf16(void       *out_bf16,
+                                                const void *q8_weights,
+                                                const void *q8_scales,
+                                                const void *input_bf16,
+                                                uint32_t    num_tokens,
+                                                uint32_t    rows,
+                                                uint32_t    cols,
+                                                void       *stream)
+{
+    if (!out_bf16 || !q8_weights || !q8_scales || !input_bf16 ||
+        num_tokens == 0u || rows == 0u || cols == 0u || (cols % 128u) != 0u) {
+        return false;
+    }
+    const dim3 grid((rows + 63u) / 64u, (num_tokens + 63u) / 64u);
+    hipLaunchKernelGGL(q8_128_wmma_64x64_k64_kernel, grid, dim3(128u), 0,
+                       (hipStream_t)stream, (uint16_t *)out_bf16,
+                       (const int8_t *)q8_weights, (const float *)q8_scales,
+                       (const uint16_t *)input_bf16, num_tokens, rows, cols);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool ergo_rocm_mxfp4_gemm_wmma_bf16(void       *out_bf16,
+                                               const void *packed,
+                                               const void *scales,
+                                               const void *input_bf16,
+                                               uint32_t    num_tokens,
+                                               uint32_t    rows,
+                                               uint32_t    cols,
+                                               void       *stream)
+{
+    if (!out_bf16 || !packed || !scales || !input_bf16 ||
+        num_tokens == 0u || rows == 0u || cols == 0u || (cols % 64u) != 0u) {
+        return false;
+    }
+    const dim3 grid((rows + 31u) / 32u, (num_tokens + 31u) / 32u);
+    hipLaunchKernelGGL(mxfp4_wmma_32x32_k64_kernel, grid, dim3(128u), 0,
+                       (hipStream_t)stream, (uint16_t *)out_bf16,
+                       (const uint8_t *)packed, (const uint8_t *)scales,
+                       (const uint16_t *)input_bf16, num_tokens, rows, cols);
     return hipGetLastError() == hipSuccess;
 }

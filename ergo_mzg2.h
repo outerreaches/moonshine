@@ -172,6 +172,18 @@ bool ergo_mzg2_store_launch(ergo_mzg2_store *store,
                             char            *error,
                             size_t           error_size);
 
+/* Standalone block decode without an open on-disk store (for Rank-1 remote fill). */
+bool ergo_mzg2_decode_block_launch(uint32_t    layer,
+                                   uint32_t    expert,
+                                   const void *block_host,
+                                   const void *block_device,
+                                   uint32_t    block_bytes,
+                                   void       *destination,
+                                   uint32_t   *error_device,
+                                   void       *stream,
+                                   char       *error,
+                                   size_t      error_size);
+
 #ifdef __cplusplus
 }
 #endif

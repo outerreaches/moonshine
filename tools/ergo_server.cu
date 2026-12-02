@@ -1,4 +1,5 @@
 #include "ergo_openai.h"
+#include "ergo_speculate.h"
 #include "ergo_tokenizer.h"
 #include "ergo_worker.h"
 extern "C" {
@@ -62,6 +63,7 @@ struct ServerConfig {
     uint16_t           port;
     uint32_t           max_output_tokens;
     uint32_t           prefix_entries;
+    uint32_t           prompt_lookup_k;
     bool               kv_prefix_reuse;
 };
 
@@ -697,6 +699,11 @@ void execute_chat_request(ServerState *st, int fd, const HttpRequest *http_req)
 
     const char *finish_reason = "length";
     bool decode_ok = true;
+    uint32_t spec_queue[ERGO_SPEC_MAX_BATCH];
+    uint32_t spec_q_pos = 0u, spec_q_len = 0u;
+    ergo_spec_config spec_cfg;
+    ergo_spec_config_init(&spec_cfg);
+    spec_cfg.max_draft = st->cfg.prompt_lookup_k;
 
     for (uint32_t step = 0u; step < max_gen; step++) {
         if (g_stop || (sse_started && client_disconnected(fd))) {
@@ -705,10 +712,14 @@ void execute_chat_request(ServerState *st, int fd, const HttpRequest *http_req)
         }
         uint32_t next_id = 0u;
         float next_logit = 0.0f;
-        if (!ergo_worker_sample_last_logits(st->worker, &sparams, &next_id,
-                                            &next_logit, err, sizeof err)) {
-            decode_ok = false;
-            break;
+        if (spec_q_pos < spec_q_len) {
+            next_id = spec_queue[spec_q_pos++];
+        } else {
+            if (!ergo_worker_sample_last_logits(st->worker, &sparams, &next_id,
+                                                &next_logit, err, sizeof err)) {
+                decode_ok = false;
+                break;
+            }
         }
         gen_ids[gen_count++] = next_id;
 
@@ -801,14 +812,47 @@ void execute_chat_request(ServerState *st, int fd, const HttpRequest *http_req)
             }
         }
 
-        if (step + 1u < max_gen) {
-            if (!ergo_worker_decode_token(st->worker, next_id, true, &step_res,
-                                          err, sizeof err)) {
-                decode_ok = false;
-                break;
+        if (step + 1u < max_gen && spec_q_pos >= spec_q_len) {
+            spec_q_pos = 0u;
+            spec_q_len = 0u;
+            uint32_t draft[ERGO_SPEC_MAX_DRAFT];
+            uint32_t dlen = 0u;
+            if (spec_cfg.max_draft > 0u) {
+                const uint32_t rem = max_gen - (step + 1u);
+                if (rem > 1u) {
+                    ergo_spec_config sc = spec_cfg;
+                    if (sc.max_draft >= rem) sc.max_draft = rem - 1u;
+                    live_tokens_ensure(st, st->live_count + 1u);
+                    st->live_tokens[st->live_count] = next_id;
+                    dlen = ergo_prompt_lookup_draft(st->live_tokens, (uint32_t)(st->live_count + 1u),
+                                                    &sc, draft);
+                }
             }
-            live_tokens_ensure(st, st->live_count + 1u);
-            st->live_tokens[st->live_count++] = next_id;
+            if (dlen > 0u) {
+                uint32_t batch[ERGO_SPEC_MAX_BATCH];
+                uint32_t acc_n = 0u;
+                batch[0] = next_id;
+                memcpy(batch + 1u, draft, (size_t)dlen * sizeof(uint32_t));
+                if (!ergo_worker_verify_draft(st->worker, batch, 1u + dlen, &sparams,
+                                              spec_queue, &spec_q_len, &acc_n,
+                                              err, sizeof err)) {
+                    decode_ok = false;
+                    break;
+                }
+                /* verify_draft committed batch[0..spec_q_len-1] into KV. */
+                live_tokens_ensure(st, st->live_count + spec_q_len);
+                memcpy(st->live_tokens + st->live_count, batch,
+                       (size_t)spec_q_len * sizeof(uint32_t));
+                st->live_count += spec_q_len;
+            } else {
+                if (!ergo_worker_decode_token(st->worker, next_id, true, &step_res,
+                                              err, sizeof err)) {
+                    decode_ok = false;
+                    break;
+                }
+                live_tokens_ensure(st, st->live_count + 1u);
+                st->live_tokens[st->live_count++] = next_id;
+            }
         }
     }
 
@@ -1046,6 +1090,9 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--exact-prefill") == 0) cfg.worker.exact_mxfp4_prefill = true;
         else if (strcmp(argv[i], "--blas-prefill") == 0) cfg.worker.use_blas_prefill = true;
         else if (strcmp(argv[i], "--static-q8") == 0) cfg.worker.static_q8 = true;
+        else if (strcmp(argv[i], "--tp-peer0") == 0 && i + 1 < argc) cfg.worker.tp_peer0 = argv[++i];
+        else if (strcmp(argv[i], "--tp-peer1") == 0 && i + 1 < argc) cfg.worker.tp_peer1 = argv[++i];
+        else if (strcmp(argv[i], "--prompt-lookup") == 0 && i + 1 < argc) cfg.prompt_lookup_k = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--io-qd") == 0 && i + 1 < argc) cfg.worker.io_qd = (uint16_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--cache-policy") == 0 && i + 1 < argc) {
             if (!ergo_cache_policy_parse(argv[++i], &cfg.worker.cache_policy)) {
@@ -1099,10 +1146,13 @@ int main(int argc, char **argv)
     clock_gettime(CLOCK_MONOTONIC, &t1);
 
     snprintf(st.system_fingerprint, sizeof st.system_fingerprint,
-             "moonshine-ergo-%s-%s",
+             "moonshine-ergo-%s-%s%s",
              ergo_worker_using_mzg2(st.worker) ? "mzg2" : "raw",
-             cfg.worker.exact_mxfp4_prefill ? "exact" : "tiled");
-    prefix_catalog_init(&st.prefix_cat, cfg.prefix_dir, cfg.prefix_entries);
+             cfg.worker.exact_mxfp4_prefill ? "exact" : "tiled",
+             cfg.worker.tp_peer0 ? "-tp2" : "");
+    /* Disk KV export/import holds only Rank 0's KV slice; keep live truncate reuse
+     * active in TP=2 mode and disable disk prefix checkpoints fail-closed. */
+    prefix_catalog_init(&st.prefix_cat, cfg.worker.tp_peer0 ? NULL : cfg.prefix_dir, cfg.prefix_entries);
 
     g_listen_fd = bind_listener(cfg.host, cfg.port);
     if (g_listen_fd < 0) {

@@ -42,6 +42,8 @@ typedef struct {
     bool        use_blas_prefill;     /* false = exact k3_rocm_bf16_gemm, true = rocBLAS */
     bool        static_q8;            /* quantize static projections (wqkv/wo/shared/dense) to Q8_128 */
     bool        skip_lm_head;         /* skip loading 4 GiB output.weight (layer-only tests) */
+    const char *tp_peer0;             /* optional Rank-1 activation RPC endpoint (enables TP=2+EP=2) */
+    const char *tp_peer1;             /* optional Rank-1 async Tier-2 fill endpoint (link1) */
 } ergo_worker_config;
 
 typedef struct {
@@ -72,6 +74,11 @@ typedef struct {
     double   last_step_seconds;
     double   last_io_seconds;
     double   last_compute_seconds;
+    uint64_t tp_r1_hits;
+    uint64_t tp_r1_fills_sent;
+    uint64_t tp_r1_fills_acked;
+    uint64_t tp_r1_fills_dropped;
+    double   tp_wire_seconds;
 } ergo_worker_stats;
 
 typedef struct {
@@ -121,6 +128,22 @@ bool ergo_worker_prefill_tokens(ergo_worker      *worker,
                                 ergo_step_result *result,
                                 char             *error,
                                 size_t            error_size);
+
+/* Speculatively verify `tokens[0..num_tokens-1]` (tokens[0] = anchor token,
+ * tokens[1..num_tokens-1] = draft tokens, 2 <= num_tokens <= ERGO_SPEC_MAX_BATCH)
+ * in ONE batched forward pass with exact lossless greedy/rejection verification
+ * and exact SWA partial-commit rollback on both Rank 0 and Rank 1.
+ * Writes `1..num_tokens` emitted tokens to `out_tokens` (length in `*out_count`,
+ * accepted draft count in `*out_accepted`). */
+bool ergo_worker_verify_draft(ergo_worker        *worker,
+                              const uint32_t     *tokens,
+                              uint32_t            num_tokens,
+                              ergo_sample_params *sample,
+                              uint32_t           *out_tokens,
+                              uint32_t           *out_count,
+                              uint32_t           *out_accepted,
+                              char               *error,
+                              size_t              error_size);
 
 /* Exact prefix truncation (fail-closed past SWA-512 ring wrap). */
 bool ergo_worker_can_truncate(const ergo_worker *worker, uint64_t target_len);
@@ -196,6 +219,20 @@ typedef struct {
 
 void ergo_worker_reset_profile(ergo_worker *worker);
 void ergo_worker_get_profile(const ergo_worker *worker, ergo_decode_profile *out);
+
+typedef struct {
+    uint64_t chunks;
+    uint64_t tokens;
+    double   wall_ms;
+    double   attn_static_ms; /* QKV + attn + WO + dense L0 + pre/post norms + attn wire */
+    double   moe_io_ms;      /* MoE router + shared + NVMe + MZG2 decode + MXFP4 GEMM */
+    double   moe_wire_ms;    /* TP recv shared + remote experts + hidden sync */
+    double   moe_combine_ms; /* combine + residual blend */
+    double   lm_head_ms;
+} ergo_prefill_profile;
+
+void ergo_worker_reset_prefill_profile(ergo_worker *worker);
+void ergo_worker_get_prefill_profile(const ergo_worker *worker, ergo_prefill_profile *out);
 
 /* Deterministic active I/O fault injection for transactional rollback testing.
  * Triggers a simulated I/O error on `layer` once `after_reads` misses complete. */

@@ -194,3 +194,29 @@ bool k3_sha256_file_matches(const char *path,
     close(fd);
     return ok;
 }
+
+bool k3_sha256_file_digest(const char *path,
+                           uint8_t out_digest[32],
+                           char *error,
+                           size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!path || !out_digest) {
+        sha_error(error, error_size, "invalid SHA-256 digest arguments");
+        return false;
+    }
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        sha_error(error, error_size, "open SHA-256 input %s: %s",
+                  path, strerror(errno));
+        return false;
+    }
+    int failure_errno = 0;
+    const bool ok = sha256_fd(fd, out_digest, &failure_errno);
+    close(fd);
+    if (!ok) {
+        sha_error(error, error_size, "SHA-256 failed for %s: %s",
+                  path, strerror(failure_errno));
+        return false;
+    }
+    return true;
+}

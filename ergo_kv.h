@@ -30,6 +30,7 @@ extern "C" {
 typedef struct {
     uint64_t  committed_len;
     uint64_t  max_context;
+    uint32_t  token_elems; /* BF16 elements per token per K or V (1024 single-rank, 512 TP=2) */
     uint16_t *k[ERGO_LAYER_COUNT];
     uint16_t *v[ERGO_LAYER_COUNT];
     uint32_t  capacity[ERGO_LAYER_COUNT]; /* 512 for SWA, max_context for global */
@@ -39,7 +40,7 @@ typedef struct {
     bool      tx_active;
     uint64_t  tx_saved_len;
     uint64_t  tx_chunk_len;
-    uint16_t *tx_saved_swa_k; /* 48 * min(chunk,512) * 1024 BF16 */
+    uint16_t *tx_saved_swa_k; /* 48 * min(chunk,512) * token_elems BF16 */
     uint16_t *tx_saved_swa_v;
     size_t    tx_saved_swa_cap_tokens;
 } ergo_kv_cache;
@@ -62,6 +63,15 @@ bool ergo_kv_create_external(ergo_kv_cache **out,
                              char           *error,
                              size_t          error_size);
 
+/* Same as ergo_kv_create_external with custom per-token BF16 stride (e.g. 512 for TP=2). */
+bool ergo_kv_create_external_strided(ergo_kv_cache **out,
+                                     uint64_t        max_context,
+                                     uint32_t        token_elems,
+                                     uint16_t       *k_ptrs[ERGO_LAYER_COUNT],
+                                     uint16_t       *v_ptrs[ERGO_LAYER_COUNT],
+                                     char           *error,
+                                     size_t          error_size);
+
 void ergo_kv_destroy(ergo_kv_cache *kv);
 void ergo_kv_reset(ergo_kv_cache *kv);
 
@@ -77,14 +87,14 @@ static inline uint16_t *ergo_kv_k_ptr(const ergo_kv_cache *kv,
                                       uint32_t             layer,
                                       uint64_t             pos)
 {
-    return kv->k[layer] + ergo_kv_slot(kv, layer, pos) * ERGO_KV_TOKEN_ELEMS;
+    return kv->k[layer] + ergo_kv_slot(kv, layer, pos) * (uint64_t)kv->token_elems;
 }
 
 static inline uint16_t *ergo_kv_v_ptr(const ergo_kv_cache *kv,
                                       uint32_t             layer,
                                       uint64_t             pos)
 {
-    return kv->v[layer] + ergo_kv_slot(kv, layer, pos) * ERGO_KV_TOKEN_ELEMS;
+    return kv->v[layer] + ergo_kv_slot(kv, layer, pos) * (uint64_t)kv->token_elems;
 }
 
 /* Begin an atomic transaction appending `append_tokens` starting at committed_len.
@@ -94,7 +104,7 @@ bool ergo_kv_tx_begin(ergo_kv_cache *kv,
                       char          *error,
                       size_t         error_size);
 
-/* Write one token's K and V (1024 BF16 each) for `layer` at `pos` inside an active tx. */
+/* Write one token's K and V (token_elems BF16 each) for `layer` at `pos` inside an active tx. */
 bool ergo_kv_tx_write(ergo_kv_cache  *kv,
                       uint32_t        layer,
                       uint64_t        pos,
@@ -103,6 +113,10 @@ bool ergo_kv_tx_write(ergo_kv_cache  *kv,
 
 /* Publish committed_len += tx_chunk_len and close the transaction. */
 bool ergo_kv_tx_commit(ergo_kv_cache *kv);
+
+/* Commit only the first `keep_tokens` (<= tx_chunk_len) of an active transaction
+ * and byte-identically restore any overwritten SWA ring slots for the rejected tail. */
+bool ergo_kv_tx_commit_partial(ergo_kv_cache *kv, uint64_t keep_tokens);
 
 /* Restore every overwritten SWA ring slot and restore committed_len byte-identically. */
 void ergo_kv_tx_rollback(ergo_kv_cache *kv);

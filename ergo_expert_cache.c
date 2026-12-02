@@ -8,6 +8,7 @@
 
 typedef struct {
     bool     occupied;
+    bool     filling;
     uint16_t layer;
     uint16_t expert;
 } SlotEntry;
@@ -16,6 +17,7 @@ typedef struct {
     uint32_t slot;
     double   raw_score;
     uint64_t last_touch;
+    uint32_t touch_count;
 } ExpertMeta;
 
 typedef struct {
@@ -35,6 +37,8 @@ struct ergo_expert_cache {
     uint16_t          layer_count;
     uint16_t          experts_per_layer;
     uint16_t          slots_per_layer;
+    uint32_t          local_slots;
+    uint32_t          remote_slots;
     uint32_t          total_slots;
     uint32_t          total_experts;
     ergo_cache_policy policy;
@@ -133,27 +137,27 @@ static bool select_slot(const ergo_expert_cache *c,
                         uint32_t                *out_slot,
                         bool                    *out_evicted)
 {
-    /* 1. Prefer any completely free slot first. */
+    /* 1. Prefer any completely free non-filling slot first. */
     for (uint32_t s = slot_begin; s < slot_end; s++) {
-        if (slot_used_in_plan[s]) continue;
-        if (!c->slots[s].occupied) {
+        if (slot_used_in_plan && slot_used_in_plan[s]) continue;
+        if (!c->slots[s].occupied && !c->slots[s].filling) {
             *out_slot = s;
             *out_evicted = false;
             return true;
         }
     }
 
-    /* 2. Scan for the coldest non-protected resident slot. */
+    /* 2. Scan for the coldest non-protected, non-filling resident slot. */
     const bool dlfu = is_dlfu_policy(c->policy);
     uint32_t best_slot = ERGO_EXPERT_CACHE_NO_SLOT;
     double best_score = 0.0;
     uint64_t best_touch = UINT64_MAX;
 
     for (uint32_t s = slot_begin; s < slot_end; s++) {
-        if (slot_used_in_plan[s]) continue;
+        if (slot_used_in_plan && slot_used_in_plan[s]) continue;
         const SlotEntry *se = &c->slots[s];
-        if (!se->occupied) continue;
-        if (se->layer == cur_layer && prot_cur_layer[se->expert]) continue;
+        if (!se->occupied || se->filling) continue;
+        if (prot_cur_layer && se->layer == cur_layer && prot_cur_layer[se->expert]) continue;
 
         const ExpertMeta *em = &c->experts[expert_idx(c, se->layer, se->expert)];
         if (best_slot == ERGO_EXPERT_CACHE_NO_SLOT) {
@@ -204,15 +208,16 @@ static int cmp_miss_desc(const void *a, const void *b)
     return (ma->rank < mb->rank) ? -1 : 1;
 }
 
-bool ergo_expert_cache_create(ergo_expert_cache **out,
-                              uint16_t            layer_count,
-                              uint16_t            experts_per_layer,
-                              uint16_t            slots_per_layer,
-                              ergo_cache_policy   policy,
-                              double              half_life_tokens,
-                              bool                admission_filter,
-                              char               *error,
-                              size_t              error_size)
+bool ergo_expert_cache_create_tiered(ergo_expert_cache **out,
+                                     uint16_t            layer_count,
+                                     uint16_t            experts_per_layer,
+                                     uint16_t            local_slots_per_layer,
+                                     uint32_t            remote_total_slots,
+                                     ergo_cache_policy   policy,
+                                     double              half_life_tokens,
+                                     bool                admission_filter,
+                                     char               *error,
+                                     size_t              error_size)
 {
     if (out) *out = NULL;
     if (error && error_size) error[0] = '\0';
@@ -231,8 +236,10 @@ bool ergo_expert_cache_create(ergo_expert_cache **out,
     }
     c->layer_count = layer_count;
     c->experts_per_layer = experts_per_layer;
-    c->slots_per_layer = slots_per_layer;
-    c->total_slots = (uint32_t)layer_count * (uint32_t)slots_per_layer;
+    c->slots_per_layer = local_slots_per_layer;
+    c->local_slots = (uint32_t)layer_count * (uint32_t)local_slots_per_layer;
+    c->remote_slots = remote_total_slots;
+    c->total_slots = c->local_slots + c->remote_slots;
     c->total_experts = (uint32_t)layer_count * (uint32_t)experts_per_layer;
     c->policy = policy;
     c->half_life_tokens = half_life_tokens;
@@ -267,6 +274,22 @@ bool ergo_expert_cache_create(ergo_expert_cache **out,
 
     *out = c;
     return true;
+}
+
+bool ergo_expert_cache_create(ergo_expert_cache **out,
+                              uint16_t            layer_count,
+                              uint16_t            experts_per_layer,
+                              uint16_t            slots_per_layer,
+                              ergo_cache_policy   policy,
+                              double              half_life_tokens,
+                              bool                admission_filter,
+                              char               *error,
+                              size_t              error_size)
+{
+    return ergo_expert_cache_create_tiered(out, layer_count, experts_per_layer,
+                                           slots_per_layer, 0u, policy,
+                                           half_life_tokens, admission_filter,
+                                           error, error_size);
 }
 
 void ergo_expert_cache_destroy(ergo_expert_cache *c)
@@ -372,8 +395,10 @@ bool ergo_expert_cache_plan(ergo_expert_cache        *c,
     const uint32_t slot_begin = is_global_policy(c->policy)
                                     ? 0u
                                     : (uint32_t)layer * (uint32_t)c->slots_per_layer;
+    /* Decode admissions always target local L1 slots [0, local_slots); evicted
+     * warm victims are demoted asynchronously to remote L2 [local_slots, total_slots). */
     const uint32_t slot_end = is_global_policy(c->policy)
-                                  ? c->total_slots
+                                  ? c->local_slots
                                   : slot_begin + (uint32_t)c->slots_per_layer;
 
     uint32_t admit_n = 0u;
@@ -388,6 +413,9 @@ bool ergo_expert_cache_plan(ergo_expert_cache        *c,
                 c->scratch_slot_busy[dst] = 1u;
                 accesses[misses[i].rank].admit = true;
                 accesses[misses[i].rank].destination_slot = dst;
+                accesses[misses[i].rank].evicted = evicted;
+                accesses[misses[i].rank].victim_layer = evicted ? c->slots[dst].layer : 0u;
+                accesses[misses[i].rank].victim_expert = evicted ? c->slots[dst].expert : 0u;
                 PendingAdmit *pa = &c->plan_admits[admit_n++];
                 pa->expert = misses[i].expert;
                 pa->dst_slot = dst;
@@ -565,6 +593,7 @@ bool ergo_expert_cache_commit(ergo_expert_cache *c,
         ExpertMeta *em = &c->experts[expert_idx(c, layer, pt->expert)];
         em->raw_score += pt->delta_score;
         em->last_touch = now;
+        em->touch_count++;
     }
 
     /* Apply staged slot admissions / evictions. */
@@ -578,13 +607,22 @@ bool ergo_expert_cache_commit(ergo_expert_cache *c,
             }
             c->stats.evictions++;
         }
-        se->occupied = true;
-        se->layer = layer;
-        se->expert = pa->expert;
-        c->experts[expert_idx(c, layer, pa->expert)].slot = pa->dst_slot;
-        c->stats.admissions++;
-        if (c->plan_is_prefill) {
-            c->stats.prefill_warm_admissions++;
+        if (pa->dst_slot >= c->local_slots) {
+            /* Remote L2 slot filled asynchronously: keep filling=true until ACK! */
+            se->occupied = false;
+            se->filling = true;
+            se->layer = layer;
+            se->expert = pa->expert;
+        } else {
+            se->occupied = true;
+            se->filling = false;
+            se->layer = layer;
+            se->expert = pa->expert;
+            c->experts[expert_idx(c, layer, pa->expert)].slot = pa->dst_slot;
+            c->stats.admissions++;
+            if (c->plan_is_prefill) {
+                c->stats.prefill_warm_admissions++;
+            }
         }
     }
 
@@ -627,6 +665,7 @@ bool ergo_expert_cache_reset(ergo_expert_cache *c,
         c->experts[i].slot = ERGO_EXPERT_CACHE_NO_SLOT;
         c->experts[i].raw_score = 0.0;
         c->experts[i].last_touch = 0u;
+        c->experts[i].touch_count = 0u;
     }
     for (uint16_t l = 0u; l < c->layer_count; l++) {
         c->layer_weight_scale[l] = 1.0;
@@ -640,6 +679,87 @@ bool ergo_expert_cache_reset(ergo_expert_cache *c,
 uint32_t ergo_expert_cache_slot_count(const ergo_expert_cache *c)
 {
     return c ? c->total_slots : 0u;
+}
+
+uint32_t ergo_expert_cache_local_slot_count(const ergo_expert_cache *c)
+{
+    return c ? c->local_slots : 0u;
+}
+
+bool ergo_expert_cache_reserve_remote_demotion(ergo_expert_cache *c,
+                                               uint16_t           victim_layer,
+                                               uint16_t           victim_expert,
+                                               uint16_t           protected_layer,
+                                               const uint8_t     *protected_experts,
+                                               uint32_t          *out_remote_slot)
+{
+    if (out_remote_slot) *out_remote_slot = ERGO_EXPERT_CACHE_NO_SLOT;
+    if (!c || c->remote_slots == 0u || victim_layer >= c->layer_count ||
+        victim_expert >= c->experts_per_layer || !out_remote_slot) {
+        return false;
+    }
+    const ExpertMeta *vm_in = &c->experts[expert_idx(c, victim_layer, victim_expert)];
+    const double vscore = vm_in->raw_score;
+    /* Mild 1.05x hysteresis against occupied L2 slots while allowing newly-evicted
+     * decode victims to replace stale prefill residents in Sparky's L2 pool. */
+    uint32_t dst = ERGO_EXPERT_CACHE_NO_SLOT;
+    bool evicted = false;
+    const double eff_score = vscore / 1.05;
+    if (!select_slot(c, c->local_slots, c->total_slots, protected_layer,
+                     protected_experts, NULL, eff_score, true, &dst, &evicted)) {
+        return false;
+    }
+    SlotEntry *se = &c->slots[dst];
+    if (evicted && se->occupied) {
+        ExpertMeta *vm = &c->experts[expert_idx(c, se->layer, se->expert)];
+        if (vm->slot == dst) {
+            vm->slot = ERGO_EXPERT_CACHE_NO_SLOT;
+        }
+        c->stats.evictions++;
+    }
+    se->occupied = false;
+    se->filling = true;
+    se->layer = victim_layer;
+    se->expert = victim_expert;
+    *out_remote_slot = dst;
+    return true;
+}
+
+void ergo_expert_cache_complete_remote_fill(ergo_expert_cache *c,
+                                            uint32_t           remote_slot,
+                                            uint16_t           layer,
+                                            uint16_t           expert_id)
+{
+    if (!c || remote_slot < c->local_slots || remote_slot >= c->total_slots ||
+        layer >= c->layer_count || expert_id >= c->experts_per_layer) {
+        return;
+    }
+    SlotEntry *se = &c->slots[remote_slot];
+    if (!se->filling) {
+        return; /* Stale ACK from an aborted or reset plan: ignore safely. */
+    }
+    se->filling = false;
+    ExpertMeta *em = &c->experts[expert_idx(c, layer, expert_id)];
+    if (em->slot != ERGO_EXPERT_CACHE_NO_SLOT) {
+        /* Already re-admitted into L1 while transfer was in flight: keep exclusive! */
+        se->occupied = false;
+        return;
+    }
+    se->occupied = true;
+    se->layer = layer;
+    se->expert = expert_id;
+    em->slot = remote_slot;
+    c->stats.admissions++;
+}
+
+void ergo_expert_cache_cancel_remote_fill(ergo_expert_cache *c,
+                                          uint32_t           remote_slot)
+{
+    if (!c || remote_slot < c->local_slots || remote_slot >= c->total_slots) {
+        return;
+    }
+    c->slots[remote_slot].filling = false;
+    c->slots[remote_slot].occupied = false;
 }
 
 uint32_t ergo_expert_cache_layer_resident_count(const ergo_expert_cache *c,

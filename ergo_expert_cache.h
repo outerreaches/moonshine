@@ -23,6 +23,9 @@ typedef struct ergo_expert_cache ergo_expert_cache;
 typedef struct {
     bool     hit;
     bool     admit;
+    bool     evicted;
+    uint16_t victim_layer;
+    uint16_t victim_expert;
     uint32_t source_slot;
     uint32_t destination_slot;
 } ergo_expert_cache_access;
@@ -53,7 +56,39 @@ bool ergo_expert_cache_create(ergo_expert_cache **out,
                               char               *error,
                               size_t              error_size);
 
+/* Create an exclusive 2-tier cache: local L1 slots [0, layer_count*local_slots_per_layer)
+ * plus remote L2 slots [local_slots, local_slots + remote_total_slots).
+ * Decode admissions always target local L1; evicted warm victims can be asynchronously
+ * demoted to remote L2 via reserve/complete_remote_fill. Prefill warm can target both. */
+bool ergo_expert_cache_create_tiered(ergo_expert_cache **out,
+                                     uint16_t            layer_count,
+                                     uint16_t            experts_per_layer,
+                                     uint16_t            local_slots_per_layer,
+                                     uint32_t            remote_total_slots,
+                                     ergo_cache_policy   policy,
+                                     double              half_life_tokens,
+                                     bool                admission_filter,
+                                     char               *error,
+                                     size_t              error_size);
+
 void ergo_expert_cache_destroy(ergo_expert_cache *cache);
+
+bool ergo_expert_cache_reserve_remote_demotion(ergo_expert_cache *cache,
+                                               uint16_t           victim_layer,
+                                               uint16_t           victim_expert,
+                                               uint16_t           protected_layer,
+                                               const uint8_t     *protected_experts,
+                                               uint32_t          *out_remote_slot);
+
+void ergo_expert_cache_complete_remote_fill(ergo_expert_cache *cache,
+                                            uint32_t           remote_slot,
+                                            uint16_t           layer,
+                                            uint16_t           expert_id);
+
+void ergo_expert_cache_cancel_remote_fill(ergo_expert_cache *cache,
+                                          uint32_t           remote_slot);
+
+uint32_t ergo_expert_cache_local_slot_count(const ergo_expert_cache *cache);
 
 /* O(1) read-only resident slot query (returns ERGO_EXPERT_CACHE_NO_SLOT on miss). */
 uint32_t ergo_expert_cache_lookup(const ergo_expert_cache *cache,

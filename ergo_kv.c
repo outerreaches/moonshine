@@ -67,6 +67,7 @@ bool ergo_kv_create(ergo_kv_cache **out,
         return fail(error, error_size, "out of memory allocating KV cache");
     }
     kv->max_context = max_context;
+    kv->token_elems = ERGO_KV_TOKEN_ELEMS;
     kv->owns_buffers = true;
 
     for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
@@ -96,17 +97,19 @@ bool ergo_kv_create(ergo_kv_cache **out,
     return true;
 }
 
-bool ergo_kv_create_external(ergo_kv_cache **out,
-                             uint64_t        max_context,
-                             uint16_t       *k_ptrs[ERGO_LAYER_COUNT],
-                             uint16_t       *v_ptrs[ERGO_LAYER_COUNT],
-                             char           *error,
-                             size_t          error_size)
+bool ergo_kv_create_external_strided(ergo_kv_cache **out,
+                                     uint64_t        max_context,
+                                     uint32_t        token_elems,
+                                     uint16_t       *k_ptrs[ERGO_LAYER_COUNT],
+                                     uint16_t       *v_ptrs[ERGO_LAYER_COUNT],
+                                     char           *error,
+                                     size_t          error_size)
 {
     if (out != NULL) {
         *out = NULL;
     }
     if (out == NULL || k_ptrs == NULL || v_ptrs == NULL ||
+        token_elems == 0u || token_elems > ERGO_KV_TOKEN_ELEMS ||
         max_context == 0u || max_context > ERGO_MAX_POSITION_EMBEDDINGS) {
         return fail(error, error_size, "invalid external KV arguments");
     }
@@ -115,6 +118,7 @@ bool ergo_kv_create_external(ergo_kv_cache **out,
         return fail(error, error_size, "out of memory allocating KV cache");
     }
     kv->max_context = max_context;
+    kv->token_elems = token_elems;
     kv->owns_buffers = false;
     for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
         if (k_ptrs[l] == NULL || v_ptrs[l] == NULL) {
@@ -129,6 +133,17 @@ bool ergo_kv_create_external(ergo_kv_cache **out,
     }
     *out = kv;
     return true;
+}
+
+bool ergo_kv_create_external(ergo_kv_cache **out,
+                             uint64_t        max_context,
+                             uint16_t       *k_ptrs[ERGO_LAYER_COUNT],
+                             uint16_t       *v_ptrs[ERGO_LAYER_COUNT],
+                             char           *error,
+                             size_t          error_size)
+{
+    return ergo_kv_create_external_strided(out, max_context, ERGO_KV_TOKEN_ELEMS,
+                                           k_ptrs, v_ptrs, error, error_size);
 }
 
 void ergo_kv_destroy(ergo_kv_cache *kv)
@@ -179,12 +194,12 @@ bool ergo_kv_tx_begin(ergo_kv_cache *kv,
     }
 
     /* Snapshot the SWA ring slots that could be overwritten during this tx. */
+    const size_t te = (size_t)kv->token_elems;
     const size_t save_tokens = (size_t)(append_tokens < ERGO_LOCAL_WINDOW
                                             ? append_tokens
                                             : ERGO_LOCAL_WINDOW);
     if (save_tokens > kv->tx_saved_swa_cap_tokens) {
-        const size_t total_elems =
-            48u * save_tokens * (size_t)ERGO_KV_TOKEN_ELEMS;
+        const size_t total_elems = 48u * save_tokens * te;
         uint16_t *nk = realloc(kv->tx_saved_swa_k, total_elems * sizeof *nk);
         uint16_t *nv = realloc(kv->tx_saved_swa_v, total_elems * sizeof *nv);
         if (nk == NULL || nv == NULL) {
@@ -202,16 +217,12 @@ bool ergo_kv_tx_begin(ergo_kv_cache *kv,
         if (ergo_layer_is_global(l)) {
             continue;
         }
-        uint16_t *dst_k = kv->tx_saved_swa_k +
-                          swa_idx * save_tokens * ERGO_KV_TOKEN_ELEMS;
-        uint16_t *dst_v = kv->tx_saved_swa_v +
-                          swa_idx * save_tokens * ERGO_KV_TOKEN_ELEMS;
+        uint16_t *dst_k = kv->tx_saved_swa_k + swa_idx * save_tokens * te;
+        uint16_t *dst_v = kv->tx_saved_swa_v + swa_idx * save_tokens * te;
         for (size_t t = 0u; t < save_tokens; t++) {
             const uint64_t pos = kv->committed_len + (uint64_t)t;
-            memcpy(dst_k + t * ERGO_KV_TOKEN_ELEMS, ergo_kv_k_ptr(kv, l, pos),
-                   ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
-            memcpy(dst_v + t * ERGO_KV_TOKEN_ELEMS, ergo_kv_v_ptr(kv, l, pos),
-                   ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
+            memcpy(dst_k + t * te, ergo_kv_k_ptr(kv, l, pos), te * sizeof(uint16_t));
+            memcpy(dst_v + t * te, ergo_kv_v_ptr(kv, l, pos), te * sizeof(uint16_t));
         }
         swa_idx++;
     }
@@ -235,10 +246,8 @@ bool ergo_kv_tx_write(ergo_kv_cache  *kv,
     if (pos < kv->tx_saved_len || pos >= kv->tx_saved_len + kv->tx_chunk_len) {
         return false;
     }
-    memcpy(ergo_kv_k_ptr(kv, layer, pos), k_token,
-           ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
-    memcpy(ergo_kv_v_ptr(kv, layer, pos), v_token,
-           ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
+    memcpy(ergo_kv_k_ptr(kv, layer, pos), k_token, (size_t)kv->token_elems * sizeof(uint16_t));
+    memcpy(ergo_kv_v_ptr(kv, layer, pos), v_token, (size_t)kv->token_elems * sizeof(uint16_t));
     return true;
 }
 
@@ -253,11 +262,51 @@ bool ergo_kv_tx_commit(ergo_kv_cache *kv)
     return true;
 }
 
+bool ergo_kv_tx_commit_partial(ergo_kv_cache *kv, uint64_t keep_tokens)
+{
+    if (kv == NULL || !kv->tx_active || keep_tokens > kv->tx_chunk_len) {
+        return false;
+    }
+    if (keep_tokens == kv->tx_chunk_len) {
+        return ergo_kv_tx_commit(kv);
+    }
+    if (keep_tokens == 0u) {
+        ergo_kv_tx_rollback(kv);
+        return true;
+    }
+    /* Restore the rejected tail [keep_tokens .. tx_chunk_len - 1] in SWA ring buffers.
+     * Note: exact when tx_chunk_len <= ERGO_LOCAL_WINDOW (true for all speculative steps). */
+    if (kv->tx_chunk_len > (uint64_t)ERGO_LOCAL_WINDOW) {
+        return false;
+    }
+    const size_t te = (size_t)kv->token_elems;
+    const size_t save_tokens = (size_t)kv->tx_chunk_len;
+    size_t swa_idx = 0u;
+    for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+        if (ergo_layer_is_global(l)) {
+            continue;
+        }
+        const uint16_t *src_k = kv->tx_saved_swa_k + swa_idx * save_tokens * te;
+        const uint16_t *src_v = kv->tx_saved_swa_v + swa_idx * save_tokens * te;
+        for (size_t t = (size_t)keep_tokens; t < save_tokens; t++) {
+            const uint64_t pos = kv->tx_saved_len + (uint64_t)t;
+            memcpy(ergo_kv_k_ptr(kv, l, pos), src_k + t * te, te * sizeof(uint16_t));
+            memcpy(ergo_kv_v_ptr(kv, l, pos), src_v + t * te, te * sizeof(uint16_t));
+        }
+        swa_idx++;
+    }
+    kv->committed_len = kv->tx_saved_len + keep_tokens;
+    kv->tx_active = false;
+    kv->tx_chunk_len = 0u;
+    return true;
+}
+
 void ergo_kv_tx_rollback(ergo_kv_cache *kv)
 {
     if (kv == NULL || !kv->tx_active) {
         return;
     }
+    const size_t te = (size_t)kv->token_elems;
     const size_t save_tokens = (size_t)(kv->tx_chunk_len < ERGO_LOCAL_WINDOW
                                             ? kv->tx_chunk_len
                                             : ERGO_LOCAL_WINDOW);
@@ -266,16 +315,12 @@ void ergo_kv_tx_rollback(ergo_kv_cache *kv)
         if (ergo_layer_is_global(l)) {
             continue;
         }
-        const uint16_t *src_k = kv->tx_saved_swa_k +
-                                swa_idx * save_tokens * ERGO_KV_TOKEN_ELEMS;
-        const uint16_t *src_v = kv->tx_saved_swa_v +
-                                swa_idx * save_tokens * ERGO_KV_TOKEN_ELEMS;
+        const uint16_t *src_k = kv->tx_saved_swa_k + swa_idx * save_tokens * te;
+        const uint16_t *src_v = kv->tx_saved_swa_v + swa_idx * save_tokens * te;
         for (size_t t = 0u; t < save_tokens; t++) {
             const uint64_t pos = kv->tx_saved_len + (uint64_t)t;
-            memcpy(ergo_kv_k_ptr(kv, l, pos), src_k + t * ERGO_KV_TOKEN_ELEMS,
-                   ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
-            memcpy(ergo_kv_v_ptr(kv, l, pos), src_v + t * ERGO_KV_TOKEN_ELEMS,
-                   ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
+            memcpy(ergo_kv_k_ptr(kv, l, pos), src_k + t * te, te * sizeof(uint16_t));
+            memcpy(ergo_kv_v_ptr(kv, l, pos), src_v + t * te, te * sizeof(uint16_t));
         }
         swa_idx++;
     }
@@ -326,9 +371,9 @@ uint64_t ergo_kv_fingerprint(const ergo_kv_cache *kv)
         const uint64_t first = kv->committed_len - live;
         for (uint64_t p = first; p < kv->committed_len; p++) {
             crc = ergo_crc64_ecma(crc, ergo_kv_k_ptr(kv, l, p),
-                                  ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
+                                  (size_t)kv->token_elems * sizeof(uint16_t));
             crc = ergo_crc64_ecma(crc, ergo_kv_v_ptr(kv, l, p),
-                                  ERGO_KV_TOKEN_ELEMS * sizeof(uint16_t));
+                                  (size_t)kv->token_elems * sizeof(uint16_t));
         }
     }
     return crc;
@@ -370,7 +415,8 @@ bool ergo_kv_export_file(const ergo_kv_cache *kv,
                          char                *error,
                          size_t               error_size)
 {
-    if (kv == NULL || path == NULL || kv->tx_active) {
+    if (kv == NULL || path == NULL || kv->tx_active ||
+        kv->token_elems != ERGO_KV_TOKEN_ELEMS) {
         return fail(error, error_size, "invalid KV export arguments");
     }
     ergo_kv_ckpt_header hdr;
@@ -433,7 +479,8 @@ bool ergo_kv_import_file(ergo_kv_cache *kv,
                          char          *error,
                          size_t         error_size)
 {
-    if (kv == NULL || path == NULL || kv->tx_active) {
+    if (kv == NULL || path == NULL || kv->tx_active ||
+        kv->token_elems != ERGO_KV_TOKEN_ELEMS) {
         return fail(error, error_size, "invalid KV import arguments");
     }
     FILE *f = fopen(path, "rb");

@@ -1,3 +1,4 @@
+#include "ergo_speculate.h"
 #include "ergo_tokenizer.h"
 #include "ergo_worker.h"
 
@@ -57,6 +58,42 @@ static void print_profile(const char *label, const ergo_decode_profile *p)
             p->lm_head_ms / n);
 }
 
+static void print_prefill_profile(const char *label, const ergo_prefill_profile *p)
+{
+    if (!p || p->tokens == 0u) return;
+    const double w = p->wall_ms > 0.0 ? p->wall_ms : 1.0;
+    fprintf(stderr,
+            "prefill_prof[%s] chunks=%llu toks=%llu wall=%.3fs (%.1f tok/s)\n"
+            "  attn+static=%.3fs (%.1f%%)  moe_io+gemm=%.3fs (%.1f%%)  "
+            "moe_wire=%.3fs (%.1f%%)  combine=%.3fs (%.1f%%)  lm_head=%.3fs (%.1f%%)\n",
+            label,
+            (unsigned long long)p->chunks,
+            (unsigned long long)p->tokens,
+            p->wall_ms * 1e-3,
+            p->wall_ms > 0.0 ? (1000.0 * (double)p->tokens / p->wall_ms) : 0.0,
+            p->attn_static_ms * 1e-3, 100.0 * p->attn_static_ms / w,
+            p->moe_io_ms * 1e-3, 100.0 * p->moe_io_ms / w,
+            p->moe_wire_ms * 1e-3, 100.0 * p->moe_wire_ms / w,
+            p->moe_combine_ms * 1e-3, 100.0 * p->moe_combine_ms / w,
+            p->lm_head_ms * 1e-3, 100.0 * p->lm_head_ms / w);
+}
+
+static char *read_text_file(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return NULL; }
+    rewind(fp);
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1u, (size_t)sz, fp);
+    fclose(fp);
+    buf[got] = '\0';
+    return buf;
+}
+
 int main(int argc, char **argv)
 {
     ergo_worker_config cfg;
@@ -67,11 +104,16 @@ int main(int argc, char **argv)
     const char *tokenizer_path = NULL;
     const char *system_prompt = ERGO_DEFAULT_SYSTEM_PROMPT;
     const char *user_prompt = "Write a concise one-line C function to compute popcount.";
+    const char *prompt_file = NULL;
+    const char *warm_prefill_file = NULL;
+    char *prompt_file_buf = NULL;
     uint32_t max_tokens = 128u;
     bool enable_thinking = true;
     bool print_prof = false;
     uint32_t prof_split = 20u;
     ergo_sample_params sample = { 0.0f, 1.0f, 0u, UINT64_C(0x123456789abcdef0) };
+    ergo_spec_config spec_cfg;
+    ergo_spec_config_init(&spec_cfg);
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) cfg.model_root = argv[++i];
@@ -96,6 +138,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--cache-half-life") == 0 && i + 1 < argc) cfg.cache_half_life = strtod(argv[++i], NULL);
         else if (strcmp(argv[i], "--no-prefill-warm") == 0) cfg.prefill_warm_cache = false;
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) user_prompt = argv[++i];
+        else if (strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) prompt_file = argv[++i];
+        else if (strcmp(argv[i], "--warm-prefill-file") == 0 && i + 1 < argc) warm_prefill_file = argv[++i];
+        else if (strcmp(argv[i], "--prompt-lookup") == 0 && i + 1 < argc) spec_cfg.max_draft = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--spec-min-ngram") == 0 && i + 1 < argc) spec_cfg.min_ngram = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--system") == 0 && i + 1 < argc) system_prompt = argv[++i];
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) sample.temperature = strtof(argv[++i], NULL);
@@ -109,6 +155,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--exact-prefill") == 0) cfg.exact_mxfp4_prefill = true;
         else if (strcmp(argv[i], "--blas-prefill") == 0) cfg.use_blas_prefill = true;
         else if (strcmp(argv[i], "--static-q8") == 0) cfg.static_q8 = true;
+        else if (strcmp(argv[i], "--tp-peer0") == 0 && i + 1 < argc) cfg.tp_peer0 = argv[++i];
+        else if (strcmp(argv[i], "--tp-peer1") == 0 && i + 1 < argc) cfg.tp_peer1 = argv[++i];
         else if (strcmp(argv[i], "--profile") == 0) print_prof = true;
         else if (strcmp(argv[i], "--profile-split") == 0 && i + 1 < argc) {
             print_prof = true;
@@ -161,6 +209,17 @@ int main(int argc, char **argv)
             (double)mem.vm_swap_bytes / (1024.0 * 1024.0),
             (double)mem.mem_available_bytes / (1024.0 * 1024.0 * 1024.0));
 
+    if (prompt_file) {
+        prompt_file_buf = read_text_file(prompt_file);
+        if (!prompt_file_buf) {
+            fprintf(stderr, "cannot read --prompt-file %s\n", prompt_file);
+            ergo_worker_destroy(w);
+            ergo_tokenizer_destroy(tok);
+            return 1;
+        }
+        user_prompt = prompt_file_buf;
+    }
+
     ergo_chat_message msgs[2];
     memset(msgs, 0, sizeof msgs);
     msgs[0].role = ERGO_ROLE_SYSTEM;
@@ -181,12 +240,14 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    ergo_worker_reset_prefill_profile(w);
     clock_gettime(CLOCK_MONOTONIC, &t0);
     ergo_step_result res;
     if (!ergo_worker_prefill_tokens(w, prompt_ids.ids, (uint32_t)prompt_ids.count,
                                     true, &res, err, sizeof err)) {
         fprintf(stderr, "prefill failed: %s\n", err);
         ergo_token_buffer_free(&prompt_ids);
+        free(prompt_file_buf);
         ergo_worker_destroy(w);
         ergo_tokenizer_destroy(tok);
         return 1;
@@ -195,34 +256,67 @@ int main(int argc, char **argv)
     const double prefill_s = elapsed_s(t0, t1);
     fprintf(stderr, "prefill %zu tokens in %.3fs (%.1f tok/s)\n",
             prompt_ids.count, prefill_s, (double)prompt_ids.count / prefill_s);
+    if (print_prof) {
+        ergo_prefill_profile pf;
+        ergo_worker_get_prefill_profile(w, &pf);
+        print_prefill_profile("cold", &pf);
+    }
 
-    uint32_t *gen_ids = (uint32_t *)malloc((size_t)max_tokens * sizeof(uint32_t));
+    if (warm_prefill_file) {
+        char *wbuf = read_text_file(warm_prefill_file);
+        if (!wbuf) {
+            fprintf(stderr, "cannot read --warm-prefill-file %s\n", warm_prefill_file);
+        } else {
+            ergo_worker_reset_state(w);
+            ergo_worker_reset_prefill_profile(w);
+            msgs[1].content = wbuf;
+            ergo_token_buffer warm_ids;
+            memset(&warm_ids, 0, sizeof warm_ids);
+            if (ergo_chat_render(tok, msgs, 2u, &opts, &warm_ids, err, sizeof err)) {
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                if (ergo_worker_prefill_tokens(w, warm_ids.ids, (uint32_t)warm_ids.count,
+                                               true, &res, err, sizeof err)) {
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    const double ws = elapsed_s(t0, t1);
+                    fprintf(stderr, "warm_prefill %zu tokens in %.3fs (%.1f tok/s)\n",
+                            warm_ids.count, ws, (double)warm_ids.count / ws);
+                    if (print_prof) {
+                        ergo_prefill_profile pf2;
+                        ergo_worker_get_prefill_profile(w, &pf2);
+                        print_prefill_profile("warm", &pf2);
+                    }
+                    ergo_token_buffer_free(&prompt_ids);
+                    prompt_ids = warm_ids;
+                    memset(&warm_ids, 0, sizeof warm_ids);
+                } else {
+                    fprintf(stderr, "warm_prefill failed: %s\n", err);
+                }
+                ergo_token_buffer_free(&warm_ids);
+            }
+            free(wbuf);
+        }
+    }
+
+    uint32_t *gen_ids = (uint32_t *)malloc((size_t)(max_tokens + ERGO_SPEC_MAX_BATCH) * sizeof(uint32_t));
     uint32_t gen_count = 0u;
+    const size_t hist_cap = prompt_ids.count + (size_t)max_tokens + ERGO_SPEC_MAX_BATCH;
+    uint32_t *history = (uint32_t *)malloc(hist_cap * sizeof(uint32_t));
+    uint32_t hist_len = (uint32_t)prompt_ids.count;
+    memcpy(history, prompt_ids.ids, prompt_ids.count * sizeof(uint32_t));
+
     bool in_reasoning = enable_thinking;
     if (in_reasoning) {
         printf("<reasoning>\n");
         fflush(stdout);
     }
 
-    ergo_decode_profile prof_cold;
-    memset(&prof_cold, 0, sizeof prof_cold);
-    bool captured_cold = false;
-    ergo_worker_reset_profile(w);
-
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (uint32_t step = 0u; step < max_tokens; step++) {
-        uint32_t next_id = 0u;
-        float next_logit = 0.0f;
-        if (!ergo_worker_sample_last_logits(w, &sample, &next_id, &next_logit,
-                                            err, sizeof err)) {
-            fprintf(stderr, "\nsample failed: %s\n", err);
-            break;
+    auto emit_token = [&](uint32_t tid) -> bool {
+        gen_ids[gen_count++] = tid;
+        if (hist_len < hist_cap) history[hist_len++] = tid;
+        if (tid == ERGO_TOKEN_EOS || tid == ERGO_TOKEN_CTRL100) {
+            return false;
         }
-        gen_ids[gen_count++] = next_id;
-        if (next_id == ERGO_TOKEN_EOS || next_id == ERGO_TOKEN_CTRL100) {
-            break;
-        }
-        if (next_id == ERGO_TOKEN_CTRL2 && in_reasoning) {
+        if (tid == ERGO_TOKEN_CTRL2 && in_reasoning) {
             in_reasoning = false;
             printf("\n</reasoning>\n");
             fflush(stdout);
@@ -230,21 +324,87 @@ int main(int argc, char **argv)
             const uint8_t *piece = NULL;
             size_t psz = 0u;
             bool is_sp = false;
-            if (ergo_tokenizer_piece(tok, next_id, &piece, &psz, &is_sp) && !is_sp) {
+            if (ergo_tokenizer_piece(tok, tid, &piece, &psz, &is_sp) && !is_sp) {
                 fwrite(piece, 1u, psz, stdout);
                 fflush(stdout);
             }
         }
-        if (step + 1u < max_tokens) {
-            if (!ergo_worker_decode_token(w, next_id, true, &res, err, sizeof err)) {
-                fprintf(stderr, "\ndecode failed at step %u: %s\n", step, err);
-                break;
+        return true;
+    };
+
+    ergo_decode_profile prof_cold;
+    memset(&prof_cold, 0, sizeof prof_cold);
+    bool captured_cold = false;
+    ergo_worker_reset_profile(w);
+    ergo_spec_stats sstats;
+    memset(&sstats, 0, sizeof sstats);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (max_tokens > 0u) {
+        uint32_t first_id = 0u;
+        float first_logit = 0.0f;
+        if (ergo_worker_sample_last_logits(w, &sample, &first_id, &first_logit, err, sizeof err)) {
+            bool keep_going = emit_token(first_id);
+            while (keep_going && gen_count < max_tokens) {
+                const uint32_t anchor = gen_ids[gen_count - 1u];
+                uint32_t draft[ERGO_SPEC_MAX_DRAFT];
+                uint32_t dlen = 0u;
+                if (spec_cfg.max_draft > 0u) {
+                    const uint32_t rem = max_tokens - gen_count;
+                    ergo_spec_config sc = spec_cfg;
+                    if (rem <= 1u) {
+                        dlen = 0u;
+                    } else {
+                        if (sc.max_draft >= rem) sc.max_draft = rem - 1u;
+                        dlen = ergo_prompt_lookup_draft(history, hist_len, &sc, draft);
+                    }
+                }
+                if (dlen > 0u) {
+                    uint32_t batch[ERGO_SPEC_MAX_BATCH];
+                    uint32_t emitted[ERGO_SPEC_MAX_BATCH];
+                    uint32_t emitted_n = 0u, acc_n = 0u;
+                    batch[0] = anchor;
+                    memcpy(batch + 1u, draft, (size_t)dlen * sizeof(uint32_t));
+                    if (!ergo_worker_verify_draft(w, batch, 1u + dlen, &sample,
+                                                  emitted, &emitted_n, &acc_n,
+                                                  err, sizeof err)) {
+                        fprintf(stderr, "\nverify_draft failed: %s\n", err);
+                        break;
+                    }
+                    sstats.verify_calls++;
+                    sstats.draft_proposed += dlen;
+                    sstats.draft_accepted += acc_n;
+                    for (uint32_t k = 0u; k < emitted_n && gen_count < max_tokens; ++k) {
+                        if (!emit_token(emitted[k])) {
+                            keep_going = false;
+                            break;
+                        }
+                    }
+                } else {
+                    if (!ergo_worker_decode_token(w, anchor, true, &res, err, sizeof err)) {
+                        fprintf(stderr, "\ndecode failed at tok %u: %s\n", gen_count, err);
+                        break;
+                    }
+                    sstats.plain_steps++;
+                    if (print_prof && !captured_cold && gen_count == prof_split) {
+                        ergo_worker_get_profile(w, &prof_cold);
+                        ergo_worker_reset_profile(w);
+                        captured_cold = true;
+                    }
+                    uint32_t next_id = 0u;
+                    float next_logit = 0.0f;
+                    if (!ergo_worker_sample_last_logits(w, &sample, &next_id, &next_logit,
+                                                        err, sizeof err)) {
+                        fprintf(stderr, "\nsample failed: %s\n", err);
+                        break;
+                    }
+                    if (!emit_token(next_id)) {
+                        keep_going = false;
+                    }
+                }
             }
-            if (print_prof && !captured_cold && step + 1u == prof_split) {
-                ergo_worker_get_profile(w, &prof_cold);
-                ergo_worker_reset_profile(w);
-                captured_cold = true;
-            }
+        } else {
+            fprintf(stderr, "\nsample failed: %s\n", err);
         }
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -268,6 +428,29 @@ int main(int argc, char **argv)
             (double)st.ssd_bytes_read / (1024.0 * 1024.0 * 1024.0),
             (double)mem.vm_swap_bytes / (1024.0 * 1024.0),
             (unsigned long long)fnv1a_tokens(gen_ids, gen_count));
+    if (spec_cfg.max_draft > 0u) {
+        const double acc_pct = sstats.draft_proposed > 0u
+                                   ? (100.0 * (double)sstats.draft_accepted /
+                                      (double)sstats.draft_proposed)
+                                   : 0.0;
+        fprintf(stderr,
+                "spec[lookup k=%u]: verify_calls=%llu plain_steps=%llu proposed=%llu accepted=%llu (%.1f%%)\n",
+                spec_cfg.max_draft,
+                (unsigned long long)sstats.verify_calls,
+                (unsigned long long)sstats.plain_steps,
+                (unsigned long long)sstats.draft_proposed,
+                (unsigned long long)sstats.draft_accepted,
+                acc_pct);
+    }
+    if (cfg.tp_peer0) {
+        fprintf(stderr,
+                "tp2+ep2: r1_hits=%llu fills_sent=%llu fills_acked=%llu fills_dropped=%llu wire=%.3fs\n",
+                (unsigned long long)st.tp_r1_hits,
+                (unsigned long long)st.tp_r1_fills_sent,
+                (unsigned long long)st.tp_r1_fills_acked,
+                (unsigned long long)st.tp_r1_fills_dropped,
+                st.tp_wire_seconds);
+    }
     if (print_prof) {
         ergo_decode_profile prof_warm;
         ergo_worker_get_profile(w, &prof_warm);
@@ -279,7 +462,9 @@ int main(int argc, char **argv)
         }
     }
 
+    free(history);
     free(gen_ids);
+    free(prompt_file_buf);
     ergo_token_buffer_free(&prompt_ids);
     ergo_worker_destroy(w);
     ergo_tokenizer_destroy(tok);

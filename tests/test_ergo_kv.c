@@ -131,6 +131,70 @@ int main(void)
 
     ergo_kv_destroy(kv);
 
+    /* 6. Strided external KV (TP=2: 512 elems/token) + partial tx commit past SWA wraparound. */
+    {
+        const uint32_t stride = 512u;
+        const uint64_t max_ctx = 1024u;
+        uint16_t *ek[ERGO_LAYER_COUNT];
+        uint16_t *ev[ERGO_LAYER_COUNT];
+        for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+            const uint64_t cap = ergo_layer_is_global(l) ? max_ctx : (uint64_t)ERGO_LOCAL_WINDOW;
+            ek[l] = calloc(cap * stride, sizeof(uint16_t));
+            ev[l] = calloc(cap * stride, sizeof(uint16_t));
+            CHECK(ek[l] && ev[l], "alloc strided external KV");
+        }
+        ergo_kv_cache *skv = NULL;
+        CHECK(ergo_kv_create_external_strided(&skv, max_ctx, stride, ek, ev, error, sizeof error),
+              "create strided KV");
+        uint16_t tk[512], tv[512];
+        /* Fill 520 tokens (past SWA-512 wraparound). */
+        CHECK(ergo_kv_tx_begin(skv, 520u, error, sizeof error), "begin 520");
+        for (uint64_t p = 0u; p < 520u; p++) {
+            for (uint32_t i = 0u; i < stride; i++) {
+                tk[i] = (uint16_t)((p * 17u + i) & 0xffffu);
+                tv[i] = (uint16_t)((p * 31u + i + 7u) & 0xffffu);
+            }
+            for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+                CHECK(ergo_kv_tx_write(skv, l, p, tk, tv), "strided write");
+            }
+        }
+        CHECK(ergo_kv_tx_commit(skv), "commit 520");
+
+        /* Snapshot reference values at SWA slots for pos 522..524 (currently holding pos 10..12). */
+        uint16_t saved_k522[512], saved_v524[512];
+        memcpy(saved_k522, ergo_kv_k_ptr(skv, 0u, 522u), sizeof saved_k522);
+        memcpy(saved_v524, ergo_kv_v_ptr(skv, 0u, 524u), sizeof saved_v524);
+
+        /* Speculative batch of 5 tokens [520..524], accept only 2 [520..521]. */
+        CHECK(ergo_kv_tx_begin(skv, 5u, error, sizeof error), "begin spec 5");
+        for (uint64_t p = 520u; p < 525u; p++) {
+            for (uint32_t i = 0u; i < stride; i++) {
+                tk[i] = (uint16_t)(0xa000u + p);
+                tv[i] = (uint16_t)(0xb000u + p);
+            }
+            for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+                CHECK(ergo_kv_tx_write(skv, l, p, tk, tv), "spec write");
+            }
+        }
+        CHECK(ergo_kv_tx_commit_partial(skv, 2u), "partial commit 2/5");
+        CHECK(skv->committed_len == 522u, "committed_len == 522");
+        /* Accepted pos 520..521 retained new values; rejected pos 522..524 restored byte-identically! */
+        CHECK(ergo_kv_k_ptr(skv, 0u, 521u)[0] == (uint16_t)(0xa000u + 521u), "accepted 521 kept");
+        CHECK(memcmp(ergo_kv_k_ptr(skv, 0u, 522u), saved_k522, sizeof saved_k522) == 0,
+              "rejected SWA slot 522 restored byte-identically");
+        CHECK(memcmp(ergo_kv_v_ptr(skv, 0u, 524u), saved_v524, sizeof saved_v524) == 0,
+              "rejected SWA slot 524 restored byte-identically");
+        /* Export/import must fail closed on half-width TP=2 KV. */
+        CHECK(!ergo_kv_export_file(skv, "/tmp/should_not_exist_tp2.kv", error, sizeof error),
+              "strided KV export rejected fail-closed");
+
+        ergo_kv_destroy(skv);
+        for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+            free(ek[l]);
+            free(ev[l]);
+        }
+    }
+
     if (fail_count != 0) {
         fprintf(stderr, "test_ergo_kv: %d failure(s)\n", fail_count);
         return 1;

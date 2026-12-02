@@ -169,6 +169,60 @@ int main(void)
         CHECK(!ergo_cache_policy_parse("bogus", &p), "reject bogus");
     }
 
+    /* 6. Exclusive 2-tier L1 (local) + L2 (remote Sparky) cache behavior. */
+    {
+        ergo_expert_cache *c = NULL;
+        /* 2 layers, 16 experts/layer, 2 local slots/layer (=4 local), 4 remote slots (=8 total). */
+        CHECK(ergo_expert_cache_create_tiered(&c, 2u, 16u, 2u, 4u,
+                                              ERGO_CACHE_POLICY_GLOBAL_DLFU,
+                                              16.0, false, err, sizeof err),
+              "tiered create");
+        CHECK(ergo_expert_cache_local_slot_count(c) == 4u, "local slots == 4");
+        CHECK(ergo_expert_cache_slot_count(c) == 8u, "total slots == 8");
+
+        /* Fill all 4 local L1 slots with experts 0..3 on layer 0. */
+        uint16_t b0[4] = { 0u, 1u, 2u, 3u };
+        ergo_expert_cache_access acc[4];
+        CHECK(ergo_expert_cache_plan(c, 0u, b0, 4u, acc, err, sizeof err), "plan fill L1");
+        for (int i = 0; i < 4; ++i) {
+            CHECK(!acc[i].hit && acc[i].admit && acc[i].destination_slot < 4u && !acc[i].evicted,
+                  "L1 initial admit");
+        }
+        CHECK(ergo_expert_cache_commit(c, err, sizeof err), "commit fill L1");
+
+        /* Next miss (expert 4) must evict one L1 slot and report victim. */
+        uint16_t b1[1] = { 4u };
+        CHECK(ergo_expert_cache_plan(c, 0u, b1, 1u, acc, err, sizeof err), "plan evict L1");
+        CHECK(!acc[0].hit && acc[0].admit && acc[0].evicted && acc[0].destination_slot < 4u,
+              "L1 evict reported");
+        uint16_t vlay = acc[0].victim_layer;
+        uint16_t vexp = acc[0].victim_expert;
+
+        /* Reserve remote L2 slot for evicted victim. */
+        uint32_t rslot = ERGO_EXPERT_CACHE_NO_SLOT;
+        CHECK(ergo_expert_cache_reserve_remote_demotion(c, vlay, vexp, 0u, NULL, &rslot),
+              "reserve remote L2");
+        CHECK(rslot >= 4u && rslot < 8u, "remote slot in L2 range");
+        CHECK(ergo_expert_cache_commit(c, err, sizeof err), "commit evict L1");
+
+        /* While filling, victim must NOT yet appear resident. */
+        CHECK(ergo_expert_cache_lookup(c, vlay, vexp) == ERGO_EXPERT_CACHE_NO_SLOT,
+              "filling slot not yet resident");
+
+        /* After FILL_ACK completes, victim hits in remote L2! */
+        ergo_expert_cache_complete_remote_fill(c, rslot, vlay, vexp);
+        CHECK(ergo_expert_cache_lookup(c, vlay, vexp) == rslot, "L2 resident hit");
+
+        /* Duplicate guard: completing fill for an expert already in L1 leaves it in L1 only. */
+        uint32_t rslot2 = ERGO_EXPERT_CACHE_NO_SLOT;
+        CHECK(ergo_expert_cache_reserve_remote_demotion(c, 0u, 4u, 0u, NULL, &rslot2),
+              "reserve remote dup");
+        ergo_expert_cache_complete_remote_fill(c, rslot2, 0u, 4u);
+        CHECK(ergo_expert_cache_lookup(c, 0u, 4u) < 4u, "exclusive invariant preserved");
+
+        ergo_expert_cache_destroy(c);
+    }
+
     printf("test_ergo_expert_cache: OK\n");
     return 0;
 }

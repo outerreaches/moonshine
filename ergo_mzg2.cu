@@ -595,20 +595,19 @@ extern "C" bool ergo_mzg2_store_span(const ergo_mzg2_store *store,
     return true;
 }
 
-extern "C" bool ergo_mzg2_store_launch(ergo_mzg2_store *store,
-                                       uint32_t         layer,
-                                       uint32_t         expert,
-                                       const void      *block_host,
-                                       const void      *block_device,
-                                       uint32_t         block_bytes,
-                                       void            *destination,
-                                       uint32_t        *error_device,
-                                       void            *stream_opaque,
-                                       char            *error,
-                                       size_t           error_size)
+extern "C" bool ergo_mzg2_decode_block_launch(uint32_t    layer,
+                                              uint32_t    expert,
+                                              const void *block_host,
+                                              const void *block_device,
+                                              uint32_t    block_bytes,
+                                              void       *destination,
+                                              uint32_t   *error_device,
+                                              void       *stream_opaque,
+                                              char       *error,
+                                              size_t      error_size)
 {
     if (error && error_size) error[0] = '\0';
-    if (!store || layer == 0u || layer > kLayers || expert >= kExperts ||
+    if (layer == 0u || layer > kLayers || expert >= kExperts ||
         !block_host || !block_device || !destination || !error_device ||
         block_bytes < sizeof(ergo_mzg2_block_header)) {
         set_error(error, error_size, "invalid Ergo MZG2 launch arguments");
@@ -677,6 +676,27 @@ extern "C" bool ergo_mzg2_store_launch(ergo_mzg2_store *store,
         return false;
     }
     return true;
+}
+
+extern "C" bool ergo_mzg2_store_launch(ergo_mzg2_store *store,
+                                       uint32_t         layer,
+                                       uint32_t         expert,
+                                       const void      *block_host,
+                                       const void      *block_device,
+                                       uint32_t         block_bytes,
+                                       void            *destination,
+                                       uint32_t        *error_device,
+                                       void            *stream_opaque,
+                                       char            *error,
+                                       size_t           error_size)
+{
+    if (!store) {
+        set_error(error, error_size, "invalid Ergo MZG2 store");
+        return false;
+    }
+    return ergo_mzg2_decode_block_launch(layer, expert, block_host, block_device,
+                                         block_bytes, destination, error_device,
+                                         stream_opaque, error, error_size);
 }
 
 static_assert(sizeof(ergo_mzg2_file_header) == 108u, "Ergo MZG2 file header ABI");
