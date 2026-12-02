@@ -26,15 +26,19 @@ HAYSTACK_SENTENCES = [
 ]
 
 
-def http_json(url: str, payload: dict | None = None, timeout: int = 1800) -> dict:
+def http_json(url: str, payload: dict | None = None, api_key: str = "", timeout: int = 1800) -> dict:
+    headers = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     if payload is None:
-        req = urllib.request.Request(url, method="GET")
+        req = urllib.request.Request(url, headers=headers, method="GET")
     else:
         data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
         req = urllib.request.Request(
             url,
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -66,15 +70,16 @@ def main() -> int:
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     ap.add_argument("--targets", default="2048,8192,16384,32768,58000")
     ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--api-key", default="")
     ap.add_argument("--enable-thinking", action="store_true")
     args = ap.parse_args()
 
     base = args.url.rstrip("/")
     targets = [int(x.strip()) for x in args.targets.split(",") if x.strip()]
 
-    health = http_json(f"{base}/health", timeout=30)
-    print(f"[health] status={health.get('status')} layers={health.get('layers')} "
-          f"context={health.get('max_context')} swap_mib={health.get('vm_swap_mib')}")
+    health = http_json(f"{base}/health", api_key=args.api_key, timeout=30)
+    print(f"[health] ready={health.get('ready')} layers={health.get('active_layers')} "
+          f"context={health.get('context')} chunk={health.get('prefill_chunk')} swap_mib={health.get('vm_swap_mib')}")
 
     all_ok = True
     for idx, tgt in enumerate(targets):
@@ -92,7 +97,7 @@ def main() -> int:
             "chat_template_kwargs": {"enable_thinking": args.enable_thinking},
         }
         t0 = time.monotonic()
-        resp = http_json(f"{base}/v1/chat/completions", payload, timeout=3600)
+        resp = http_json(f"{base}/v1/chat/completions", payload, api_key=args.api_key, timeout=3600)
         dt = time.monotonic() - t0
         msg = resp["choices"][0]["message"]
         content = (msg.get("content") or "") + " " + (msg.get("reasoning_content") or "")
@@ -100,7 +105,7 @@ def main() -> int:
         ptoks = usage.get("prompt_tokens", 0)
         ctoks = usage.get("completion_tokens", 0)
         hit = needle in content
-        h2 = http_json(f"{base}/health", timeout=30)
+        h2 = http_json(f"{base}/health", api_key=args.api_key, timeout=30)
         swap = h2.get("vm_swap_mib", -1.0)
         status = "PASS" if (hit and swap == 0.0) else "FAIL"
         print(f"[needle target={tgt:6d}] prompt_toks={ptoks:6d} gen={ctoks:3d} "
