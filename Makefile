@@ -774,7 +774,7 @@ tools/ergo_tp_follower.o: tools/ergo_tp_follower.cu ergo_tp.h ergo_mzg2.h \
 tools/ergo_tp_follower.o: HIPFLAGS += -fno-fast-math
 tools/ergo_tp_follower: tools/ergo_tp_follower.o ergo_tp.o ergo_mzg2.o \
 		ergo_rocm_ops.o k3_rocm_ops.o ergo_ops.o ergo_config.o \
-		ergo_architecture.o k3_safetensors.o k3_json.o k3_sha256.o
+		ergo_architecture.o k3_io_uring.o k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tools/transcode_ergo_mzg2_layer.o: tools/transcode_ergo_mzg2_layer.cu \
 	ergo_mzg2.h ergo_manifest.h ergo_architecture.h k3_safetensors.h

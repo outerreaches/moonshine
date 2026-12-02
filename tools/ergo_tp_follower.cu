@@ -5,6 +5,7 @@
 #include "ergo_rocm_ops.h"
 #include "ergo_speculate.h"
 #include "ergo_tp.h"
+#include "k3_io_uring.h"
 #include "k3_rocm_ops.h"
 #include "k3_safetensors.h"
 #include "k3_sha256.h"
@@ -38,6 +39,7 @@ constexpr uint32_t kR1Vocab = ERGO_VOCAB_SIZE / 2u;                  /* 131072 *
 
 constexpr uint64_t kPageAlign = 4096u;
 constexpr uint64_t kFillStageBytes = UINT64_C(36) * 1024u * 1024u;   /* 36 MiB */
+constexpr uint32_t kR1IoSlots = 4u;                                  /* QD2 ring + 4 staging/temp slots */
 constexpr uint32_t kCacheChunkSlots = 64u;                           /* ~2.125 GiB per hipMalloc */
 constexpr uint32_t kMaxCacheChunks = 256u;
 
@@ -184,6 +186,17 @@ struct FollowerState {
 
     /* Active link1 fd for fill thread. */
     int fill_fd;
+
+    /* Optional local MZG2 NVMe streaming (Dual-NVMe TP=2+EP=2). */
+    ergo_mzg2_store *mzg2_store;
+    k3_io_uring     *mzg2_ring;
+    uint8_t         *io_stage_host[kR1IoSlots];
+    uint8_t         *io_stage_dev[kR1IoSlots];
+    uint8_t         *io_temp_dev[kR1IoSlots];
+    uint32_t        *io_err_host;
+    uint32_t        *io_err_dev;
+    hipEvent_t       io_slot_done[kR1IoSlots];
+    uint64_t         local_nvme_reads;
 };
 
 uint8_t *r1_slot_dev_ptr(const FollowerState *f, uint32_t slot)
@@ -471,6 +484,188 @@ void *fill_thread_main(void *arg)
     return NULL;
 }
 
+bool run_local_nvme_tasks(FollowerState          *f,
+                          uint32_t                layer,
+                          uint32_t                num_tokens,
+                          const ergo_tp_moe_task *tasks,
+                          const uint32_t         *row_offs,
+                          uint32_t                num_tasks,
+                          hipStream_t             stream,
+                          char                   *error,
+                          size_t                  error_size)
+{
+    if (num_tasks == 0u) return true;
+    if (!f->mzg2_store || !f->mzg2_ring) {
+        snprintf(error, error_size, "R1 received LOCAL_NVME task without --mzg2-dir");
+        return false;
+    }
+    ergo_mzg2_span spans[ERGO_ROUTED_EXPERTS_PER_LAYER];
+    for (uint32_t i = 0u; i < num_tasks; ++i) {
+        if (!ergo_mzg2_store_span(f->mzg2_store, layer, tasks[i].expert_id, &spans[i])) {
+            snprintf(error, error_size, "R1 MZG2 span missing layer=%u expert=%u",
+                     layer, tasks[i].expert_id);
+            return false;
+        }
+    }
+
+    const uint16_t qd = 2u;
+    bool slot_has_event[kR1IoSlots];
+    memset(slot_has_event, 0, sizeof slot_has_event);
+    uint32_t next_j = 0u;
+    uint32_t done_j = 0u;
+    uint32_t inflight = 0u;
+    uint32_t rr_slot = 0u;
+
+    auto drain_ignore = [&]() {
+        k3_io_completion tmp[kR1IoSlots];
+        while (inflight > 0u) {
+            uint16_t got = 0u;
+            char dummy[32];
+            if (!k3_io_uring_wait(f->mzg2_ring, tmp, kR1IoSlots, &got, dummy, sizeof dummy) || got == 0u) {
+                break;
+            }
+            inflight -= got;
+        }
+    };
+
+    auto submit_one = [&]() -> bool {
+        const uint32_t s = rr_slot % kR1IoSlots;
+        rr_slot++;
+        if (slot_has_event[s]) {
+            if (hipEventSynchronize(f->io_slot_done[s]) != hipSuccess) {
+                snprintf(error, error_size, "R1 NVMe slot sync failed");
+                return false;
+            }
+            if (f->io_err_host[s] != 0u) {
+                snprintf(error, error_size, "R1 MZG2 decode integrity error flags=0x%x", f->io_err_host[s]);
+                return false;
+            }
+            slot_has_event[s] = false;
+        }
+        const uint32_t ji = next_j++;
+        k3_io_request req;
+        req.fd = spans[ji].direct_fd;
+        req.offset = spans[ji].offset;
+        req.bytes = spans[ji].bytes;
+        req.buffer_index = (uint16_t)s;
+        req.user_data = ((uint64_t)ji << 8u) | s;
+        if (!k3_io_uring_submit(f->mzg2_ring, &req, 1u, error, error_size)) {
+            return false;
+        }
+        inflight++;
+        return true;
+    };
+
+    while (next_j < num_tasks && inflight < qd) {
+        if (!submit_one()) { drain_ignore(); return false; }
+    }
+    while (done_j < num_tasks) {
+        k3_io_completion comps[kR1IoSlots];
+        uint16_t got = 0u;
+        if (!k3_io_uring_wait(f->mzg2_ring, comps, kR1IoSlots, &got, error, error_size)) {
+            drain_ignore();
+            return false;
+        }
+        inflight -= got;
+        for (uint16_t ci = 0u; ci < got; ++ci) {
+            const uint32_t ji = (uint32_t)(comps[ci].user_data >> 8u);
+            const uint32_t s = (uint32_t)(comps[ci].user_data & 0xffu);
+            if (comps[ci].result < 0 || (uint64_t)comps[ci].result < spans[ji].bytes) {
+                snprintf(error, error_size, "R1 MZG2 short read res=%d exp=%llu",
+                         comps[ci].result, (unsigned long long)spans[ji].bytes);
+                drain_ignore();
+                return false;
+            }
+            f->local_nvme_reads++;
+            const ergo_tp_moe_task *tk = &tasks[ji];
+            const bool admit_l2 = (tk->flags & ERGO_TP_MOE_TASK_ADMIT_L2) != 0u;
+            if (admit_l2 && tk->sparky_slot >= f->r1_total_slots) {
+                snprintf(error, error_size, "R1 bad admit_l2 slot=%u", tk->sparky_slot);
+                drain_ignore();
+                return false;
+            }
+            uint8_t *dst_expert = admit_l2 ? r1_slot_dev_ptr(f, tk->sparky_slot) : f->io_temp_dev[s];
+            f->io_err_host[s] = 0u;
+            if (!ergo_mzg2_decode_block_launch(
+                    layer,
+                    tk->expert_id,
+                    f->io_stage_host[s],
+                    f->io_stage_dev[s],
+                    (uint32_t)spans[ji].bytes,
+                    dst_expert,
+                    &f->io_err_dev[s],
+                    (void *)stream,
+                    error,
+                    error_size)) {
+                drain_ignore();
+                return false;
+            }
+            const uint32_t cnt = tk->row_count;
+            const uint32_t roff = row_offs[ji];
+            uint16_t *dst_rows = f->moe_send_bf16_dev + (size_t)roff * ERGO_HIDDEN_SIZE;
+            if (num_tokens == 1u) {
+                if (!ergo_rocm_mxfp4_gemv_bf16_opt(f->prefill_inter_dev,
+                                                   dst_expert + kCanonicalOff[0],
+                                                   dst_expert + kCanonicalOff[1],
+                                                   f->normed_bf16_dev,
+                                                   ERGO_MOE_INTERMEDIATE_SIZE,
+                                                   ERGO_HIDDEN_SIZE, true, stream) ||
+                    !ergo_rocm_mxfp4_gemv_bf16_opt(dst_rows,
+                                                   dst_expert + kCanonicalOff[2],
+                                                   dst_expert + kCanonicalOff[3],
+                                                   f->prefill_inter_dev,
+                                                   ERGO_HIDDEN_SIZE,
+                                                   ERGO_MOE_INTERMEDIATE_SIZE, false, stream)) {
+                    snprintf(error, error_size, "R1 local NVMe decode GEMV failed");
+                    drain_ignore();
+                    return false;
+                }
+            } else {
+                if (!k3_rocm_gather_rows_bf16(f->prefill_gather_dev, f->normed_bf16_dev,
+                                              f->prefill_tok_ids_dev + roff,
+                                              cnt, ERGO_HIDDEN_SIZE, stream) ||
+                    !mxfp4_dispatch(f, f->prefill_inter_dev,
+                                    dst_expert + kCanonicalOff[0], dst_expert + kCanonicalOff[1],
+                                    f->prefill_gather_dev, cnt,
+                                    ERGO_MOE_INTERMEDIATE_SIZE, ERGO_HIDDEN_SIZE) ||
+                    !ergo_rocm_relu2_bf16(f->prefill_inter_dev, f->prefill_inter_dev,
+                                          (uint64_t)cnt * ERGO_MOE_INTERMEDIATE_SIZE, stream) ||
+                    !mxfp4_dispatch(f, dst_rows,
+                                    dst_expert + kCanonicalOff[2], dst_expert + kCanonicalOff[3],
+                                    f->prefill_inter_dev, cnt,
+                                    ERGO_HIDDEN_SIZE, ERGO_MOE_INTERMEDIATE_SIZE)) {
+                    snprintf(error, error_size, "R1 local NVMe prefill GEMM failed");
+                    drain_ignore();
+                    return false;
+                }
+            }
+            if (hipEventRecord(f->io_slot_done[s], stream) != hipSuccess) {
+                snprintf(error, error_size, "R1 io_slot_done record failed");
+                drain_ignore();
+                return false;
+            }
+            slot_has_event[s] = true;
+            done_j++;
+            while (next_j < num_tasks && inflight < qd) {
+                if (!submit_one()) { drain_ignore(); return false; }
+            }
+        }
+    }
+    for (uint32_t s = 0u; s < kR1IoSlots; ++s) {
+        if (slot_has_event[s]) {
+            if (hipEventSynchronize(f->io_slot_done[s]) != hipSuccess) {
+                snprintf(error, error_size, "R1 final NVMe slot sync failed");
+                return false;
+            }
+            if (f->io_err_host[s] != 0u) {
+                snprintf(error, error_size, "R1 MZG2 decode integrity error flags=0x%x", f->io_err_host[s]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool run_step(FollowerState *f, int fd0, const ergo_tp_msg_hdr &start_hdr, char *error, size_t error_size)
 {
     const uint64_t start_pos = start_hdr.arg0;
@@ -681,11 +876,26 @@ bool run_step(FollowerState *f, int fd0, const ergo_tp_msg_hdr &start_hdr, char 
                     }
                     used_expert_stream = true;
                 }
+                ergo_tp_moe_task nvme_tasks[ERGO_ROUTED_EXPERTS_PER_LAYER];
+                uint32_t nvme_row_offs[ERGO_ROUTED_EXPERTS_PER_LAYER];
+                uint32_t nvme_n = 0u;
                 uint32_t row_off = 0u;
                 for (uint32_t ei = 0u; ei < num_exp; ++ei) {
-                    const uint32_t slot = tasks[ei].sparky_slot;
                     const uint32_t cnt = tasks[ei].row_count;
-                    if (slot >= f->r1_total_slots || row_off + cnt > total_rows) {
+                    if (row_off + cnt > total_rows) {
+                        snprintf(error, error_size, "R1 invalid task cnt=%u row_off=%u total=%u",
+                                 cnt, row_off, total_rows);
+                        return false;
+                    }
+                    if ((tasks[ei].flags & ERGO_TP_MOE_TASK_LOCAL_NVME) != 0u) {
+                        nvme_tasks[nvme_n] = tasks[ei];
+                        nvme_row_offs[nvme_n] = row_off;
+                        nvme_n++;
+                        row_off += cnt;
+                        continue;
+                    }
+                    const uint32_t slot = tasks[ei].sparky_slot;
+                    if (slot >= f->r1_total_slots) {
                         snprintf(error, error_size, "R1 invalid task slot=%u cnt=%u", slot, cnt);
                         return false;
                     }
@@ -729,6 +939,13 @@ bool run_step(FollowerState *f, int fd0, const ergo_tp_msg_hdr &start_hdr, char 
                         }
                     }
                     row_off += cnt;
+                }
+                if (nvme_n > 0u) {
+                    hipStream_t nstream = (num_tokens == 1u) ? f->expert_stream : f->main_stream;
+                    if (!run_local_nvme_tasks(f, layer, num_tokens, nvme_tasks, nvme_row_offs,
+                                              nvme_n, nstream, error, error_size)) {
+                        return false;
+                    }
                 }
             }
             if (used_expert_stream) {
@@ -886,6 +1103,14 @@ void destroy_follower(FollowerState *f)
     free(f->spec_swa_v);
     free(f->fill_stage_host); (void)hipFree(f->fill_stage_dev);
     if (f->fill_err_host) (void)hipHostFree(f->fill_err_host);
+    k3_io_uring_destroy(f->mzg2_ring);
+    if (f->mzg2_store) ergo_mzg2_store_destroy(f->mzg2_store);
+    for (uint32_t s = 0u; s < kR1IoSlots; ++s) {
+        if (f->io_stage_host[s]) (void)hipHostFree(f->io_stage_host[s]);
+        if (f->io_temp_dev[s]) (void)hipFree(f->io_temp_dev[s]);
+        if (f->io_slot_done[s]) (void)hipEventDestroy(f->io_slot_done[s]);
+    }
+    if (f->io_err_host) (void)hipHostFree(f->io_err_host);
     if (f->ffn_ready_event) (void)hipEventDestroy(f->ffn_ready_event);
     if (f->expert_done_event) (void)hipEventDestroy(f->expert_done_event);
     if (f->main_stream) (void)hipStreamDestroy(f->main_stream);
@@ -899,7 +1124,7 @@ void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage: %s --r1-dir DIR --bind0 IP:PORT [--bind1 IP:PORT]\n"
-            "  [--max-layers N] [--context N] [--chunk N]\n"
+            "  [--mzg2-dir DIR] [--max-layers N] [--context N] [--chunk N]\n"
             "  [--r1-slots-per-layer N | --r1-total-slots N]\n"
             "  [--static-q8] [--exact-mxfp4-prefill] [--no-pre-touch] [--once]\n",
             prog);
@@ -910,6 +1135,8 @@ void usage(const char *prog)
 int main(int argc, char **argv)
 {
     const char *r1_dir = NULL;
+    const char *mzg2_dir = NULL;
+    const char *mzg2_sha256 = NULL;
     const char *bind0 = NULL;
     const char *bind1 = NULL;
     uint32_t max_layers = ERGO_LAYER_COUNT;
@@ -924,6 +1151,8 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--r1-dir") == 0 && i + 1 < argc) r1_dir = argv[++i];
+        else if (strcmp(argv[i], "--mzg2-dir") == 0 && i + 1 < argc) mzg2_dir = argv[++i];
+        else if (strcmp(argv[i], "--mzg2-manifest-sha256") == 0 && i + 1 < argc) mzg2_sha256 = argv[++i];
         else if (strcmp(argv[i], "--bind0") == 0 && i + 1 < argc) bind0 = argv[++i];
         else if (strcmp(argv[i], "--bind1") == 0 && i + 1 < argc) bind1 = argv[++i];
         else if (strcmp(argv[i], "--max-layers") == 0 && i + 1 < argc) max_layers = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -1180,6 +1409,70 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Optional local MZG2 NVMe store + QD2 O_DIRECT io_uring ring (Dual-NVMe TP=2+EP=2). */
+    if (mzg2_dir) {
+        char sha_hex[65];
+        sha_hex[0] = '\0';
+        if (mzg2_sha256) {
+            snprintf(sha_hex, sizeof(sha_hex), "%s", mzg2_sha256);
+        } else {
+            /* Auto-read source_manifest_sha256 from sibling ../moonshine-bundle.json. */
+            char bpath[4200];
+            snprintf(bpath, sizeof(bpath), "%s/../moonshine-bundle.json", mzg2_dir);
+            FILE *bf = fopen(bpath, "rb");
+            if (bf) {
+                char buf[4096];
+                const size_t n = fread(buf, 1u, sizeof(buf) - 1u, bf);
+                buf[n] = '\0';
+                fclose(bf);
+                const char *k = strstr(buf, "\"source_manifest_sha256\"");
+                if (k) {
+                    const char *q1 = strchr(k + 24, '"');
+                    if (q1) {
+                        const char *q2 = strchr(q1 + 1, '"');
+                        if (q2 && (size_t)(q2 - (q1 + 1)) == 64u) {
+                            memcpy(sha_hex, q1 + 1, 64u);
+                            sha_hex[64] = '\0';
+                        }
+                    }
+                }
+            }
+        }
+        if (sha_hex[0] == '\0') {
+            fprintf(stderr, "[ergo-r1] --mzg2-dir requires --mzg2-manifest-sha256 or sibling moonshine-bundle.json\n");
+            destroy_follower(f);
+            return 1;
+        }
+        if (!ergo_mzg2_store_open_path(&f->mzg2_store, mzg2_dir, sha_hex, false, err, sizeof(err))) {
+            fprintf(stderr, "[ergo-r1] --mzg2-dir open failed: %s\n", err);
+            destroy_follower(f);
+            return 1;
+        }
+        bool io_ok = hipHostMalloc(&f->io_err_host, kR1IoSlots * sizeof(uint32_t),
+                                   hipHostMallocMapped) == hipSuccess &&
+                     hipHostGetDevicePointer((void **)&f->io_err_dev, f->io_err_host, 0) == hipSuccess;
+        struct iovec iovs[kR1IoSlots];
+        for (uint32_t s = 0u; io_ok && s < kR1IoSlots; ++s) {
+            io_ok = hipHostMalloc(&f->io_stage_host[s], kFillStageBytes,
+                                  hipHostMallocMapped) == hipSuccess &&
+                    hipHostGetDevicePointer((void **)&f->io_stage_dev[s],
+                                            f->io_stage_host[s], 0) == hipSuccess &&
+                    hipMalloc(&f->io_temp_dev[s], ERGO_EXPERT_TOTAL_BYTES) == hipSuccess &&
+                    hipEventCreateWithFlags(&f->io_slot_done[s],
+                                            hipEventDisableTiming) == hipSuccess;
+            if (io_ok) {
+                iovs[s].iov_base = f->io_stage_host[s];
+                iovs[s].iov_len = kFillStageBytes;
+            }
+        }
+        if (!io_ok || !k3_io_uring_create(&f->mzg2_ring, iovs, kR1IoSlots, err, sizeof(err))) {
+            fprintf(stderr, "[ergo-r1] local MZG2 io_uring init failed: %s\n", err);
+            destroy_follower(f);
+            return 1;
+        }
+        fprintf(stderr, "[ergo-r1] local MZG2 NVMe enabled: %s (Dual-NVMe TP=2+EP=2)\n", mzg2_dir);
+    }
+
     print_mem("ready");
 
     ergo_tp_conn conn;
@@ -1219,6 +1512,7 @@ int main(int argc, char **argv)
         local_hs.wire_bf16 = 1u;
         local_hs.r1_total_slots = (conn.fd1 >= 0) ? f->r1_total_slots : 0u;
         local_hs.has_link1 = (conn.fd1 >= 0) ? 1u : 0u;
+        local_hs.r1_has_mzg2 = (f->mzg2_store != nullptr) ? 1u : 0u;
         memcpy(local_hs.model_sha256, f->model_sha256, 32u);
 
         ergo_tp_handshake peer_hs;

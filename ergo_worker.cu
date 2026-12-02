@@ -559,6 +559,7 @@ struct ergo_worker {
     uint32_t           local_vocab;
     uint32_t           tp_local_slots;
     uint32_t           tp_r1_total_slots;
+    bool               tp_r1_has_mzg2;
     ergo_tp_conn       tp_conn;
 
     /* Cached host + fast hipMalloc GPU wire buffers (only when tp_enabled). */
@@ -1405,16 +1406,53 @@ static bool run_moe_decode(ergo_worker          *w,
         ids16[k] = (uint16_t)w->route_ids_host[k];
     }
 
+    /* Dual-NVMe TP=2+EP=2: when Rank 1 has a local MZG2 mirror and >=2 experts miss,
+     * offload half of the misses to Rank 1's local NVMe in parallel with Rank 0's NVMe. */
+    bool offload_r1_nvme[ERGO_EXPERTS_PER_TOKEN];
+    memset(offload_r1_nvme, 0, sizeof offload_r1_nvme);
+    if (w->tp_enabled && w->tp_r1_has_mzg2 && w->mzg2_store && w->expert_cache) {
+        uint32_t miss_ranks[ERGO_EXPERTS_PER_TOKEN];
+        uint32_t mn = 0u;
+        ergo_mzg2_span dummy_span;
+        for (uint32_t r = 0u; r < ERGO_EXPERTS_PER_TOKEN; r++) {
+            if (ergo_expert_cache_lookup(w->expert_cache, cache_layer, ids16[r]) ==
+                    ERGO_EXPERT_CACHE_NO_SLOT &&
+                ergo_mzg2_store_span(w->mzg2_store, layer, ids16[r], &dummy_span)) {
+                miss_ranks[mn++] = r;
+            }
+        }
+        const uint32_t offload_n = mn / 2u;
+        for (uint32_t i = 0u; i < offload_n; i++) {
+            offload_r1_nvme[miss_ranks[mn - 1u - i]] = true;
+        }
+    }
+
     ergo_expert_cache_access accesses[ERGO_EXPERTS_PER_TOKEN];
     memset(accesses, 0, sizeof accesses);
     bool plan_active = false;
     if (w->expert_cache) {
-        if (!ergo_expert_cache_plan(w->expert_cache, cache_layer, ids16,
-                                    ERGO_EXPERTS_PER_TOKEN, accesses,
-                                    error, error_size)) {
-            return false;
+        uint16_t plan_ids[ERGO_EXPERTS_PER_TOKEN];
+        uint32_t plan_ranks[ERGO_EXPERTS_PER_TOKEN];
+        uint16_t plan_n = 0u;
+        for (uint32_t r = 0u; r < ERGO_EXPERTS_PER_TOKEN; r++) {
+            if (!offload_r1_nvme[r]) {
+                plan_ids[plan_n] = ids16[r];
+                plan_ranks[plan_n] = r;
+                plan_n++;
+            }
         }
-        plan_active = true;
+        if (plan_n > 0u) {
+            ergo_expert_cache_access plan_acc[ERGO_EXPERTS_PER_TOKEN];
+            memset(plan_acc, 0, sizeof plan_acc);
+            if (!ergo_expert_cache_plan(w->expert_cache, cache_layer, plan_ids,
+                                        plan_n, plan_acc, error, error_size)) {
+                return false;
+            }
+            for (uint16_t i = 0u; i < plan_n; i++) {
+                accesses[plan_ranks[i]] = plan_acc[i];
+            }
+            plan_active = true;
+        }
     }
 
     auto abort_plan = [&]() {
@@ -1445,6 +1483,15 @@ static bool run_moe_decode(ergo_worker          *w,
 
     uint32_t hit_mask = 0u;
     for (uint32_t r = 0u; r < ERGO_EXPERTS_PER_TOKEN; r++) {
+        if (offload_r1_nvme[r]) {
+            remote_hit_ranks[remote_hit_count] = r;
+            remote_tasks[remote_hit_count].sparky_slot = 0u;
+            remote_tasks[remote_hit_count].row_count = 1u;
+            remote_tasks[remote_hit_count].expert_id = w->route_ids_host[r];
+            remote_tasks[remote_hit_count].flags = ERGO_TP_MOE_TASK_LOCAL_NVME;
+            remote_hit_count++;
+            continue;
+        }
         if (accesses[r].hit) {
             hit_mask |= (1u << r);
             if (w->tp_enabled && accesses[r].source_slot >= w->tp_local_slots) {
@@ -1452,6 +1499,8 @@ static bool run_moe_decode(ergo_worker          *w,
                 remote_tasks[remote_hit_count].sparky_slot =
                     accesses[r].source_slot - w->tp_local_slots;
                 remote_tasks[remote_hit_count].row_count = 1u;
+                remote_tasks[remote_hit_count].expert_id = w->route_ids_host[r];
+                remote_tasks[remote_hit_count].flags = ERGO_TP_MOE_TASK_CACHE_HIT;
                 remote_hit_count++;
             } else {
                 hit_ranks[hit_count++] = r;
@@ -2071,6 +2120,8 @@ static bool run_moe_prefill(ergo_worker *w,
             if (w->tp_enabled && cached_slot_of[e] >= w->tp_local_slots) {
                 remote_tasks[remote_n].sparky_slot = cached_slot_of[e] - w->tp_local_slots;
                 remote_tasks[remote_n].row_count = counts[e];
+                remote_tasks[remote_n].expert_id = e;
+                remote_tasks[remote_n].flags = ERGO_TP_MOE_TASK_CACHE_HIT;
                 remote_n++;
                 memcpy(w->tp_moe_tok_ids_host + total_remote_rows,
                        w->prefill_tok_ids_host + offsets[e],
@@ -2105,6 +2156,74 @@ static bool run_moe_prefill(ergo_worker *w,
     }
     if (miss_n > 1u) {
         qsort(miss_jobs, miss_n, sizeof(PrefillExpertJob), compare_prefill_jobs);
+    }
+
+    /* Dual-NVMe TP=2+EP=2 prefill: split MZG2 misses strictly 50/50 between Rank 0 (990 PRO)
+     * and Rank 1 (9100 PRO), warming Rank 1's L2 directly from its local NVMe with zero USB4 fills! */
+    if (w->tp_enabled && w->tp_r1_has_mzg2 && miss_n >= 2u) {
+        PrefillExpertJob local_miss[ERGO_ROUTED_EXPERTS_PER_LAYER];
+        uint32_t local_mn = 0u;
+        uint32_t r1_mn = 0u;
+        const uint32_t target_r1 = miss_n / 2u;
+        /* Count forced warm_r1 first so we don't overload Rank 1 past target_r1! */
+        uint32_t forced_r1 = 0u;
+        for (uint32_t i = 0u; i < miss_n; i++) {
+            const uint32_t e = miss_jobs[i].expert_id;
+            const uint32_t admit_slot = prefill_warm_active ? warm_admit_slot[e]
+                                                            : ERGO_EXPERT_CACHE_NO_SLOT;
+            if (miss_jobs[i].use_mzg2 && admit_slot != ERGO_EXPERT_CACHE_NO_SLOT &&
+                admit_slot >= w->tp_local_slots) {
+                forced_r1++;
+            }
+        }
+        uint32_t extra_r1_budget = (target_r1 > forced_r1) ? (target_r1 - forced_r1) : 0u;
+        uint32_t flex_idx = 0u;
+        for (uint32_t i = 0u; i < miss_n; i++) {
+            const PrefillExpertJob &jb = miss_jobs[i];
+            const uint32_t e = jb.expert_id;
+            const uint32_t admit_slot = prefill_warm_active ? warm_admit_slot[e]
+                                                            : ERGO_EXPERT_CACHE_NO_SLOT;
+            const bool warm_r0 = (admit_slot != ERGO_EXPERT_CACHE_NO_SLOT &&
+                                  admit_slot < w->tp_local_slots);
+            const bool warm_r1 = (admit_slot != ERGO_EXPERT_CACHE_NO_SLOT &&
+                                  admit_slot >= w->tp_local_slots);
+            bool send_r1 = false;
+            if (jb.use_mzg2) {
+                if (warm_r1) {
+                    send_r1 = true;
+                } else if (!warm_r0) {
+                    if (extra_r1_budget > 0u && (flex_idx & 1u) == 1u) {
+                        send_r1 = true;
+                        extra_r1_budget--;
+                    }
+                    flex_idx++;
+                }
+            }
+            if (send_r1) {
+                remote_tasks[remote_n].sparky_slot = warm_r1 ? (admit_slot - w->tp_local_slots) : 0u;
+                remote_tasks[remote_n].row_count = jb.count;
+                remote_tasks[remote_n].expert_id = e;
+                remote_tasks[remote_n].flags = ERGO_TP_MOE_TASK_LOCAL_NVME |
+                                               (warm_r1 ? ERGO_TP_MOE_TASK_ADMIT_L2 : 0u);
+                remote_n++;
+                memcpy(w->tp_moe_tok_ids_host + total_remote_rows,
+                       w->prefill_tok_ids_host + jb.offset,
+                       (size_t)jb.count * sizeof(uint32_t));
+                memcpy(w->tp_moe_rank_ids_host + total_remote_rows,
+                       w->prefill_rank_ids_host + jb.offset,
+                       (size_t)jb.count * sizeof(uint32_t));
+                total_remote_rows += jb.count;
+                if (warm_r1) {
+                    remote_admit_queued[e] = 2u; /* Admitted directly on R1 via local NVMe */
+                }
+                r1_mn++;
+            } else {
+                local_miss[local_mn++] = jb;
+            }
+        }
+        (void)r1_mn;
+        memcpy(miss_jobs, local_miss, (size_t)local_mn * sizeof(PrefillExpertJob));
+        miss_n = local_mn;
     }
 
     /* Dispatch Sparky's L2 prefill hits immediately on link0 to overlap with Gorgon NVMe! */
@@ -2472,12 +2591,17 @@ static bool run_moe_prefill(ergo_worker *w,
         }
         prefill_warm_active = false;
         if (w->tp_enabled) {
-            /* Cancel any remote-assigned prefill slot that was not actually queued to link1. */
+            /* Cancel any remote-assigned prefill slot that was not actually queued/admitted. */
             for (uint32_t e = 0u; e < ERGO_ROUTED_EXPERTS_PER_LAYER; ++e) {
                 if (warm_admit_slot[e] != ERGO_EXPERT_CACHE_NO_SLOT &&
-                    warm_admit_slot[e] >= w->tp_local_slots &&
-                    !remote_admit_queued[e]) {
-                    ergo_expert_cache_cancel_remote_fill(w->expert_cache, warm_admit_slot[e]);
+                    warm_admit_slot[e] >= w->tp_local_slots) {
+                    if (remote_admit_queued[e] == 2u) {
+                        ergo_expert_cache_complete_remote_fill(w->expert_cache,
+                                                               warm_admit_slot[e],
+                                                               cache_layer, (uint16_t)e);
+                    } else if (!remote_admit_queued[e]) {
+                        ergo_expert_cache_cancel_remote_fill(w->expert_cache, warm_admit_slot[e]);
+                    }
                 }
             }
             tp_drain_fill_acks(w);
@@ -3408,6 +3532,7 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
             return false;
         }
         w->tp_r1_total_slots = (w->tp_conn.fd1 >= 0) ? peer_hs.r1_total_slots : 0u;
+        w->tp_r1_has_mzg2 = (peer_hs.r1_has_mzg2 != 0u);
     }
 
     /* 2b. Startup memory headroom guard (zero-swap contract). */

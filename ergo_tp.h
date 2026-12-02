@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 #define ERGO_TP_MAGIC   UINT64_C(0x4552474F54503201) /* "ERGOTP2\x01" */
-#define ERGO_TP_VERSION 2u
+#define ERGO_TP_VERSION 3u
 
 #define ERGO_TP_DEFAULT_PORT0 51810u /* Activation RPC (link0) */
 #define ERGO_TP_DEFAULT_PORT1 51811u /* Async Tier-2 expert fill / bulk stripe (link1) */
@@ -56,6 +56,7 @@ typedef struct {
     uint32_t wire_bf16;      /* 0 = F32 decode wire, 1 = BF16 decode wire */
     uint32_t r1_total_slots; /* Filled by Rank 1: flat GPU expert slots in Sparky RAM */
     uint32_t has_link1;      /* 0 or 1: whether link1 is connected */
+    uint32_t r1_has_mzg2;    /* Filled by Rank 1: 1 if local MZG2 NVMe store is open */
     uint8_t  model_sha256[32];
 } ergo_tp_handshake;
 
@@ -70,9 +71,15 @@ typedef struct {
     uint32_t arg2;           /* total_rows / payload_bytes */
 } ergo_tp_msg_hdr;
 
+#define ERGO_TP_MOE_TASK_CACHE_HIT  0u /* Compute from resident L2 slot sparky_slot */
+#define ERGO_TP_MOE_TASK_LOCAL_NVME 1u /* Stream expert_id from Rank-1 local MZG2 NVMe */
+#define ERGO_TP_MOE_TASK_ADMIT_L2   2u /* Combined with LOCAL_NVME: decode directly into sparky_slot */
+
 typedef struct {
     uint32_t sparky_slot;    /* Flat slot index in [0, r1_total_slots) */
     uint32_t row_count;      /* Number of tokens routed to this expert (1 in decode) */
+    uint32_t expert_id;      /* Expert ID in [0, 256) when flags & LOCAL_NVME */
+    uint32_t flags;          /* ERGO_TP_MOE_TASK_* */
 } ergo_tp_moe_task;
 
 typedef struct {
