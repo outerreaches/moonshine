@@ -4,6 +4,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <fcntl.h>
+#endif
+
+static void drop_page_cache(FILE *f)
+{
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    if (f != NULL) {
+        (void)fflush(f);
+        const int fd = fileno(f);
+        if (fd >= 0) {
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+#else
+    (void)f;
+#endif
+}
 
 static bool fail(char *error, size_t size, const char *format, ...)
 {
@@ -572,7 +590,275 @@ bool ergo_kv_import_file(ergo_kv_cache *kv,
             }
         }
     }
+    drop_page_cache(f);
     fclose(f);
+    kv->committed_len = hdr.committed_len;
+    return true;
+}
+
+bool ergo_kv_export_file_tp2(const ergo_kv_cache  *kv,
+                             const char           *path,
+                             ergo_kv_peer_read_fn  peer_read,
+                             void                 *peer_ctx,
+                             char                 *error,
+                             size_t                error_size)
+{
+    const uint32_t half_elems = ERGO_KV_TOKEN_ELEMS / 2u;
+    if (kv == NULL || path == NULL || kv->tx_active ||
+        kv->token_elems != half_elems || peer_read == NULL) {
+        return fail(error, error_size, "invalid TP=2 KV export arguments");
+    }
+
+    char tmp_path[4200];
+    const int ntmp = snprintf(tmp_path, sizeof tmp_path, "%s.tmp", path);
+    if (ntmp <= 0 || (size_t)ntmp >= sizeof tmp_path) {
+        return fail(error, error_size, "checkpoint path too long");
+    }
+
+    FILE *f = fopen(tmp_path, "wb");
+    if (f == NULL) {
+        return fail(error, error_size, "cannot open %s for writing", tmp_path);
+    }
+
+    ergo_kv_ckpt_header hdr;
+    memset(&hdr, 0, sizeof hdr);
+    if (fwrite(&hdr, 1u, sizeof hdr, f) != sizeof hdr) {
+        fclose(f);
+        (void)remove(tmp_path);
+        return fail(error, error_size, "placeholder header write failed for %s", tmp_path);
+    }
+
+    const uint64_t chunk_cap = 256u;
+    const size_t half_bytes = (size_t)half_elems * sizeof(uint16_t);
+    uint16_t *k_r1 = (uint16_t *)malloc((size_t)chunk_cap * half_bytes);
+    uint16_t *v_r1 = (uint16_t *)malloc((size_t)chunk_cap * half_bytes);
+    uint8_t  *merged = (uint8_t *)malloc((size_t)chunk_cap * ERGO_KV_TOKEN_BYTES);
+    if (!k_r1 || !v_r1 || !merged) {
+        free(k_r1);
+        free(v_r1);
+        free(merged);
+        fclose(f);
+        (void)remove(tmp_path);
+        return fail(error, error_size, "out of memory allocating TP=2 KV export buffers");
+    }
+
+    uint64_t payload_crc = 0u;
+    bool ok = true;
+    for (uint32_t l = 0u; ok && l < ERGO_LAYER_COUNT; l++) {
+        const uint64_t live = ergo_layer_is_global(l)
+                                  ? kv->committed_len
+                                  : (kv->committed_len < ERGO_LOCAL_WINDOW
+                                         ? kv->committed_len
+                                         : (uint64_t)ERGO_LOCAL_WINDOW);
+        const uint64_t first = kv->committed_len - live;
+        for (uint64_t off = 0u; ok && off < live; off += chunk_cap) {
+            const uint64_t n = (live - off < chunk_cap) ? (live - off) : chunk_cap;
+            const uint64_t p0 = first + off;
+            if (!peer_read(peer_ctx, l, p0, n, k_r1, v_r1, error, error_size)) {
+                ok = false;
+                break;
+            }
+            for (uint64_t t = 0u; t < n; t++) {
+                uint8_t *dst = merged + (size_t)t * ERGO_KV_TOKEN_BYTES;
+                memcpy(dst, ergo_kv_k_ptr(kv, l, p0 + t), half_bytes);
+                memcpy(dst + half_bytes, k_r1 + (size_t)t * half_elems, half_bytes);
+                memcpy(dst + 2u * half_bytes, ergo_kv_v_ptr(kv, l, p0 + t), half_bytes);
+                memcpy(dst + 3u * half_bytes, v_r1 + (size_t)t * half_elems, half_bytes);
+            }
+            const size_t nbytes = (size_t)n * ERGO_KV_TOKEN_BYTES;
+            payload_crc = ergo_crc64_ecma(payload_crc, merged, nbytes);
+            if (fwrite(merged, 1u, nbytes, f) != nbytes) {
+                fail(error, error_size, "write failed for %s", tmp_path);
+                ok = false;
+            }
+        }
+    }
+
+    free(k_r1);
+    free(v_r1);
+    free(merged);
+
+    if (ok) {
+        memcpy(hdr.magic, "ERGOKV1\0", 8u);
+        hdr.version = ERGO_KV_CHECKPOINT_VERSION;
+        hdr.reserved = 0u;
+        hdr.layout_crc64 = ERGO_KV_LAYOUT_CRC64;
+        hdr.committed_len = kv->committed_len;
+        hdr.payload_bytes = expected_payload_bytes(kv->committed_len);
+        hdr.payload_crc64 = payload_crc;
+        hdr.header_crc64 = compute_header_crc(&hdr);
+        if (fseek(f, 0, SEEK_SET) != 0 || fwrite(&hdr, 1u, sizeof hdr, f) != sizeof hdr) {
+            fail(error, error_size, "header finalize failed for %s", tmp_path);
+            ok = false;
+        }
+    }
+    drop_page_cache(f);
+    if (fclose(f) != 0 && ok) {
+        fail(error, error_size, "close failed for %s", tmp_path);
+        ok = false;
+    }
+    if (!ok) {
+        (void)remove(tmp_path);
+        return false;
+    }
+    if (rename(tmp_path, path) != 0) {
+        (void)remove(tmp_path);
+        return fail(error, error_size, "atomic rename %s -> %s failed", tmp_path, path);
+    }
+    return true;
+}
+
+bool ergo_kv_import_file_tp2(ergo_kv_cache        *kv,
+                             const char           *path,
+                             ergo_kv_peer_ctrl_fn  peer_begin,
+                             ergo_kv_peer_write_fn peer_write,
+                             ergo_kv_peer_ctrl_fn  peer_finish,
+                             void                 *peer_ctx,
+                             char                 *error,
+                             size_t                error_size)
+{
+    const uint32_t half_elems = ERGO_KV_TOKEN_ELEMS / 2u;
+    if (kv == NULL || path == NULL || kv->tx_active ||
+        kv->token_elems != half_elems || peer_write == NULL) {
+        return fail(error, error_size, "invalid TP=2 KV import arguments");
+    }
+
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return fail(error, error_size, "cannot open %s", path);
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return fail(error, error_size, "cannot seek %s", path);
+    }
+    const long file_len = ftell(f);
+    if (file_len < (long)sizeof(ergo_kv_ckpt_header)) {
+        fclose(f);
+        return fail(error, error_size, "checkpoint %s is truncated", path);
+    }
+    rewind(f);
+
+    ergo_kv_ckpt_header hdr;
+    if (fread(&hdr, 1u, sizeof hdr, f) != sizeof hdr) {
+        fclose(f);
+        return fail(error, error_size, "cannot read checkpoint header %s", path);
+    }
+    if (memcmp(hdr.magic, "ERGOKV1\0", 8u) != 0 ||
+        hdr.version != ERGO_KV_CHECKPOINT_VERSION ||
+        hdr.reserved != 0u ||
+        hdr.header_crc64 != compute_header_crc(&hdr)) {
+        fclose(f);
+        return fail(error, error_size, "checkpoint header CRC or magic invalid");
+    }
+    if (hdr.layout_crc64 != ERGO_KV_LAYOUT_CRC64) {
+        fclose(f);
+        return fail(error, error_size, "checkpoint layout_crc64 mismatch");
+    }
+    if (hdr.committed_len > kv->max_context) {
+        fclose(f);
+        return fail(error, error_size,
+                    "checkpoint length %llu exceeds max_context %llu",
+                    (unsigned long long)hdr.committed_len,
+                    (unsigned long long)kv->max_context);
+    }
+    if (hdr.payload_bytes != expected_payload_bytes(hdr.committed_len) ||
+        (uint64_t)file_len != sizeof hdr + hdr.payload_bytes) {
+        fclose(f);
+        return fail(error, error_size, "checkpoint payload size mismatch");
+    }
+
+    /* Pre-mutation pass: verify payload CRC64 before touching Rank 0 or Rank 1! */
+    uint8_t *scratch = (uint8_t *)malloc(65536u);
+    if (scratch == NULL) {
+        fclose(f);
+        return fail(error, error_size, "out of memory verifying checkpoint");
+    }
+    uint64_t rem = hdr.payload_bytes;
+    uint64_t check_crc = 0u;
+    while (rem > 0u) {
+        const size_t chunk = rem < 65536u ? (size_t)rem : 65536u;
+        if (fread(scratch, 1u, chunk, f) != chunk) {
+            free(scratch);
+            fclose(f);
+            return fail(error, error_size, "short read verifying checkpoint");
+        }
+        check_crc = ergo_crc64_ecma(check_crc, scratch, chunk);
+        rem -= chunk;
+    }
+    free(scratch);
+    if (check_crc != hdr.payload_crc64) {
+        fclose(f);
+        return fail(error, error_size, "checkpoint payload CRC64 mismatch");
+    }
+
+    if (fseek(f, (long)sizeof hdr, SEEK_SET) != 0) {
+        fclose(f);
+        return fail(error, error_size, "cannot rewind checkpoint %s", path);
+    }
+
+    if (peer_begin != NULL && !peer_begin(peer_ctx, hdr.committed_len, error, error_size)) {
+        drop_page_cache(f);
+        fclose(f);
+        return false;
+    }
+
+    const uint64_t chunk_cap = 256u;
+    const size_t half_bytes = (size_t)half_elems * sizeof(uint16_t);
+    uint16_t *k_r1 = (uint16_t *)malloc((size_t)chunk_cap * half_bytes);
+    uint16_t *v_r1 = (uint16_t *)malloc((size_t)chunk_cap * half_bytes);
+    uint8_t  *merged = (uint8_t *)malloc((size_t)chunk_cap * ERGO_KV_TOKEN_BYTES);
+    if (!k_r1 || !v_r1 || !merged) {
+        free(k_r1);
+        free(v_r1);
+        free(merged);
+        drop_page_cache(f);
+        fclose(f);
+        return fail(error, error_size, "out of memory allocating TP=2 KV import buffers");
+    }
+
+    bool ok = true;
+    for (uint32_t l = 0u; ok && l < ERGO_LAYER_COUNT; l++) {
+        const uint64_t live = ergo_layer_is_global(l)
+                                  ? hdr.committed_len
+                                  : (hdr.committed_len < ERGO_LOCAL_WINDOW
+                                         ? hdr.committed_len
+                                         : (uint64_t)ERGO_LOCAL_WINDOW);
+        const uint64_t first = hdr.committed_len - live;
+        for (uint64_t off = 0u; ok && off < live; off += chunk_cap) {
+            const uint64_t n = (live - off < chunk_cap) ? (live - off) : chunk_cap;
+            const uint64_t p0 = first + off;
+            const size_t nbytes = (size_t)n * ERGO_KV_TOKEN_BYTES;
+            if (fread(merged, 1u, nbytes, f) != nbytes) {
+                fail(error, error_size, "short read loading TP=2 checkpoint");
+                ok = false;
+                break;
+            }
+            for (uint64_t t = 0u; t < n; t++) {
+                const uint8_t *src = merged + (size_t)t * ERGO_KV_TOKEN_BYTES;
+                memcpy(ergo_kv_k_ptr(kv, l, p0 + t), src, half_bytes);
+                memcpy(k_r1 + (size_t)t * half_elems, src + half_bytes, half_bytes);
+                memcpy(ergo_kv_v_ptr(kv, l, p0 + t), src + 2u * half_bytes, half_bytes);
+                memcpy(v_r1 + (size_t)t * half_elems, src + 3u * half_bytes, half_bytes);
+            }
+            if (!peer_write(peer_ctx, l, p0, n, k_r1, v_r1, error, error_size)) {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    free(k_r1);
+    free(v_r1);
+    free(merged);
+    drop_page_cache(f);
+    fclose(f);
+
+    if (!ok) {
+        return false;
+    }
+    if (peer_finish != NULL && !peer_finish(peer_ctx, hdr.committed_len, error, error_size)) {
+        return false;
+    }
     kv->committed_len = hdr.committed_len;
     return true;
 }

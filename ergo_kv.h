@@ -145,6 +145,50 @@ bool ergo_kv_import_file(ergo_kv_cache *kv,
                          char          *error,
                          size_t         error_size);
 
+/* Paired TP=2 canonical ERGOKV1 checkpoint callbacks (Rank 1 supplies/receives
+ * the upper 4 KV heads = ERGO_KV_TOKEN_ELEMS/2 BF16 elements per token). */
+typedef bool (*ergo_kv_peer_read_fn)(void     *ctx,
+                                     uint32_t  layer,
+                                     uint64_t  first_pos,
+                                     uint64_t  num_tokens,
+                                     uint16_t *k_r1_out,
+                                     uint16_t *v_r1_out,
+                                     char     *error,
+                                     size_t    error_size);
+
+typedef bool (*ergo_kv_peer_write_fn)(void           *ctx,
+                                      uint32_t        layer,
+                                      uint64_t        first_pos,
+                                      uint64_t        num_tokens,
+                                      const uint16_t *k_r1_in,
+                                      const uint16_t *v_r1_in,
+                                      char           *error,
+                                      size_t          error_size);
+
+typedef bool (*ergo_kv_peer_ctrl_fn)(void    *ctx,
+                                     uint64_t committed_len,
+                                     char    *error,
+                                     size_t   error_size);
+
+/* Export TP=2 strided Rank-0 KV + streamed Rank-1 KV into one canonical atomic ERGOKV1 file. */
+bool ergo_kv_export_file_tp2(const ergo_kv_cache  *kv,
+                             const char           *path,
+                             ergo_kv_peer_read_fn  peer_read,
+                             void                 *peer_ctx,
+                             char                 *error,
+                             size_t                error_size);
+
+/* Verify canonical ERGOKV1 header + payload CRC64 before mutating either rank,
+ * then populate Rank-0 KV and stream Rank-1's 4 KV heads via peer callbacks. */
+bool ergo_kv_import_file_tp2(ergo_kv_cache        *kv,
+                             const char           *path,
+                             ergo_kv_peer_ctrl_fn  peer_begin,
+                             ergo_kv_peer_write_fn peer_write,
+                             ergo_kv_peer_ctrl_fn  peer_finish,
+                             void                 *peer_ctx,
+                             char                 *error,
+                             size_t                error_size);
+
 #ifdef __cplusplus
 }
 #endif

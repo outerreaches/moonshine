@@ -4011,6 +4011,89 @@ extern "C" bool ergo_worker_truncate(ergo_worker *w,
     return true;
 }
 
+namespace {
+
+struct TpKvPeerCtx {
+    int      fd0;
+    uint32_t active_layers;
+};
+
+bool tp_kv_peer_read(void     *ctx,
+                     uint32_t  layer,
+                     uint64_t  first_pos,
+                     uint64_t  num_tokens,
+                     uint16_t *k_r1_out,
+                     uint16_t *v_r1_out,
+                     char     *error,
+                     size_t    error_size)
+{
+    (void)first_pos;
+    const TpKvPeerCtx *c = (const TpKvPeerCtx *)ctx;
+    const size_t half_bytes = (size_t)num_tokens * (ERGO_KV_TOKEN_ELEMS / 2u) * sizeof(uint16_t);
+    if (layer >= c->active_layers) {
+        memset(k_r1_out, 0, half_bytes);
+        memset(v_r1_out, 0, half_bytes);
+        return true;
+    }
+    if (!ergo_tp_recv_all(c->fd0, k_r1_out, half_bytes, error, error_size) ||
+        !ergo_tp_recv_all(c->fd0, v_r1_out, half_bytes, error, error_size)) {
+        return false;
+    }
+    return true;
+}
+
+bool tp_kv_peer_import_begin(void    *ctx,
+                             uint64_t committed_len,
+                             char    *error,
+                             size_t   error_size)
+{
+    const TpKvPeerCtx *c = (const TpKvPeerCtx *)ctx;
+    ergo_tp_msg_hdr ihdr = { ERGO_TP_CMD_IMPORT_KV, 0u, committed_len, c->active_layers, 0u };
+    uint32_t st = 1u;
+    if (!ergo_tp_send_all(c->fd0, &ihdr, sizeof(ihdr), error, error_size) ||
+        !ergo_tp_recv_all(c->fd0, &st, sizeof(st), error, error_size) ||
+        st != 0u) {
+        set_error(error, error_size, "Rank 1 KV import rejected (status=%u)", st);
+        return false;
+    }
+    return true;
+}
+
+bool tp_kv_peer_write(void           *ctx,
+                      uint32_t        layer,
+                      uint64_t        first_pos,
+                      uint64_t        num_tokens,
+                      const uint16_t *k_r1_in,
+                      const uint16_t *v_r1_in,
+                      char           *error,
+                      size_t          error_size)
+{
+    (void)first_pos;
+    const TpKvPeerCtx *c = (const TpKvPeerCtx *)ctx;
+    if (layer >= c->active_layers) {
+        return true;
+    }
+    const size_t half_bytes = (size_t)num_tokens * (ERGO_KV_TOKEN_ELEMS / 2u) * sizeof(uint16_t);
+    return ergo_tp_send_two(c->fd0, k_r1_in, half_bytes, v_r1_in, half_bytes, error, error_size);
+}
+
+bool tp_kv_peer_import_finish(void    *ctx,
+                              uint64_t committed_len,
+                              char    *error,
+                              size_t   error_size)
+{
+    (void)committed_len;
+    const TpKvPeerCtx *c = (const TpKvPeerCtx *)ctx;
+    uint32_t st = 1u;
+    if (!ergo_tp_recv_all(c->fd0, &st, sizeof(st), error, error_size) || st != 0u) {
+        set_error(error, error_size, "Rank 1 KV import finish failed (status=%u)", st);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 extern "C" bool ergo_worker_export_kv(const ergo_worker *w,
                                       const char        *path,
                                       char              *error,
@@ -4020,7 +4103,25 @@ extern "C" bool ergo_worker_export_kv(const ergo_worker *w,
         set_error(error, error_size, "NULL worker");
         return false;
     }
-    return ergo_kv_export_file(w->kv, path, error, error_size);
+    if (!w->tp_enabled) {
+        return ergo_kv_export_file(w->kv, path, error, error_size);
+    }
+    if (w->tp_conn.fd0 < 0) {
+        set_error(error, error_size, "Rank 1 disconnected");
+        return false;
+    }
+    ergo_tp_msg_hdr ehdr = {
+        ERGO_TP_CMD_EXPORT_KV, 0u, w->kv->committed_len, w->active_layers, 0u
+    };
+    uint32_t st = 1u;
+    if (!ergo_tp_send_all(w->tp_conn.fd0, &ehdr, sizeof(ehdr), error, error_size) ||
+        !ergo_tp_recv_all(w->tp_conn.fd0, &st, sizeof(st), error, error_size) ||
+        st != 0u) {
+        set_error(error, error_size, "Rank 1 KV export rejected (status=%u)", st);
+        return false;
+    }
+    TpKvPeerCtx ctx = { w->tp_conn.fd0, w->active_layers };
+    return ergo_kv_export_file_tp2(w->kv, path, tp_kv_peer_read, &ctx, error, error_size);
 }
 
 extern "C" bool ergo_worker_import_kv(ergo_worker *w,
@@ -4033,7 +4134,19 @@ extern "C" bool ergo_worker_import_kv(ergo_worker *w,
         return false;
     }
     w->logits_valid = false;
-    return ergo_kv_import_file(w->kv, path, error, error_size);
+    if (!w->tp_enabled) {
+        return ergo_kv_import_file(w->kv, path, error, error_size);
+    }
+    if (w->tp_conn.fd0 < 0) {
+        set_error(error, error_size, "Rank 1 disconnected");
+        return false;
+    }
+    TpKvPeerCtx ctx = { w->tp_conn.fd0, w->active_layers };
+    return ergo_kv_import_file_tp2(w->kv, path,
+                                   tp_kv_peer_import_begin,
+                                   tp_kv_peer_write,
+                                   tp_kv_peer_import_finish,
+                                   &ctx, error, error_size);
 }
 
 extern "C" uint32_t ergo_worker_active_layers(const ergo_worker *w)

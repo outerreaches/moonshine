@@ -27,6 +27,76 @@ static void fill_token(uint16_t *k, uint16_t *v, uint32_t layer, uint64_t pos)
     }
 }
 
+/* Helpers for Test 7: paired TP=2 canonical ERGOKV1 export/import. */
+typedef struct {
+    ergo_kv_cache *r1_kv;
+    int            begin_calls;
+    int            finish_calls;
+} test_tp2_peer_ctx;
+
+static bool test_peer_read(void     *ctx,
+                           uint32_t  layer,
+                           uint64_t  first_pos,
+                           uint64_t  num_tokens,
+                           uint16_t *k_r1_out,
+                           uint16_t *v_r1_out,
+                           char     *error,
+                           size_t    error_size)
+{
+    (void)error;
+    (void)error_size;
+    const test_tp2_peer_ctx *c = (const test_tp2_peer_ctx *)ctx;
+    const size_t half_bytes = (ERGO_KV_TOKEN_ELEMS / 2u) * sizeof(uint16_t);
+    for (uint64_t t = 0u; t < num_tokens; t++) {
+        memcpy(k_r1_out + t * (ERGO_KV_TOKEN_ELEMS / 2u),
+               ergo_kv_k_ptr(c->r1_kv, layer, first_pos + t), half_bytes);
+        memcpy(v_r1_out + t * (ERGO_KV_TOKEN_ELEMS / 2u),
+               ergo_kv_v_ptr(c->r1_kv, layer, first_pos + t), half_bytes);
+    }
+    return true;
+}
+
+static bool test_peer_begin(void *ctx, uint64_t committed_len, char *error, size_t error_size)
+{
+    (void)committed_len;
+    (void)error;
+    (void)error_size;
+    ((test_tp2_peer_ctx *)ctx)->begin_calls++;
+    return true;
+}
+
+static bool test_peer_write(void           *ctx,
+                            uint32_t        layer,
+                            uint64_t        first_pos,
+                            uint64_t        num_tokens,
+                            const uint16_t *k_r1_in,
+                            const uint16_t *v_r1_in,
+                            char           *error,
+                            size_t          error_size)
+{
+    (void)error;
+    (void)error_size;
+    test_tp2_peer_ctx *c = (test_tp2_peer_ctx *)ctx;
+    const size_t half_bytes = (ERGO_KV_TOKEN_ELEMS / 2u) * sizeof(uint16_t);
+    for (uint64_t t = 0u; t < num_tokens; t++) {
+        memcpy(ergo_kv_k_ptr(c->r1_kv, layer, first_pos + t),
+               k_r1_in + t * (ERGO_KV_TOKEN_ELEMS / 2u), half_bytes);
+        memcpy(ergo_kv_v_ptr(c->r1_kv, layer, first_pos + t),
+               v_r1_in + t * (ERGO_KV_TOKEN_ELEMS / 2u), half_bytes);
+    }
+    return true;
+}
+
+static bool test_peer_finish(void *ctx, uint64_t committed_len, char *error, size_t error_size)
+{
+    (void)error;
+    (void)error_size;
+    test_tp2_peer_ctx *c = (test_tp2_peer_ctx *)ctx;
+    c->r1_kv->committed_len = committed_len;
+    c->finish_calls++;
+    return true;
+}
+
 int main(void)
 {
     char error[256];
@@ -187,6 +257,100 @@ int main(void)
         /* Export/import must fail closed on half-width TP=2 KV. */
         CHECK(!ergo_kv_export_file(skv, "/tmp/should_not_exist_tp2.kv", error, sizeof error),
               "strided KV export rejected fail-closed");
+
+        /* 7. Paired TP=2 canonical ERGOKV1 export/import + TP=1 cross-compatibility + corruption guard. */
+        {
+            uint16_t *r1k[ERGO_LAYER_COUNT], *r1v[ERGO_LAYER_COUNT];
+            uint16_t *d0k[ERGO_LAYER_COUNT], *d0v[ERGO_LAYER_COUNT];
+            uint16_t *d1k[ERGO_LAYER_COUNT], *d1v[ERGO_LAYER_COUNT];
+            for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+                const uint64_t cap = ergo_layer_is_global(l) ? max_ctx : (uint64_t)ERGO_LOCAL_WINDOW;
+                r1k[l] = calloc(cap * stride, sizeof(uint16_t));
+                r1v[l] = calloc(cap * stride, sizeof(uint16_t));
+                d0k[l] = calloc(cap * stride, sizeof(uint16_t));
+                d0v[l] = calloc(cap * stride, sizeof(uint16_t));
+                d1k[l] = calloc(cap * stride, sizeof(uint16_t));
+                d1v[l] = calloc(cap * stride, sizeof(uint16_t));
+                CHECK(r1k[l] && r1v[l] && d0k[l] && d0v[l] && d1k[l] && d1v[l], "alloc TP=2 test KV");
+            }
+            ergo_kv_cache *r1kv = NULL, *d0kv = NULL, *d1kv = NULL, *full_kv = NULL;
+            CHECK(ergo_kv_create_external_strided(&r1kv, max_ctx, stride, r1k, r1v, error, sizeof error), "create r1kv");
+            CHECK(ergo_kv_create_external_strided(&d0kv, max_ctx, stride, d0k, d0v, error, sizeof error), "create d0kv");
+            CHECK(ergo_kv_create_external_strided(&d1kv, max_ctx, stride, d1k, d1v, error, sizeof error), "create d1kv");
+            CHECK(ergo_kv_create(&full_kv, max_ctx, false, error, sizeof error), "create full_kv");
+
+            CHECK(ergo_kv_tx_begin(r1kv, 522u, error, sizeof error), "begin r1kv 522");
+            for (uint64_t p = 0u; p < 522u; p++) {
+                for (uint32_t i = 0u; i < stride; i++) {
+                    tk[i] = (uint16_t)((p * 43u + i + 0x5000u) & 0xffffu);
+                    tv[i] = (uint16_t)((p * 59u + i + 0x7000u) & 0xffffu);
+                }
+                for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+                    CHECK(ergo_kv_tx_write(r1kv, l, p, tk, tv), "r1 write");
+                }
+            }
+            CHECK(ergo_kv_tx_commit(r1kv), "commit r1kv 522");
+
+            const char *tp2_path = "/tmp/test_ergo_kv_tp2.ergokv";
+            test_tp2_peer_ctx exp_ctx = { r1kv, 0, 0 };
+            CHECK(ergo_kv_export_file_tp2(skv, tp2_path, test_peer_read, &exp_ctx, error, sizeof error),
+                  "TP=2 canonical export succeeded");
+
+            /* Cross-compatibility: single-rank import must accept TP=2 file and match [R0 || R1]! */
+            CHECK(ergo_kv_import_file(full_kv, tp2_path, error, sizeof error),
+                  "TP=1 import of TP=2 file succeeded");
+            CHECK(full_kv->committed_len == 522u, "full_kv committed_len == 522");
+            CHECK(memcmp(ergo_kv_k_ptr(full_kv, 0u, 521u), ergo_kv_k_ptr(skv, 0u, 521u), stride * 2u) == 0,
+                  "full_kv SWA K R0 half matches");
+            CHECK(memcmp(ergo_kv_k_ptr(full_kv, 0u, 521u) + stride, ergo_kv_k_ptr(r1kv, 0u, 521u), stride * 2u) == 0,
+                  "full_kv SWA K R1 half matches");
+            CHECK(memcmp(ergo_kv_v_ptr(full_kv, 3u, 17u), ergo_kv_v_ptr(skv, 3u, 17u), stride * 2u) == 0,
+                  "full_kv Global V R0 half matches");
+            CHECK(memcmp(ergo_kv_v_ptr(full_kv, 3u, 17u) + stride, ergo_kv_v_ptr(r1kv, 3u, 17u), stride * 2u) == 0,
+                  "full_kv Global V R1 half matches");
+
+            /* Paired TP=2 import into fresh d0kv + d1kv must match fingerprints bit-identically! */
+            test_tp2_peer_ctx imp_ctx = { d1kv, 0, 0 };
+            CHECK(ergo_kv_import_file_tp2(d0kv, tp2_path, test_peer_begin, test_peer_write,
+                                          test_peer_finish, &imp_ctx, error, sizeof error),
+                  "TP=2 import succeeded");
+            CHECK(imp_ctx.begin_calls == 1 && imp_ctx.finish_calls == 1, "peer begin/finish called once");
+            CHECK(ergo_kv_fingerprint(d0kv) == ergo_kv_fingerprint(skv), "d0kv fingerprint matches skv");
+            CHECK(ergo_kv_fingerprint(d1kv) == ergo_kv_fingerprint(r1kv), "d1kv fingerprint matches r1kv");
+
+            /* Negative corruption test: flip 1 byte in payload -> refused BEFORE peer_begin! */
+            FILE *cf = fopen(tp2_path, "r+b");
+            CHECK(cf != NULL, "reopen tp2_path for corruption test");
+            if (cf) {
+                CHECK(fseek(cf, 256, SEEK_SET) == 0, "seek payload");
+                int b = fgetc(cf);
+                CHECK(b != EOF, "read byte");
+                CHECK(fseek(cf, 256, SEEK_SET) == 0, "seek back");
+                fputc(b ^ 0x01, cf);
+                fclose(cf);
+            }
+            const uint64_t fp0_before = ergo_kv_fingerprint(d0kv);
+            const uint64_t fp1_before = ergo_kv_fingerprint(d1kv);
+            test_tp2_peer_ctx bad_ctx = { d1kv, 0, 0 };
+            CHECK(!ergo_kv_import_file_tp2(d0kv, tp2_path, test_peer_begin, test_peer_write,
+                                           test_peer_finish, &bad_ctx, error, sizeof error),
+                  "corrupted TP=2 checkpoint rejected");
+            CHECK(bad_ctx.begin_calls == 0 && bad_ctx.finish_calls == 0,
+                  "peer_begin not invoked on corrupt checkpoint");
+            CHECK(ergo_kv_fingerprint(d0kv) == fp0_before && ergo_kv_fingerprint(d1kv) == fp1_before,
+                  "live R0/R1 KV untouched on corrupt checkpoint");
+            (void)remove(tp2_path);
+
+            ergo_kv_destroy(r1kv);
+            ergo_kv_destroy(d0kv);
+            ergo_kv_destroy(d1kv);
+            ergo_kv_destroy(full_kv);
+            for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {
+                free(r1k[l]); free(r1v[l]);
+                free(d0k[l]); free(d0v[l]);
+                free(d1k[l]); free(d1v[l]);
+            }
+        }
 
         ergo_kv_destroy(skv);
         for (uint32_t l = 0u; l < ERGO_LAYER_COUNT; l++) {

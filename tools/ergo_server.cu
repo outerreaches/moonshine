@@ -1150,9 +1150,9 @@ int main(int argc, char **argv)
              ergo_worker_using_mzg2(st.worker) ? "mzg2" : "raw",
              cfg.worker.exact_mxfp4_prefill ? "exact" : "tiled",
              cfg.worker.tp_peer0 ? "-tp2" : "");
-    /* Disk KV export/import holds only Rank 0's KV slice; keep live truncate reuse
-     * active in TP=2 mode and disable disk prefix checkpoints fail-closed. */
-    prefix_catalog_init(&st.prefix_cat, cfg.worker.tp_peer0 ? NULL : cfg.prefix_dir, cfg.prefix_entries);
+    /* Paired TP=2 canonical ERGOKV1 disk prefix checkpoints are supported in both
+     * single-node and TP=2 modes (single atomic file on Rank 0; zero Sparky disk wear). */
+    prefix_catalog_init(&st.prefix_cat, cfg.prefix_dir, cfg.prefix_entries);
 
     g_listen_fd = bind_listener(cfg.host, cfg.port);
     if (g_listen_fd < 0) {

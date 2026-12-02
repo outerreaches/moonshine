@@ -1262,6 +1262,96 @@ int main(int argc, char **argv)
                 uint32_t st = (hdr.arg0 <= f->committed_len) ? 0u : 1u;
                 if (st == 0u) f->committed_len = hdr.arg0;
                 if (!ergo_tp_send_all(conn.fd0, &st, sizeof(st), err, sizeof(err))) break;
+            } else if (hdr.cmd == ERGO_TP_CMD_EXPORT_KV) {
+                const bool ok_req = (hdr.arg0 == f->committed_len && hdr.arg1 == f->active_layers);
+                uint32_t st = ok_req ? 0u : 1u;
+                if (!ergo_tp_send_all(conn.fd0, &st, sizeof(st), err, sizeof(err))) break;
+                if (ok_req) {
+                    const uint64_t chunk_cap = 256u;
+                    const size_t tok_bytes = (size_t)kR1KVStride * sizeof(uint16_t);
+                    uint16_t *k_buf = (uint16_t *)malloc((size_t)chunk_cap * tok_bytes);
+                    uint16_t *v_buf = (uint16_t *)malloc((size_t)chunk_cap * tok_bytes);
+                    bool send_ok = (k_buf != nullptr && v_buf != nullptr);
+                    for (uint32_t l = 0u; send_ok && l < f->active_layers; ++l) {
+                        const uint64_t live = ergo_layer_is_global(l)
+                                                  ? f->committed_len
+                                                  : (f->committed_len < ERGO_LOCAL_WINDOW
+                                                         ? f->committed_len
+                                                         : (uint64_t)ERGO_LOCAL_WINDOW);
+                        const uint64_t first = f->committed_len - live;
+                        for (uint64_t off = 0u; send_ok && off < live; off += chunk_cap) {
+                            const uint64_t n = (live - off < chunk_cap) ? (live - off) : chunk_cap;
+                            for (uint64_t t = 0u; t < n; ++t) {
+                                const uint64_t pos = first + off + t;
+                                const uint64_t slot = ergo_layer_is_global(l)
+                                                          ? pos
+                                                          : (pos % (uint64_t)f->kv_cap[l]);
+                                memcpy(k_buf + (size_t)t * kR1KVStride,
+                                       f->kv_k_host[l] + slot * kR1KVStride, tok_bytes);
+                                memcpy(v_buf + (size_t)t * kR1KVStride,
+                                       f->kv_v_host[l] + slot * kR1KVStride, tok_bytes);
+                            }
+                            const size_t nbytes = (size_t)n * tok_bytes;
+                            if (!ergo_tp_send_two(conn.fd0, k_buf, nbytes, v_buf, nbytes, err, sizeof(err))) {
+                                send_ok = false;
+                            }
+                        }
+                    }
+                    free(k_buf);
+                    free(v_buf);
+                    if (!send_ok) {
+                        fprintf(stderr, "[ergo-r1] KV export stream error: %s\n", err);
+                        break;
+                    }
+                }
+            } else if (hdr.cmd == ERGO_TP_CMD_IMPORT_KV) {
+                const bool ok_req = (hdr.arg0 <= f->max_context && hdr.arg1 == f->active_layers);
+                uint32_t st = ok_req ? 0u : 1u;
+                if (!ergo_tp_send_all(conn.fd0, &st, sizeof(st), err, sizeof(err))) break;
+                if (ok_req) {
+                    const uint64_t target_len = hdr.arg0;
+                    const uint64_t chunk_cap = 256u;
+                    const size_t tok_bytes = (size_t)kR1KVStride * sizeof(uint16_t);
+                    uint16_t *k_buf = (uint16_t *)malloc((size_t)chunk_cap * tok_bytes);
+                    uint16_t *v_buf = (uint16_t *)malloc((size_t)chunk_cap * tok_bytes);
+                    bool recv_ok = (k_buf != nullptr && v_buf != nullptr);
+                    for (uint32_t l = 0u; recv_ok && l < f->active_layers; ++l) {
+                        const uint64_t live = ergo_layer_is_global(l)
+                                                  ? target_len
+                                                  : (target_len < ERGO_LOCAL_WINDOW
+                                                         ? target_len
+                                                         : (uint64_t)ERGO_LOCAL_WINDOW);
+                        const uint64_t first = target_len - live;
+                        for (uint64_t off = 0u; recv_ok && off < live; off += chunk_cap) {
+                            const uint64_t n = (live - off < chunk_cap) ? (live - off) : chunk_cap;
+                            const size_t nbytes = (size_t)n * tok_bytes;
+                            if (!ergo_tp_recv_all(conn.fd0, k_buf, nbytes, err, sizeof(err)) ||
+                                !ergo_tp_recv_all(conn.fd0, v_buf, nbytes, err, sizeof(err))) {
+                                recv_ok = false;
+                                break;
+                            }
+                            for (uint64_t t = 0u; t < n; ++t) {
+                                const uint64_t pos = first + off + t;
+                                const uint64_t slot = ergo_layer_is_global(l)
+                                                          ? pos
+                                                          : (pos % (uint64_t)f->kv_cap[l]);
+                                memcpy(f->kv_k_host[l] + slot * kR1KVStride,
+                                       k_buf + (size_t)t * kR1KVStride, tok_bytes);
+                                memcpy(f->kv_v_host[l] + slot * kR1KVStride,
+                                       v_buf + (size_t)t * kR1KVStride, tok_bytes);
+                            }
+                        }
+                    }
+                    free(k_buf);
+                    free(v_buf);
+                    if (!recv_ok) {
+                        fprintf(stderr, "[ergo-r1] KV import stream error: %s\n", err);
+                        break;
+                    }
+                    f->committed_len = target_len;
+                    uint32_t done_st = 0u;
+                    if (!ergo_tp_send_all(conn.fd0, &done_st, sizeof(done_st), err, sizeof(err))) break;
+                }
             } else if (hdr.cmd == ERGO_TP_CMD_STEP_START) {
                 if (!run_step(f, conn.fd0, hdr, err, sizeof(err))) {
                     fprintf(stderr, "[ergo-r1] step error: %s\n", err);

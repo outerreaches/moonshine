@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 #define ERGO_TP_MAGIC   UINT64_C(0x4552474F54503201) /* "ERGOTP2\x01" */
-#define ERGO_TP_VERSION 1u
+#define ERGO_TP_VERSION 2u
 
 #define ERGO_TP_DEFAULT_PORT0 51810u /* Activation RPC (link0) */
 #define ERGO_TP_DEFAULT_PORT1 51811u /* Async Tier-2 expert fill / bulk stripe (link1) */
@@ -24,6 +24,8 @@ typedef enum {
     ERGO_TP_CMD_STEP_ABORT   = 6,
     ERGO_TP_CMD_SHUTDOWN     = 7,
     ERGO_TP_CMD_PING         = 8,
+    ERGO_TP_CMD_EXPORT_KV    = 9,
+    ERGO_TP_CMD_IMPORT_KV    = 10,
 } ergo_tp_cmd;
 
 typedef enum {
