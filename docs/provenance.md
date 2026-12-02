@@ -60,6 +60,17 @@ the current K3.1 model identity.
 Model weights are not included and are not covered by this repository's MIT
 license.
 
+### Amazon Ergo (`Amazon-FMR/Ergo`)
+
+The Ergo lane implements the tensor layout, precision contract, and `<ctrl0>..<ctrl100>`
+chat/tool protocol of the official
+[`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) release, pinned at
+revision `5700ec7df58ec686f71aff5705e640c03aa530f9` (`ErgoForCausalLM`, 65 SafeTensors
+shards, 1,275 tensors, official OCP MXFP4 routed experts). Architecture equations and
+transposed-weight contracts were cross-checked against HuggingFace `transformers`
+`modeling_ergo.py` / `conversion_mapping.py` and SGLang PR `#54467`. Model weights
+are not included and remain governed by the Amazon Ergo Open-Weights License.
+
 ### GLM 5.3 Flash, and model-derived goldens
 
 The GLM 5.3 Flash component work references the official

@@ -68,6 +68,20 @@ MIMO26_CPU_TESTS := \
 	tests/test_mimo26_kv \
 	tests/test_mimo26_expert_cache
 
+ERGO_CPU_TESTS := \
+	tests/test_ergo_architecture \
+	tests/test_ergo_config \
+	tests/test_ergo_manifest \
+	tests/test_ergo_bundle \
+	tests/test_ergo_openai \
+	tests/test_ergo_tokenizer \
+	tests/test_ergo_ops \
+	tests/test_ergo_kv \
+	tests/test_ergo_attention \
+	tests/test_ergo_expert_cache \
+	tests/test_ergo_tp \
+	tests/test_ergo_speculate
+
 GLM53_CPU_TESTS := \
 	tests/test_glm53_arch_math \
 	tests/test_glm53_architecture \
@@ -205,6 +219,7 @@ ALL_TESTS := $(CPU_TESTS) $(ASSET_TESTS) $(ROCM_TESTS) $(CHAT_TESTS) \
 .PHONY: all help tests test test-cpu check-model \
 	test-mimo26-schema test-mimo26-checkpoint mimo26-budget \
 	mimo26-layer-parity \
+	test-ergo-schema test-ergo-checkpoint \
 	test-model-layout test-model-components test-engine-init \
 	test-engine-hello test-chat-hello test-state-checkpoint test-tokenizer \
 	test-prefill-2 test-prefill-scale test-prefill-kda-blas \
@@ -662,6 +677,163 @@ tests/test_mimo26_manifest: tests/test_mimo26_manifest.o \
 tests/test_mimo26_architecture: tests/test_mimo26_architecture.o \
 		mimo26_architecture.o k3_safetensors.o k3_json.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+ergo_architecture.o: ergo_architecture.c ergo_architecture.h k3_safetensors.h
+ergo_manifest.o: ergo_manifest.c ergo_manifest.h ergo_architecture.h \
+	k3_safetensors.h k3_json.h
+ergo_config.o: ergo_config.c ergo_config.h ergo_architecture.h k3_json.h
+ergo_config.o: CFLAGS += -fno-fast-math
+ergo_tokenizer.o: ergo_tokenizer.c ergo_tokenizer.h k3_json.h
+tests/test_ergo_tokenizer.o: tests/test_ergo_tokenizer.c ergo_tokenizer.h
+tests/test_ergo_tokenizer: tests/test_ergo_tokenizer.o \
+		ergo_tokenizer.o k3_json.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+ergo_ops.o: ergo_ops.c ergo_ops.h ergo_architecture.h
+ergo_ops.o: CFLAGS += -fno-fast-math
+ergo_kv.o: ergo_kv.c ergo_kv.h ergo_architecture.h
+ergo_attention.o: ergo_attention.c ergo_attention.h ergo_kv.h ergo_ops.h \
+	ergo_architecture.h
+ergo_attention.o: CFLAGS += -fno-fast-math
+tests/test_ergo_ops.o: tests/test_ergo_ops.c ergo_ops.h ergo_architecture.h
+tests/test_ergo_ops.o: CFLAGS += -fno-fast-math
+tests/test_ergo_kv.o: tests/test_ergo_kv.c ergo_kv.h ergo_ops.h \
+	ergo_architecture.h
+tests/test_ergo_attention.o: tests/test_ergo_attention.c ergo_attention.h \
+	ergo_kv.h ergo_ops.h ergo_architecture.h
+tests/test_ergo_attention.o: CFLAGS += -fno-fast-math
+tests/test_ergo_ops: tests/test_ergo_ops.o ergo_ops.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
+tests/test_ergo_kv: tests/test_ergo_kv.o ergo_kv.o ergo_ops.o \
+		ergo_architecture.o k3_safetensors.o k3_json.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
+tests/test_ergo_attention: tests/test_ergo_attention.o ergo_attention.o \
+		ergo_kv.o ergo_ops.o ergo_architecture.o k3_safetensors.o k3_json.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
+ergo_rocm_ops.o: ergo_rocm_ops.cu ergo_rocm_ops.h ergo_architecture.h
+ergo_rocm_ops.o: HIPFLAGS += -fno-fast-math
+tests/test_ergo_rocm_ops.o: tests/test_ergo_rocm_ops.cu ergo_rocm_ops.h \
+	ergo_attention.h ergo_kv.h ergo_ops.h ergo_architecture.h k3_rocm_ops.h
+tests/test_ergo_rocm_ops.o: HIPFLAGS += -fno-fast-math
+tests/test_ergo_rocm_ops: tests/test_ergo_rocm_ops.o ergo_rocm_ops.o \
+		k3_rocm_ops.o ergo_attention.o ergo_kv.o ergo_ops.o \
+		ergo_architecture.o k3_safetensors.o k3_json.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+tools/ergo_m3_parity.o: tools/ergo_m3_parity.cu ergo_rocm_ops.h ergo_ops.h \
+	ergo_kv.h ergo_manifest.h ergo_architecture.h k3_rocm_ops.h k3_safetensors.h
+tools/ergo_m3_parity.o: HIPFLAGS += -fno-fast-math
+tools/ergo_m3_parity: tools/ergo_m3_parity.o ergo_rocm_ops.o k3_rocm_ops.o \
+		ergo_ops.o ergo_manifest.o ergo_architecture.o k3_safetensors.o k3_json.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+ergo_mzg2.o: ergo_mzg2.cu ergo_mzg2.h ergo_manifest.h ergo_architecture.h
+ergo_expert_cache.o: ergo_expert_cache.c ergo_expert_cache.h
+ergo_expert_cache.o: CFLAGS += -fno-fast-math
+tests/test_ergo_expert_cache.o: tests/test_ergo_expert_cache.c ergo_expert_cache.h
+tests/test_ergo_expert_cache: tests/test_ergo_expert_cache.o ergo_expert_cache.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
+ergo_tp.o: ergo_tp.c ergo_tp.h
+tests/test_ergo_tp.o: tests/test_ergo_tp.c ergo_tp.h
+tests/test_ergo_tp: tests/test_ergo_tp.o ergo_tp.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+ergo_speculate.o: ergo_speculate.c ergo_speculate.h
+ergo_speculate.o: CFLAGS += -fno-fast-math
+tests/test_ergo_speculate.o: tests/test_ergo_speculate.c ergo_speculate.h
+tests/test_ergo_speculate: tests/test_ergo_speculate.o ergo_speculate.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
+tools/ergo_tp_probe.o: tools/ergo_tp_probe.c ergo_tp.h
+tools/ergo_tp_probe: tools/ergo_tp_probe.o ergo_tp.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+ergo_bundle.o: ergo_bundle.c ergo_bundle.h ergo_architecture.h k3_json.h \
+	k3_sha256.h k3_safetensors.h
+tests/test_ergo_bundle.o: tests/test_ergo_bundle.c ergo_bundle.h
+tests/test_ergo_bundle: tests/test_ergo_bundle.o ergo_bundle.o \
+		ergo_architecture.o k3_safetensors.o k3_json.o k3_sha256.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+ergo_worker.o: ergo_worker.cu ergo_worker.h ergo_bundle.h ergo_mzg2.h \
+	ergo_rocm_ops.h ergo_ops.h ergo_kv.h ergo_config.h ergo_manifest.h \
+	ergo_architecture.h ergo_expert_cache.h ergo_speculate.h ergo_tp.h \
+	k3_rocm_ops.h k3_io_uring.h k3_safetensors.h k3_sha256.h
+ergo_worker.o: HIPFLAGS += -fno-fast-math
+tests/ergo_m4_gate.o: tests/ergo_m4_gate.cu ergo_worker.h ergo_ops.h \
+	ergo_kv.h ergo_config.h ergo_manifest.h ergo_architecture.h
+tests/ergo_m4_gate.o: HIPFLAGS += -fno-fast-math
+tests/ergo_m4_gate: tests/ergo_m4_gate.o ergo_worker.o ergo_bundle.o \
+		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_ops.o ergo_kv.o \
+		ergo_config.o ergo_manifest.o ergo_architecture.o ergo_expert_cache.o \
+		ergo_speculate.o ergo_tp.o k3_io_uring.o k3_safetensors.o k3_json.o k3_sha256.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+tests/ergo_tp2_parity_gate.o: tests/ergo_tp2_parity_gate.cu ergo_worker.h
+tests/ergo_tp2_parity_gate.o: HIPFLAGS += -fno-fast-math
+tests/ergo_tp2_parity_gate: tests/ergo_tp2_parity_gate.o ergo_worker.o \
+		ergo_bundle.o ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_ops.o \
+		ergo_kv.o ergo_config.o ergo_manifest.o ergo_architecture.o \
+		ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_io_uring.o k3_safetensors.o \
+		k3_json.o k3_sha256.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+tools/ergo_tp_follower.o: tools/ergo_tp_follower.cu ergo_tp.h ergo_mzg2.h \
+	ergo_rocm_ops.h ergo_ops.h ergo_config.h ergo_architecture.h \
+	k3_rocm_ops.h k3_safetensors.h k3_sha256.h
+tools/ergo_tp_follower.o: HIPFLAGS += -fno-fast-math
+tools/ergo_tp_follower: tools/ergo_tp_follower.o ergo_tp.o ergo_mzg2.o \
+		ergo_rocm_ops.o k3_rocm_ops.o ergo_ops.o ergo_config.o \
+		ergo_architecture.o k3_safetensors.o k3_json.o k3_sha256.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+tools/transcode_ergo_mzg2_layer.o: tools/transcode_ergo_mzg2_layer.cu \
+	ergo_mzg2.h ergo_manifest.h ergo_architecture.h k3_safetensors.h
+tools/transcode_ergo_mzg2_layer: tools/transcode_ergo_mzg2_layer.o \
+		ergo_mzg2.o ergo_manifest.o ergo_architecture.o \
+		k3_safetensors.o k3_json.o
+	$(HIPCC) $(HIPFLAGS) -o $@ $^ $(ROCM_LDLIBS)
+tools/ergo_mzg2_contention_gate.o: tools/ergo_mzg2_contention_gate.cu \
+	ergo_mzg2.h ergo_worker.h k3_io_uring.h k3_rocm_ops.h k3_safetensors.h
+tools/ergo_mzg2_contention_gate.o: HIPFLAGS += -fno-fast-math
+tools/ergo_mzg2_contention_gate: tools/ergo_mzg2_contention_gate.o \
+		ergo_worker.o ergo_bundle.o ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o \
+		ergo_ops.o ergo_kv.o ergo_config.o ergo_manifest.o \
+		ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_io_uring.o \
+		k3_safetensors.o k3_json.o k3_sha256.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+tools/ergo_chat_cli.o: tools/ergo_chat_cli.cu ergo_worker.h ergo_tokenizer.h ergo_speculate.h
+tools/ergo_chat_cli.o: HIPFLAGS += -fno-fast-math
+tools/ergo_chat_cli: tools/ergo_chat_cli.o ergo_worker.o ergo_bundle.o \
+		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_tokenizer.o \
+		ergo_ops.o ergo_kv.o ergo_config.o ergo_manifest.o \
+		ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_io_uring.o \
+		k3_safetensors.o k3_json.o k3_sha256.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+ergo_openai.o: ergo_openai.c ergo_openai.h ergo_tokenizer.h k3_json.h
+ergo_openai.o: CFLAGS += -fno-fast-math
+tests/test_ergo_openai.o: tests/test_ergo_openai.c ergo_openai.h k3_json.h
+tests/test_ergo_openai: tests/test_ergo_openai.o ergo_openai.o k3_json.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
+tools/ergo_server.o: tools/ergo_server.cu ergo_worker.h ergo_tokenizer.h \
+	ergo_openai.h k3_server_slot.h
+tools/ergo_server.o: HIPFLAGS += -fno-fast-math
+tools/ergo_server: tools/ergo_server.o ergo_worker.o ergo_bundle.o \
+		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_tokenizer.o \
+		ergo_openai.o k3_server_slot.o ergo_ops.o ergo_kv.o ergo_config.o \
+		ergo_manifest.o ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o \
+		k3_io_uring.o k3_safetensors.o k3_json.o k3_sha256.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+tests/test_ergo_architecture.o: tests/test_ergo_architecture.c \
+	ergo_architecture.h k3_safetensors.h
+tests/test_ergo_config.o: tests/test_ergo_config.c ergo_config.h \
+	ergo_architecture.h
+tests/test_ergo_config.o: CFLAGS += -fno-fast-math
+tests/test_ergo_manifest.o: tests/test_ergo_manifest.c ergo_manifest.h \
+	ergo_architecture.h k3_safetensors.h
+tests/test_ergo_official.o: tests/test_ergo_official.c ergo_config.h \
+	ergo_manifest.h ergo_architecture.h k3_safetensors.h
+tests/test_ergo_architecture: tests/test_ergo_architecture.o \
+		ergo_architecture.o k3_safetensors.o k3_json.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+tests/test_ergo_config: tests/test_ergo_config.o \
+		ergo_config.o ergo_architecture.o k3_json.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
+tests/test_ergo_manifest: tests/test_ergo_manifest.o \
+		ergo_manifest.o ergo_architecture.o k3_safetensors.o k3_json.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+tests/test_ergo_official: tests/test_ergo_official.o ergo_config.o \
+		ergo_manifest.o ergo_architecture.o k3_safetensors.o k3_json.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
 tests/test_glm53_architecture: tests/test_glm53_architecture.o \
 		glm53_architecture.o k3_safetensors.o k3_json.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
@@ -1356,12 +1528,22 @@ test-k31-bundle-roundtrip: tests/test_k3_bundle
 # list and pulled in glm53_static_loader.o, which is a .cu. That built fine on a
 # developer box with ROCm installed and failed in CI, which is the only place the
 # claim "portable" was ever actually tested.
-test-cpu: $(PORTABLE_CPU_TESTS) test-glm53-phase4 test-glm53-phase5a \
+test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-phase5a \
 		tests/test_glm53_fp8_dynamic tests/test_glm53_process_memory \
 		tests/test_glm53_static_layout \
 		test-cache-analyzer \
 	test-prefill-screen-analyzer test-anchor-recovery-analyzer \
 	test-mzg2-bundle test-k31-checkpoint test-placement test-k31-bundle-roundtrip
+	./tests/test_ergo_architecture
+	./tests/test_ergo_config
+	./tests/test_ergo_manifest
+	./tests/test_ergo_bundle
+	./tests/test_ergo_openai
+	./tests/test_ergo_tokenizer
+	./tests/test_ergo_ops
+	./tests/test_ergo_kv
+	./tests/test_ergo_attention
+	./tests/test_ergo_expert_cache
 	./tests/test_k3_expert_cache
 	./tests/test_k3_bundle
 	./tests/test_k3_safetensors_file
@@ -1548,12 +1730,46 @@ test-reduction-qualification: check-model \
 	./tests/test_k3_tokenizer "$(MOONSHINE_MODEL)"
 	./tests/test_k3_engine_hello "$(MOONSHINE_MODEL)" q8 32 8192
 
+.PHONY: ergo test-ergo-schema test-ergo-checkpoint
+ergo: tools/ergo_server tools/ergo_chat_cli tools/ergo_tp_follower \
+		tools/ergo_tp_probe tools/transcode_ergo_mzg2_layer
+
+test-ergo-schema: $(ERGO_CPU_TESTS)
+	./tests/test_ergo_architecture
+	./tests/test_ergo_config
+	./tests/test_ergo_manifest
+	./tests/test_ergo_bundle
+	./tests/test_ergo_openai
+	./tests/test_ergo_tokenizer
+	./tests/test_ergo_ops
+	./tests/test_ergo_kv
+	./tests/test_ergo_attention
+	./tests/test_ergo_expert_cache
+	./tests/test_ergo_tp
+	./tests/test_ergo_speculate
+	$(PYTHON) tools/ergo_budget.py
+
+test-ergo-checkpoint: tests/test_ergo_official
+	@test -n "$(ERGO_ROOT)" || { echo "error: set ERGO_ROOT=/path/to/Amazon-FMR__Ergo-MXFP4"; exit 2; }
+	./tests/test_ergo_official "$(ERGO_ROOT)"
+
 clean:
 	rm -f libmoonshine.a moonshine-chat moonshine-server \
 		k3_chat_cli.o k3_server.o k3_server_slot.o k3_q8_codec.o \
 		tools/transcode_mzg2_layer tools/transcode_mzg2_layer.o \
 		tools/bench_k31_dsa tools/bench_k31_dsa.o \
 		tools/screen_static_q8 tools/screen_static_q8.o \
+		tools/ergo_m3_parity tools/ergo_m3_parity.o \
+		tools/transcode_ergo_mzg2_layer tools/transcode_ergo_mzg2_layer.o \
+		tools/ergo_mzg2_contention_gate tools/ergo_mzg2_contention_gate.o \
+		tools/ergo_chat_cli tools/ergo_chat_cli.o \
+		tools/ergo_server tools/ergo_server.o \
+		tools/ergo_tp_follower tools/ergo_tp_follower.o \
+		tools/ergo_tp_probe tools/ergo_tp_probe.o \
+		tests/ergo_m4_gate tests/ergo_m4_gate.o \
+		tests/ergo_tp2_parity_gate tests/ergo_tp2_parity_gate.o \
+		tests/test_ergo_official tests/test_ergo_rocm_ops \
+		ergo_*.o $(ERGO_CPU_TESTS) \
 		$(K3_OBJS) $(GLM53_OBJS) tests/*.o $(ALL_TESTS)
 
 mimo26_tokenizer.o: mimo26_tokenizer.c mimo26_tokenizer.h k3_json.h

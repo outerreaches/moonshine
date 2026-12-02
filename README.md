@@ -34,7 +34,7 @@ compatibility, but is not a public K3.1 API value.
 
 ## Which model are you running?
 
-This tree contains **three model lanes at different maturities**, and they do not
+This tree contains **four model lanes at different maturities**, and they do not
 share an entry point. Read this before following any command below, because `make`
 alone builds only the K3.1 binaries and the K3.1 instructions will not run the
 others.
@@ -42,10 +42,12 @@ others.
 | Lane | Entry point | Built by | State |
 |---|---|---|---|
 | **Kimi K3.1 Pro** | `moonshine-chat`, `moonshine-server` | `make` (default) | The current research-preview engine documented throughout this README; natural-context evidence ends at 63,971 tokens |
+| **Amazon Ergo (1.1T / 55B active)** | `tools/ergo_server`, `tools/ergo_tp_follower`, `tools/ergo_supervise.py` | `make ergo` — **not** in the default build | Single-node & two-node **Hybrid `TP=2 + EP=2`**, qualified to 24,780 tokens with paired disk KV checkpoints and `SIGKILL` recovery. See [Running Amazon Ergo](#running-amazon-ergo) and [docs/ergo.md](docs/ergo.md) |
 | **MiMo V2.6 Flash** | `tools/mimo26_server`, `tools/mimo26_supervise.py` | `make tools/mimo26_server` — **not** in the default build | Served, immutable releases, qualified. See [Running MiMo V2.6 Flash](#running-mimo-v26-flash) |
 | **GLM 5.3 Flash** | none in this tree | component objects only | **Not servable from here.** See [GLM 5.3 Flash status](#glm-53-flash-status) |
 
 If a command says `moonshine-server` it is the K3.1 engine. If it says
+`ergo_server` / `ergo_tp_follower` it is Amazon Ergo. If it says
 `mimo26_server` it is MiMo. There is no GLM server. Historical Kimi K3 commands
 and results are retained only in the explicitly marked historical sections.
 
@@ -242,6 +244,69 @@ a K3.1 result.
 
 These are model-free synthetic gates. They do not establish that a complete
 checkpoint loads or generates correct text.
+
+## Running Amazon Ergo
+
+Moonshine supports **`Amazon-FMR/Ergo`** (1.1T total / 55B active MoE, 64 layers:
+1 dense + 63 routed MoE with 256 MXFP4 experts top-8, 48 local SWA-512 GPT-J RoPE
+layers + 16 global NoPE layers, FP32 residual stream with `ErgoResidual` gate) on
+one AMD `gfx1151` host or across **two `gfx1151` hosts in Hybrid `TP=2 + EP=2` mode**
+over dual USB4 / Ethernet links.
+
+**It is not in the default build.** Build the Ergo binaries and run its portable
+CPU test suite with:
+
+```sh
+make test-ergo-schema
+make -j8 ergo
+```
+
+### Quick start (two-node Hybrid `TP=2 + EP=2`)
+
+In `TP=2 + EP=2` mode, attention, shared experts, dense Layer 0, and LM head are
+split 50/50 across both GPUs while all routed NVMe streaming stays on Rank 0's fast
+SSD; Rank 1 holds only a `19.38 GiB` static slice plus an exclusive L2 RAM expert
+pool (`68 + 45 = 113/256` experts = `44.1%` of the 1.1T model resident in RAM) with
+zero Rank-1 NVMe reads.
+
+```sh
+# 1. Build standalone bit-exact MZG2-Ergo bundle (508.99 GiB, saves 74 GiB)
+python3 tools/ergo_build_bundle.py \
+  --src /path/to/Amazon-FMR__Ergo-MXFP4 \
+  --out /path/to/Amazon-FMR__Ergo-MZG2 --verify-gpu
+
+# 2. Extract Rank 1's 19.38 GiB static slice and copy it to Rank 1
+python3 tools/ergo_build_r1_static.py \
+  --src /path/to/Amazon-FMR__Ergo-MZG2 \
+  --dst /path/to/ergo-tp2-r1 --max-layers 64
+
+# 3. On Rank 1: start the persistent follower
+./tools/ergo_tp_follower \
+  --r1-dir /path/to/ergo-tp2-r1 \
+  --bind0 <R1_IP0>:51810 --bind1 <R1_IP1>:51811 \
+  --max-layers 64 --context 65536 --chunk 2048 \
+  --r1-slots-per-layer 45 --static-q8
+
+# 4. On Rank 0: start the supervised OpenAI-compatible HTTP/SSE server
+python3 tools/ergo_supervise.py --port 8080 --startup-seconds 240 --max-swap-mib 1 -- \
+  ./tools/ergo_server --host 0.0.0.0 --port 8080 \
+  --root /path/to/Amazon-FMR__Ergo-MZG2 \
+  --context 65536 --cache-slots 68 --cache-half-life 16 --chunk 2048 \
+  --static-q8 --prompt-lookup 5 \
+  --prefix-dir /path/to/ergo-prefix-cache --prefix-entries 16 \
+  --tp-peer0 <R1_IP0>:51810 --tp-peer1 <R1_IP1>:51811 \
+  --api-key "$MOONSHINE_API_KEY"
+```
+
+Measured on 192 GB + 128 GB `gfx1151` hosts over dual USB4 (`VmSwap = 0.00 MiB` on
+both hosts): **`2.07 tok/s`** plain decode (`87.1%` hit), **`2.29–2.30 tok/s`** with
+zero-cost prompt-lookup speculation (`--prompt-lookup 5`, bit-exact), **`19.4 tok/s`**
+sustained warm prefill, **24,780-token** needle-gate pass, paired canonical `ERGOKV1`
+disk KV prefix reuse, and verified `SIGKILL` supervisor recovery.
+
+See [docs/ergo.md](docs/ergo.md) for the complete single-node and `TP=2 + EP=2`
+reproduction guide, memory budgeting, `systemd --user` templates, and qualification
+commands.
 
 ## Running MiMo V2.6 Flash
 

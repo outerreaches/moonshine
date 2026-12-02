@@ -20,6 +20,11 @@ bool k3_sha256_file_matches(const char *path,
                             char *error,
                             size_t error_size);
 
+bool k3_sha256_file_digest(const char *path,
+                           uint8_t out_digest[32],
+                           char *error,
+                           size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif
