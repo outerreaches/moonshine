@@ -208,7 +208,7 @@ def build_r1_static(src_bundle: Path, dst_dir: Path, max_layers: int) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", required=True, type=Path, help="Source Ergo-MZG2 bundle dir on Gorgon")
+    ap.add_argument("--src", required=True, type=Path, help="Source Ergo-MZG2 bundle directory on Rank 0")
     ap.add_argument("--dst", required=True, type=Path, help="Destination dir for Rank-1 static bundle")
     ap.add_argument("--max-layers", type=int, default=64, help="Layers to slice (4 for parity, 64 for full)")
     args = ap.parse_args()

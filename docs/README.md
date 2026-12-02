@@ -3,7 +3,7 @@
 Start with [getting-started.md](getting-started.md), then
 [architecture.md](architecture.md). The rest is grouped by what it is for.
 [The README's lane table](../README.md#which-model-are-you-running) decides which
-of these apply to the binary you are running — the three lanes do not share an
+of these apply to the binary you are running — the four lanes do not share an
 entry point.
 
 ## Using it
@@ -28,6 +28,12 @@ entry point.
 Each states its criteria, what passed, and — usually the more useful half — what
 it does **not** license. They are dated records rather than current
 documentation; where one disagrees with the code, the code is newer.
+
+## Amazon Ergo (`Amazon-FMR/Ergo`)
+
+| Doc | What it covers |
+|---|---|
+| [ergo.md](ergo.md) | Model contract, standalone MZG2-Ergo bundle, single-node serving, two-node Hybrid `TP=2 + EP=2`, paired disk KV checkpoints, and qualification gates |
 
 ## MiMo V2.6 Flash
 

@@ -11,6 +11,42 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
 
 ### Added
 
+- **A new model lane: Amazon Ergo (`Amazon-FMR/Ergo`, 1.1T total / 55B active MoE)**,
+  built via `make ergo` (separate from the default K3.1 build) and documented in
+  `docs/ergo.md`. Supports both single-node unified-memory streaming and two-node
+  **Hybrid `TP=2 + EP=2`** distributed inference:
+  - Strict fail-closed loader for pinned revision `5700ec7df58ec686f71aff5705e640c03aa530f9`
+    (64 layers: Layer 0 dense ReLU² + 63 MoE layers with 256 MXFP4 top-8 experts,
+    48 local SWA-512 GPT-J float64-angle RoPE layers + 16 global NoPE layers,
+    end-to-end FP32 residual stream with orthogonal `ErgoResidual` gate, native C
+    262,144-vocab SentencePiece BPE tokenizer with `<ctrl0>..<ctrl100>` framing and
+    control-token sanitization).
+  - **4-model MZG2-Ergo** bit-exact wave32 rANS expert codec (`ergo_mzg2.[h/cu]`,
+    `tools/ergo_build_bundle.py`) compressing the 65-shard checkpoint from `583.00 GiB`
+    to a `508.99 GiB` standalone bundle (`16,128/16,128` experts GPU-verified bit-exact)
+    with zero NVMe contention.
+  - **Hybrid `TP=2 + EP=2` distributed engine** (`ergo_tp.[ch]`, `tools/ergo_tp_follower.cu`,
+    `tools/ergo_build_r1_static.py`, `tools/ergo_tp_probe.c`): 50/50 TP split of
+    attention, dense Layer 0, shared experts, and LM head + exclusive 2-tier L1/L2
+    global Decayed-LFU expert RAM pool (`--cache-half-life 16`), keeping 100% of NVMe
+    reads on Rank 0 and requiring only a `19.38 GiB` static slice on Rank 1.
+  - **`gfx1151` WMMA prefill + wave32 decode optimizations**: `Q8_128 64×64 K64` and
+    `MXFP4 32×32 K64` WMMA prefill kernels, wave32-shuffle MXFP4 decode GEMV with
+    fused ReLU², fused `add_post_norm_residual_blend`, dedicated Rank-0 `demote_stream`,
+    and Sparky 2-stream MoE overlap.
+  - **Zero-cost prompt-lookup n-gram speculation (`ergo_speculate.[ch]`, `--prompt-lookup 5`)**
+    with batched multi-row LM-head verification and exact SWA-512 partial-commit rollback
+    on both ranks (`+18.4%` decode on matching refactors, 100% bit-exact).
+  - **Paired `TP=2` canonical disk KV prefix checkpoints** (`ERGO_TP_CMD_EXPORT_KV` /
+    `IMPORT_KV`, `ergo_kv_export_file_tp2` / `ergo_kv_import_file_tp2`): single atomic
+    `ERGOKV1` file on Rank 0 with pre-mutation double-CRC64 validation and
+    `POSIX_FADV_DONTNEED`, 100% byte-compatible with single-rank checkpoints and zero
+    Rank-1 disk wear.
+  - Qualified on 192 GB + 128 GB `gfx1151` dual-USB4 hosts (`VmSwap = 0.00 MiB` on both
+    hosts): `2.07 tok/s` plain decode (`2.29–2.30 tok/s` prompt-lookup), `19.4 tok/s`
+    sustained warm prefill, 24,780-token long-context needle gate pass, live paired
+    disk KV reuse pass, and live `SIGKILL` supervisor recovery pass (`tools/ergo_supervise.py`).
+
 - **A second model lane: MiMo V2.6 Flash**, served by `tools/mimo26_server`
   under `tools/mimo26_supervise.py`. It is built separately (`make
   tools/mimo26_server`), is not in the default build, and shares no entry point

@@ -1730,6 +1730,10 @@ test-reduction-qualification: check-model \
 	./tests/test_k3_tokenizer "$(MOONSHINE_MODEL)"
 	./tests/test_k3_engine_hello "$(MOONSHINE_MODEL)" q8 32 8192
 
+.PHONY: ergo test-ergo-schema test-ergo-checkpoint
+ergo: tools/ergo_server tools/ergo_chat_cli tools/ergo_tp_follower \
+		tools/ergo_tp_probe tools/transcode_ergo_mzg2_layer
+
 test-ergo-schema: $(ERGO_CPU_TESTS)
 	./tests/test_ergo_architecture
 	./tests/test_ergo_config
@@ -1760,7 +1764,10 @@ clean:
 		tools/ergo_mzg2_contention_gate tools/ergo_mzg2_contention_gate.o \
 		tools/ergo_chat_cli tools/ergo_chat_cli.o \
 		tools/ergo_server tools/ergo_server.o \
+		tools/ergo_tp_follower tools/ergo_tp_follower.o \
+		tools/ergo_tp_probe tools/ergo_tp_probe.o \
 		tests/ergo_m4_gate tests/ergo_m4_gate.o \
+		tests/ergo_tp2_parity_gate tests/ergo_tp2_parity_gate.o \
 		tests/test_ergo_official tests/test_ergo_rocm_ops \
 		ergo_*.o $(ERGO_CPU_TESTS) \
 		$(K3_OBJS) $(GLM53_OBJS) tests/*.o $(ALL_TESTS)

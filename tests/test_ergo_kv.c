@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <unistd.h>
 
 static int fail_count = 0;
 
@@ -291,7 +292,8 @@ int main(void)
             }
             CHECK(ergo_kv_tx_commit(r1kv), "commit r1kv 522");
 
-            const char *tp2_path = "/tmp/test_ergo_kv_tp2.ergokv";
+            char tp2_path[128];
+            snprintf(tp2_path, sizeof tp2_path, "/tmp/test_ergo_kv_tp2_%ld.ergokv", (long)getpid());
             test_tp2_peer_ctx exp_ctx = { r1kv, 0, 0 };
             CHECK(ergo_kv_export_file_tp2(skv, tp2_path, test_peer_read, &exp_ctx, error, sizeof error),
                   "TP=2 canonical export succeeded");
