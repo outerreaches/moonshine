@@ -51,6 +51,16 @@ bool k3_io_uring_submit_at(k3_io_uring *ring,
                            char *error,
                            size_t error_size);
 
+/* Submit a batch of fixed-buffer reads with per-request byte offsets inside
+ * each registered buffer in ONE io_uring_enter syscall (zero head-of-line
+ * blocking across striped dual-NVMe drives on a single ring). */
+bool k3_io_uring_submit_batch_at(k3_io_uring *ring,
+                                 const k3_io_request *requests,
+                                 const uint64_t *buffer_offsets,
+                                 uint16_t request_count,
+                                 char *error,
+                                 size_t error_size);
+
 /*
  * Wait for at least one completion and drain up to capacity entries.
  * Negative completion results are returned to the caller unchanged.

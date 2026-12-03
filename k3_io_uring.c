@@ -275,61 +275,95 @@ bool k3_io_uring_submit(k3_io_uring *ring,
     return true;
 }
 
+bool k3_io_uring_submit_batch_at(k3_io_uring *ring,
+                                 const k3_io_request *requests,
+                                 const uint64_t *buffer_offsets,
+                                 uint16_t request_count,
+                                 char *error,
+                                 size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!ring || !requests || request_count == 0 ||
+        request_count > ring->buffer_count - ring->outstanding) {
+        k3_io_error(error, error_size, "invalid io_uring submit_batch_at arguments");
+        return false;
+    }
+    unsigned head = __atomic_load_n(ring->sq_head, __ATOMIC_ACQUIRE);
+    unsigned tail = __atomic_load_n(ring->sq_tail, __ATOMIC_RELAXED);
+    if (request_count > *ring->sq_entries - (tail - head)) {
+        k3_io_error(error, error_size, "io_uring submission queue is full");
+        return false;
+    }
+    for (uint16_t i = 0; i < request_count; i++) {
+        const k3_io_request *request = &requests[i];
+        const uint64_t boff = buffer_offsets ? buffer_offsets[i] : 0u;
+        if (request->fd < 0 || request->bytes == 0 ||
+            request->buffer_index >= ring->buffer_count ||
+            boff > ring->buffers[request->buffer_index].iov_len ||
+            request->bytes > ring->buffers[request->buffer_index].iov_len - boff ||
+            ring->buffer_state[request->buffer_index].busy) {
+            k3_io_error(error, error_size,
+                        "invalid or busy fixed-buffer submit_batch_at request");
+            return false;
+        }
+        for (uint16_t j = 0; j < i; j++) {
+            if (requests[j].buffer_index == request->buffer_index) {
+                k3_io_error(error, error_size,
+                            "duplicate fixed buffer in submit_batch_at batch");
+                return false;
+            }
+        }
+    }
+
+    for (uint16_t i = 0; i < request_count; i++) {
+        const k3_io_request *request = &requests[i];
+        const uint64_t boff = buffer_offsets ? buffer_offsets[i] : 0u;
+        unsigned index = tail & *ring->sq_mask;
+        struct io_uring_sqe *sqe = &ring->sqes[index];
+        memset(sqe, 0, sizeof(*sqe));
+        sqe->opcode = IORING_OP_READ_FIXED;
+        sqe->fd = request->fd;
+        sqe->off = request->offset;
+        sqe->addr = (uint64_t)(uintptr_t)
+            ring->buffers[request->buffer_index].iov_base + boff;
+        sqe->len = request->bytes;
+        sqe->buf_index = request->buffer_index;
+        sqe->user_data = request->buffer_index;
+        ring->sq_array[index] = index;
+        ring->buffer_state[request->buffer_index].busy = true;
+        ring->buffer_state[request->buffer_index].user_data =
+            request->user_data;
+        tail++;
+    }
+    __atomic_store_n(ring->sq_tail, tail, __ATOMIC_RELEASE);
+
+    unsigned submitted = 0;
+    while (submitted < request_count) {
+        int result = (int)syscall(SYS_io_uring_enter, ring->fd,
+                                  request_count - submitted,
+                                  0, 0, NULL, 0);
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0) {
+            if (result < 0) {
+                k3_io_errno(error, error_size, "io_uring submit_batch_at");
+            } else {
+                k3_io_error(error, error_size,
+                            "io_uring submit_batch_at made no progress");
+            }
+            return false;
+        }
+        submitted += (unsigned)result;
+    }
+    ring->outstanding += request_count;
+    return true;
+}
+
 bool k3_io_uring_submit_at(k3_io_uring *ring,
                            const k3_io_request *request,
                            uint64_t buffer_offset,
                            char *error,
                            size_t error_size) {
-    if (error && error_size) error[0] = '\0';
-    if (!ring || !request || ring->outstanding >= ring->buffer_count) {
-        k3_io_error(error, error_size, "invalid io_uring submit_at arguments");
-        return false;
-    }
-    unsigned head = __atomic_load_n(ring->sq_head, __ATOMIC_ACQUIRE);
-    unsigned tail = __atomic_load_n(ring->sq_tail, __ATOMIC_RELAXED);
-    if (1u > *ring->sq_entries - (tail - head)) {
-        k3_io_error(error, error_size, "io_uring submission queue is full");
-        return false;
-    }
-    if (request->fd < 0 || request->bytes == 0 ||
-        request->buffer_index >= ring->buffer_count ||
-        buffer_offset > ring->buffers[request->buffer_index].iov_len ||
-        request->bytes > ring->buffers[request->buffer_index].iov_len - buffer_offset ||
-        ring->buffer_state[request->buffer_index].busy) {
-        k3_io_error(error, error_size, "invalid or busy fixed-buffer submit_at request");
-        return false;
-    }
-    unsigned index = tail & *ring->sq_mask;
-    struct io_uring_sqe *sqe = &ring->sqes[index];
-    memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_READ_FIXED;
-    sqe->fd = request->fd;
-    sqe->off = request->offset;
-    sqe->addr = (uint64_t)(uintptr_t)ring->buffers[request->buffer_index].iov_base + buffer_offset;
-    sqe->len = request->bytes;
-    sqe->buf_index = request->buffer_index;
-    sqe->user_data = request->buffer_index;
-    ring->sq_array[index] = index;
-    ring->buffer_state[request->buffer_index].busy = true;
-    ring->buffer_state[request->buffer_index].user_data = request->user_data;
-    tail++;
-    __atomic_store_n(ring->sq_tail, tail, __ATOMIC_RELEASE);
-
-    for (;;) {
-        int result = (int)syscall(SYS_io_uring_enter, ring->fd, 1, 0, 0, NULL, 0);
-        if (result < 0 && errno == EINTR) continue;
-        if (result <= 0) {
-            if (result < 0) {
-                k3_io_errno(error, error_size, "io_uring submit_at");
-            } else {
-                k3_io_error(error, error_size, "io_uring submit_at made no progress");
-            }
-            return false;
-        }
-        break;
-    }
-    ring->outstanding += 1u;
-    return true;
+    return k3_io_uring_submit_batch_at(ring, request, &buffer_offset, 1u,
+                                       error, error_size);
 }
 
 bool k3_io_uring_wait(k3_io_uring *ring,

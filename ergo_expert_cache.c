@@ -725,6 +725,70 @@ bool ergo_expert_cache_reserve_remote_demotion(ergo_expert_cache *c,
     return true;
 }
 
+bool ergo_expert_cache_reserve_remote_decode_admit(ergo_expert_cache *c,
+                                                   uint16_t           layer,
+                                                   uint16_t           expert_id,
+                                                   const uint8_t     *protected_experts,
+                                                   uint32_t          *out_remote_slot)
+{
+    if (out_remote_slot) *out_remote_slot = ERGO_EXPERT_CACHE_NO_SLOT;
+    if (!c || c->remote_slots == 0u || layer >= c->layer_count ||
+        expert_id >= c->experts_per_layer || !out_remote_slot) {
+        return false;
+    }
+    const ExpertMeta *em = &c->experts[expert_idx(c, layer, expert_id)];
+    if (em->slot != ERGO_EXPERT_CACHE_NO_SLOT) {
+        return false;
+    }
+    const double step_weight =
+        is_global_policy(c->policy)
+            ? ((layer == 0u) ? (c->global_weight_scale * c->inv_decay_per_token)
+                             : c->global_weight_scale)
+            : (c->layer_weight_scale[layer] * c->inv_decay_per_token);
+    const double prospective = em->raw_score + step_weight;
+    uint32_t dst = ERGO_EXPERT_CACHE_NO_SLOT;
+    bool evicted = false;
+    if (!select_slot(c, c->local_slots, c->total_slots, layer,
+                     protected_experts, NULL, prospective, c->admission_filter,
+                     &dst, &evicted)) {
+        return false;
+    }
+    SlotEntry *se = &c->slots[dst];
+    if (evicted && se->occupied) {
+        ExpertMeta *vm = &c->experts[expert_idx(c, se->layer, se->expert)];
+        if (vm->slot == dst) {
+            vm->slot = ERGO_EXPERT_CACHE_NO_SLOT;
+        }
+        c->stats.evictions++;
+    }
+    se->occupied = false;
+    se->filling = true;
+    se->layer = layer;
+    se->expert = expert_id;
+    *out_remote_slot = dst;
+    return true;
+}
+
+void ergo_expert_cache_complete_remote_decode_admit(ergo_expert_cache *c,
+                                                    uint32_t           remote_slot,
+                                                    uint16_t           layer,
+                                                    uint16_t           expert_id)
+{
+    if (!c || layer >= c->layer_count || expert_id >= c->experts_per_layer) {
+        return;
+    }
+    const double step_weight = is_global_policy(c->policy)
+                                   ? c->global_weight_scale
+                                   : c->layer_weight_scale[layer];
+    ExpertMeta *em = &c->experts[expert_idx(c, layer, expert_id)];
+    em->raw_score += step_weight;
+    em->last_touch = ++c->touch_counter;
+    em->touch_count++;
+    if (remote_slot != ERGO_EXPERT_CACHE_NO_SLOT) {
+        ergo_expert_cache_complete_remote_fill(c, remote_slot, layer, expert_id);
+    }
+}
+
 void ergo_expert_cache_complete_remote_fill(ergo_expert_cache *c,
                                             uint32_t           remote_slot,
                                             uint16_t           layer,

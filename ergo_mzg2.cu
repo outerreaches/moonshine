@@ -208,7 +208,13 @@ __global__ void ergo_mzg2_decode_tiles_kernel(
                 fast_lut[idx] = 0u;
             } else {
                 const uint32_t v = gm->values[sym];
-                fast_lut[idx] = ((f - 1u) << 20u) | ((idx - c) << 8u) | v;
+                if (expect_packed) {
+                    /* Packed values are 4-bit (0..15): store f directly in [31:19] (13 bits),
+                     * (idx-c) in [18:7] (12 bits), v in [3:0] to avoid +1 per nibble. */
+                    fast_lut[idx] = (f << 19u) | ((idx - c) << 7u) | (v & 0xfu);
+                } else {
+                    fast_lut[idx] = ((f - 1u) << 20u) | ((idx - c) << 8u) | v;
+                }
             }
         }
     }
@@ -297,8 +303,10 @@ __global__ void ergo_mzg2_decode_tiles_kernel(
 #pragma unroll
                 for (uint32_t sub = 0u; sub < 8u; ++sub) {
                     const uint32_t e = fast_lut[state & (ERGO_MZG2_MODEL_TOTAL - 1u)];
-                    state = ((e >> 20u) + 1u) * (state >> kScaleBits) +
-                            ((e >> 8u) & 0xfffu);
+                    /* freq in [1, 4096] (< 2^13) and (state >> 12) < 2^20 both fit strictly
+                     * in unsigned 24-bit integers -> __umul24 is 100% exact & full-rate! */
+                    state = __umul24(e >> 19u, state >> kScaleBits) +
+                            ((e >> 7u) & 0xfffu);
                     const bool need = state < kRansLowerBound;
                     const uint32_t mask = static_cast<uint32_t>(__ballot(need));
                     const uint32_t needed = __popc(mask);
@@ -311,7 +319,7 @@ __global__ void ergo_mzg2_decode_tiles_kernel(
                                 words[cursor + __mbcnt_lo(mask, 0u)];
                     }
                     cursor += needed;
-                    assembled |= (e & 0xffu) << (sub * 4u);
+                    assembled |= (e & 0xfu) << (sub * 4u);
                 }
                 if (!valid) break;
                 const uint32_t dword_idx = w * kWaveSize + lane;
@@ -324,7 +332,7 @@ __global__ void ergo_mzg2_decode_tiles_kernel(
 #pragma unroll
                 for (uint32_t sub = 0u; sub < 4u; ++sub) {
                     const uint32_t e = fast_lut[state & (ERGO_MZG2_MODEL_TOTAL - 1u)];
-                    state = ((e >> 20u) + 1u) * (state >> kScaleBits) +
+                    state = __umul24((e >> 20u) + 1u, state >> kScaleBits) +
                             ((e >> 8u) & 0xfffu);
                     const bool need = state < kRansLowerBound;
                     const uint32_t mask = static_cast<uint32_t>(__ballot(need));

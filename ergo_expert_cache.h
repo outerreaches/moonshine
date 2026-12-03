@@ -80,6 +80,20 @@ bool ergo_expert_cache_reserve_remote_demotion(ergo_expert_cache *cache,
                                                const uint8_t     *protected_experts,
                                                uint32_t          *out_remote_slot);
 
+/* Reserve a remote L2 slot directly for a decode miss offloaded to Rank 1's
+ * local NVMe (using prospective DLFU score without mutating metadata until
+ * ergo_expert_cache_complete_remote_decode_admit()). */
+bool ergo_expert_cache_reserve_remote_decode_admit(ergo_expert_cache *cache,
+                                                   uint16_t           layer,
+                                                   uint16_t           expert_id,
+                                                   const uint8_t     *protected_experts,
+                                                   uint32_t          *out_remote_slot);
+
+void ergo_expert_cache_complete_remote_decode_admit(ergo_expert_cache *cache,
+                                                    uint32_t           remote_slot,
+                                                    uint16_t           layer,
+                                                    uint16_t           expert_id);
+
 void ergo_expert_cache_complete_remote_fill(ergo_expert_cache *cache,
                                             uint32_t           remote_slot,
                                             uint16_t           layer,

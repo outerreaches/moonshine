@@ -1312,6 +1312,11 @@ __device__ __constant__ uint16_t kErgoFp4Bf16Lut[16] = {
     0x8000, 0xbf00, 0xbf80, 0xbfc0, 0xc000, 0xc040, 0xc080, 0xc0c0
 };
 
+__device__ __constant__ float kErgoFp4WmmaF32Lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
 static __device__ __forceinline__ uint16_t ergo_fp4_scaled_bf16(uint8_t nib,
                                                                 int32_t exp_delta_shifted)
 {
@@ -1323,12 +1328,31 @@ static __device__ __forceinline__ uint16_t ergo_fp4_scaled_bf16(uint8_t nib,
     return (uint16_t)((u & 0x8000u) | (uint16_t)mag);
 }
 
+/* Branchless FP4->BF16 pair conversion (mathematically bit-identical to
+ * ergo_fp4_scaled_bf16 for all 2 <= sc_u8 <= 251 because FP4 magnitudes have
+ * <=2 mantissa bits and e8m0 is a pure power of 2, leaving low 16 bits == 0). */
+static __device__ __forceinline__ uint32_t ergo_fp4_pair_to_bf16x2_fast(uint8_t byte, float sc_f)
+{
+    const float a = kErgoFp4WmmaF32Lut[byte & 0xfu] * sc_f;
+    const float b = kErgoFp4WmmaF32Lut[byte >> 4]   * sc_f;
+    return (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000u);
+}
+
 static __device__ __forceinline__ ergo_bf16x16_t ergo_load_bf16x16_lds(const ergo_bf16_t *p)
 {
     ergo_bf16x16_t v;
     #pragma unroll
     for (int i = 0; i < 16; ++i) v[i] = p[i];
     return v;
+}
+
+static __device__ __forceinline__ ergo_bf16x16_t ergo_load_bf16x16_lds_vec(const ergo_bf16_t *p)
+{
+    const uint4 *u = (const uint4 *)p;
+    uint4 v[2] = {u[0], u[1]};
+    ergo_bf16x16_t out;
+    memcpy(&out, v, sizeof(out));
+    return out;
 }
 
 __global__ __launch_bounds__(128)
@@ -1449,18 +1473,138 @@ void q8_128_wmma_64x64_k64_kernel(uint16_t       *out,
 #endif
 }
 
-__global__ __launch_bounds__(128)
-void mxfp4_wmma_32x32_k64_kernel(uint16_t       *out,
-                                 const uint8_t  *packed,
-                                 const uint8_t  *scales,
-                                 const uint16_t *input,
-                                 uint32_t        M,
-                                 uint32_t        N,
-                                 uint32_t        K)
+/* 100% bit-exact gfx1151 MXFP4 WMMA 64x128 k64 (8 waves = 256 threads, 2x2 WMMA/wave). */
+__global__ __launch_bounds__(256)
+void mxfp4_wmma_64x128_k64_w8_kernel(uint16_t       *out,
+                                     const uint8_t  *packed,
+                                     const uint8_t  *scales,
+                                     const uint16_t *input,
+                                     uint32_t        M,
+                                     uint32_t        N,
+                                     uint32_t        K)
 {
 #ifdef ERGO_HAVE_GFX11_WMMA
-    __shared__ ergo_bf16_t smA[32][72];
-    __shared__ ergo_bf16_t smB[32][72];
+    __shared__ __align__(16) ergo_bf16_t smA[64][72];
+    __shared__ __align__(16) ergo_bf16_t smB[128][72];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t half_w = lane >> 4;
+    const uint32_t sub = lane & 15u;
+    const uint32_t wy = wid >> 2;
+    const uint32_t wx = wid & 3u;
+    const uint32_t m_blk = blockIdx.y * 64u;
+    const uint32_t n_blk = blockIdx.x * 128u;
+    if (m_blk >= M || n_blk >= N) return;
+
+    ergo_f32x8_t acc[2][2];
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        #pragma unroll
+        for (int in = 0; in < 2; ++in) {
+            acc[im][in] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    const uint32_t blocks_k = K >> 5;
+    const uint32_t half_k = K >> 1;
+    const uint32_t a_row = tid >> 2;
+    const uint32_t a_col = (tid & 3u) << 4;
+    const uint32_t b_row = tid >> 1;
+    const uint32_t b_half = tid & 1u;
+    const uint32_t b_col = b_half << 5;
+    const uint32_t gm_row = m_blk + a_row;
+    const uint32_t gn_row = n_blk + b_row;
+    const bool gm_ok = (gm_row < M);
+    const bool gn_ok = (gn_row < N);
+
+    for (uint32_t blk = 0u; blk < blocks_k; blk += 2u) {
+        const uint32_t ak0 = (blk << 5) + a_col;
+        if (gm_ok) {
+            const uint4 *src = (const uint4 *)(input + (size_t)gm_row * K + ak0);
+            uint4 *dst = (uint4 *)&smA[a_row][a_col];
+            dst[0] = src[0]; dst[1] = src[1];
+        } else {
+            uint4 *dst = (uint4 *)&smA[a_row][a_col];
+            dst[0] = dst[1] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        const uint32_t bk0 = (blk << 5) + b_col;
+        if (gn_ok) {
+            const uint8_t sc_u8 = scales[(size_t)gn_row * blocks_k + blk + b_half];
+            const uint4 pv = *(const uint4 *)(packed + (size_t)gn_row * half_k + (bk0 >> 1));
+            const uint8_t *pb = (const uint8_t *)&pv;
+            uint32_t *bd = (uint32_t *)&smB[b_row][b_col];
+            if (sc_u8 >= 2u && sc_u8 <= 251u) {
+                const float sc_f = __uint_as_float((uint32_t)sc_u8 << 23u);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    bd[i] = ergo_fp4_pair_to_bf16x2_fast(pb[i], sc_f);
+                }
+            } else {
+                const int32_t exp_delta = ((int32_t)sc_u8 - 127) << 7;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    bd[i] = (uint32_t)ergo_fp4_scaled_bf16(pb[i] & 0xfu, exp_delta) |
+                           ((uint32_t)ergo_fp4_scaled_bf16(pb[i] >> 4, exp_delta) << 16);
+                }
+            }
+        } else {
+            uint4 *dst = (uint4 *)&smB[b_row][b_col];
+            dst[0] = dst[1] = dst[2] = dst[3] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 64u; kk += 16u) {
+            ergo_bf16x16_t a_f[2], b_f[2];
+            a_f[0] = ergo_load_bf16x16_lds_vec(&smA[wy * 32u + sub][kk]);
+            a_f[1] = ergo_load_bf16x16_lds_vec(&smA[wy * 32u + 16u + sub][kk]);
+            b_f[0] = ergo_load_bf16x16_lds_vec(&smB[wx * 32u + sub][kk]);
+            b_f[1] = ergo_load_bf16x16_lds_vec(&smB[wx * 32u + 16u + sub][kk]);
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b_f[0], a_f[0], acc[0][0]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b_f[1], a_f[0], acc[0][1]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b_f[0], a_f[1], acc[1][0]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b_f[1], a_f[1], acc[1][1]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int im = 0; im < 2; ++im) {
+        const uint32_t m_row = m_blk + wy * 32u + im * 16u + sub;
+        if (m_row < M) {
+            #pragma unroll
+            for (int in = 0; in < 2; ++in) {
+                const uint32_t n_base = n_blk + wx * 32u + in * 16u;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    const uint32_t c = n_base + i * 2u + half_w;
+                    if (c < N) {
+                        out[(size_t)m_row * N + c] = f32_to_bf16_rne(acc[im][in][i]);
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)out; (void)packed; (void)scales; (void)input; (void)M; (void)N; (void)K;
+#endif
+}
+
+/* 100% bit-exact gfx1151 MXFP4 WMMA 32x64 k64 (4 waves = 128 threads, 1x2 WMMA/wave) for M <= 32. */
+__global__ __launch_bounds__(128)
+void mxfp4_wmma_32x64_k64_w4_kernel(uint16_t       *out,
+                                    const uint8_t  *packed,
+                                    const uint8_t  *scales,
+                                    const uint16_t *input,
+                                    uint32_t        M,
+                                    uint32_t        N,
+                                    uint32_t        K)
+{
+#ifdef ERGO_HAVE_GFX11_WMMA
+    __shared__ __align__(16) ergo_bf16_t smA[32][72];
+    __shared__ __align__(16) ergo_bf16_t smB[64][72];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
@@ -1470,67 +1614,84 @@ void mxfp4_wmma_32x32_k64_kernel(uint16_t       *out,
     const uint32_t wy = wid >> 1;
     const uint32_t wx = wid & 1u;
     const uint32_t m_blk = blockIdx.y * 32u;
-    const uint32_t n_blk = blockIdx.x * 32u;
+    const uint32_t n_blk = blockIdx.x * 64u;
     if (m_blk >= M || n_blk >= N) return;
 
-    ergo_f32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    ergo_f32x8_t acc[2] = {
+        {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
+        {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}
+    };
 
     const uint32_t blocks_k = K >> 5;
     const uint32_t half_k = K >> 1;
-    const uint32_t row = tid >> 2;
-    const uint32_t qtr = tid & 3u;
-    const uint32_t col0 = qtr << 4;
-    const uint32_t gm_row = m_blk + row;
-    const uint32_t gn_row = n_blk + row;
+    const uint32_t a_row = tid >> 2;
+    const uint32_t a_col = (tid & 3u) << 4;
+    const uint32_t b_row = tid >> 1;
+    const uint32_t b_half = tid & 1u;
+    const uint32_t b_col = b_half << 5;
+    const uint32_t gm_row = m_blk + a_row;
+    const uint32_t gn_row = n_blk + b_row;
     const bool gm_ok = (gm_row < M);
     const bool gn_ok = (gn_row < N);
 
     for (uint32_t blk = 0u; blk < blocks_k; blk += 2u) {
-        const uint32_t k0 = (blk << 5) + col0;
+        const uint32_t ak0 = (blk << 5) + a_col;
         if (gm_ok) {
-            const uint4 *src = (const uint4 *)(input + (size_t)gm_row * K + k0);
-            uint4 *dst = (uint4 *)&smA[row][col0];
+            const uint4 *src = (const uint4 *)(input + (size_t)gm_row * K + ak0);
+            uint4 *dst = (uint4 *)&smA[a_row][a_col];
             dst[0] = src[0]; dst[1] = src[1];
         } else {
-            uint4 *dst = (uint4 *)&smA[row][col0];
+            uint4 *dst = (uint4 *)&smA[a_row][a_col];
             dst[0] = dst[1] = make_uint4(0u, 0u, 0u, 0u);
         }
+        const uint32_t bk0 = (blk << 5) + b_col;
         if (gn_ok) {
-            const uint32_t sub_blk = blk + (qtr >> 1);
-            const uint8_t sc_u8 = scales[(size_t)gn_row * blocks_k + sub_blk];
-            const int32_t exp_delta = ((int32_t)sc_u8 - 127) << 7;
-            const uint2 pv = *(const uint2 *)(packed + (size_t)gn_row * half_k + (k0 >> 1));
+            const uint8_t sc_u8 = scales[(size_t)gn_row * blocks_k + blk + b_half];
+            const uint4 pv = *(const uint4 *)(packed + (size_t)gn_row * half_k + (bk0 >> 1));
             const uint8_t *pb = (const uint8_t *)&pv;
-            uint16_t *bdst = (uint16_t *)&smB[row][col0];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint8_t byte = pb[i];
-                bdst[2 * i]     = ergo_fp4_scaled_bf16(byte & 0xfu, exp_delta);
-                bdst[2 * i + 1] = ergo_fp4_scaled_bf16(byte >> 4, exp_delta);
+            uint32_t *bd = (uint32_t *)&smB[b_row][b_col];
+            if (sc_u8 >= 2u && sc_u8 <= 251u) {
+                const float sc_f = __uint_as_float((uint32_t)sc_u8 << 23u);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    bd[i] = ergo_fp4_pair_to_bf16x2_fast(pb[i], sc_f);
+                }
+            } else {
+                const int32_t exp_delta = ((int32_t)sc_u8 - 127) << 7;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    bd[i] = (uint32_t)ergo_fp4_scaled_bf16(pb[i] & 0xfu, exp_delta) |
+                           ((uint32_t)ergo_fp4_scaled_bf16(pb[i] >> 4, exp_delta) << 16);
+                }
             }
         } else {
-            uint4 *dst = (uint4 *)&smB[row][col0];
-            dst[0] = dst[1] = make_uint4(0u, 0u, 0u, 0u);
+            uint4 *dst = (uint4 *)&smB[b_row][b_col];
+            dst[0] = dst[1] = dst[2] = dst[3] = make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 
         #pragma unroll
         for (uint32_t kk = 0u; kk < 64u; kk += 16u) {
-            ergo_bf16x16_t a_f = ergo_load_bf16x16_lds(&smA[wy * 16u + sub][kk]);
-            ergo_bf16x16_t b_f = ergo_load_bf16x16_lds(&smB[wx * 16u + sub][kk]);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b_f, a_f, acc);
+            ergo_bf16x16_t a_f = ergo_load_bf16x16_lds_vec(&smA[wy * 16u + sub][kk]);
+            ergo_bf16x16_t b0  = ergo_load_bf16x16_lds_vec(&smB[wx * 32u + sub][kk]);
+            ergo_bf16x16_t b1  = ergo_load_bf16x16_lds_vec(&smB[wx * 32u + 16u + sub][kk]);
+            acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a_f, acc[0]);
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a_f, acc[1]);
         }
         __syncthreads();
     }
 
     const uint32_t m_row = m_blk + wy * 16u + sub;
     if (m_row < M) {
-        const uint32_t n_base = n_blk + wx * 16u;
         #pragma unroll
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            const uint32_t c = n_base + i * 2u + half_w;
-            if (c < N) {
-                out[(size_t)m_row * N + c] = f32_to_bf16_rne(acc[i]);
+        for (int in = 0; in < 2; ++in) {
+            const uint32_t n_base = n_blk + wx * 32u + in * 16u;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint32_t c = n_base + i * 2u + half_w;
+                if (c < N) {
+                    out[(size_t)m_row * N + c] = f32_to_bf16_rne(acc[in][i]);
+                }
             }
         }
     }
@@ -1575,11 +1736,19 @@ extern "C" bool ergo_rocm_mxfp4_gemm_wmma_bf16(void       *out_bf16,
         num_tokens == 0u || rows == 0u || cols == 0u || (cols % 64u) != 0u) {
         return false;
     }
-    const dim3 grid((rows + 31u) / 32u, (num_tokens + 31u) / 32u);
-    hipLaunchKernelGGL(mxfp4_wmma_32x32_k64_kernel, grid, dim3(128u), 0,
-                       (hipStream_t)stream, (uint16_t *)out_bf16,
-                       (const uint8_t *)packed, (const uint8_t *)scales,
-                       (const uint16_t *)input_bf16, num_tokens, rows, cols);
+    if (num_tokens > 32u) {
+        const dim3 grid((rows + 127u) / 128u, (num_tokens + 63u) / 64u);
+        hipLaunchKernelGGL(mxfp4_wmma_64x128_k64_w8_kernel, grid, dim3(256u), 0,
+                           (hipStream_t)stream, (uint16_t *)out_bf16,
+                           (const uint8_t *)packed, (const uint8_t *)scales,
+                           (const uint16_t *)input_bf16, num_tokens, rows, cols);
+    } else {
+        const dim3 grid((rows + 63u) / 64u, (num_tokens + 31u) / 32u);
+        hipLaunchKernelGGL(mxfp4_wmma_32x64_k64_w4_kernel, grid, dim3(128u), 0,
+                           (hipStream_t)stream, (uint16_t *)out_bf16,
+                           (const uint8_t *)packed, (const uint8_t *)scales,
+                           (const uint16_t *)input_bf16, num_tokens, rows, cols);
+    }
     return hipGetLastError() == hipSuccess;
 }
 
