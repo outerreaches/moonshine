@@ -353,7 +353,13 @@ Measured on an AMD Ryzen AI Max+ PRO 495 (192 GB, `gfx1151`, Samsung 990 Pro TLC
 | Configuration | Plain Decode | Prompt-Lookup (`k=5`) Decode | Sustained Warm Prefill | Longest Qualified Needle Gate |
 |---|---:|---:|---:|---|
 | Single-node 192 GB (`63/256` slots, `chunk=512`) | `1.32 tok/s` (`74.5%` hit) | — | `7.4 tok/s` | `12,443` tokens (**PASS**, `swap=0.00 MiB`) |
-| **Hybrid `TP=2 + EP=2`** (`68+45=113/256` slots, `HL=16`, `chunk=2048`) | **`2.07 tok/s`** (`87.1%` hit) | **`2.29–2.30 tok/s`** (`82.0%` accept, bit-exact) | **`19.4 tok/s`** (`24.8K` prompt) | **`24,780` tokens** (**PASS**, `swap=0.00 MiB`) |
+| Hybrid `TP=2 + EP=2`, 1× NVMe (`68+45=113/256`, `chunk=2048`) | `2.07 tok/s` (`87.1%` hit) | `2.29–2.30 tok/s` | `19.4 tok/s` (`24.8K` prompt) | **`24,780` tokens** (**PASS**, `swap=0.00 MiB`) |
+| Hybrid `TP=2 + EP=2`, 2× NVMe (`990 PRO` + `9100 PRO`) | `2.42–2.63 tok/s` | `2.35+ tok/s` | `34.2 tok/s` (`2K` chunk) | bit-exact (`swap=0.00 MiB`) |
+| **Hybrid `TP=2 + EP=2`, 4-Lane NVMe** (`--mzg2-dir2` on both ranks) | **`2.64–2.89 tok/s`** (`90–92%` hit) | **`2.67+ tok/s`** (bit-exact) | **`34.5 tok/s`** *(compute-bound!)* | bit-exact (`swap=0.00 MiB`) |
+
+### Optional Multi-Drive NVMe Acceleration (`--mzg2-dir` / `--mzg2-dir2`)
+- **Dual-NVMe (`TP=2 + EP=2`):** Mirror `expert-store-mzg2/` onto a fast NVMe on Rank 1 and pass `--mzg2-dir /path/to/expert-store-mzg2` to `tools/ergo_tp_follower` (with `moonshine-bundle.json` alongside it or `--mzg2-manifest-sha256`). Rank 0 automatically splits prefill misses across both nodes (warming Rank 1's L2 directly with zero USB4 fills) and offloads half of `>= 2`-miss decode layers to Rank 1.
+- **Per-Expert 2-Drive Striping (single-node `TP=1` or 4-lane `TP=2`):** Mirror `expert-store-mzg2/` onto a second local NVMe on either or both hosts and pass `--mzg2-dir2 /path/to/mirror --mzg2-split-pct <drive0_pct>` (e.g. `59` for a 6.6 + 4.7 GiB/s pair, `80` for a 6.6 + 1.4 GiB/s pair). Each `29 MiB` expert read is split at a 4 KiB-aligned boundary and streamed simultaneously by two independent `io_uring` rings into the same staging buffer — accelerating even 1-miss decode layers with zero MZG2 re-encoding.
 
 Additional qualified gates on the `TP=2 + EP=2` production service:
 - **Paired `TP=2` disk KV prefix cache:** `1,201`-token prompt (`111.39s` cold) → `171 MiB` canonical `.ergokv` → unrelated clobber → multi-turn continuation hit `prefix_disk_hits` (`1,201/1,233` cached tokens, `28.79s` incl. 48 decode tokens) with exact early-needle recall (`>1,200` tokens back) and `VmSwap = 0.00 MiB` on both hosts. At `24,780` tokens, exported a `1.7 GiB` canonical `.ergokv` with `VmSwap = 0.00 MiB`.

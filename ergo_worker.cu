@@ -466,11 +466,12 @@ struct ergo_worker {
     uint32_t           pending_decode_mzg2_ranks[ERGO_EXPERTS_PER_TOKEN];
     uint32_t           pending_decode_mzg2_eids[ERGO_EXPERTS_PER_TOKEN];
 
-    /* Staging + io_uring (QD2 O_DIRECT). */
+    /* Staging + io_uring (QD2 O_DIRECT; optional mzg2_ring2 for per-expert dual-drive striping). */
     void              *staging_host[kStagingSlots];
     void              *staging_dev[kStagingSlots];
     k3_io_uring       *raw_ring;
     k3_io_uring       *mzg2_ring;
+    k3_io_uring       *mzg2_ring2;
     uint32_t          *mzg2_errors_host;
     uint32_t          *mzg2_errors_dev;
     uint8_t           *mzg2_temp_dev[kMzg2TempSlots];
@@ -560,6 +561,7 @@ struct ergo_worker {
     uint32_t           tp_local_slots;
     uint32_t           tp_r1_total_slots;
     bool               tp_r1_has_mzg2;
+    uint32_t           tp_r1_mzg2_drives;
     ergo_tp_conn       tp_conn;
 
     /* Cached host + fast hipMalloc GPU wire buffers (only when tp_enabled). */
@@ -1458,6 +1460,7 @@ static bool run_moe_decode(ergo_worker          *w,
     auto abort_plan = [&]() {
         drain_ring_ignore(w->raw_ring);
         drain_ring_ignore(w->mzg2_ring);
+        drain_ring_ignore(w->mzg2_ring2);
         (void)hipStreamSynchronize(w->expert_stream);
         if (plan_active) {
             ergo_expert_cache_abort(w->expert_cache);
@@ -1573,22 +1576,54 @@ static bool run_moe_decode(ergo_worker          *w,
 
     uint32_t mzg2_next = 0u;
     uint32_t raw_next = 0u;
+    uint8_t mzg2_parts_left[kStagingSlots];
+    memset(mzg2_parts_left, 0, sizeof mzg2_parts_left);
+    uint32_t mzg2_inflight = 0u;
+
+    auto submit_decode_mzg2_one = [&]() -> bool {
+        const uint32_t mi = mzg2_queue[mzg2_next++];
+        const DecodeMissPlan *m = &misses[mi];
+        const bool dual = (w->mzg2_ring2 != nullptr &&
+                           m->mzg2_span.mirror_fd >= 0 &&
+                           m->mzg2_span.split_bytes > 0u);
+        if (dual) {
+            k3_io_request req0;
+            req0.fd = m->mzg2_span.direct_fd;
+            req0.offset = m->mzg2_span.offset;
+            req0.bytes = m->mzg2_span.split_bytes;
+            req0.buffer_index = (uint16_t)m->rank;
+            req0.user_data = mi;
+            k3_io_request req1;
+            req1.fd = m->mzg2_span.mirror_fd;
+            req1.offset = m->mzg2_span.offset + m->mzg2_span.split_bytes;
+            req1.bytes = m->mzg2_span.bytes - m->mzg2_span.split_bytes;
+            req1.buffer_index = (uint16_t)m->rank;
+            req1.user_data = mi;
+            if (!k3_io_uring_submit(w->mzg2_ring, &req0, 1u, error, error_size) ||
+                !k3_io_uring_submit_at(w->mzg2_ring2, &req1, m->mzg2_span.split_bytes,
+                                       error, error_size)) {
+                return false;
+            }
+            mzg2_parts_left[m->rank] = 2u;
+        } else {
+            k3_io_request req;
+            req.fd = m->mzg2_span.direct_fd;
+            req.offset = m->mzg2_span.offset;
+            req.bytes = m->mzg2_span.bytes;
+            req.buffer_index = (uint16_t)m->rank;
+            req.user_data = mi;
+            if (!k3_io_uring_submit(w->mzg2_ring, &req, 1u, error, error_size)) {
+                return false;
+            }
+            mzg2_parts_left[m->rank] = 1u;
+        }
+        mzg2_inflight++;
+        return true;
+    };
 
     /* Submit initial QD reads BEFORE launching hits so NVMe starts immediately! */
-    if (mzg2_q_len > 0u) {
-        k3_io_request reqs[kStagingSlots];
-        uint16_t n = 0u;
-        while (mzg2_next < mzg2_q_len && n < qd) {
-            const uint32_t mi = mzg2_queue[mzg2_next++];
-            const DecodeMissPlan *m = &misses[mi];
-            reqs[n].fd = m->mzg2_span.direct_fd;
-            reqs[n].offset = m->mzg2_span.offset;
-            reqs[n].bytes = m->mzg2_span.bytes;
-            reqs[n].buffer_index = (uint16_t)m->rank;
-            reqs[n].user_data = mi;
-            n++;
-        }
-        if (n > 0u && !k3_io_uring_submit(w->mzg2_ring, reqs, n, error, error_size)) {
+    while (mzg2_next < mzg2_q_len && mzg2_inflight < qd) {
+        if (!submit_decode_mzg2_one()) {
             abort_plan();
             return false;
         }
@@ -1663,85 +1698,111 @@ static bool run_moe_decode(ergo_worker          *w,
         }
     }
 
-    /* Drain MZG2 misses (keep QD in flight). */
+    /* Drain MZG2 misses (keep QD in flight; supports per-expert dual-drive striping). */
     uint32_t misses_completed_this_layer = 0u;
     uint32_t mzg2_done = 0u;
-    while (mzg2_done < mzg2_q_len) {
-        k3_io_completion comps[kStagingSlots];
-        uint16_t got = 0u;
-        if (!k3_io_uring_wait(w->mzg2_ring, comps, kStagingSlots, &got, error, error_size)) {
-            abort_plan();
+    auto launch_decode_mzg2_ready = [&](uint32_t mi) -> bool {
+        const DecodeMissPlan *m = &misses[mi];
+        if (w->fault_enabled && w->fault_layer == layer &&
+            misses_completed_this_layer >= w->fault_after_reads) {
+            set_error(error, error_size,
+                      "injected active I/O fault at layer-%u expert-%u",
+                      layer, m->expert_id);
             return false;
         }
-        k3_io_request refills[kStagingSlots];
-        uint16_t refill_n = 0u;
-        while (mzg2_next < mzg2_q_len && refill_n < got) {
-            const uint32_t mi = mzg2_queue[mzg2_next++];
-            const DecodeMissPlan *m = &misses[mi];
-            refills[refill_n].fd = m->mzg2_span.direct_fd;
-            refills[refill_n].offset = m->mzg2_span.offset;
-            refills[refill_n].bytes = m->mzg2_span.bytes;
-            refills[refill_n].buffer_index = (uint16_t)m->rank;
-            refills[refill_n].user_data = mi;
-            refill_n++;
-        }
-        if (refill_n > 0u &&
-            !k3_io_uring_submit(w->mzg2_ring, refills, refill_n, error, error_size)) {
-            abort_plan();
-            return false;
-        }
-        for (uint16_t i = 0u; i < got; i++) {
-            const uint32_t mi = (uint32_t)comps[i].user_data;
-            const DecodeMissPlan *m = &misses[mi];
-            if (w->fault_enabled && w->fault_layer == layer &&
-                misses_completed_this_layer >= w->fault_after_reads) {
-                set_error(error, error_size,
-                          "injected active I/O fault at layer-%u expert-%u",
-                          layer, m->expert_id);
-                abort_plan();
-                return false;
-            }
-            if (comps[i].result < 0 ||
-                (uint32_t)comps[i].result != m->mzg2_span.bytes) {
-                set_error(error, error_size,
-                          "layer-%u MZG2 read failed expert-%u res=%d exp=%u",
-                          layer, m->expert_id, comps[i].result, m->mzg2_span.bytes);
-                abort_plan();
-                return false;
-            }
-            w->stats.ssd_bytes_read += m->mzg2_span.bytes;
-            w->stats.mzg2_blocks_decoded++;
+        w->stats.ssd_bytes_read += m->mzg2_span.bytes;
+        w->stats.mzg2_blocks_decoded++;
 
-            uint8_t *dest = accesses[m->rank].admit
-                                ? cache_slot_dev_ptr(w, accesses[m->rank].destination_slot)
-                                : w->mzg2_temp_dev[m->rank % kMzg2TempSlots];
-            if (has_demote_ev[m->rank]) {
-                (void)hipStreamWaitEvent(w->expert_stream, w->demote_done_events[m->rank], 0u);
-                has_demote_ev[m->rank] = false;
-            }
-            struct timespec ml_t0, ml_t1;
-            clock_gettime(CLOCK_MONOTONIC, &ml_t0);
-            const bool launched = ergo_mzg2_store_launch(
-                w->mzg2_store, layer, m->expert_id,
-                w->staging_host[m->rank],
-                w->staging_dev[m->rank],
-                m->mzg2_span.bytes, dest,
-                w->mzg2_errors_dev + m->rank,
-                w->expert_stream, error, error_size);
-            clock_gettime(CLOCK_MONOTONIC, &ml_t1);
-            w->decode_profile.mzg2_launch_cpu_ms += elapsed_sec(ml_t0, ml_t1) * 1e3;
-            if (!launched) {
+        uint8_t *dest = accesses[m->rank].admit
+                            ? cache_slot_dev_ptr(w, accesses[m->rank].destination_slot)
+                            : w->mzg2_temp_dev[m->rank % kMzg2TempSlots];
+        if (has_demote_ev[m->rank]) {
+            (void)hipStreamWaitEvent(w->expert_stream, w->demote_done_events[m->rank], 0u);
+            has_demote_ev[m->rank] = false;
+        }
+        struct timespec ml_t0, ml_t1;
+        clock_gettime(CLOCK_MONOTONIC, &ml_t0);
+        const bool launched = ergo_mzg2_store_launch(
+            w->mzg2_store, layer, m->expert_id,
+            w->staging_host[m->rank],
+            w->staging_dev[m->rank],
+            m->mzg2_span.bytes, dest,
+            w->mzg2_errors_dev + m->rank,
+            w->expert_stream, error, error_size);
+        clock_gettime(CLOCK_MONOTONIC, &ml_t1);
+        w->decode_profile.mzg2_launch_cpu_ms += elapsed_sec(ml_t0, ml_t1) * 1e3;
+        if (!launched) {
+            return false;
+        }
+        if (!launch_decode_expert_from_canonical(w, m->rank, dest)) {
+            set_error(error, error_size,
+                      "layer-%u MZG2 expert-%u GEMV failed", layer, m->expert_id);
+            return false;
+        }
+        mzg2_inflight--;
+        mzg2_done++;
+        misses_completed_this_layer++;
+        while (mzg2_next < mzg2_q_len && mzg2_inflight < qd) {
+            if (!submit_decode_mzg2_one()) return false;
+        }
+        return true;
+    };
+
+    while (mzg2_done < mzg2_q_len) {
+        if (k3_io_uring_outstanding(w->mzg2_ring) > 0u) {
+            k3_io_completion comps[kStagingSlots];
+            uint16_t got = 0u;
+            if (!k3_io_uring_wait(w->mzg2_ring, comps, kStagingSlots, &got, error, error_size)) {
                 abort_plan();
                 return false;
             }
-            if (!launch_decode_expert_from_canonical(w, m->rank, dest)) {
-                set_error(error, error_size,
-                          "layer-%u MZG2 expert-%u GEMV failed", layer, m->expert_id);
+            for (uint16_t i = 0u; i < got; i++) {
+                const uint32_t mi = (uint32_t)comps[i].user_data;
+                const DecodeMissPlan *m = &misses[mi];
+                const uint32_t exp = (w->mzg2_ring2 && m->mzg2_span.mirror_fd >= 0 &&
+                                      m->mzg2_span.split_bytes > 0u)
+                                         ? m->mzg2_span.split_bytes
+                                         : m->mzg2_span.bytes;
+                if (comps[i].result < 0 || (uint32_t)comps[i].result != exp) {
+                    set_error(error, error_size,
+                              "layer-%u MZG2 drive0 read failed expert-%u res=%d exp=%u",
+                              layer, m->expert_id, comps[i].result, exp);
+                    abort_plan();
+                    return false;
+                }
+                if (--mzg2_parts_left[m->rank] == 0u) {
+                    if (!launch_decode_mzg2_ready(mi)) {
+                        abort_plan();
+                        return false;
+                    }
+                }
+            }
+        }
+        if (w->mzg2_ring2 && k3_io_uring_outstanding(w->mzg2_ring2) > 0u) {
+            k3_io_completion comps[kStagingSlots];
+            uint16_t got = 0u;
+            if (!k3_io_uring_wait(w->mzg2_ring2, comps, kStagingSlots, &got, error, error_size)) {
                 abort_plan();
                 return false;
             }
-            mzg2_done++;
-            misses_completed_this_layer++;
+            for (uint16_t i = 0u; i < got; i++) {
+                const uint32_t mi = (uint32_t)comps[i].user_data;
+                const DecodeMissPlan *m = &misses[mi];
+                const uint32_t exp = m->mzg2_span.bytes - m->mzg2_span.split_bytes;
+                if (comps[i].result < 0 || (uint32_t)comps[i].result != exp) {
+                    set_error(error, error_size,
+                              "layer-%u MZG2 drive1 read failed expert-%u res=%d exp=%u",
+                              layer, m->expert_id, comps[i].result, exp);
+                    abort_plan();
+                    return false;
+                }
+                if (--mzg2_parts_left[m->rank] == 0u) {
+                    if (!launch_decode_mzg2_ready(mi)) {
+                        abort_plan();
+                        return false;
+                    }
+                }
+            }
         }
     }
 
@@ -2164,7 +2225,11 @@ static bool run_moe_prefill(ergo_worker *w,
         PrefillExpertJob local_miss[ERGO_ROUTED_EXPERTS_PER_LAYER];
         uint32_t local_mn = 0u;
         uint32_t r1_mn = 0u;
-        const uint32_t target_r1 = miss_n / 2u;
+        const bool r0_dual = ergo_mzg2_store_has_mirror(w->mzg2_store);
+        const uint32_t r1_pct = r0_dual
+                                    ? ((w->tp_r1_mzg2_drives >= 2u) ? 42u : 37u)
+                                    : 50u;
+        const uint32_t target_r1 = (miss_n * r1_pct) / 100u;
         /* Count forced warm_r1 first so we don't overload Rank 1 past target_r1! */
         uint32_t forced_r1 = 0u;
         for (uint32_t i = 0u; i < miss_n; i++) {
@@ -2286,6 +2351,7 @@ static bool run_moe_prefill(ergo_worker *w,
 
     auto abort_prefill = [&]() {
         drain_ring_ignore(w->mzg2_ring);
+        drain_ring_ignore(w->mzg2_ring2);
         drain_ring_ignore(w->raw_ring);
         (void)hipStreamSynchronize(w->expert_stream);
         if (prefill_warm_active) {
@@ -2294,12 +2360,15 @@ static bool run_moe_prefill(ergo_worker *w,
         }
     };
 
-    /* 1. Stream MZG2 prefill misses (ring of kMzg2TempSlots=4 staging/decode pairs). */
+    /* 1. Stream MZG2 prefill misses (ring of kMzg2TempSlots=4 staging/decode pairs;
+     * supports per-expert dual-drive NVMe striping when mzg2_ring2 is active). */
     if (mzg2_jn > 0u) {
         uint32_t next_j = 0u;
         uint32_t done_j = 0u;
         uint32_t inflight = 0u;
         uint32_t rr_slot = 0u;
+        uint8_t  slot_parts_left[kMzg2TempSlots];
+        memset(slot_parts_left, 0, sizeof slot_parts_left);
 
         auto submit_mzg2_one = [&]() -> bool {
             const uint32_t s = rr_slot % kMzg2TempSlots;
@@ -2319,16 +2388,98 @@ static bool run_moe_prefill(ergo_worker *w,
             }
             const uint32_t ji = mzg2_jobs[next_j++];
             const PrefillExpertJob *job = &miss_jobs[ji];
-            k3_io_request req;
-            req.fd = job->mzg2_span.direct_fd;
-            req.offset = job->mzg2_span.offset;
-            req.bytes = job->mzg2_span.bytes;
-            req.buffer_index = (uint16_t)s;
-            req.user_data = ((uint64_t)ji << 8u) | s;
-            if (!k3_io_uring_submit(w->mzg2_ring, &req, 1u, error, error_size)) {
-                return false;
+            const bool dual = (w->mzg2_ring2 != nullptr &&
+                               job->mzg2_span.mirror_fd >= 0 &&
+                               job->mzg2_span.split_bytes > 0u);
+            if (dual) {
+                k3_io_request req0;
+                req0.fd = job->mzg2_span.direct_fd;
+                req0.offset = job->mzg2_span.offset;
+                req0.bytes = job->mzg2_span.split_bytes;
+                req0.buffer_index = (uint16_t)s;
+                req0.user_data = ((uint64_t)ji << 8u) | s;
+                k3_io_request req1;
+                req1.fd = job->mzg2_span.mirror_fd;
+                req1.offset = job->mzg2_span.offset + job->mzg2_span.split_bytes;
+                req1.bytes = job->mzg2_span.bytes - job->mzg2_span.split_bytes;
+                req1.buffer_index = (uint16_t)s;
+                req1.user_data = ((uint64_t)ji << 8u) | s;
+                if (!k3_io_uring_submit(w->mzg2_ring, &req0, 1u, error, error_size) ||
+                    !k3_io_uring_submit_at(w->mzg2_ring2, &req1, job->mzg2_span.split_bytes,
+                                           error, error_size)) {
+                    return false;
+                }
+                slot_parts_left[s] = 2u;
+            } else {
+                k3_io_request req;
+                req.fd = job->mzg2_span.direct_fd;
+                req.offset = job->mzg2_span.offset;
+                req.bytes = job->mzg2_span.bytes;
+                req.buffer_index = (uint16_t)s;
+                req.user_data = ((uint64_t)ji << 8u) | s;
+                if (!k3_io_uring_submit(w->mzg2_ring, &req, 1u, error, error_size)) {
+                    return false;
+                }
+                slot_parts_left[s] = 1u;
             }
             inflight++;
+            return true;
+        };
+
+        auto launch_prefill_mzg2_ready = [&](uint32_t ji, uint32_t s) -> bool {
+            const PrefillExpertJob *job = &miss_jobs[ji];
+            if (w->fault_enabled && w->fault_layer == layer &&
+                done_j >= w->fault_after_reads) {
+                set_error(error, error_size,
+                          "injected prefill I/O fault at layer-%u expert-%u",
+                          layer, job->expert_id);
+                return false;
+            }
+            w->stats.ssd_bytes_read += job->mzg2_span.bytes;
+            w->stats.mzg2_blocks_decoded++;
+
+            const uint32_t admit_slot = warm_admit_slot[job->expert_id];
+            const bool admit_local =
+                (admit_slot != ERGO_EXPERT_CACHE_NO_SLOT) &&
+                (!w->tp_enabled || admit_slot < w->tp_local_slots);
+            const bool admit_remote =
+                w->tp_enabled && w->tp_fill_running &&
+                (admit_slot != ERGO_EXPERT_CACHE_NO_SLOT) &&
+                (admit_slot >= w->tp_local_slots);
+            if (admit_remote) {
+                const bool wait_full = (num_tokens > ERGO_SPEC_MAX_BATCH);
+                if (tp_enqueue_fill(w, ERGO_TP_FILL_MZG2, admit_slot, layer,
+                                    job->expert_id, w->staging_host[s],
+                                    job->mzg2_span.bytes, false, wait_full)) {
+                    remote_admit_queued[job->expert_id] = 1u;
+                }
+            }
+            uint8_t *dest = admit_local
+                                ? cache_slot_dev_ptr(w, admit_slot)
+                                : w->mzg2_temp_dev[s];
+            if (!ergo_mzg2_store_launch(w->mzg2_store, layer, job->expert_id,
+                                        w->staging_host[s], w->staging_dev[s],
+                                        job->mzg2_span.bytes, dest,
+                                        w->mzg2_errors_dev + s,
+                                        w->expert_stream, error, error_size) ||
+                !launch_prefill_expert_from_ptrs(
+                    w, job,
+                    dest + kCanonicalOff[0], dest + kCanonicalOff[1],
+                    dest + kCanonicalOff[2], dest + kCanonicalOff[3]) ||
+                hipEventRecord(w->slot_done_events[s], w->expert_stream) != hipSuccess) {
+                if (!error[0]) {
+                    set_error(error, error_size,
+                              "layer-%u prefill MZG2 launch failed expert-%u",
+                              layer, job->expert_id);
+                }
+                return false;
+            }
+            slot_has_event[s] = true;
+            inflight--;
+            done_j++;
+            while (next_j < mzg2_jn && inflight < qd) {
+                if (!submit_mzg2_one()) return false;
+            }
             return true;
         };
 
@@ -2339,80 +2490,61 @@ static bool run_moe_prefill(ergo_worker *w,
             }
         }
         while (done_j < mzg2_jn) {
-            k3_io_completion comps[kMzg2TempSlots];
-            uint16_t got = 0u;
-            if (!k3_io_uring_wait(w->mzg2_ring, comps, kMzg2TempSlots, &got, error, error_size)) {
-                abort_prefill();
-                return false;
-            }
-            inflight -= got;
-            for (uint16_t i = 0u; i < got; i++) {
-                const uint32_t ji = (uint32_t)(comps[i].user_data >> 8u);
-                const uint32_t s = (uint32_t)(comps[i].user_data & 0xffu);
-                const PrefillExpertJob *job = &miss_jobs[ji];
-                if (w->fault_enabled && w->fault_layer == layer &&
-                    done_j >= w->fault_after_reads) {
-                    set_error(error, error_size,
-                              "injected prefill I/O fault at layer-%u expert-%u",
-                              layer, job->expert_id);
+            if (k3_io_uring_outstanding(w->mzg2_ring) > 0u) {
+                k3_io_completion comps[kMzg2TempSlots];
+                uint16_t got = 0u;
+                if (!k3_io_uring_wait(w->mzg2_ring, comps, kMzg2TempSlots, &got, error, error_size)) {
                     abort_prefill();
                     return false;
                 }
-                if (comps[i].result < 0 ||
-                    (uint32_t)comps[i].result != job->mzg2_span.bytes) {
-                    set_error(error, error_size,
-                              "layer-%u prefill MZG2 read failed expert-%u",
-                              layer, job->expert_id);
-                    abort_prefill();
-                    return false;
-                }
-                w->stats.ssd_bytes_read += job->mzg2_span.bytes;
-                w->stats.mzg2_blocks_decoded++;
-
-                const uint32_t admit_slot = warm_admit_slot[job->expert_id];
-                const bool admit_local =
-                    (admit_slot != ERGO_EXPERT_CACHE_NO_SLOT) &&
-                    (!w->tp_enabled || admit_slot < w->tp_local_slots);
-                const bool admit_remote =
-                    w->tp_enabled && w->tp_fill_running &&
-                    (admit_slot != ERGO_EXPERT_CACHE_NO_SLOT) &&
-                    (admit_slot >= w->tp_local_slots);
-                if (admit_remote) {
-                    const bool wait_full = (num_tokens > ERGO_SPEC_MAX_BATCH);
-                    if (tp_enqueue_fill(w, ERGO_TP_FILL_MZG2, admit_slot, layer,
-                                        job->expert_id, w->staging_host[s],
-                                        job->mzg2_span.bytes, false, wait_full)) {
-                        remote_admit_queued[job->expert_id] = 1u;
-                    }
-                }
-                uint8_t *dest = admit_local
-                                    ? cache_slot_dev_ptr(w, admit_slot)
-                                    : w->mzg2_temp_dev[s];
-                if (!ergo_mzg2_store_launch(w->mzg2_store, layer, job->expert_id,
-                                            w->staging_host[s], w->staging_dev[s],
-                                            job->mzg2_span.bytes, dest,
-                                            w->mzg2_errors_dev + s,
-                                            w->expert_stream, error, error_size) ||
-                    !launch_prefill_expert_from_ptrs(
-                        w, job,
-                        dest + kCanonicalOff[0], dest + kCanonicalOff[1],
-                        dest + kCanonicalOff[2], dest + kCanonicalOff[3]) ||
-                    hipEventRecord(w->slot_done_events[s], w->expert_stream) != hipSuccess) {
-                    if (!error[0]) {
+                for (uint16_t i = 0u; i < got; i++) {
+                    const uint32_t ji = (uint32_t)(comps[i].user_data >> 8u);
+                    const uint32_t s = (uint32_t)(comps[i].user_data & 0xffu);
+                    const PrefillExpertJob *job = &miss_jobs[ji];
+                    const uint32_t exp = (w->mzg2_ring2 && job->mzg2_span.mirror_fd >= 0 &&
+                                          job->mzg2_span.split_bytes > 0u)
+                                             ? job->mzg2_span.split_bytes
+                                             : job->mzg2_span.bytes;
+                    if (comps[i].result < 0 || (uint32_t)comps[i].result != exp) {
                         set_error(error, error_size,
-                                  "layer-%u prefill MZG2 launch failed expert-%u",
+                                  "layer-%u prefill MZG2 drive0 read failed expert-%u",
                                   layer, job->expert_id);
+                        abort_prefill();
+                        return false;
                     }
+                    if (--slot_parts_left[s] == 0u) {
+                        if (!launch_prefill_mzg2_ready(ji, s)) {
+                            abort_prefill();
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (w->mzg2_ring2 && k3_io_uring_outstanding(w->mzg2_ring2) > 0u) {
+                k3_io_completion comps[kMzg2TempSlots];
+                uint16_t got = 0u;
+                if (!k3_io_uring_wait(w->mzg2_ring2, comps, kMzg2TempSlots, &got, error, error_size)) {
                     abort_prefill();
                     return false;
                 }
-                slot_has_event[s] = true;
-                done_j++;
-            }
-            while (next_j < mzg2_jn && inflight < qd) {
-                if (!submit_mzg2_one()) {
-                    abort_prefill();
-                    return false;
+                for (uint16_t i = 0u; i < got; i++) {
+                    const uint32_t ji = (uint32_t)(comps[i].user_data >> 8u);
+                    const uint32_t s = (uint32_t)(comps[i].user_data & 0xffu);
+                    const PrefillExpertJob *job = &miss_jobs[ji];
+                    const uint32_t exp = job->mzg2_span.bytes - job->mzg2_span.split_bytes;
+                    if (comps[i].result < 0 || (uint32_t)comps[i].result != exp) {
+                        set_error(error, error_size,
+                                  "layer-%u prefill MZG2 drive1 read failed expert-%u",
+                                  layer, job->expert_id);
+                        abort_prefill();
+                        return false;
+                    }
+                    if (--slot_parts_left[s] == 0u) {
+                        if (!launch_prefill_mzg2_ready(ji, s)) {
+                            abort_prefill();
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -3242,6 +3374,7 @@ extern "C" void ergo_worker_destroy(ergo_worker *w)
         ergo_mzg2_store_destroy(w->mzg2_store);
     }
     k3_io_uring_destroy(w->raw_ring);
+    k3_io_uring_destroy(w->mzg2_ring2);
     k3_io_uring_destroy(w->mzg2_ring);
     ergo_expert_cache_destroy(w->expert_cache);
     ergo_kv_destroy(w->kv);
@@ -3532,6 +3665,7 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
             return false;
         }
         w->tp_r1_total_slots = (w->tp_conn.fd1 >= 0) ? peer_hs.r1_total_slots : 0u;
+        w->tp_r1_mzg2_drives = peer_hs.r1_has_mzg2;
         w->tp_r1_has_mzg2 = (peer_hs.r1_has_mzg2 != 0u);
     }
 
@@ -3811,10 +3945,25 @@ extern "C" bool ergo_worker_create(ergo_worker             **out,
             raw_iov[s * 4u + sub].iov_len = kRawSubCap[sub];
         }
     }
+    if (w->mzg2_store && w->cfg.mzg2_mirror_path && w->cfg.mzg2_mirror_path[0] != '\0') {
+        const uint32_t split_pct = w->cfg.mzg2_split_pct ? w->cfg.mzg2_split_pct : 59u;
+        if (!ergo_mzg2_store_attach_mirror(w->mzg2_store, w->cfg.mzg2_mirror_path,
+                                           split_pct, error, error_size)) {
+            ergo_worker_destroy(w);
+            return false;
+        }
+    }
+
     if (!k3_io_uring_create(&w->raw_ring, raw_iov, kStagingSlots * 4u, error, error_size) ||
         !k3_io_uring_create(&w->mzg2_ring, mzg2_iov, kStagingSlots, error, error_size)) {
         ergo_worker_destroy(w);
         return false;
+    }
+    if (ergo_mzg2_store_has_mirror(w->mzg2_store)) {
+        if (!k3_io_uring_create(&w->mzg2_ring2, mzg2_iov, kStagingSlots, error, error_size)) {
+            ergo_worker_destroy(w);
+            return false;
+        }
     }
 
     if (hipHostMalloc(&w->mzg2_errors_host, kStagingSlots * sizeof(uint32_t),

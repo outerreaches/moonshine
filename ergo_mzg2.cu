@@ -73,6 +73,8 @@ bool parse_manifest_sha256(const char *text, uint8_t output[32])
 struct StoreFile {
     int      fd;
     int      direct_fd;
+    int      mirror_direct_fd;
+    uint32_t layer;
     uint64_t bytes;
 };
 
@@ -88,6 +90,8 @@ struct StoreImpl {
     uint16_t  file_count;
     uint32_t  max_block_bytes;
     uint64_t  present_experts;
+    uint32_t  drive0_pct;
+    bool      has_mirror;
     MapEntry *map;
 };
 
@@ -449,6 +453,8 @@ bool load_file(StoreImpl     *store,
     free(index);
     store->files[file_index].fd = fd;
     store->files[file_index].direct_fd = direct_fd;
+    store->files[file_index].mirror_direct_fd = -1;
+    store->files[file_index].layer = hdr.layer;
     store->files[file_index].bytes = static_cast<uint64_t>(st.st_size);
     store->file_count++;
     if (hdr.max_block_bytes > store->max_block_bytes) {
@@ -561,11 +567,63 @@ extern "C" void ergo_mzg2_store_destroy(ergo_mzg2_store *store)
 {
     if (!store) return;
     for (uint16_t f = 0u; f < store->file_count; ++f) {
+        if (store->files[f].mirror_direct_fd >= 0) close(store->files[f].mirror_direct_fd);
         if (store->files[f].direct_fd >= 0) close(store->files[f].direct_fd);
         if (store->files[f].fd >= 0) close(store->files[f].fd);
     }
     free(store->map);
     free(store);
+}
+
+extern "C" bool ergo_mzg2_store_attach_mirror(ergo_mzg2_store *store,
+                                              const char      *dir2,
+                                              uint32_t         drive0_pct,
+                                              char            *error,
+                                              size_t           error_size)
+{
+    if (error && error_size) error[0] = '\0';
+    if (!store || !dir2 || dir2[0] != '/' || drive0_pct < 10u || drive0_pct > 90u) {
+        set_error(error, error_size, "invalid Ergo MZG2 mirror arguments");
+        return false;
+    }
+    int opened[kMaxFiles];
+    for (uint16_t f = 0u; f < kMaxFiles; ++f) opened[f] = -1;
+
+    for (uint16_t f = 0u; f < store->file_count; ++f) {
+        char path2[4200];
+        snprintf(path2, sizeof(path2), "%s/layer-%03u.mzg2", dir2, store->files[f].layer);
+        int mfd = open(path2, O_RDONLY | O_CLOEXEC);
+        int dfd = open(path2, O_RDONLY | O_CLOEXEC | O_DIRECT);
+        struct stat st{};
+        ergo_mzg2_file_header hdr0{}, hdr1{};
+        if (mfd < 0 || dfd < 0 || fstat(mfd, &st) != 0 ||
+            static_cast<uint64_t>(st.st_size) != store->files[f].bytes ||
+            !pread_full(store->files[f].fd, &hdr0, sizeof(hdr0), 0u) ||
+            !pread_full(mfd, &hdr1, sizeof(hdr1), 0u) ||
+            memcmp(&hdr0, &hdr1, sizeof(hdr0)) != 0) {
+            if (dfd >= 0) close(dfd);
+            if (mfd >= 0) close(mfd);
+            for (uint16_t j = 0u; j < f; ++j) {
+                if (opened[j] >= 0) close(opened[j]);
+            }
+            set_error(error, error_size, "MZG2 mirror %s missing or header/size mismatch", path2);
+            return false;
+        }
+        close(mfd);
+        opened[f] = dfd;
+    }
+    for (uint16_t f = 0u; f < store->file_count; ++f) {
+        if (store->files[f].mirror_direct_fd >= 0) close(store->files[f].mirror_direct_fd);
+        store->files[f].mirror_direct_fd = opened[f];
+    }
+    store->drive0_pct = drive0_pct;
+    store->has_mirror = true;
+    return true;
+}
+
+extern "C" bool ergo_mzg2_store_has_mirror(const ergo_mzg2_store *store)
+{
+    return store ? store->has_mirror : false;
 }
 
 extern "C" uint32_t ergo_mzg2_store_max_block_bytes(const ergo_mzg2_store *store)
@@ -583,15 +641,27 @@ extern "C" bool ergo_mzg2_store_span(const ergo_mzg2_store *store,
                                      uint32_t               expert,
                                      ergo_mzg2_span        *span)
 {
-    if (span) memset(span, 0, sizeof *span);
+    if (span) {
+        memset(span, 0, sizeof *span);
+        span->direct_fd = -1;
+        span->mirror_fd = -1;
+    }
     if (!store || !span || layer == 0u || layer > kLayers || expert >= kExperts) {
         return false;
     }
     const MapEntry &m = store->map[static_cast<uint64_t>(layer - 1u) * kExperts + expert];
     if (!m.present || m.file >= store->file_count) return false;
     span->direct_fd = store->files[m.file].direct_fd;
+    span->mirror_fd = store->files[m.file].mirror_direct_fd;
     span->offset = m.offset;
     span->bytes = m.bytes;
+    if (span->mirror_fd >= 0 && m.bytes >= 2u * ERGO_MZG2_ALIGNMENT) {
+        uint32_t sp = static_cast<uint32_t>((static_cast<uint64_t>(m.bytes) * store->drive0_pct) / 100u);
+        sp &= ~(ERGO_MZG2_ALIGNMENT - 1u);
+        if (sp < ERGO_MZG2_ALIGNMENT) sp = ERGO_MZG2_ALIGNMENT;
+        if (sp > m.bytes - ERGO_MZG2_ALIGNMENT) sp = m.bytes - ERGO_MZG2_ALIGNMENT;
+        span->split_bytes = sp;
+    }
     return true;
 }
 

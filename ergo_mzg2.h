@@ -129,8 +129,10 @@ typedef struct ergo_mzg2_store ergo_mzg2_store;
 
 typedef struct {
     int      direct_fd;
+    int      mirror_fd;   /* -1 if single-drive, else Drive-2 O_DIRECT fd */
     uint64_t offset;
     uint32_t bytes;
+    uint32_t split_bytes; /* 0 if single-drive, else 4 KiB-aligned Drive-0 byte count */
 } ergo_mzg2_span;
 
 /*
@@ -145,6 +147,16 @@ bool ergo_mzg2_store_open_path(ergo_mzg2_store **out,
                                bool              require_complete,
                                char             *error,
                                size_t            error_size);
+
+/* Attach an identical second-NVMe mirror directory for per-expert dual-drive striping.
+ * drive0_pct in [10, 90] sets the fraction of each expert read from Drive 0 (e.g. 59 for 990+MAP1608). */
+bool ergo_mzg2_store_attach_mirror(ergo_mzg2_store *store,
+                                   const char      *dir2,
+                                   uint32_t         drive0_pct,
+                                   char            *error,
+                                   size_t           error_size);
+
+bool ergo_mzg2_store_has_mirror(const ergo_mzg2_store *store);
 
 void ergo_mzg2_store_destroy(ergo_mzg2_store *store);
 

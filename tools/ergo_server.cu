@@ -1070,6 +1070,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) cfg.worker.config_path = argv[++i];
         else if (strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) cfg.tokenizer_path = argv[++i];
         else if (strcmp(argv[i], "--mzg2") == 0 && i + 1 < argc) cfg.worker.mzg2_store_path = argv[++i];
+        else if (strcmp(argv[i], "--mzg2-dir2") == 0 && i + 1 < argc) cfg.worker.mzg2_mirror_path = argv[++i];
+        else if (strcmp(argv[i], "--mzg2-split-pct") == 0 && i + 1 < argc) cfg.worker.mzg2_split_pct = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--manifest-sha256") == 0 && i + 1 < argc) cfg.worker.mzg2_manifest_sha256 = argv[++i];
         else if (strcmp(argv[i], "--route-trace") == 0 && i + 1 < argc) cfg.worker.route_trace_path = argv[++i];
         else if (strcmp(argv[i], "--partial") == 0 && i + 1 < argc) cfg.worker.partial_shards = (uint32_t)strtoul(argv[++i], NULL, 10);

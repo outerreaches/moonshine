@@ -275,6 +275,63 @@ bool k3_io_uring_submit(k3_io_uring *ring,
     return true;
 }
 
+bool k3_io_uring_submit_at(k3_io_uring *ring,
+                           const k3_io_request *request,
+                           uint64_t buffer_offset,
+                           char *error,
+                           size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!ring || !request || ring->outstanding >= ring->buffer_count) {
+        k3_io_error(error, error_size, "invalid io_uring submit_at arguments");
+        return false;
+    }
+    unsigned head = __atomic_load_n(ring->sq_head, __ATOMIC_ACQUIRE);
+    unsigned tail = __atomic_load_n(ring->sq_tail, __ATOMIC_RELAXED);
+    if (1u > *ring->sq_entries - (tail - head)) {
+        k3_io_error(error, error_size, "io_uring submission queue is full");
+        return false;
+    }
+    if (request->fd < 0 || request->bytes == 0 ||
+        request->buffer_index >= ring->buffer_count ||
+        buffer_offset > ring->buffers[request->buffer_index].iov_len ||
+        request->bytes > ring->buffers[request->buffer_index].iov_len - buffer_offset ||
+        ring->buffer_state[request->buffer_index].busy) {
+        k3_io_error(error, error_size, "invalid or busy fixed-buffer submit_at request");
+        return false;
+    }
+    unsigned index = tail & *ring->sq_mask;
+    struct io_uring_sqe *sqe = &ring->sqes[index];
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = IORING_OP_READ_FIXED;
+    sqe->fd = request->fd;
+    sqe->off = request->offset;
+    sqe->addr = (uint64_t)(uintptr_t)ring->buffers[request->buffer_index].iov_base + buffer_offset;
+    sqe->len = request->bytes;
+    sqe->buf_index = request->buffer_index;
+    sqe->user_data = request->buffer_index;
+    ring->sq_array[index] = index;
+    ring->buffer_state[request->buffer_index].busy = true;
+    ring->buffer_state[request->buffer_index].user_data = request->user_data;
+    tail++;
+    __atomic_store_n(ring->sq_tail, tail, __ATOMIC_RELEASE);
+
+    for (;;) {
+        int result = (int)syscall(SYS_io_uring_enter, ring->fd, 1, 0, 0, NULL, 0);
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0) {
+            if (result < 0) {
+                k3_io_errno(error, error_size, "io_uring submit_at");
+            } else {
+                k3_io_error(error, error_size, "io_uring submit_at made no progress");
+            }
+            return false;
+        }
+        break;
+    }
+    ring->outstanding += 1u;
+    return true;
+}
+
 bool k3_io_uring_wait(k3_io_uring *ring,
                       k3_io_completion *completions,
                       uint16_t capacity,

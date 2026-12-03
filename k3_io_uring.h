@@ -43,6 +43,14 @@ bool k3_io_uring_submit(k3_io_uring *ring,
                         char *error,
                         size_t error_size);
 
+/* Submit a single fixed-buffer read at a 4 KiB-aligned byte offset inside
+ * the registered buffer (used for per-expert dual-drive NVMe striping). */
+bool k3_io_uring_submit_at(k3_io_uring *ring,
+                           const k3_io_request *request,
+                           uint64_t buffer_offset,
+                           char *error,
+                           size_t error_size);
+
 /*
  * Wait for at least one completion and drain up to capacity entries.
  * Negative completion results are returned to the caller unchanged.

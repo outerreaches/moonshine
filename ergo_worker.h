@@ -24,6 +24,8 @@ typedef struct {
     const char *config_path;          /* optional override for config.json */
     const char *mzg2_store_path;      /* optional MZG2 sidecar file or directory */
     const char *mzg2_manifest_sha256; /* 64 lowercase hex required with mzg2_store_path */
+    const char *mzg2_mirror_path;     /* optional 2nd NVMe MZG2 mirror for per-expert dual-drive striping */
+    uint32_t    mzg2_split_pct;       /* Drive-0 share % in [10, 90] (0 -> default 59) */
     const char *route_trace_path;     /* optional CSV trace file for offline replay */
     uint32_t    partial_shards;       /* 0 = full 65 shards; >0 = partial bring-up prefix */
     uint32_t    max_layers;           /* 0 = all available layers; >0 = cap for testing */
