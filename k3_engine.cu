@@ -51,7 +51,7 @@ enum {
     K3_ENGINE_SHARED_HIDDEN = 6144,
     K3_ENGINE_TOP_K = 16,
     K3_ENGINE_EXPERT_TENSOR_COUNT = 6,
-    K3_ENGINE_STREAM_QD = 2,
+    K3_ENGINE_STREAM_QD = 4,
     K3_ENGINE_MOE_SCRATCH_COUNT = 13,
     K3_ENGINE_MLA_Q_LORA = 1536,
     K3_ENGINE_MLA_Q_HEAD = 192,
@@ -258,6 +258,20 @@ struct k3_engine {
     /* Optional EP=2 (exclusive 2-tier L1+L2 global DLFU + dual/quad-NVMe) */
     bool ep_enabled;
     bool ep_r1_has_mzg2;
+    bool k3_profile;
+    double prof_attn_router_s;
+    double prof_rdown_s;
+    double prof_r0_io_s;
+    double prof_r1_wire_s;
+    double prof_exp_sync_s;
+    double prof_tail_s;
+    double prof_prefill_r0_s;
+    double prof_prefill_r1_wire_s;
+    uint64_t prof_decode_layers;
+    uint64_t prof_r0_hits;
+    uint64_t prof_r1_hits;
+    uint64_t prof_r0_misses;
+    uint64_t prof_r1_misses;
     k3_tp_conn ep_conn;
     ergo_expert_cache *ep_tiered_cache;
     uint32_t ep_local_slots;
@@ -2218,6 +2232,7 @@ static bool decode_routed_layer(
         "block_sparse_moe.shared_experts.up_proj.weight");
 #undef LAYER_WEIGHT
 
+    const double t_prof_layer0 = engine->k3_profile ? ep_now_s() : 0.0;
     const uint32_t pre_attention_blocks =
         (layer + 11u) / 12u;
     const bool block_boundary = layer % 12u == 0u;
@@ -2302,12 +2317,29 @@ static bool decode_routed_layer(
                      layer);
         return false;
     }
+    if (engine->ep_enabled) {
+        if (!k3_static_weight_gemv_bf16(
+                routed_down, engine->moe_scratch[M_LATENT],
+                engine->scratch[S_POST_NORM], NULL) ||
+            hipMemcpyAsync(
+                engine->ep_latent_host, engine->moe_scratch[M_LATENT],
+                (size_t)K3_ENGINE_LATENT * sizeof(uint16_t),
+                hipMemcpyDeviceToHost, NULL) != hipSuccess) {
+            engine_error(error, error_size,
+                         "layer-%u EP=2 routed_down launch failed", layer);
+            return false;
+        }
+    }
     hipError_t status = hipStreamSynchronize(NULL);
     if (status != hipSuccess) {
         engine_error(error, error_size,
                      "layer-%u attention/router failed: %s",
                      layer, hipGetErrorString(status));
         return false;
+    }
+    if (engine->k3_profile) {
+        engine->prof_attn_router_s += ep_now_s() - t_prof_layer0;
+        engine->prof_decode_layers++;
     }
     if (diagnostics) {
         clock_gettime(CLOCK_MONOTONIC, &pre_moe_end);
@@ -2666,6 +2698,7 @@ static bool decode_routed_layer(
 
     }
 
+    const double t_prof_tail0 = engine->k3_profile ? ep_now_s() : 0.0;
     if (!k3_rocm_weighted_sum_bf16(
             engine->moe_scratch[M_ROUTED],
             engine->moe_scratch[M_EXPERT_OUTPUTS],
@@ -2752,6 +2785,9 @@ static bool decode_routed_layer(
         row->expert_sync_seconds += expert_sync_seconds;
         row->shared_sync_seconds += shared_sync_seconds;
         row->host_interval_seconds += elapsed_seconds(layer_start, layer_end);
+    }
+    if (engine->k3_profile) {
+        engine->prof_tail_s += ep_now_s() - t_prof_tail0;
     }
     engine->decoded_layers = layer + 1u;
     return true;

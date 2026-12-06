@@ -32,7 +32,8 @@ constexpr uint32_t kExpertBytes      = K3_MZG2_EXPERT_BYTES; /* 17,547,264 B */
 constexpr uint32_t kStagingBytes     = 18u * 1024u * 1024u;
 constexpr uint32_t kMaxChunkTokens   = 512u;
 constexpr uint32_t kMaxPrefillRows   = kMaxChunkTokens * kTopK;
-constexpr uint32_t kR1IoSlots        = 4u;
+constexpr uint32_t kR1IoSlots        = 8u;
+constexpr uint32_t kR1IoQd           = 4u;
 constexpr uint32_t kExpertsPerChunk  = 128u;
 constexpr uint32_t kMaxExpertChunks  = 128u; /* up to 16,384 slots */
 
@@ -277,13 +278,18 @@ static bool run_moe_tasks(K3Follower *f,
         }
     }
 
-    const uint32_t qd = 2u;
-    bool slot_has_event[kR1IoSlots] = { false, false, false, false };
-    uint32_t next_j = 0u, done_j = 0u, inflight = 0u, rr_slot = 0u, hit_launched = 0u;
+    const uint32_t qd = kR1IoQd;
+    bool slot_has_event[kR1IoSlots];
+    uint32_t free_q[kR1IoSlots];
+    uint32_t fq_head = 0u, fq_tail = 0u;
+    for (uint32_t s = 0u; s < kR1IoSlots; ++s) {
+        slot_has_event[s] = false;
+        free_q[fq_tail++ % kR1IoSlots] = s;
+    }
+    uint32_t next_j = 0u, done_j = 0u, inflight = 0u, hit_launched = 0u;
 
     auto submit_one = [&]() -> bool {
-        const uint32_t s = rr_slot % kR1IoSlots;
-        rr_slot++;
+        const uint32_t s = free_q[fq_head++ % kR1IoSlots];
         if (slot_has_event[s]) {
             if (hipEventSynchronize(f->io_slot_done[s]) != hipSuccess) {
                 snprintf(error, error_size, "R1 NVMe slot sync failed");
@@ -312,14 +318,19 @@ static bool run_moe_tasks(K3Follower *f,
         return true;
     };
 
-    /* Submit initial QD NVMe reads FIRST, then interleave L2 hits while NVMe runs. */
+    /* Submit initial QD NVMe reads FIRST.
+     * For decode (<=16 hits, <1ms total), launch ALL L2 hits immediately so
+     * they complete in parallel behind NVMe read #0 instead of stalling at
+     * the tail after NVMe completes. For prefill (up to hundreds of hits),
+     * interleave 2 upfront + 1 per completion to avoid starving slot reuse. */
     while (next_j < num_nvme && inflight < qd) {
         if (!submit_one()) {
             k3_striped_io_drain_ignore(f->mzg2_ring);
             return false;
         }
     }
-    if (hit_launched < num_hits) {
+    const uint32_t upfront_hits = is_prefill ? 2u : num_hits;
+    while (hit_launched < num_hits && hit_launched < upfront_hits) {
         const uint32_t ti = hit_idx[hit_launched++];
         f->l2_hit_execs++;
         if (!launch_one(ti, r1_slot_ptr(f, tasks[ti].r1_slot))) {
@@ -371,6 +382,7 @@ static bool run_moe_tasks(K3Follower *f,
             }
             (void)hipEventRecord(f->io_slot_done[s], f->compute_stream);
             slot_has_event[s] = true;
+            free_q[fq_tail++ % kR1IoSlots] = s;
             done_j++;
             inflight--;
             if (next_j < num_nvme) {
@@ -396,16 +408,14 @@ static bool run_moe_tasks(K3Follower *f,
         if (!launch_one(hti, r1_slot_ptr(f, tasks[hti].r1_slot))) return false;
     }
 
+    if (hipStreamSynchronize(f->compute_stream) != hipSuccess) {
+        snprintf(error, error_size, "R1 final compute stream sync failed");
+        return false;
+    }
     for (uint32_t s = 0u; s < kR1IoSlots; ++s) {
-        if (slot_has_event[s]) {
-            if (hipEventSynchronize(f->io_slot_done[s]) != hipSuccess) {
-                snprintf(error, error_size, "R1 final NVMe slot sync failed");
-                return false;
-            }
-            if (f->io_err_host[s] != 0u) {
-                snprintf(error, error_size, "R1 MZG2 integrity error flags=0x%x", f->io_err_host[s]);
-                return false;
-            }
+        if (slot_has_event[s] && f->io_err_host[s] != 0u) {
+            snprintf(error, error_size, "R1 MZG2 integrity error flags=0x%x", f->io_err_host[s]);
+            return false;
         }
     }
     return true;

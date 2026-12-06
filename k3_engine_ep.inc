@@ -38,9 +38,41 @@ static void ep_drain_fill_acks(k3_engine *engine)
     }
 }
 
+static double ep_now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
 static void ep_destroy(k3_engine *engine)
 {
     if (!engine) return;
+    if (engine->k3_profile && engine->prof_decode_layers > 0u) {
+        const double tokens = (double)engine->prof_decode_layers / (double)K3_ENGINE_MOE_LAYERS;
+        const double total_s = engine->prof_attn_router_s + engine->prof_rdown_s +
+                               engine->prof_r0_io_s + engine->prof_r1_wire_s +
+                               engine->prof_exp_sync_s + engine->prof_tail_s;
+        fprintf(stderr,
+                "[k3-profile] tokens=%.1f total_moe_layers=%.3fs (%.1f ms/tok): "
+                "attn+router=%.3fs (%.1f ms) rdown=%.3fs (%.1f ms) "
+                "r0_io=%.3fs (%.1f ms) r1_wire=%.3fs (%.1f ms) "
+                "exp_sync=%.3fs (%.1f ms) tail=%.3fs (%.1f ms)\n"
+                "[k3-profile] decode experts: r0_hits=%llu r1_hits=%llu r0_miss=%llu r1_miss=%llu | "
+                "prefill: r0_stream=%.3fs r1_wire=%.3fs\n",
+                tokens, total_s, (total_s / tokens) * 1000.0,
+                engine->prof_attn_router_s, (engine->prof_attn_router_s / tokens) * 1000.0,
+                engine->prof_rdown_s, (engine->prof_rdown_s / tokens) * 1000.0,
+                engine->prof_r0_io_s, (engine->prof_r0_io_s / tokens) * 1000.0,
+                engine->prof_r1_wire_s, (engine->prof_r1_wire_s / tokens) * 1000.0,
+                engine->prof_exp_sync_s, (engine->prof_exp_sync_s / tokens) * 1000.0,
+                engine->prof_tail_s, (engine->prof_tail_s / tokens) * 1000.0,
+                (unsigned long long)engine->prof_r0_hits,
+                (unsigned long long)engine->prof_r1_hits,
+                (unsigned long long)engine->prof_r0_misses,
+                (unsigned long long)engine->prof_r1_misses,
+                engine->prof_prefill_r0_s, engine->prof_prefill_r1_wire_s);
+    }
     if (engine->ep_enabled) {
         char dummy[128];
         if (engine->ep_conn.fd1 >= 0) {
@@ -94,6 +126,10 @@ static bool ep_init_optional(k3_engine *engine,
                              size_t error_size)
 {
     k3_tp_conn_init(&engine->ep_conn);
+    {
+        const char *prof = getenv("MOONSHINE_K3_PROFILE");
+        engine->k3_profile = (prof && prof[0] == '1');
+    }
     const char *peer0 = getenv("MOONSHINE_EP_PEER0");
     if (!peer0 || peer0[0] == '\0' || strcmp(peer0, "off") == 0) {
         return true;
@@ -201,19 +237,7 @@ static bool ep_decode_moe_layer(
 
     const uint16_t cache_layer = (uint16_t)(layer - 1u);
     const size_t latent_bytes = (size_t)K3_ENGINE_LATENT * sizeof(uint16_t);
-
-    /* Compute M_LATENT first so we can send 4 KiB to Rank 1 immediately. */
-    if (!k3_static_weight_gemv_bf16(
-            routed_down, engine->moe_scratch[M_LATENT],
-            engine->scratch[S_POST_NORM],
-            engine->expert_stream) ||
-        hipMemcpyAsync(engine->ep_latent_host, engine->moe_scratch[M_LATENT],
-                       latent_bytes, hipMemcpyDeviceToHost,
-                       engine->expert_stream) != hipSuccess ||
-        hipStreamSynchronize(engine->expert_stream) != hipSuccess) {
-        engine_error(error, error_size, "layer-%u EP=2 routed_down failed", layer);
-        return false;
-    }
+    (void)routed_down;
 
     uint8_t protect_mask[K3_ENGINE_EXPERTS];
     memset(protect_mask, 0, sizeof(protect_mask));
@@ -221,24 +245,47 @@ static bool ep_decode_moe_layer(
         protect_mask[expert_ids[r]] = 1u;
     }
 
-    /* Pre-partition misses 50/50 when Rank 1 has local MZG2 so Rank 1 streams
-     * half of all decode misses from its own NVMe and admits them directly into
-     * its L2 RAM pool (zero USB4 fill traffic, 2x NVMe decode bandwidth). */
+    /* Pre-partition MZG2 misses between Rank 0 and Rank 1:
+     *  - Sort misses by ascending disk offset so each NVMe gets a tight range.
+     *  - Assign ceil(m/2) to Rank 0 and floor(m/2) to Rank 1 so Rank 1 finishes
+     *    ahead of Rank 0 on odd-miss layers without remote RPC/MZG2 tail stall. */
     bool offload_rank[K3_ENGINE_TOP_K];
-    uint16_t plan_ids[K3_ENGINE_TOP_K];
-    uint32_t plan_ranks[K3_ENGINE_TOP_K];
-    uint32_t plan_count = 0u;
-    uint32_t miss_idx = 0u;
+    uint32_t mzg2_miss_ranks[K3_ENGINE_TOP_K];
+    uint32_t mzg2_miss_count = 0u;
     for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
         offload_rank[r] = false;
         const uint32_t cur_slot = ergo_expert_cache_lookup(
             engine->ep_tiered_cache, cache_layer, expert_ids[r]);
         if (cur_slot == ERGO_EXPERT_CACHE_NO_SLOT &&
             engine->ep_r1_has_mzg2 &&
-            layouts[r].codec == K3_ENGINE_EXPERT_MZG2 &&
-            ((miss_idx++ & 1u) == 1u)) {
-            offload_rank[r] = true;
-        } else {
+            layouts[r].codec == K3_ENGINE_EXPERT_MZG2) {
+            mzg2_miss_ranks[mzg2_miss_count++] = r;
+        }
+    }
+    if (mzg2_miss_count >= 2u) {
+        /* Insertion-sort by ascending disk offset so each NVMe gets a tight contiguous range. */
+        for (uint32_t i = 1u; i < mzg2_miss_count; ++i) {
+            const uint32_t rk = mzg2_miss_ranks[i];
+            const uint64_t off = layouts[rk].read_offset;
+            uint32_t j = i;
+            while (j > 0u && layouts[mzg2_miss_ranks[j - 1u]].read_offset > off) {
+                mzg2_miss_ranks[j] = mzg2_miss_ranks[j - 1u];
+                j--;
+            }
+            mzg2_miss_ranks[j] = rk;
+        }
+        const uint32_t r1_target = mzg2_miss_count >> 1u;
+        const uint32_t r0_keep = mzg2_miss_count - r1_target;
+        for (uint32_t i = r0_keep; i < mzg2_miss_count; ++i) {
+            offload_rank[mzg2_miss_ranks[i]] = true;
+        }
+    }
+
+    uint16_t plan_ids[K3_ENGINE_TOP_K];
+    uint32_t plan_ranks[K3_ENGINE_TOP_K];
+    uint32_t plan_count = 0u;
+    for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
+        if (!offload_rank[r]) {
             plan_ids[plan_count] = expert_ids[r];
             plan_ranks[plan_count] = r;
             plan_count++;
@@ -384,17 +431,28 @@ static bool ep_decode_moe_layer(
         }
     }
 
+    if (engine->k3_profile) {
+        engine->prof_r0_hits += r0_hit_count;
+        engine->prof_r0_misses += r0_miss_count;
+        for (uint32_t i = 0u; i < r1_task_count; ++i) {
+            if (r1_tasks[i].flags & K3_TP_MOE_TASK_LOCAL_NVME) engine->prof_r1_misses++;
+            else engine->prof_r1_hits++;
+        }
+    }
+
     /* 4. Wait and launch Rank-0 NVMe misses. */
     uint32_t completed_misses = 0u;
     while (completed_misses < r0_miss_count) {
         k3_striped_io_done completions[K3_ENGINE_STREAM_QD];
         uint16_t completion_count = 0u;
+        const double t_io0 = engine->k3_profile ? ep_now_s() : 0.0;
         if (!k3_striped_io_wait(engine->staging_ring, completions,
                                 K3_ENGINE_STREAM_QD, &completion_count,
                                 error, error_size)) {
             abort_ep();
             return false;
         }
+        if (engine->k3_profile) engine->prof_r0_io_s += ep_now_s() - t_io0;
         uint16_t refill_count = 0u;
         while (next_miss < r0_miss_count && refill_count < completion_count) {
             const uint32_t rank = r0_miss_ranks[next_miss++];
@@ -471,7 +529,7 @@ static bool ep_decode_moe_layer(
             if (layouts[rank].codec == K3_ENGINE_EXPERT_MZG2) {
                 engine->mzg2_errors_host[rank] = 0u;
                 void *decode_target = accesses[rank].admit ?
-                    cache_destination : engine->mzg2_prefill_output[0];
+                    cache_destination : engine->mzg2_prefill_output[rank % K3_ENGINE_STREAM_QD];
                 if (!decode_target ||
                     !k3_mzg2_store_launch(
                         engine->mzg2_store, layer, expert_ids[rank],
@@ -505,11 +563,13 @@ static bool ep_decode_moe_layer(
 
     /* 5. Receive Rank-1 outputs and copy into exact canonical M_EXPERT_OUTPUTS[rank]. */
     if (r1_task_count > 0u) {
+        const double t_w0 = engine->k3_profile ? ep_now_s() : 0.0;
         if (!k3_tp_recv_all(engine->ep_conn.fd0, engine->ep_out_host,
                             (size_t)r1_task_count * latent_bytes, error, error_size)) {
             abort_ep();
             return false;
         }
+        if (engine->k3_profile) engine->prof_r1_wire_s += ep_now_s() - t_w0;
         for (uint32_t i = 0u; i < r1_task_count; ++i) {
             const uint32_t rank = r1_task_ranks[i];
             uint8_t *dst = (uint8_t *)engine->moe_scratch[M_EXPERT_OUTPUTS] +
@@ -524,11 +584,13 @@ static bool ep_decode_moe_layer(
         }
     }
 
+    const double t_es0 = engine->k3_profile ? ep_now_s() : 0.0;
     if (hipStreamSynchronize(engine->expert_stream) != hipSuccess) {
         engine_error(error, error_size, "layer-%u EP=2 expert stream sync failed", layer);
         abort_ep();
         return false;
     }
+    if (engine->k3_profile) engine->prof_exp_sync_s += ep_now_s() - t_es0;
     if (engine->mzg2_store) {
         for (uint32_t i = 0u; i < r0_miss_count; ++i) {
             const uint32_t rank = r0_miss_ranks[i];

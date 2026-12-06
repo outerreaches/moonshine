@@ -11,6 +11,43 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
 
 ### Added
 
+- **Kimi K3.1 Pro (`EP=2` & single-node) kernel, prefill-warming, and pipeline optimization pass**:
+  - **Hardware-peak `gfx1151` ROCm GEMV & WMMA prefill kernels (`k3_rocm_ops.cu`)**:
+    - Replaced 8-barrier LDS tree reductions with 1-barrier wave32-shuffle 1-row/block
+      kernels tuned to Strix Halo LPDDR5X-8000 peak bandwidth: `k3_q8_128_gemv_128_u4_kernel`
+      (**`243.7 GB/s`**, 95.2% of 256 GB/s peak), `k3_bf16_gemv_256_u4_kernel`
+      (**`251.4 GB/s`**, 98.2% of peak), `k3_mxfp4_gemv_64_opt_kernel` (**`204.1 GB/s`**),
+      and `k3_mxfp4_gemm_64_small_kernel` for 2–7 token expert batches (preserving exact
+      byte-identical 2-token-vs-sequential parity in `test_k3_prefill_ops` and
+      40/40 parity in `test_k3_mxfp4_gemv_rows`).
+    - Added runtime-gated `gfx1151` WMMA prefill GEMMs (`k3_q8_128_wmma_64x64_k64_kernel`
+      for `M >= 8`, delivering **`2.90×`** at `M = 35` and **`7.05×`** at `M = 256`;
+      `k3_mxfp4_wmma_32x64_k64_w4_kernel` / `k3_mxfp4_wmma_64x128_k64_w8_kernel` with
+      8-byte-safe `k3_mxfp4_load_group` for raw SafeTensors compatibility).
+  - **Prefill-to-decode L1/L2 warming & `EP=2` scheduling (`k3_engine_prefill.inc`,
+    `k3_engine_ep.inc`, `k3_engine.cu`, `ergo_expert_cache.c`, `tools/k3_tp_follower.cu`)**:
+    - Added Rank-0 L1 prefill hits (interleaved with `QD=4` NVMe refills) and
+      recency-weighted prefill-to-decode L1+L2 cache warming with dedicated
+      `K3_PREFILL_CACHE_RETAIN` workspace protection, raised `ergo_expert_cache`
+      prefill-warm candidate capacity from `256` → `1024` (covering all 896 K3.1 Pro
+      experts) with 50/50 L1/L2 tier balancing, and completed synchronous `ADMIT_L2`
+      slot transitions on commit.
+    - Eliminated 92 per-layer `routed_down` stream syncs per decode token, switched
+      Rank-1 `k3_tp_follower` to `kR1IoSlots=8`/`kR1IoQd=4` FIFO ring with upfront
+      decode L2 hit execution (cutting `r1_wire` tail from `150.0` → **`45.0 ms/tok`**),
+      and sorted decode misses by disk offset with floor `r1_target = misses / 2`.
+    - Added `--experts N` / `--cache-slots N` (`MOONSHINE_EXPERTS_PER_LAYER`) to
+      `moonshine-chat` (`k3_chat_cli.c`) and opt-in `MOONSHINE_K3_PROFILE=1` phase timers.
+  - **Live Gorgon + Sparky K3.1 Pro (`MZG2-v1`, `ctx=8192`, `VmSwap=0.00 MiB`, 100% exact parity)**:
+    - `Q8/64` (`L1=5,888` + `L2=6,602` = `204.1 GiB`): Turn 1 decode `1.041` →
+      **`1.215 tok/s` (`+16.7%`)**, Turn 1 hit rate `79.0%` → **`83.9%`**, Turn 2 warm
+      prefill `1.637` → **`1.908 tok/s` (`+16.6%`)**, Turn 2 decode `1.091` →
+      **`1.114 tok/s`**, MoE layer time `892.6` → **`828.3 ms/tok`**.
+    - `Q8/72` (`L1=6,624` + `L2=6,602` = `216.1 GiB`): Turn 1 prefill **`1.590 tok/s`**,
+      Turn 1 decode **`1.235 tok/s` (`+18.6%` vs `Q8/64` baseline, `2.49×` vs single-node
+      `Q8/32`)**, Turn 2 warm prefill **`1.946 tok/s` (`+18.9%`)**, Turn 2 decode
+      **`1.136 tok/s`**, Turn 3 207-token prompt prefill **`3.366 tok/s`** (`61.5s`).
+
 - **Model-agnostic single-ring multi-NVMe striping (`k3_striped_io.[ch]`) &
   shared dual-link USB4/TCP transport (`k3_tp.[ch]`) + K3/K3.1 Pro opt-in `EP=2`**:
   - Extracted the unified single-ring dual-drive `io_uring` striping engine

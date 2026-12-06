@@ -17,6 +17,7 @@ typedef struct {
     uint32_t    max_tokens;
     uint32_t    context;
     uint32_t    sequential_limit;
+    uint32_t    experts_per_layer;
 } cli_options;
 
 static void usage(FILE *stream, const char *program) {
@@ -29,6 +30,7 @@ static void usage(FILE *stream, const char *program) {
         "  --system TEXT              Initial system message\n"
         "  -n, --max-tokens N         Maximum generated tokens (default 256)\n"
         "  --context N                Context capacity (default 8192)\n"
+        "  --experts N                Resident L1 expert slots per layer (default 32)\n"
         "  --sequential-limit N       Token-major prompt limit (default 7)\n"
         "  --load PATH                Import causal state after startup\n"
         "  --save PATH                Export causal state before exit\n"
@@ -58,6 +60,16 @@ static bool parse_options(
     options->context = 8192u;
     options->sequential_limit =
         K3_CHAT_MEASURED_SEQUENTIAL_LIMIT;
+    options->experts_per_layer = 32u;
+    {
+        const char *env_exp = getenv("MOONSHINE_EXPERTS_PER_LAYER");
+        if (env_exp && env_exp[0] != '\0') {
+            uint32_t parsed = 0u;
+            if (parse_u32(env_exp, &parsed) && parsed <= 896u) {
+                options->experts_per_layer = parsed;
+            }
+        }
+    }
 
     int index = 1;
     if (index < argc && argv[index][0] != '-') {
@@ -102,6 +114,14 @@ static bool parse_options(
                 !parse_u32(argv[index++], &options->context) ||
                 options->context < 64u ||
                 options->context > 1048576u) {
+                return false;
+            }
+        } else if (strcmp(arg, "--experts") == 0 ||
+                   strcmp(arg, "--cache-slots") == 0) {
+            if (index >= argc ||
+                !parse_u32(argv[index++], &options->experts_per_layer) ||
+                options->experts_per_layer < 1u ||
+                options->experts_per_layer > 896u) {
                 return false;
             }
         } else if (strcmp(arg, "--load") == 0) {
@@ -338,13 +358,13 @@ int main(int argc, char **argv) {
         .system_prompt = options.system_prompt,
         .context = options.context,
         .sequential_prefill_limit = options.sequential_limit,
-        .experts_per_layer = 32u,
+        .experts_per_layer = (uint16_t)options.experts_per_layer,
         .staging_slots = 16u,
         .q8_projections = true,
     };
     fprintf(
-        stderr, "loading Moonshine Q8/32 context=%u from %s\n",
-        options.context, options.model_root);
+        stderr, "loading Moonshine Q8/%u context=%u from %s\n",
+        options.experts_per_layer, options.context, options.model_root);
     char error[512];
     k3_engine_stats engine_stats;
     k3_chat_session *session = NULL;

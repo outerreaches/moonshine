@@ -1042,6 +1042,9 @@ static void abort_prefill_io(k3_engine *engine) {
     k3_striped_io_drain_ignore(engine->staging_ring);
     (void)hipStreamSynchronize(engine->expert_stream);
     (void)hipStreamSynchronize(engine->shared_stream);
+    if (engine->ep_enabled && engine->ep_tiered_cache) {
+        ergo_expert_cache_abort(engine->ep_tiered_cache);
+    }
 }
 
 static bool launch_prefill_expert(
@@ -1172,60 +1175,148 @@ static bool prefill_stream_routed_layer(
         return false;
     }
 
-    /* Optional EP=2 prefill dispatch: offload Rank-1 L2 hits + 50% of MZG2
-     * experts to Rank 1 over link0 while Rank 0 streams its local half! */
+    /* Optional EP=2 prefill dispatch:
+     *  - Rank-0 L1 hits execute directly from Gorgon cache (zero NVMe read!)
+     *  - Rank-1 L2 hits execute directly from Sparky cache (zero NVMe read!)
+     *  - Prefill-to-decode warming decodes top recency-weighted uncached
+     *    experts directly into L1 (Gorgon) and L2 (Sparky, ADMIT_L2) slots!
+     *  - Remaining uncached misses are dynamically balanced 50/50 across NVMe. */
     k3_tp_moe_task ep_r1_tasks[K3_ENGINE_EXPERTS];
     uint32_t ep_r1_task_count = 0u;
     uint32_t ep_r1_total_rows = 0u;
+    k3_prefill_expert_layout ep_r0_hits[K3_ENGINE_EXPERTS];
+    uint32_t ep_r0_hit_slots[K3_ENGINE_EXPERTS];
+    uint32_t ep_r0_hit_count = 0u;
+    uint32_t ep_admit_slot[K3_ENGINE_EXPERTS];
+    uint8_t ep_r1_admit_queued[K3_ENGINE_EXPERTS];
+    bool ep_warm_planned = false;
+    for (uint32_t e = 0u; e < K3_ENGINE_EXPERTS; ++e) {
+        ep_admit_slot[e] = ERGO_EXPERT_CACHE_NO_SLOT;
+        ep_r1_admit_queued[e] = 0u;
+    }
+
     if (engine->ep_enabled && workspace->token_count <= 512u) {
         ep_drain_fill_acks(engine);
         const uint16_t cache_layer = (uint16_t)(layer - 1u);
+        const bool allow_l1_cache = workspace->owns_allocation;
+        if (layer == 1u && engine->ep_r1_has_mzg2 && allow_l1_cache) {
+            ergo_expert_cache_advance_prefill_epoch(
+                engine->ep_tiered_cache, workspace->token_count);
+        }
+
+        double expert_scores[K3_ENGINE_EXPERTS];
+        uint8_t protect_mask[K3_ENGINE_EXPERTS];
+        memset(expert_scores, 0, sizeof(expert_scores));
+        memset(protect_mask, 0, sizeof(protect_mask));
+        if (engine->ep_r1_has_mzg2 && allow_l1_cache) {
+            /* Exact half-life = 16 tokens recency weighting (last token = 1.0). */
+            const double step_decay = 0.9576032806985736;
+            double w = 1.0;
+            for (uint32_t t_rev = 0u; t_rev < workspace->token_count; ++t_rev) {
+                const uint32_t token = workspace->token_count - 1u - t_rev;
+                const uint32_t *routes =
+                    workspace->route_ids_host + (size_t)token * K3_ENGINE_TOP_K;
+                for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; ++rank) {
+                    const uint32_t eid = routes[rank];
+                    if (eid < K3_ENGINE_EXPERTS) expert_scores[eid] += w;
+                }
+                w *= step_decay;
+            }
+            for (uint32_t idx = 0u; idx < layout_count; ++idx) {
+                const uint16_t eid = layouts[idx].expert;
+                if (ergo_expert_cache_lookup(
+                        engine->ep_tiered_cache, cache_layer, eid) !=
+                    ERGO_EXPERT_CACHE_NO_SLOT) {
+                    protect_mask[eid] = 1u;
+                }
+            }
+            if (!ergo_expert_cache_plan_prefill_warm(
+                    engine->ep_tiered_cache, cache_layer,
+                    expert_scores, K3_ENGINE_EXPERTS,
+                    protect_mask, ep_admit_slot,
+                    error, error_size)) {
+                return false;
+            }
+            ep_warm_planned = true;
+        }
+
+        auto append_r1_task = [&](uint16_t eid, uint32_t r1_slot, uint32_t flags) {
+            uint32_t rows_for_expert = 0u;
+            for (uint32_t token = 0u; token < workspace->token_count; ++token) {
+                const uint32_t *routes =
+                    workspace->route_ids_host + (size_t)token * K3_ENGINE_TOP_K;
+                for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; ++rank) {
+                    if (routes[rank] == eid) {
+                        engine->ep_row_ids_host[ep_r1_total_rows] = token;
+                        engine->ep_out_ids_host[ep_r1_total_rows] =
+                            token * K3_ENGINE_TOP_K + rank;
+                        ep_r1_total_rows++;
+                        rows_for_expert++;
+                    }
+                }
+            }
+            if (rows_for_expert > 0u) {
+                ep_r1_tasks[ep_r1_task_count].r1_slot = r1_slot;
+                ep_r1_tasks[ep_r1_task_count].row_count = rows_for_expert;
+                ep_r1_tasks[ep_r1_task_count].expert_id = eid;
+                ep_r1_tasks[ep_r1_task_count].flags = flags;
+                ep_r1_task_count++;
+                if (flags & K3_TP_MOE_TASK_ADMIT_L2) {
+                    ep_r1_admit_queued[eid] = 1u;
+                }
+            }
+        };
+
+        k3_prefill_expert_layout uncached_unadmitted[K3_ENGINE_EXPERTS];
+        uint32_t uncached_unadmitted_count = 0u;
         uint32_t r0_count = 0u;
-        uint32_t miss_toggle = 0u;
+        uint32_t r0_nvme = 0u;
+        uint32_t r1_nvme = 0u;
+
+        /* Pass 1: resident hits (L1/L2) + planned warm admissions (L1/L2). */
         for (uint32_t idx = 0u; idx < layout_count; ++idx) {
             const uint16_t eid = layouts[idx].expert;
             const uint32_t slot = ergo_expert_cache_lookup(
                 engine->ep_tiered_cache, cache_layer, eid);
-            bool send_r1 = false;
-            uint32_t task_flags = K3_TP_MOE_TASK_CACHE_HIT;
-            uint32_t r1_slot = 0u;
-            if (slot != ERGO_EXPERT_CACHE_NO_SLOT &&
-                slot >= engine->ep_local_slots) {
-                send_r1 = true;
-                r1_slot = slot - engine->ep_local_slots;
-                task_flags = K3_TP_MOE_TASK_CACHE_HIT;
-            } else if (slot == ERGO_EXPERT_CACHE_NO_SLOT &&
-                       engine->ep_r1_has_mzg2 &&
-                       layouts[idx].layout.codec == K3_ENGINE_EXPERT_MZG2) {
-                if ((miss_toggle++ & 1u) == 1u) {
-                    send_r1 = true;
-                    task_flags = K3_TP_MOE_TASK_LOCAL_NVME;
-                }
-            }
-            if (send_r1) {
-                uint32_t rows_for_expert = 0u;
-                for (uint32_t token = 0u; token < workspace->token_count; ++token) {
-                    const uint32_t *routes =
-                        workspace->route_ids_host + (size_t)token * K3_ENGINE_TOP_K;
-                    for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; ++rank) {
-                        if (routes[rank] == eid) {
-                            engine->ep_row_ids_host[ep_r1_total_rows] = token;
-                            engine->ep_out_ids_host[ep_r1_total_rows] =
-                                token * K3_ENGINE_TOP_K + rank;
-                            ep_r1_total_rows++;
-                            rows_for_expert++;
-                        }
+            if (slot != ERGO_EXPERT_CACHE_NO_SLOT) {
+                if (slot < engine->ep_local_slots) {
+                    if (allow_l1_cache) {
+                        ep_r0_hits[ep_r0_hit_count] = layouts[idx];
+                        ep_r0_hit_slots[ep_r0_hit_count] = slot;
+                        ep_r0_hit_count++;
+                    } else {
+                        uncached_unadmitted[uncached_unadmitted_count++] = layouts[idx];
                     }
+                } else {
+                    append_r1_task(eid, slot - engine->ep_local_slots,
+                                   K3_TP_MOE_TASK_CACHE_HIT);
                 }
-                if (rows_for_expert > 0u) {
-                    ep_r1_tasks[ep_r1_task_count].r1_slot = r1_slot;
-                    ep_r1_tasks[ep_r1_task_count].row_count = rows_for_expert;
-                    ep_r1_tasks[ep_r1_task_count].expert_id = eid;
-                    ep_r1_tasks[ep_r1_task_count].flags = task_flags;
-                    ep_r1_task_count++;
+            } else if (ep_warm_planned &&
+                       ep_admit_slot[eid] != ERGO_EXPERT_CACHE_NO_SLOT &&
+                       layouts[idx].layout.codec == K3_ENGINE_EXPERT_MZG2) {
+                if (ep_admit_slot[eid] < engine->ep_local_slots) {
+                    layouts[r0_count++] = layouts[idx];
+                    r0_nvme++;
+                } else {
+                    append_r1_task(eid, ep_admit_slot[eid] - engine->ep_local_slots,
+                                   K3_TP_MOE_TASK_LOCAL_NVME | K3_TP_MOE_TASK_ADMIT_L2);
+                    r1_nvme++;
                 }
             } else {
-                layouts[r0_count++] = layouts[idx];
+                uncached_unadmitted[uncached_unadmitted_count++] = layouts[idx];
+            }
+        }
+        /* Pass 2: balance remaining uncached misses 50/50 across Gorgon & Sparky NVMe. */
+        for (uint32_t idx = 0u; idx < uncached_unadmitted_count; ++idx) {
+            const uint16_t eid = uncached_unadmitted[idx].expert;
+            if (engine->ep_r1_has_mzg2 &&
+                uncached_unadmitted[idx].layout.codec == K3_ENGINE_EXPERT_MZG2 &&
+                r1_nvme < r0_nvme) {
+                append_r1_task(eid, 0u, K3_TP_MOE_TASK_LOCAL_NVME);
+                r1_nvme++;
+            } else {
+                layouts[r0_count++] = uncached_unadmitted[idx];
+                r0_nvme++;
             }
         }
         layout_count = r0_count;
@@ -1239,6 +1330,7 @@ static bool prefill_stream_routed_layer(
                                latent_bytes, hipMemcpyDeviceToHost,
                                engine->expert_stream) != hipSuccess ||
                 hipStreamSynchronize(engine->expert_stream) != hipSuccess) {
+                if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                 engine_error(error, error_size,
                              "layer-%u EP=2 prefill latent copy failed", layer);
                 return false;
@@ -1257,6 +1349,7 @@ static bool prefill_stream_routed_layer(
                                 engine->ep_latent_host, latent_bytes,
                                 engine->ep_row_ids_host, row_id_bytes,
                                 error, error_size)) {
+                if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                 return false;
             }
         }
@@ -1308,6 +1401,7 @@ static bool prefill_stream_routed_layer(
         return false;
     }
 
+    const double t_prof_pf_r0 = engine->k3_profile ? ep_now_s() : 0.0;
     uint32_t next = 0u;
     k3_striped_io_req requests[K3_ENGINE_STREAM_QD];
     uint16_t initial = 0u;
@@ -1327,7 +1421,43 @@ static bool prefill_stream_routed_layer(
         !k3_striped_io_submit_batch(
             engine->staging_ring, requests, initial,
             error, error_size)) {
+        if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
         return false;
+    }
+
+    /* Interleaved Rank-0 L1 hit helper: run 2 upfront while initial NVMe batch
+     * is in flight, then interleave 1 per NVMe completion batch so the NVMe ring
+     * never stalls behind a long queue of upfront L1 hits! */
+    uint32_t ep_r0_hit_next = 0u;
+    auto run_one_r0_hit = [&]() -> bool {
+        const uint32_t hi = ep_r0_hit_next++;
+        const k3_prefill_expert_layout *hit = &ep_r0_hits[hi];
+        uint8_t *base = (uint8_t *)k3_engine_cache_slot(engine, ep_r0_hit_slots[hi]);
+        uint32_t selected_count = 0u;
+        for (uint32_t token = 0u; token < workspace->token_count; ++token) {
+            for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; ++rank) {
+                const uint32_t route = token * K3_ENGINE_TOP_K + rank;
+                if (workspace->route_ids_host[route] == hit->expert) {
+                    workspace->expert_tokens_host[selected_count] = token;
+                    workspace->expert_outputs_host[selected_count] = route;
+                    selected_count++;
+                }
+            }
+        }
+        if (!base || selected_count == 0u ||
+            !launch_prefill_expert(engine, workspace, base, &hit->layout, selected_count) ||
+            hipStreamSynchronize(engine->expert_stream) != hipSuccess) {
+            engine_error(error, error_size,
+                         "layer-%u prefill L1 hit expert %u failed", layer, hit->expert);
+            abort_prefill_io(engine);
+            if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
+            return false;
+        }
+        return true;
+    };
+    while (ep_r0_hit_next < ep_r0_hit_count &&
+           (layout_count == 0u || ep_r0_hit_next < 2u)) {
+        if (!run_one_r0_hit()) return false;
     }
     if (diagnostics &&
         !k3_prefill_ring_timeline_update(
@@ -1468,15 +1598,21 @@ static bool prefill_stream_routed_layer(
                     abort_prefill_io(engine);
                     return false;
                 }
+                void *mzg2_dest =
+                    (ep_warm_planned &&
+                     ep_admit_slot[selected->expert] != ERGO_EXPERT_CACHE_NO_SLOT &&
+                     ep_admit_slot[selected->expert] < engine->ep_local_slots) ?
+                        k3_engine_cache_slot(engine, ep_admit_slot[selected->expert]) :
+                        engine->mzg2_prefill_output[buffer];
                 const bool launched =
-                    engine->mzg2_prefill_output[buffer] &&
+                    mzg2_dest &&
                     k3_mzg2_store_launch(
                         engine->mzg2_store, layer,
                         selected->expert,
                         engine->staging_host[buffer],
                         engine->staging_device[buffer],
                         selected->layout.read_bytes,
-                        engine->mzg2_prefill_output[buffer],
+                        mzg2_dest,
                         engine->mzg2_errors_device + buffer,
                         engine->expert_stream,
                         error, error_size);
@@ -1495,14 +1631,14 @@ static bool prefill_stream_routed_layer(
                             layer);
                     }
                     abort_prefill_io(engine);
+                    if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                     return false;
                 }
                 if (diagnostics) {
                     diagnostics->mzg2_launches++;
                     diagnostics->integrity_clears++;
                 }
-                base = (uint8_t *)
-                    engine->mzg2_prefill_output[buffer];
+                base = (uint8_t *)mzg2_dest;
             } else {
                 base =
                     (uint8_t *)engine->staging_device[buffer] +
@@ -1604,6 +1740,12 @@ static bool prefill_stream_routed_layer(
                 &stats->routed_submit_seconds,
                 subphase_start);
         }
+        if (ep_r0_hit_next < ep_r0_hit_count) {
+            if (!run_one_r0_hit()) return false;
+        }
+    }
+    while (ep_r0_hit_next < ep_r0_hit_count) {
+        if (!run_one_r0_hit()) return false;
     }
     if (diagnostics &&
         !k3_prefill_ring_timeline_finish(
@@ -1639,15 +1781,19 @@ static bool prefill_stream_routed_layer(
             (unsigned long long)expected_physical_bytes);
         return false;
     }
+    if (engine->k3_profile) engine->prof_prefill_r0_s += ep_now_s() - t_prof_pf_r0;
     if (ep_r1_task_count > 0u) {
         const size_t out_bytes =
             (size_t)ep_r1_total_rows * K3_ENGINE_LATENT * sizeof(uint16_t);
         const size_t idx_bytes =
             (size_t)ep_r1_total_rows * sizeof(uint32_t);
+        const double t_prof_pf_w = engine->k3_profile ? ep_now_s() : 0.0;
         if (!k3_tp_recv_all(engine->ep_conn.fd0, engine->ep_out_host,
                             out_bytes, error, error_size)) {
+            if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
             return false;
         }
+        if (engine->k3_profile) engine->prof_prefill_r1_wire_s += ep_now_s() - t_prof_pf_w;
         if (hipMemcpyAsync(engine->ep_out_dev, engine->ep_out_host,
                            out_bytes, hipMemcpyHostToDevice,
                            engine->expert_stream) != hipSuccess ||
@@ -1661,7 +1807,28 @@ static bool prefill_stream_routed_layer(
                 engine->expert_stream)) {
             engine_error(error, error_size,
                          "layer-%u EP=2 prefill scatter failed", layer);
+            if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
             return false;
+        }
+    }
+    if (ep_warm_planned) {
+        const uint16_t cache_layer = (uint16_t)(layer - 1u);
+        if (!ergo_expert_cache_commit(engine->ep_tiered_cache, error, error_size)) {
+            return false;
+        }
+        /* Rank-1 ADMIT_L2 tasks already completed synchronously before fd0 returned! */
+        for (uint32_t e = 0u; e < K3_ENGINE_EXPERTS; ++e) {
+            if (ep_admit_slot[e] != ERGO_EXPERT_CACHE_NO_SLOT &&
+                ep_admit_slot[e] >= engine->ep_local_slots) {
+                if (ep_r1_admit_queued[e]) {
+                    ergo_expert_cache_complete_remote_fill(
+                        engine->ep_tiered_cache, ep_admit_slot[e],
+                        cache_layer, (uint16_t)e);
+                } else {
+                    ergo_expert_cache_cancel_remote_fill(
+                        engine->ep_tiered_cache, ep_admit_slot[e]);
+                }
+            }
         }
     }
     return true;
@@ -2293,8 +2460,9 @@ static bool k3_engine_forward_range_impl(
     k3_expert_cache_get_stats(
         engine->cache_policy, &cache_stats);
     k3_prefill_cache_lease lease =
-        engine->token_position == 0u &&
-        cache_stats.accesses == 0u ?
+        (!engine->ep_enabled &&
+         engine->token_position == 0u &&
+         cache_stats.accesses == 0u) ?
             K3_PREFILL_CACHE_BORROW_COLD_WORKSPACE :
             K3_PREFILL_CACHE_RETAIN;
     k3_prefill_plan plan;
@@ -2319,6 +2487,16 @@ static bool k3_engine_forward_range_impl(
             plan.new_device_bytes <= UINT64_MAX - reserve &&
             available >= plan.new_device_bytes + reserve;
         if (!retain_fits) {
+            if (engine->ep_enabled) {
+                engine_error(
+                    error, error_size,
+                    "K3 EP=2 prefill requires dedicated workspace "
+                    "(MemAvailable %.3f GiB, needed %.3f GiB + reserve %.3f GiB)",
+                    (double)available / 1073741824.0,
+                    (double)plan.new_device_bytes / 1073741824.0,
+                    (double)reserve / 1073741824.0);
+                return false;
+            }
             lease = K3_PREFILL_CACHE_BORROW_WARM_WORKSPACE;
             if (!k3_engine_plan_prefill_with_projection_backend(
                     engine, token_count, lease, backend,

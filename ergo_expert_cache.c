@@ -126,55 +126,65 @@ static void maybe_renormalize(ergo_expert_cache *c, uint16_t layer)
 /* Pick a free slot or the coldest evictable slot in [slot_begin, slot_end).
  * Returns true and writes *out_slot / *out_evicted when a slot is available
  * (and passes admission_filter if enabled). */
-static bool select_slot(const ergo_expert_cache *c,
-                        uint32_t                 slot_begin,
-                        uint32_t                 slot_end,
-                        uint16_t                 cur_layer,
-                        const uint8_t           *prot_cur_layer,
-                        const uint8_t           *slot_used_in_plan,
-                        double                   cand_score,
-                        bool                     apply_filter,
-                        uint32_t                *out_slot,
-                        bool                    *out_evicted)
+static bool select_slot_two_ranges(const ergo_expert_cache *c,
+                                   uint32_t                 b0,
+                                   uint32_t                 e0,
+                                   uint32_t                 b1,
+                                   uint32_t                 e1,
+                                   uint16_t                 cur_layer,
+                                   const uint8_t           *prot_cur_layer,
+                                   const uint8_t           *slot_used_in_plan,
+                                   double                   cand_score,
+                                   bool                     apply_filter,
+                                   uint32_t                *out_slot,
+                                   bool                    *out_evicted)
 {
-    /* 1. Prefer any completely free non-filling slot first. */
-    for (uint32_t s = slot_begin; s < slot_end; s++) {
-        if (slot_used_in_plan && slot_used_in_plan[s]) continue;
-        if (!c->slots[s].occupied && !c->slots[s].filling) {
-            *out_slot = s;
-            *out_evicted = false;
-            return true;
+    const uint32_t begins[2] = { b0, b1 };
+    const uint32_t ends[2] = { e0, e1 };
+
+    /* 1. Prefer any completely free non-filling slot first (in range order). */
+    for (int r = 0; r < 2; r++) {
+        for (uint32_t s = begins[r]; s < ends[r]; s++) {
+            if (slot_used_in_plan && slot_used_in_plan[s]) continue;
+            if (!c->slots[s].occupied && !c->slots[s].filling) {
+                *out_slot = s;
+                *out_evicted = false;
+                return true;
+            }
         }
     }
 
-    /* 2. Scan for the coldest non-protected, non-filling resident slot. */
+    /* 2. Scan for the globally coldest non-protected, non-filling resident slot
+     *    (range order breaks exact score+touch ties evenly across tiers). */
     const bool dlfu = is_dlfu_policy(c->policy);
     uint32_t best_slot = ERGO_EXPERT_CACHE_NO_SLOT;
     double best_score = 0.0;
     uint64_t best_touch = UINT64_MAX;
 
-    for (uint32_t s = slot_begin; s < slot_end; s++) {
-        if (slot_used_in_plan && slot_used_in_plan[s]) continue;
-        const SlotEntry *se = &c->slots[s];
-        if (!se->occupied || se->filling) continue;
-        if (prot_cur_layer && se->layer == cur_layer && prot_cur_layer[se->expert]) continue;
+    for (int r = 0; r < 2; r++) {
+        for (uint32_t s = begins[r]; s < ends[r]; s++) {
+            if (slot_used_in_plan && slot_used_in_plan[s]) continue;
+            const SlotEntry *se = &c->slots[s];
+            if (!se->occupied || se->filling) continue;
+            if (prot_cur_layer && se->layer == cur_layer && prot_cur_layer[se->expert]) continue;
 
-        const ExpertMeta *em = &c->experts[expert_idx(c, se->layer, se->expert)];
-        if (best_slot == ERGO_EXPERT_CACHE_NO_SLOT) {
-            best_slot = s;
-            best_score = em->raw_score;
-            best_touch = em->last_touch;
-        } else if (dlfu) {
-            if (em->raw_score < best_score ||
-                (em->raw_score == best_score && em->last_touch < best_touch)) {
+            const ExpertMeta *em = &c->experts[expert_idx(c, se->layer, se->expert)];
+            if (best_slot == ERGO_EXPERT_CACHE_NO_SLOT) {
                 best_slot = s;
                 best_score = em->raw_score;
                 best_touch = em->last_touch;
-            }
-        } else {
-            if (em->last_touch < best_touch) {
-                best_slot = s;
-                best_touch = em->last_touch;
+            } else if (dlfu) {
+                if (em->raw_score < best_score ||
+                    (em->raw_score == best_score && em->last_touch < best_touch)) {
+                    best_slot = s;
+                    best_score = em->raw_score;
+                    best_touch = em->last_touch;
+                }
+            } else {
+                if (em->last_touch < best_touch) {
+                    best_slot = s;
+                    best_touch = em->last_touch;
+                }
             }
         }
     }
@@ -188,6 +198,22 @@ static bool select_slot(const ergo_expert_cache *c,
     *out_slot = best_slot;
     *out_evicted = true;
     return true;
+}
+
+static bool select_slot(const ergo_expert_cache *c,
+                        uint32_t                 slot_begin,
+                        uint32_t                 slot_end,
+                        uint16_t                 cur_layer,
+                        const uint8_t           *prot_cur_layer,
+                        const uint8_t           *slot_used_in_plan,
+                        double                   cand_score,
+                        bool                     apply_filter,
+                        uint32_t                *out_slot,
+                        bool                    *out_evicted)
+{
+    return select_slot_two_ranges(c, slot_begin, slot_end, 0u, 0u,
+                                  cur_layer, prot_cur_layer, slot_used_in_plan,
+                                  cand_score, apply_filter, out_slot, out_evicted);
 }
 
 typedef struct {
@@ -491,7 +517,7 @@ bool ergo_expert_cache_plan_prefill_warm(ergo_expert_cache *c,
                                  ? c->global_weight_scale
                                  : c->layer_weight_scale[layer];
 
-    MissCandidate cands[256];
+    MissCandidate cands[1024];
     uint16_t cand_n = 0u;
     uint32_t touch_n = 0u;
 
@@ -503,7 +529,7 @@ bool ergo_expert_cache_plan_prefill_warm(ergo_expert_cache *c,
         touch_n++;
 
         const ExpertMeta *em = &c->experts[expert_idx(c, layer, e)];
-        if (em->slot == ERGO_EXPERT_CACHE_NO_SLOT && cand_n < 256u) {
+        if (em->slot == ERGO_EXPERT_CACHE_NO_SLOT && cand_n < 1024u) {
             cands[cand_n].expert = e;
             cands[cand_n].rank = e;
             cands[cand_n].prospective_score = em->raw_score + delta;
@@ -530,17 +556,39 @@ bool ergo_expert_cache_plan_prefill_warm(ergo_expert_cache *c,
                                    ? (uint32_t)cand_n
                                    : (uint32_t)c->slots_per_layer;
     const bool filter_prefill = is_dlfu_policy(c->policy);
+    const bool balance_tiers = is_global_policy(c->policy) &&
+                               c->local_slots > 0u && c->remote_slots > 0u;
 
     uint32_t admit_n = 0u;
+    uint32_t l1_admits = 0u;
+    uint32_t l2_admits = 0u;
     if (slot_end > slot_begin) {
         for (uint16_t i = 0u; i < cand_n && admit_n < max_admit; i++) {
             uint32_t dst = ERGO_EXPERT_CACHE_NO_SLOT;
             bool evicted = false;
-            if (select_slot(c, slot_begin, slot_end, layer, c->scratch_prot,
-                            c->scratch_slot_busy, cands[i].prospective_score,
-                            filter_prefill, &dst, &evicted)) {
+            bool picked = false;
+            if (balance_tiers) {
+                if (l2_admits < l1_admits) {
+                    picked = select_slot_two_ranges(
+                        c, c->local_slots, c->total_slots, 0u, c->local_slots,
+                        layer, c->scratch_prot, c->scratch_slot_busy,
+                        cands[i].prospective_score, filter_prefill, &dst, &evicted);
+                } else {
+                    picked = select_slot_two_ranges(
+                        c, 0u, c->local_slots, c->local_slots, c->total_slots,
+                        layer, c->scratch_prot, c->scratch_slot_busy,
+                        cands[i].prospective_score, filter_prefill, &dst, &evicted);
+                }
+            } else {
+                picked = select_slot(c, slot_begin, slot_end, layer, c->scratch_prot,
+                                     c->scratch_slot_busy, cands[i].prospective_score,
+                                     filter_prefill, &dst, &evicted);
+            }
+            if (picked) {
                 c->scratch_slot_busy[dst] = 1u;
                 out_admit_slot[cands[i].expert] = dst;
+                if (dst < c->local_slots) l1_admits++;
+                else l2_admits++;
                 PendingAdmit *pa = &c->plan_admits[admit_n++];
                 pa->expert = cands[i].expert;
                 pa->dst_slot = dst;
