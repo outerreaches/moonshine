@@ -26,7 +26,11 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
     `k3_engine_ep.inc`, activated via `MOONSHINE_EP_PEER0` / `MOONSHINE_EP_PEER1`):
     exclusive 2-tier L1+L2 global Decayed-LFU expert RAM pool + 2- and 4-lane
     local NVMe MZG2 streaming on Rank 1 with 100% bit-exact decode and prefill
-    and zero static-weight or KV-cache duplication on Rank 1.
+    and zero static-weight or KV-cache duplication on Rank 1. Qualified live on
+    Gorgon (Rank 0, `Q8/32`, `2,944` L1 slots) + Sparky (Rank 1, `6,576` L2 slots
+    = `107.47 GiB`, local MZG2 NVMe, `VmSwap = 0.00 MiB`): **`1.84×`** faster
+    prefill (`0.828` → **`1.522 tok/s`**), **`1.96×`** faster decode (`0.496` →
+    **`0.970 tok/s`**), cache hit rate `47.1%` → **`75.6%`**, 100% exact output.
 
 - **A new model lane: Amazon Ergo (`Amazon-FMR/Ergo`, 1.1T total / 55B active MoE)**,
   built via `make ergo` (separate from the default K3.1 build) and documented in

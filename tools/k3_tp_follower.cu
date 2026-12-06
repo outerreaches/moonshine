@@ -25,8 +25,8 @@ namespace {
 
 constexpr uint32_t kMoeLayers        = 92u;
 constexpr uint32_t kTopK             = 16u;
-constexpr uint32_t kLatentDim        = 2048u;
-constexpr uint32_t kExpertHidden     = 5120u;
+constexpr uint32_t kLatentDim        = 3584u;
+constexpr uint32_t kExpertHidden     = 3072u;
 constexpr uint32_t kExpertBytes      = K3_MZG2_EXPERT_BYTES; /* 17,547,264 B */
 constexpr uint32_t kStagingBytes     = 18u * 1024u * 1024u;
 constexpr uint32_t kMaxChunkTokens   = 512u;
@@ -657,7 +657,7 @@ int main(int argc, char **argv)
     const char *manifest_sha256 = NULL;
     uint32_t mzg2_split_pct = 64u;
     uint32_t r1_slots = 0u;
-    uint32_t experts_per_layer = 384u;
+    uint32_t experts_per_layer = 896u;
     uint32_t guard_gib = 14u;
 
     for (int i = 1; i < argc; ++i) {

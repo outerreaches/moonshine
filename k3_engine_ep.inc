@@ -124,7 +124,7 @@ static bool ep_init_optional(k3_engine *engine,
     local_hs.version = K3_TP_VERSION;
     local_hs.role = 0u;
     local_hs.moe_layers = K3_ENGINE_MOE_LAYERS;
-    local_hs.experts_per_layer = engine->experts_per_layer;
+    local_hs.experts_per_layer = K3_ENGINE_EXPERTS;
     local_hs.top_k = K3_ENGINE_TOP_K;
     local_hs.latent_dim = K3_ENGINE_LATENT;
     local_hs.expert_hidden = K3_ENGINE_EXPERT_HIDDEN;
@@ -141,7 +141,7 @@ static bool ep_init_optional(k3_engine *engine,
     if (!ergo_expert_cache_create_tiered(
             &engine->ep_tiered_cache,
             K3_ENGINE_MOE_LAYERS,
-            engine->experts_per_layer,
+            K3_ENGINE_EXPERTS,
             local_slots_per_layer,
             peer_hs.r1_total_slots,
             ERGO_CACHE_POLICY_GLOBAL_DLFU,
@@ -215,17 +215,48 @@ static bool ep_decode_moe_layer(
         return false;
     }
 
-    ergo_expert_cache_access accesses[K3_ENGINE_TOP_K];
-    if (!ergo_expert_cache_plan(engine->ep_tiered_cache, cache_layer,
-                                expert_ids, K3_ENGINE_TOP_K, accesses,
-                                error, error_size)) {
-        return false;
-    }
-
     uint8_t protect_mask[K3_ENGINE_EXPERTS];
     memset(protect_mask, 0, sizeof(protect_mask));
     for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
         protect_mask[expert_ids[r]] = 1u;
+    }
+
+    /* Pre-partition misses 50/50 when Rank 1 has local MZG2 so Rank 1 streams
+     * half of all decode misses from its own NVMe and admits them directly into
+     * its L2 RAM pool (zero USB4 fill traffic, 2x NVMe decode bandwidth). */
+    bool offload_rank[K3_ENGINE_TOP_K];
+    uint16_t plan_ids[K3_ENGINE_TOP_K];
+    uint32_t plan_ranks[K3_ENGINE_TOP_K];
+    uint32_t plan_count = 0u;
+    uint32_t miss_idx = 0u;
+    for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
+        offload_rank[r] = false;
+        const uint32_t cur_slot = ergo_expert_cache_lookup(
+            engine->ep_tiered_cache, cache_layer, expert_ids[r]);
+        if (cur_slot == ERGO_EXPERT_CACHE_NO_SLOT &&
+            engine->ep_r1_has_mzg2 &&
+            layouts[r].codec == K3_ENGINE_EXPERT_MZG2 &&
+            ((miss_idx++ & 1u) == 1u)) {
+            offload_rank[r] = true;
+        } else {
+            plan_ids[plan_count] = expert_ids[r];
+            plan_ranks[plan_count] = r;
+            plan_count++;
+        }
+    }
+
+    ergo_expert_cache_access plan_accesses[K3_ENGINE_TOP_K];
+    ergo_expert_cache_access accesses[K3_ENGINE_TOP_K];
+    memset(accesses, 0, sizeof(accesses));
+    if (plan_count > 0u) {
+        if (!ergo_expert_cache_plan(engine->ep_tiered_cache, cache_layer,
+                                    plan_ids, (uint16_t)plan_count, plan_accesses,
+                                    error, error_size)) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < plan_count; ++i) {
+            accesses[plan_ranks[i]] = plan_accesses[i];
+        }
     }
 
     /* Partition top-16 into Rank 0 L1 hits, Rank 0 NVMe misses, and Rank 1 tasks. */
@@ -238,12 +269,28 @@ static bool ep_decode_moe_layer(
     uint32_t r1_task_ranks[K3_ENGINE_TOP_K];
     uint32_t r1_admit_slots[K3_ENGINE_TOP_K];
     uint32_t r1_task_count = 0u;
-    uint32_t total_misses = 0u;
     uint32_t hit_mask = 0u;
     uint64_t physical_read_bytes = 0u;
 
     for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
-        if (accesses[r].hit) {
+        if (offload_rank[r]) {
+            physical_read_bytes += layouts[r].read_bytes;
+            uint32_t r_slot = ERGO_EXPERT_CACHE_NO_SLOT;
+            uint32_t flags = K3_TP_MOE_TASK_LOCAL_NVME;
+            if (ergo_expert_cache_reserve_remote_decode_admit(
+                    engine->ep_tiered_cache, cache_layer, expert_ids[r],
+                    protect_mask, &r_slot)) {
+                flags |= K3_TP_MOE_TASK_ADMIT_L2;
+            }
+            r1_tasks[r1_task_count].r1_slot =
+                (r_slot != ERGO_EXPERT_CACHE_NO_SLOT) ? (r_slot - engine->ep_local_slots) : 0u;
+            r1_tasks[r1_task_count].row_count = 1u;
+            r1_tasks[r1_task_count].expert_id = expert_ids[r];
+            r1_tasks[r1_task_count].flags = flags;
+            r1_task_ranks[r1_task_count] = r;
+            r1_admit_slots[r1_task_count] = r_slot;
+            r1_task_count++;
+        } else if (accesses[r].hit) {
             hit_mask |= (1u << r);
             if (accesses[r].source_slot < engine->ep_local_slots) {
                 r0_hit_ranks[r0_hit_count++] = r;
@@ -259,30 +306,7 @@ static bool ep_decode_moe_layer(
             }
         } else {
             physical_read_bytes += layouts[r].read_bytes;
-            const bool offload_r1 = engine->ep_r1_has_mzg2 &&
-                                    layouts[r].codec == K3_ENGINE_EXPERT_MZG2 &&
-                                    !accesses[r].admit &&
-                                    ((total_misses & 1u) == 1u);
-            total_misses++;
-            if (offload_r1) {
-                uint32_t r_slot = ERGO_EXPERT_CACHE_NO_SLOT;
-                uint32_t flags = K3_TP_MOE_TASK_LOCAL_NVME;
-                if (ergo_expert_cache_reserve_remote_decode_admit(
-                        engine->ep_tiered_cache, cache_layer, expert_ids[r],
-                        protect_mask, &r_slot)) {
-                    flags |= K3_TP_MOE_TASK_ADMIT_L2;
-                }
-                r1_tasks[r1_task_count].r1_slot =
-                    (r_slot != ERGO_EXPERT_CACHE_NO_SLOT) ? (r_slot - engine->ep_local_slots) : 0u;
-                r1_tasks[r1_task_count].row_count = 1u;
-                r1_tasks[r1_task_count].expert_id = expert_ids[r];
-                r1_tasks[r1_task_count].flags = flags;
-                r1_task_ranks[r1_task_count] = r;
-                r1_admit_slots[r1_task_count] = r_slot;
-                r1_task_count++;
-            } else {
-                r0_miss_ranks[r0_miss_count++] = r;
-            }
+            r0_miss_ranks[r0_miss_count++] = r;
         }
     }
 
@@ -395,8 +419,11 @@ static bool ep_decode_moe_layer(
             void *cache_destination = accesses[rank].admit ?
                 k3_engine_cache_slot(engine, accesses[rank].destination_slot) : NULL;
 
-            /* Async demotion of evicted warm L1 victim over link1 before overwriting slot! */
-            if (accesses[rank].admit && accesses[rank].evicted &&
+            /* Async demotion over link1 only when Rank 1 has no local NVMe; when
+             * Rank 1 has local MZG2, it populates L2 directly via ADMIT_L2 with
+             * zero USB4 fill traffic or host-sync stalls. */
+            if (!engine->ep_r1_has_mzg2 &&
+                accesses[rank].admit && accesses[rank].evicted &&
                 cache_destination && engine->ep_conn.fd1 >= 0 &&
                 engine->ep_pending_fills < 32u) {
                 uint32_t r_slot = ERGO_EXPERT_CACHE_NO_SLOT;
@@ -515,7 +542,8 @@ static bool ep_decode_moe_layer(
         }
     }
 
-    if (!ergo_expert_cache_commit(engine->ep_tiered_cache, error, error_size)) {
+    if (plan_count > 0u &&
+        !ergo_expert_cache_commit(engine->ep_tiered_cache, error, error_size)) {
         return false;
     }
     for (uint32_t i = 0u; i < r1_task_count; ++i) {

@@ -1356,7 +1356,7 @@ extern "C" bool k3_engine_create(
         k3_engine_destroy(engine);
         return false;
     }
-    if (!ep_init_optional(engine, cache_slots, error, error_size)) {
+    if (!ep_init_optional(engine, engine->experts_per_layer, error, error_size)) {
         k3_engine_destroy(engine);
         return false;
     }
@@ -2912,6 +2912,17 @@ extern "C" void k3_engine_get_cache_stats(
     if (!stats) return;
     memset(stats, 0, sizeof(*stats));
     if (!engine) return;
+    if (engine->ep_enabled && engine->ep_tiered_cache) {
+        ergo_expert_cache_stats internal;
+        ergo_expert_cache_get_stats(engine->ep_tiered_cache, &internal);
+        stats->batches = internal.batches;
+        stats->accesses = internal.accesses;
+        stats->hits = internal.hits;
+        stats->misses = internal.misses;
+        stats->admissions = internal.admissions;
+        stats->evictions = internal.evictions;
+        return;
+    }
     k3_expert_cache_stats internal;
     k3_expert_cache_get_stats(
         engine->cache_policy, &internal);
