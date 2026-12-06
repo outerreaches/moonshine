@@ -1112,7 +1112,9 @@ int main(int argc, char **argv)
     if (!cfg.worker.model_root) {
         fprintf(stderr,
                 "usage: %s --root <model-or-bundle-dir> [--host 127.0.0.1] [--port 8080] "
-                "[--context 65536] [--cache-slots 55] [--chunk 128] [--prefix-dir <dir>]\n",
+                "[--context 65536] [--cache-slots 55] [--chunk 512] [--prefix-dir <dir>] "
+                "[--mzg2-dir2 <dir>] [--mzg2-split-pct <N>] "
+                "[--tp-peer0 <ip:port>] [--tp-peer1 <ip:port>]\n",
                 argv[0]);
         return 2;
     }

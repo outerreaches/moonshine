@@ -1171,7 +1171,8 @@ void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage: %s --r1-dir DIR --bind0 IP:PORT [--bind1 IP:PORT]\n"
-            "  [--mzg2-dir DIR] [--max-layers N] [--context N] [--chunk N]\n"
+            "  [--mzg2-dir DIR] [--mzg2-dir2 DIR] [--mzg2-split-pct N]\n"
+            "  [--mzg2-manifest-sha256 HEX] [--max-layers N] [--context N] [--chunk N]\n"
             "  [--r1-slots-per-layer N | --r1-total-slots N]\n"
             "  [--static-q8] [--exact-mxfp4-prefill] [--no-pre-touch] [--once]\n",
             prog);

@@ -264,10 +264,13 @@ make -j8 ergo
 ### Quick start (two-node Hybrid `TP=2 + EP=2`)
 
 In `TP=2 + EP=2` mode, attention, shared experts, dense Layer 0, and LM head are
-split 50/50 across both GPUs while all routed NVMe streaming stays on Rank 0's fast
-SSD; Rank 1 holds only a `19.38 GiB` static slice plus an exclusive L2 RAM expert
-pool (`68 + 45 = 113/256` experts = `44.1%` of the 1.1T model resident in RAM) with
-zero Rank-1 NVMe reads.
+split 50/50 across both GPUs while Rank 1 holds a `19.38 GiB` static slice plus an
+exclusive L2 RAM expert pool (`68 + 45 = 113/256` experts = `44.1%` of the 1.1T
+model resident in RAM). By default all routed NVMe streaming stays on Rank 0's fast
+SSD (zero Rank-1 NVMe reads); optionally, mirroring `expert-store-mzg2/` onto a
+local NVMe on Rank 1 (`--mzg2-dir`) and/or a second local NVMe on either or both
+hosts (`--mzg2-dir2 --mzg2-split-pct`) enables **2-drive** or **4-lane single-ring
+striped NVMe streaming** with zero MZG2 re-encoding.
 
 ```sh
 # 1. Build standalone bit-exact MZG2-Ergo bundle (508.99 GiB, saves 74 GiB)
@@ -281,6 +284,7 @@ python3 tools/ergo_build_r1_static.py \
   --dst /path/to/ergo-tp2-r1 --max-layers 64
 
 # 3. On Rank 1: start the persistent follower
+#    (Add --mzg2-dir for 2-drive, and --mzg2-dir2 --mzg2-split-pct 64 for 4-lane)
 ./tools/ergo_tp_follower \
   --r1-dir /path/to/ergo-tp2-r1 \
   --bind0 <R1_IP0>:51810 --bind1 <R1_IP1>:51811 \
@@ -288,6 +292,7 @@ python3 tools/ergo_build_r1_static.py \
   --r1-slots-per-layer 45 --static-q8
 
 # 4. On Rank 0: start the supervised OpenAI-compatible HTTP/SSE server
+#    (Add --mzg2-dir2 /path/to/mirror --mzg2-split-pct 62 for 2-drive local striping)
 python3 tools/ergo_supervise.py --port 8080 --startup-seconds 240 --max-swap-mib 1 -- \
   ./tools/ergo_server --host 0.0.0.0 --port 8080 \
   --root /path/to/Amazon-FMR__Ergo-MZG2 \
@@ -299,10 +304,16 @@ python3 tools/ergo_supervise.py --port 8080 --startup-seconds 240 --max-swap-mib
 ```
 
 Measured on 192 GB + 128 GB `gfx1151` hosts over dual USB4 (`VmSwap = 0.00 MiB` on
-both hosts): **`2.07 tok/s`** plain decode (`87.1%` hit), **`2.29–2.30 tok/s`** with
-zero-cost prompt-lookup speculation (`--prompt-lookup 5`, bit-exact), **`19.4 tok/s`**
-sustained warm prefill, **24,780-token** needle-gate pass, paired canonical `ERGOKV1`
-disk KV prefix reuse, and verified `SIGKILL` supervisor recovery.
+both hosts, 100% bit-exact identical output across all drive topologies):
+- **1× NVMe:** `2.07 tok/s` plain decode (`87.1%` hit), `2.29–2.30 tok/s` with
+  `--prompt-lookup 5`, `19.4 tok/s` sustained warm prefill, **24,780-token**
+  needle-gate pass, paired canonical `ERGOKV1` disk KV prefix reuse, and verified
+  `SIGKILL` supervisor recovery.
+- **2× NVMe (`--mzg2-dir` on Rank 1):** `2.48–2.74 tok/s` plain decode (`91–93%`
+  hit), `38.6 tok/s` warm prefill (`25.9 tok/s` cold).
+- **4-Lane NVMe (`--mzg2-dir2` on both ranks):** **`2.86–3.08 tok/s`** plain decode
+  (`91–93%` hit), **`2.90 tok/s`** with `--prompt-lookup 5`, **`42.2 tok/s`** warm
+  prefill (`29.7 tok/s` cold).
 
 See [docs/ergo.md](docs/ergo.md) for the complete single-node and `TP=2 + EP=2`
 reproduction guide, memory budgeting, `systemd --user` templates, and qualification

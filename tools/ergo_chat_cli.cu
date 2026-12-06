@@ -174,7 +174,7 @@ int main(int argc, char **argv)
                 "usage: %s --root <model-or-bundle-dir> [--tokenizer <path>] "
                 "[--prompt <text>] [--max-tokens <N>] [--cache-slots <S>] "
                 "[--context <C>] [--mzg2 <dir> --manifest-sha256 <hex>] "
-                "[--route-trace <csv>]\n",
+                "[--mzg2-dir2 <dir>] [--mzg2-split-pct <N>] [--route-trace <csv>]\n",
                 argv[0]);
         return 2;
     }

@@ -31,9 +31,17 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
     global Decayed-LFU expert RAM pool (`--cache-half-life 16`), keeping 100% of NVMe
     reads on Rank 0 and requiring only a `19.38 GiB` static slice on Rank 1.
   - **`gfx1151` WMMA prefill + wave32 decode optimizations**: `Q8_128 64×64 K64` and
-    `MXFP4 32×32 K64` WMMA prefill kernels, wave32-shuffle MXFP4 decode GEMV with
-    fused ReLU², fused `add_post_norm_residual_blend`, dedicated Rank-0 `demote_stream`,
-    and Sparky 2-stream MoE overlap.
+    bit-exact `MXFP4 64×128` / `32×64` WMMA prefill kernels (`2×` faster than `32×32`,
+    `8.25–9.63 TFLOPs`), interleaved miss-first prefill scheduling + Rank-1 2-stream
+    prefill overlap, wave32-shuffle MXFP4 decode GEMV with fused ReLU², fused
+    `add_post_norm_residual_blend`, dedicated Rank-0 `demote_stream`, and `__umul24`
+    MZG2 rANS decode.
+  - **Optional Dual-NVMe & 4-Lane per-expert NVMe striping (`--mzg2-dir`, `--mzg2-dir2`,
+    `--mzg2-split-pct`)**: Rank-1 local `io_uring` MZG2 streaming (`ERGO_TP_VERSION=3`,
+    direct Rank-1 L2 admission on both prefill and offloaded decode misses with zero
+    USB4 fills) plus unified single-ring `k3_io_uring_submit_batch_at` (`2×S` fixed
+    buffers, zero head-of-line blocking) splitting each 29 MiB expert across two local
+    NVMe drives per host without re-encoding.
   - **Zero-cost prompt-lookup n-gram speculation (`ergo_speculate.[ch]`, `--prompt-lookup 5`)**
     with batched multi-row LM-head verification and exact SWA-512 partial-commit rollback
     on both ranks (`+18.4%` decode on matching refactors, 100% bit-exact).
@@ -43,9 +51,11 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
     `POSIX_FADV_DONTNEED`, 100% byte-compatible with single-rank checkpoints and zero
     Rank-1 disk wear.
   - Qualified on 192 GB + 128 GB `gfx1151` dual-USB4 hosts (`VmSwap = 0.00 MiB` on both
-    hosts): `2.07 tok/s` plain decode (`2.29–2.30 tok/s` prompt-lookup), `19.4 tok/s`
-    sustained warm prefill, 24,780-token long-context needle gate pass, live paired
-    disk KV reuse pass, and live `SIGKILL` supervisor recovery pass (`tools/ergo_supervise.py`).
+    hosts, 100% bit-exact across 1-, 2-, and 4-lane NVMe): `2.07 tok/s` (1× NVMe) /
+    `2.48–2.74 tok/s` (2× NVMe) / **`2.86–3.08 tok/s`** (4-lane NVMe) plain decode,
+    `2.90 tok/s` prompt-lookup, `19.4` / `38.6` / **`42.2 tok/s`** warm prefill,
+    24,780-token long-context needle gate pass, live paired disk KV reuse pass, and
+    live `SIGKILL` supervisor recovery pass (`tools/ergo_supervise.py`).
 
 - **A second model lane: MiMo V2.6 Flash**, served by `tools/mimo26_server`
   under `tools/mimo26_supervise.py`. It is built separately (`make
