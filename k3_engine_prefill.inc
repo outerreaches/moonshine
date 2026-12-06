@@ -1039,18 +1039,7 @@ static int compare_prefill_expert_layout(
 }
 
 static void abort_prefill_io(k3_engine *engine) {
-    char discard[128];
-    while (k3_io_uring_outstanding(
-               engine->staging_ring) > 0u) {
-        k3_io_completion completions[K3_ENGINE_STREAM_QD];
-        uint16_t count = 0u;
-        if (!k3_io_uring_wait(
-                engine->staging_ring, completions,
-                K3_ENGINE_STREAM_QD, &count,
-                discard, sizeof(discard))) {
-            break;
-        }
-    }
+    k3_striped_io_drain_ignore(engine->staging_ring);
     (void)hipStreamSynchronize(engine->expert_stream);
     (void)hipStreamSynchronize(engine->shared_stream);
 }
@@ -1230,7 +1219,7 @@ static bool prefill_stream_routed_layer(
     }
 
     uint32_t next = 0u;
-    k3_io_request requests[K3_ENGINE_STREAM_QD];
+    k3_striped_io_req requests[K3_ENGINE_STREAM_QD];
     uint16_t initial = 0u;
     while (next < layout_count &&
            initial < K3_ENGINE_STREAM_QD) {
@@ -1244,7 +1233,7 @@ static bool prefill_stream_routed_layer(
     }
     struct timespec subphase_start;
     clock_gettime(CLOCK_MONOTONIC, &subphase_start);
-    if (!k3_io_uring_submit(
+    if (!k3_striped_io_submit_batch(
             engine->staging_ring, requests, initial,
             error, error_size)) {
         return false;
@@ -1253,7 +1242,7 @@ static bool prefill_stream_routed_layer(
         !k3_prefill_ring_timeline_update(
             &diagnostics->ring,
             prefill_monotonic_nanoseconds(),
-            k3_io_uring_outstanding(engine->staging_ring))) {
+            k3_striped_io_inflight(engine->staging_ring))) {
         engine_error(error, error_size,
                      "layer-%u prefill ring submit timeline failed",
                      layer);
@@ -1266,10 +1255,10 @@ static bool prefill_stream_routed_layer(
 
     uint32_t completed = 0u;
     while (completed < layout_count) {
-        k3_io_completion completions[K3_ENGINE_STREAM_QD];
+        k3_striped_io_done completions[K3_ENGINE_STREAM_QD];
         uint16_t completion_count = 0u;
         clock_gettime(CLOCK_MONOTONIC, &subphase_start);
-        if (!k3_io_uring_wait(
+        if (!k3_striped_io_wait(
                 engine->staging_ring, completions,
                 K3_ENGINE_STREAM_QD, &completion_count,
                 error, error_size)) {
@@ -1280,7 +1269,7 @@ static bool prefill_stream_routed_layer(
             !k3_prefill_ring_timeline_update(
                 &diagnostics->ring,
                 prefill_monotonic_nanoseconds(),
-                k3_io_uring_outstanding(engine->staging_ring))) {
+                k3_striped_io_inflight(engine->staging_ring))) {
             engine_error(
                 error, error_size,
                 "layer-%u prefill ring completion timeline failed",
@@ -1291,7 +1280,7 @@ static bool prefill_stream_routed_layer(
         prefill_add_host_subphase(
             &stats->routed_read_wait_seconds,
             subphase_start);
-        k3_io_request refills[K3_ENGINE_STREAM_QD];
+        k3_striped_io_req refills[K3_ENGINE_STREAM_QD];
         uint16_t refill_count = 0u;
         for (uint16_t completion = 0u;
              completion < completion_count; completion++) {
@@ -1308,7 +1297,7 @@ static bool prefill_stream_routed_layer(
             const k3_prefill_expert_layout *selected =
                 &layouts[index];
             const uint16_t buffer =
-                completions[completion].buffer_index;
+                completions[completion].slot;
             const uint64_t required =
                 expert_required_read_bytes(&selected->layout);
             if (buffer >= K3_ENGINE_STREAM_QD ||
@@ -1500,7 +1489,7 @@ static bool prefill_stream_routed_layer(
             clock_gettime(
                 CLOCK_MONOTONIC,
                 &subphase_start);
-            if (!k3_io_uring_submit(
+            if (!k3_striped_io_submit_batch(
                     engine->staging_ring,
                     refills, refill_count,
                     error, error_size)) {
@@ -1511,7 +1500,7 @@ static bool prefill_stream_routed_layer(
                 !k3_prefill_ring_timeline_update(
                     &diagnostics->ring,
                     prefill_monotonic_nanoseconds(),
-                    k3_io_uring_outstanding(
+                    k3_striped_io_inflight(
                         engine->staging_ring))) {
                 engine_error(
                     error, error_size,
@@ -1535,7 +1524,7 @@ static bool prefill_stream_routed_layer(
         abort_prefill_io(engine);
         return false;
     }
-    if (k3_io_uring_outstanding(
+    if (k3_striped_io_inflight(
             engine->staging_ring) != 0u) {
         engine_error(error, error_size,
                      "layer-%u retained prefill reads",

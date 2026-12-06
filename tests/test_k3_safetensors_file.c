@@ -30,9 +30,13 @@ static bool write_full(int fd, const void *data, size_t bytes) {
 int main(void) {
     int result = 0;
     char path[] = "/tmp/k3-static-safetensors-XXXXXX";
+    char mirror_path[] = "/tmp/k3-static-safetensors-mirror-XXXXXX";
+    char bad_mirror_path[] = "/tmp/k3-static-safetensors-bad-XXXXXX";
     char link_path[128] = {0};
     char fifo_path[128] = {0};
     int fd = mkstemp(path);
+    int mfd = -1;
+    int bfd = -1;
     k3_st_model model;
     memset(&model, 0, sizeof(model));
     k3_st_read read = {0};
@@ -73,6 +77,33 @@ int main(void) {
               memcmp(read.data, payload, sizeof(payload)) == 0,
           "single-file tensor payload");
     k3_st_read_release(&read);
+
+    /* Mirror attach (matching file) and fail-closed rejection (mismatched size). */
+    mfd = mkstemp(mirror_path);
+    CHECK(mfd >= 0 &&
+              write_full(mfd, prefix, sizeof(prefix)) &&
+              write_full(mfd, header_json, header_bytes) &&
+              write_full(mfd, payload, sizeof(payload)) &&
+              fsync(mfd) == 0,
+          "write matching SafeTensors mirror");
+    close(mfd);
+    mfd = -1;
+    bfd = mkstemp(bad_mirror_path);
+    CHECK(bfd >= 0 && write_full(bfd, prefix, sizeof(prefix)),
+          "write mismatched SafeTensors mirror");
+    close(bfd);
+    bfd = -1;
+    CHECK(!k3_st_model_attach_mirror(&model, bad_mirror_path, 62u,
+                                     error, sizeof(error)),
+          "mismatched SafeTensors mirror rejected");
+    CHECK(!k3_st_model_has_mirror(&model), "model stays unmirrored after failure");
+    CHECK(k3_st_model_attach_mirror(&model, mirror_path, 60u,
+                                    error, sizeof(error)),
+          error);
+    CHECK(k3_st_model_has_mirror(&model) &&
+              k3_st_model_mirror_split_pct(&model) == 60u &&
+              model.shards[0].mirror_direct_fd >= 0,
+          "mirror attached with expected split_pct");
     k3_st_model_close(&model);
 
     snprintf(link_path, sizeof(link_path), "%s.link", path);
@@ -94,10 +125,14 @@ int main(void) {
 
 cleanup:
     if (fd >= 0) close(fd);
+    if (mfd >= 0) close(mfd);
+    if (bfd >= 0) close(bfd);
     k3_st_read_release(&read);
     k3_st_model_close(&model);
     if (link_path[0]) unlink(link_path);
     if (fifo_path[0]) unlink(fifo_path);
+    unlink(mirror_path);
+    unlink(bad_mirror_path);
     unlink(path);
     return result;
 }

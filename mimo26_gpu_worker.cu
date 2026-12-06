@@ -2,7 +2,7 @@
 #include "mimo26_expert_group_plan.h"
 
 #include "k3_expert_cache.h"
-#include "k3_io_uring.h"
+#include "k3_striped_io.h"
 #include "k3_rocm_ops.h"
 #include "k3_safetensors.h"
 #include "mimo26_architecture.h"
@@ -110,8 +110,10 @@ typedef struct {
     uint32_t     slot;        /* global cache slot this read lands in */
     uint64_t     aligned_start;
     uint32_t     aligned_bytes;
+    uint32_t     split_bytes;
     uint32_t     offset_in_buffer;
     int          fd;
+    int          mirror_fd;
     uint32_t     expert;
 } pending_read;
 
@@ -193,7 +195,7 @@ struct mimo26_gpu_worker {
     size_t   resolved_count;
 
     /* io_uring staging pool. */
-    k3_io_uring *ring;
+    k3_striped_io *ring;
     void        *staging_host[MIMO26_STAGING_SLOTS];
     struct iovec staging_iov[MIMO26_STAGING_SLOTS];
     bool         staging_ready;
@@ -685,6 +687,15 @@ static bool prepare_batch_impl(void *context, uint32_t layer,
         pending[pending_count].offset_in_buffer =
             (uint32_t)(start - aligned_start);
         pending[pending_count].fd = fd;
+        pending[pending_count].mirror_fd =
+            worker->model.shards[shard].mirror_direct_fd;
+        pending[pending_count].split_bytes =
+            (pending[pending_count].mirror_fd >= 0) ?
+                (uint32_t)k3_striped_io_compute_split(
+                    pending[pending_count].aligned_bytes,
+                    k3_st_model_mirror_split_pct(&worker->model),
+                    4096u) :
+                0u;
         pending[pending_count].expert = experts[k];
         pending_count++;
     }
@@ -707,30 +718,36 @@ static bool prepare_batch_impl(void *context, uint32_t layer,
         const size_t batch =
             (pending_count - done) < MIMO26_STAGING_SLOTS
                 ? (pending_count - done) : MIMO26_STAGING_SLOTS;
-        k3_io_request requests[MIMO26_STAGING_SLOTS];
+        k3_striped_io_req requests[MIMO26_STAGING_SLOTS];
         for (size_t i = 0; i < batch; i++) {
-            requests[i].fd = pending[done + i].fd;
+            requests[i].fd0 = pending[done + i].fd;
+            requests[i].fd1 = pending[done + i].mirror_fd;
             requests[i].offset = pending[done + i].aligned_start;
             requests[i].bytes = pending[done + i].aligned_bytes;
-            requests[i].buffer_index = (uint16_t)i;
+            requests[i].min_bytes =
+                pending[done + i].offset_in_buffer + PACKED_EXPERT_BYTES;
+            requests[i].split_bytes = pending[done + i].split_bytes;
+            requests[i].slot = (uint16_t)i;
             requests[i].user_data = (uint64_t)i;
         }
-        if (!k3_io_uring_submit(worker->ring, requests, (uint16_t)batch,
-                                error, sizeof error)) {
+        if (!k3_striped_io_submit_batch(worker->ring, requests, (uint16_t)batch,
+                                        error, sizeof error)) {
             fprintf(stderr, "mimo26 layer %u: io_uring submit failed: %s\n",
                     layer, error);
+            k3_striped_io_drain_ignore(worker->ring);
             k3_expert_cache_abort(worker->cache, (uint16_t)layer);
             return false;
         }
         size_t completed = 0u;
         while (completed < batch) {
-            k3_io_completion completions[MIMO26_STAGING_SLOTS];
+            k3_striped_io_done completions[MIMO26_STAGING_SLOTS];
             uint16_t got = 0u;
-            if (!k3_io_uring_wait(worker->ring, completions,
-                                  MIMO26_STAGING_SLOTS, &got, error,
-                                  sizeof error)) {
+            if (!k3_striped_io_wait(worker->ring, completions,
+                                    MIMO26_STAGING_SLOTS, &got, error,
+                                    sizeof error)) {
                 fprintf(stderr, "mimo26 layer %u: io_uring wait failed: %s\n",
                         layer, error);
+                k3_striped_io_drain_ignore(worker->ring);
                 k3_expert_cache_abort(worker->cache, (uint16_t)layer);
                 return false;
             }
@@ -743,6 +760,7 @@ static bool prepare_batch_impl(void *context, uint32_t layer,
                     fprintf(stderr, "mimo26 layer %u: short read for expert "
                             "%u (%d bytes)\n", layer, entry->expert,
                             (int)completions[c].result);
+                    k3_striped_io_drain_ignore(worker->ring);
                     k3_expert_cache_abort(worker->cache, (uint16_t)layer);
                     return false;
                 }
@@ -985,7 +1003,7 @@ void mimo26_gpu_worker_destroy(mimo26_gpu_worker *worker)
     hipFree(worker->scratch.router_ids);
     hipFree(worker->scratch.attention_scratch);
     if (worker->ring != NULL) {
-        k3_io_uring_destroy(worker->ring);
+        k3_striped_io_destroy(worker->ring);
     }
     for (uint16_t s = 0; s < MIMO26_STAGING_SLOTS; s++) {
         if (worker->staging_host[s] != NULL) {
@@ -1275,9 +1293,32 @@ mimo26_gpu_worker_status mimo26_gpu_worker_create(
         worker->staging_iov[s].iov_base = worker->staging_host[s];
         worker->staging_iov[s].iov_len = MIMO26_STAGING_BYTES;
     }
-    REQUIRE(k3_io_uring_create(&worker->ring, worker->staging_iov,
-                               MIMO26_STAGING_SLOTS, error, error_size),
-            "io_uring creation failed");
+    {
+        const char *st_mirror = getenv("MOONSHINE_ST_MIRROR");
+        if (!st_mirror || st_mirror[0] == '\0') {
+            st_mirror = getenv("MIMO26_MIRROR_ROOT");
+        }
+        if (st_mirror && st_mirror[0] != '\0' &&
+            strcmp(st_mirror, "off") != 0) {
+            uint32_t split_pct = 62u;
+            const char *split_env = getenv("MOONSHINE_ST_SPLIT_PCT");
+            if (!split_env || split_env[0] == '\0') {
+                split_env = getenv("MIMO26_SPLIT_PCT");
+            }
+            if (split_env && split_env[0] != '\0') {
+                unsigned long v = strtoul(split_env, NULL, 10);
+                if (v > 0u && v < 100u) split_pct = (uint32_t)v;
+            }
+            REQUIRE(k3_st_model_attach_mirror(&worker->model, st_mirror,
+                                              split_pct, error, error_size),
+                    "SafeTensors mirror attach failed");
+        }
+    }
+    REQUIRE(k3_striped_io_create(&worker->ring, worker->staging_iov,
+                                 MIMO26_STAGING_SLOTS,
+                                 k3_st_model_has_mirror(&worker->model),
+                                 error, error_size),
+            "striped io_uring creation failed");
     worker->staging_ready = true;
 
     /*
@@ -1910,7 +1951,7 @@ bool mimo26_gpu_worker_idle(const mimo26_gpu_worker *worker)
     return worker != NULL && !worker->execution_active &&
            !worker->retention_faulted &&
            !mimo26_kv_in_transaction(worker->kv) &&
-           k3_io_uring_outstanding(worker->ring) == 0u;
+           k3_striped_io_inflight(worker->ring) == 0u;
 }
 
 uint64_t mimo26_gpu_worker_layout_crc64(const mimo26_gpu_worker *worker)

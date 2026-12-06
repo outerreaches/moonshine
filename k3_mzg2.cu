@@ -1,4 +1,5 @@
 #include "k3_mzg2.h"
+#include "k3_striped_io.h"
 
 #include <hip/hip_runtime.h>
 
@@ -45,7 +46,10 @@ bool parse_manifest_sha256(const char *text, uint8_t output[32]) {
 struct StoreFile {
     int fd;
     int direct_fd;
+    int mirror_direct_fd;
+    uint32_t layer;
     uint64_t bytes;
+    k3_mzg2_file_header header;
 };
 
 struct MapEntry {
@@ -59,6 +63,8 @@ struct StoreImpl {
     StoreFile files[kMaxFiles];
     uint16_t file_count;
     uint32_t max_block_bytes;
+    bool has_mirror;
+    uint32_t mirror_drive0_pct;
     MapEntry *map;
 };
 
@@ -233,7 +239,7 @@ __global__ void decode_tiles_kernel(
                 valid = false;
                 break;
             }
-            state = frequency[model][symbol] * (state >> kScaleBits)
+            state = __umul24(frequency[model][symbol], state >> kScaleBits)
                 + slot - cumulative[model][symbol];
             const bool need = state < kRansLowerBound;
             const unsigned long long mask = __ballot(need);
@@ -385,7 +391,10 @@ bool load_file(StoreImpl *store,
     free(index);
     store->files[file_index].fd = fd;
     store->files[file_index].direct_fd = direct_fd;
+    store->files[file_index].mirror_direct_fd = -1;
+    store->files[file_index].layer = header.layer;
     store->files[file_index].bytes = static_cast<uint64_t>(status.st_size);
+    store->files[file_index].header = header;
     store->file_count++;
     if (header.max_block_bytes > store->max_block_bytes) {
         store->max_block_bytes = static_cast<uint32_t>(header.max_block_bytes);
@@ -434,6 +443,7 @@ extern "C" bool k3_mzg2_store_open_path(
     for (uint32_t file = 0u; file < kMaxFiles; ++file) {
         store->files[file].fd = -1;
         store->files[file].direct_fd = -1;
+        store->files[file].mirror_direct_fd = -1;
     }
     store->map = static_cast<MapEntry *>(
         calloc(static_cast<size_t>(kLayers) * kExperts,
@@ -480,6 +490,90 @@ extern "C" bool k3_mzg2_store_open_path(
     return true;
 }
 
+extern "C" bool k3_mzg2_store_attach_mirror(
+        k3_mzg2_store *store,
+        const char *mirror_path,
+        uint32_t drive0_pct,
+        char *error,
+        size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!store || !mirror_path || mirror_path[0] == '\0') {
+        set_error(error, error_size, "invalid MZG2 mirror arguments");
+        return false;
+    }
+    if (store->has_mirror) {
+        set_error(error, error_size, "MZG2 mirror already attached");
+        return false;
+    }
+    struct stat root_status{};
+    if (stat(mirror_path, &root_status) != 0 ||
+        (!S_ISREG(root_status.st_mode) && !S_ISDIR(root_status.st_mode))) {
+        set_error(error, error_size, "invalid MZG2 mirror %s: %s",
+                  mirror_path, strerror(errno));
+        return false;
+    }
+    if (S_ISREG(root_status.st_mode) && store->file_count != 1u) {
+        set_error(error, error_size,
+                  "MZG2 mirror file requires single-file primary store");
+        return false;
+    }
+    int opened_fds[kMaxFiles];
+    for (uint16_t i = 0u; i < store->file_count; ++i) opened_fds[i] = -1;
+    for (uint16_t i = 0u; i < store->file_count; ++i) {
+        char sidecar[4096];
+        const char *target = mirror_path;
+        if (S_ISDIR(root_status.st_mode)) {
+            const int length = snprintf(
+                sidecar, sizeof(sidecar), "%s/layer-%03u.mzg2",
+                mirror_path, store->files[i].layer);
+            if (length < 0 || static_cast<size_t>(length) >= sizeof(sidecar)) {
+                set_error(error, error_size, "MZG2 mirror path too long");
+                goto fail;
+            }
+            target = sidecar;
+        }
+        int fd = open(target, O_RDONLY | O_CLOEXEC);
+        int direct_fd = open(target, O_RDONLY | O_CLOEXEC | O_DIRECT);
+        struct stat st{};
+        k3_mzg2_file_header hdr{};
+        if (fd < 0 || direct_fd < 0 || fstat(fd, &st) != 0 ||
+            static_cast<uint64_t>(st.st_size) != store->files[i].bytes ||
+            !pread_full(fd, &hdr, sizeof(hdr), 0u) ||
+            memcmp(&hdr, &store->files[i].header, sizeof(hdr)) != 0) {
+            const int saved = errno;
+            if (direct_fd >= 0) close(direct_fd);
+            if (fd >= 0) close(fd);
+            set_error(error, error_size,
+                      "MZG2 mirror mismatch at %s (size/header): %s",
+                      target, saved ? strerror(saved) : "header mismatch");
+            goto fail;
+        }
+        close(fd);
+        opened_fds[i] = direct_fd;
+    }
+    for (uint16_t i = 0u; i < store->file_count; ++i) {
+        store->files[i].mirror_direct_fd = opened_fds[i];
+    }
+    store->has_mirror = true;
+    store->mirror_drive0_pct =
+        (drive0_pct > 0u && drive0_pct < 100u) ? drive0_pct : 62u;
+    return true;
+
+fail:
+    for (uint16_t i = 0u; i < store->file_count; ++i) {
+        if (opened_fds[i] >= 0) close(opened_fds[i]);
+    }
+    return false;
+}
+
+extern "C" bool k3_mzg2_store_has_mirror(const k3_mzg2_store *store) {
+    return store ? store->has_mirror : false;
+}
+
+extern "C" uint32_t k3_mzg2_store_mirror_split_pct(const k3_mzg2_store *store) {
+    return (store && store->has_mirror) ? store->mirror_drive0_pct : 100u;
+}
+
 extern "C" bool k3_mzg2_store_open_optional(
         k3_mzg2_store **out, char *error, size_t error_size) {
     if (out) *out = nullptr;
@@ -491,13 +585,33 @@ extern "C" bool k3_mzg2_store_open_optional(
     const char *path = getenv("MOONSHINE_MZG2_STORE");
     if (!path || path[0] == '\0' || strcmp(path, "off") == 0) return true;
     const char *manifest = getenv("MOONSHINE_SOURCE_MANIFEST_SHA256");
-    return k3_mzg2_store_open_path(
-        out, path, manifest, error, error_size);
+    if (!k3_mzg2_store_open_path(out, path, manifest, error, error_size)) {
+        return false;
+    }
+    const char *mirror = getenv("MOONSHINE_MZG2_MIRROR");
+    if (mirror && mirror[0] != '\0' && strcmp(mirror, "off") != 0) {
+        uint32_t split_pct = 62u;
+        const char *split_env = getenv("MOONSHINE_MZG2_SPLIT_PCT");
+        if (split_env && split_env[0] != '\0') {
+            unsigned long v = strtoul(split_env, nullptr, 10);
+            if (v > 0u && v < 100u) split_pct = static_cast<uint32_t>(v);
+        }
+        if (!k3_mzg2_store_attach_mirror(*out, mirror, split_pct,
+                                         error, error_size)) {
+            k3_mzg2_store_destroy(*out);
+            *out = nullptr;
+            return false;
+        }
+    }
+    return true;
 }
 
 extern "C" void k3_mzg2_store_destroy(k3_mzg2_store *store) {
     if (!store) return;
     for (uint16_t file = 0u; file < store->file_count; ++file) {
+        if (store->files[file].mirror_direct_fd >= 0) {
+            (void)close(store->files[file].mirror_direct_fd);
+        }
         if (store->files[file].direct_fd >= 0) {
             (void)close(store->files[file].direct_fd);
         }
@@ -519,7 +633,11 @@ extern "C" bool k3_mzg2_store_span(
         uint32_t layer,
         uint32_t expert,
         k3_mzg2_span *span) {
-    if (span) memset(span, 0, sizeof(*span));
+    if (span) {
+        memset(span, 0, sizeof(*span));
+        span->direct_fd = -1;
+        span->mirror_direct_fd = -1;
+    }
     if (!store || !span || layer == 0u || layer > kLayers ||
         expert >= kExperts) {
         return false;
@@ -528,8 +646,13 @@ extern "C" bool k3_mzg2_store_span(
         static_cast<uint64_t>(layer - 1u) * kExperts + expert];
     if (!mapping.present || mapping.file >= store->file_count) return false;
     span->direct_fd = store->files[mapping.file].direct_fd;
+    span->mirror_direct_fd = store->files[mapping.file].mirror_direct_fd;
     span->offset = mapping.offset;
     span->bytes = mapping.bytes;
+    span->split_bytes = (span->mirror_direct_fd >= 0)
+        ? static_cast<uint32_t>(k3_striped_io_compute_split(
+              mapping.bytes, store->mirror_drive0_pct, K3_MZG2_ALIGNMENT))
+        : 0u;
     return true;
 }
 

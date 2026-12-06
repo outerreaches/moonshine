@@ -33,6 +33,7 @@ typedef struct {
     char     *path;
     int       fd;
     int       direct_fd;
+    int       mirror_direct_fd;
     uint64_t  file_bytes;
     uint64_t  data_offset;
 } k3_st_shard;
@@ -53,6 +54,8 @@ typedef struct {
     size_t        tensor_capacity;
     k3_st_routed_span_fn routed_span;
     const void          *routed_span_context;
+    bool                 has_mirror;
+    uint32_t             mirror_drive0_pct;
 } k3_st_model;
 
 typedef struct {
@@ -127,6 +130,23 @@ bool k3_st_model_open_paths(k3_st_model       *model,
                             size_t             error_size);
 
 void k3_st_model_close(k3_st_model *model);
+
+/*
+ * Attach a mirrored SafeTensors directory (on a second NVMe drive) for
+ * dual-drive single-ring io_uring striping. For each shard, opens
+ * <mirror_root>/<basename(shard->path)> with O_DIRECT (falling back to
+ * buffered fd if O_DIRECT is unsupported) and verifies exact file size and
+ * SafeTensors header length + first 64 header bytes. Fails closed on any
+ * mismatch.
+ */
+bool k3_st_model_attach_mirror(k3_st_model *model,
+                               const char  *mirror_root,
+                               uint32_t     drive0_pct,
+                               char        *error,
+                               size_t       error_size);
+
+bool k3_st_model_has_mirror(const k3_st_model *model);
+uint32_t k3_st_model_mirror_split_pct(const k3_st_model *model);
 
 const k3_st_tensor *k3_st_find(const k3_st_model *model, const char *name);
 

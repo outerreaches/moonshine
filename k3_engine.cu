@@ -2,7 +2,7 @@
 #include "k3_bundle.h"
 
 #include "k3_expert_cache.h"
-#include "k3_io_uring.h"
+#include "k3_striped_io.h"
 #include "k3_mzg.h"
 #include "k3_mzg2.h"
 #include "k3_prefill.h"
@@ -131,7 +131,9 @@ typedef struct {
     uint64_t read_offset;
     uint32_t aligned_bytes;
     uint32_t read_bytes;
+    uint32_t split_bytes;
     int read_fd;
+    int mirror_fd;
     uint16_t shard;
     uint8_t codec;
 } k3_engine_expert_layout;
@@ -201,7 +203,7 @@ struct k3_engine {
     k3_mzg2_store *mzg2_store;
     k3_static_store *static_store;
     k3_expert_cache *cache_policy;
-    k3_io_uring *staging_ring;
+    k3_striped_io *staging_ring;
     void **staging_host;
     void **staging_device;
     void **mzg_staging_host;
@@ -596,7 +598,7 @@ extern "C" void k3_engine_destroy(k3_engine *engine) {
     if (engine->logits) (void)hipFree(engine->logits);
     k3_rocm_blas_context_destroy(engine->blas);
     if (engine->staging_ring) {
-        k3_io_uring_destroy(engine->staging_ring);
+        k3_striped_io_destroy(engine->staging_ring);
     }
     if (engine->staging_host) {
         for (uint16_t i = 0; i < engine->staging_slots; i++) {
@@ -1038,6 +1040,24 @@ extern "C" bool k3_engine_create(
             k3_engine_destroy(engine);
             return false;
         }
+        {
+            const char *mzg2_mirror = getenv("MOONSHINE_MZG2_MIRROR");
+            if (mzg2_mirror && mzg2_mirror[0] != '\0' &&
+                strcmp(mzg2_mirror, "off") != 0) {
+                uint32_t split_pct = 62u;
+                const char *split_env = getenv("MOONSHINE_MZG2_SPLIT_PCT");
+                if (split_env && split_env[0] != '\0') {
+                    unsigned long v = strtoul(split_env, NULL, 10);
+                    if (v > 0u && v < 100u) split_pct = (uint32_t)v;
+                }
+                if (!k3_mzg2_store_attach_mirror(
+                        engine->mzg2_store, mzg2_mirror, split_pct,
+                        error, error_size)) {
+                    k3_engine_destroy(engine);
+                    return false;
+                }
+            }
+        }
         engine->model.routed_span = bundle_prefill_routed_span;
         engine->model.routed_span_context = engine->mzg2_store;
     } else {
@@ -1059,6 +1079,28 @@ extern "C" bool k3_engine_create(
                 &engine->mzg2_store, error, error_size)) {
             k3_engine_destroy(engine);
             return false;
+        }
+        {
+            const char *st_mirror = getenv("MOONSHINE_ST_MIRROR");
+            if (!engine->mzg2_store && !engine->mzg_store &&
+                st_mirror && st_mirror[0] != '\0' &&
+                strcmp(st_mirror, "off") != 0) {
+                uint32_t split_pct = 62u;
+                const char *split_env = getenv("MOONSHINE_MZG2_SPLIT_PCT");
+                if (!split_env || split_env[0] == '\0') {
+                    split_env = getenv("MOONSHINE_ST_SPLIT_PCT");
+                }
+                if (split_env && split_env[0] != '\0') {
+                    unsigned long v = strtoul(split_env, NULL, 10);
+                    if (v > 0u && v < 100u) split_pct = (uint32_t)v;
+                }
+                if (!k3_st_model_attach_mirror(
+                        &engine->model, st_mirror, split_pct,
+                        error, error_size)) {
+                    k3_engine_destroy(engine);
+                    return false;
+                }
+            }
         }
     }
     if (engine->mzg_store && engine->mzg2_store) {
@@ -1262,9 +1304,12 @@ extern "C" bool k3_engine_create(
         engine->staging_iov[slot].iov_len =
             K3_ENGINE_STAGING_BYTES;
     }
-    if (!k3_io_uring_create(
+    const bool dual_drive =
+        k3_mzg2_store_has_mirror(engine->mzg2_store) ||
+        k3_st_model_has_mirror(&engine->model);
+    if (!k3_striped_io_create(
             &engine->staging_ring,
-            engine->staging_iov, staging_slots,
+            engine->staging_iov, staging_slots, dual_drive,
             error, error_size)) {
         k3_engine_destroy(engine);
         return false;
@@ -1415,8 +1460,10 @@ static bool find_expert_layout(
         memset(layout, 0, sizeof(*layout));
         layout->codec = K3_ENGINE_EXPERT_MZG2;
         layout->read_fd = span.direct_fd;
+        layout->mirror_fd = span.mirror_direct_fd;
         layout->read_offset = span.offset;
         layout->read_bytes = span.bytes;
+        layout->split_bytes = span.split_bytes;
         layout->shard = (uint16_t)(layer - 1u);
         layout->physical_start =
             (uint64_t)expert * K3_ENGINE_EXPERT_BYTES;
@@ -1484,8 +1531,16 @@ static bool find_expert_layout(
     layout->shard = tensor[0]->shard;
     layout->read_fd =
         engine->model.shards[layout->shard].direct_fd;
+    layout->mirror_fd =
+        engine->model.shards[layout->shard].mirror_direct_fd;
     layout->read_offset = layout->aligned_start;
     layout->read_bytes = layout->aligned_bytes;
+    layout->split_bytes = (layout->mirror_fd >= 0) ?
+        (uint32_t)k3_striped_io_compute_split(
+            layout->read_bytes,
+            k3_st_model_mirror_split_pct(&engine->model),
+            4096u) :
+        0u;
     if (engine->mzg2_store) {
         k3_mzg2_span span;
         if (k3_mzg2_store_span(
@@ -1499,8 +1554,10 @@ static bool find_expert_layout(
             }
             layout->codec = K3_ENGINE_EXPERT_MZG2;
             layout->read_fd = span.direct_fd;
+            layout->mirror_fd = span.mirror_direct_fd;
             layout->read_offset = span.offset;
             layout->read_bytes = span.bytes;
+            layout->split_bytes = span.split_bytes;
         }
     } else if (engine->mzg_store) {
         k3_mzg_span span;
@@ -1515,8 +1572,10 @@ static bool find_expert_layout(
         }
         layout->codec = K3_ENGINE_EXPERT_MZG1;
         layout->read_fd = span.direct_fd;
+        layout->mirror_fd = -1;
         layout->read_offset = span.offset;
         layout->read_bytes = span.bytes;
+        layout->split_bytes = 0u;
     }
     for (uint32_t i = 0;
          i < K3_ENGINE_EXPERT_TENSOR_COUNT; i++) {
@@ -1569,26 +1628,29 @@ static bool launch_expert(
             engine->expert_stream);
 }
 
-static k3_io_request make_expert_request(
-        const k3_engine *engine,
-        uint32_t rank,
-        const k3_engine_expert_layout *layout) {
-    (void)engine;
-    k3_io_request request;
-    request.fd = layout->read_fd;
-    request.offset = layout->read_offset;
-    request.bytes = layout->read_bytes;
-    request.buffer_index = (uint16_t)rank;
-    request.user_data = rank;
-    return request;
-}
-
 static uint64_t expert_required_read_bytes(
         const k3_engine_expert_layout *layout) {
     return layout->codec != K3_ENGINE_EXPERT_RAW ?
         layout->read_bytes :
         layout->physical_start - layout->aligned_start +
             K3_ENGINE_EXPERT_BYTES;
+}
+
+static k3_striped_io_req make_expert_request(
+        const k3_engine *engine,
+        uint32_t rank,
+        const k3_engine_expert_layout *layout) {
+    (void)engine;
+    k3_striped_io_req request;
+    request.fd0 = layout->read_fd;
+    request.fd1 = layout->mirror_fd;
+    request.offset = layout->read_offset;
+    request.bytes = layout->read_bytes;
+    request.min_bytes = (uint32_t)expert_required_read_bytes(layout);
+    request.split_bytes = layout->split_bytes;
+    request.slot = (uint16_t)rank;
+    request.user_data = rank;
+    return request;
 }
 
 static bool decode_mzg_expert(
@@ -1616,17 +1678,7 @@ static bool decode_mzg_expert(
 }
 
 static void abort_layer_moe(k3_engine *engine, uint16_t cache_layer) {
-    char discard[128];
-    while (k3_io_uring_outstanding(engine->staging_ring) > 0u) {
-        k3_io_completion completions[K3_ENGINE_STREAM_QD];
-        uint16_t completion_count = 0;
-        if (!k3_io_uring_wait(
-                engine->staging_ring, completions,
-                K3_ENGINE_STREAM_QD, &completion_count,
-                discard, sizeof(discard))) {
-            break;
-        }
-    }
+    k3_striped_io_drain_ignore(engine->staging_ring);
     (void)hipStreamSynchronize(engine->expert_stream);
     (void)hipStreamSynchronize(engine->shared_stream);
     k3_expert_cache_abort(engine->cache_policy, cache_layer);
@@ -2310,7 +2362,7 @@ static bool decode_routed_layer(
         clock_gettime(CLOCK_MONOTONIC, &pipeline_start);
     }
     uint32_t next_miss = 0u;
-    k3_io_request requests[K3_ENGINE_STREAM_QD];
+    k3_striped_io_req requests[K3_ENGINE_STREAM_QD];
     uint16_t initial_count = 0u;
     while (next_miss < miss_count &&
            initial_count < K3_ENGINE_STREAM_QD) {
@@ -2319,7 +2371,7 @@ static bool decode_routed_layer(
             make_expert_request(engine, rank, &layouts[rank]);
     }
     if (initial_count &&
-        !k3_io_uring_submit(
+        !k3_striped_io_submit_batch(
             engine->staging_ring, requests, initial_count,
             error, error_size)) {
         abort_layer_moe(engine, cache_layer);
@@ -2375,14 +2427,14 @@ static bool decode_routed_layer(
 
     uint32_t completed_misses = 0u;
     while (completed_misses < miss_count) {
-        k3_io_completion completions[K3_ENGINE_STREAM_QD];
+        k3_striped_io_done completions[K3_ENGINE_STREAM_QD];
         uint16_t completion_count = 0u;
         struct timespec wait_start;
         struct timespec wait_end;
         if (diagnostics) {
             clock_gettime(CLOCK_MONOTONIC, &wait_start);
         }
-        bool wait_ok = k3_io_uring_wait(
+        bool wait_ok = k3_striped_io_wait(
             engine->staging_ring, completions,
             K3_ENGINE_STREAM_QD, &completion_count,
             error, error_size);
@@ -2406,7 +2458,7 @@ static bool decode_routed_layer(
                 make_expert_request(engine, rank, &layouts[rank]);
         }
         if (refill_count &&
-            !k3_io_uring_submit(
+            !k3_striped_io_submit_batch(
                 engine->staging_ring, requests, refill_count,
                 error, error_size)) {
             abort_layer_moe(engine, cache_layer);
@@ -2432,7 +2484,7 @@ static bool decode_routed_layer(
                     expert_required_read_bytes(&layouts[rank]) :
                     UINT64_MAX;
             if (rank >= K3_ENGINE_TOP_K ||
-                completions[i].buffer_index != rank ||
+                completions[i].slot != rank ||
                 completions[i].result < 0 ||
                 (uint64_t)completions[i].result < required_bytes) {
                 engine_error(error, error_size,
@@ -2440,7 +2492,7 @@ static bool decode_routed_layer(
                              "buffer=%u result=%d required=%llu "
                              "requested=%u",
                              layer, rank,
-                             completions[i].buffer_index,
+                             completions[i].slot,
                              completions[i].result,
                              (unsigned long long)required_bytes,
                              rank < K3_ENGINE_TOP_K ?
@@ -2522,7 +2574,7 @@ static bool decode_routed_layer(
             completed_misses++;
         }
     }
-    if (k3_io_uring_outstanding(engine->staging_ring) != 0u) {
+    if (k3_striped_io_inflight(engine->staging_ring) != 0u) {
         engine_error(error, error_size,
                      "layer-%u retained outstanding expert reads",
                      layer);

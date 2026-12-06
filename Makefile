@@ -130,6 +130,7 @@ K3_OBJS := \
 	k3_static_layout.o \
 	k3_expert_cache.o \
 	k3_io_uring.o \
+	k3_striped_io.o \
 	k3_mzg.o \
 	k3_mzg2.o \
 	k3_json.o \
@@ -160,6 +161,7 @@ PORTABLE_CPU_TESTS := \
 	tests/test_k3_openai \
 	tests/test_k3_server_slot \
 	tests/test_k3_safetensors_file \
+	tests/test_k3_striped_io \
 	tests/test_k3_sha256 \
 	tests/test_k31_dsa_memory \
 	tests/test_k31_dsa_reference \
@@ -338,7 +340,7 @@ tests: $(ALL_TESTS)
 
 k3_engine.o: k3_engine.cu k3_engine_state.inc k3_engine_prefill.inc k3_engine.h \
 	k3_bundle.h k3_prefill.h k3_static_store.h k3_expert_cache.h \
-	k3_io_uring.h k3_mzg.h k3_mzg2.h k3_rocm_ops.h k3_safetensors.h
+	k3_io_uring.h k3_striped_io.h k3_mzg.h k3_mzg2.h k3_rocm_ops.h k3_safetensors.h
 k3_prefix_bundle.o: k3_prefix_bundle.c k3_prefix_bundle.h \
 	k3_engine.h k3_tokenizer.h
 k3_chat.o: k3_chat.c k3_chat.h k3_engine.h k3_tokenizer.h \
@@ -361,8 +363,12 @@ k3_q8_codec.o: k3_q8_codec.c k3_q8_codec.h
 k3_q8_codec.o: CFLAGS += -fno-fast-math -frounding-math
 k3_expert_cache.o: k3_expert_cache.c k3_expert_cache.h
 k3_io_uring.o: k3_io_uring.c k3_io_uring.h
+k3_striped_io.o: k3_striped_io.c k3_striped_io.h k3_io_uring.h
+tests/test_k3_striped_io.o: tests/test_k3_striped_io.c k3_striped_io.h
+tests/test_k3_striped_io: tests/test_k3_striped_io.o k3_striped_io.o k3_io_uring.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 k3_mzg.o: k3_mzg.c k3_mzg.h
-k3_mzg2.o: k3_mzg2.cu k3_mzg2.h
+k3_mzg2.o: k3_mzg2.cu k3_mzg2.h k3_striped_io.h
 k3_json.o: k3_json.c k3_json.h
 k3_openai.o: k3_openai.c k3_openai.h k3_json.h k3_chat.h
 k3_rocm_ops.o: k3_rocm_ops.cu k3_rocm_ops.h
@@ -614,7 +620,7 @@ tests/mimo26_prefix_reuse_gate: tests/mimo26_prefix_reuse_gate.o \
 		k3_rocm_ops.o mimo26_weights.o mimo26_kv.o mimo26_manifest.o \
 		mimo26_architecture.o mimo26_attention.o mimo26_ops.o \
 		mimo26_router.o mimo26_tokenizer.o glm53_fp8_oracle.o \
-		k3_safetensors.o k3_json.o k3_io_uring.o k3_expert_cache.o
+		k3_safetensors.o k3_json.o k3_io_uring.o k3_striped_io.o k3_expert_cache.o
 	$(HIPCC) $(HIPFLAGS) -o $@ $^ $(ROCM_LDLIBS) $(ICU_LDLIBS)
 
 tests/test_mimo26_qualify.o: tests/test_mimo26_qualify.c mimo26_worker.h
@@ -750,7 +756,7 @@ tests/test_ergo_bundle: tests/test_ergo_bundle.o ergo_bundle.o \
 ergo_worker.o: ergo_worker.cu ergo_worker.h ergo_bundle.h ergo_mzg2.h \
 	ergo_rocm_ops.h ergo_ops.h ergo_kv.h ergo_config.h ergo_manifest.h \
 	ergo_architecture.h ergo_expert_cache.h ergo_speculate.h ergo_tp.h \
-	k3_rocm_ops.h k3_io_uring.h k3_safetensors.h k3_sha256.h
+	k3_rocm_ops.h k3_io_uring.h k3_striped_io.h k3_safetensors.h k3_sha256.h
 ergo_worker.o: HIPFLAGS += -fno-fast-math
 tests/ergo_m4_gate.o: tests/ergo_m4_gate.cu ergo_worker.h ergo_ops.h \
 	ergo_kv.h ergo_config.h ergo_manifest.h ergo_architecture.h
@@ -758,23 +764,23 @@ tests/ergo_m4_gate.o: HIPFLAGS += -fno-fast-math
 tests/ergo_m4_gate: tests/ergo_m4_gate.o ergo_worker.o ergo_bundle.o \
 		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_ops.o ergo_kv.o \
 		ergo_config.o ergo_manifest.o ergo_architecture.o ergo_expert_cache.o \
-		ergo_speculate.o ergo_tp.o k3_io_uring.o k3_safetensors.o k3_json.o k3_sha256.o
+		ergo_speculate.o ergo_tp.o k3_io_uring.o k3_striped_io.o k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tests/ergo_tp2_parity_gate.o: tests/ergo_tp2_parity_gate.cu ergo_worker.h
 tests/ergo_tp2_parity_gate.o: HIPFLAGS += -fno-fast-math
 tests/ergo_tp2_parity_gate: tests/ergo_tp2_parity_gate.o ergo_worker.o \
 		ergo_bundle.o ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_ops.o \
 		ergo_kv.o ergo_config.o ergo_manifest.o ergo_architecture.o \
-		ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_io_uring.o k3_safetensors.o \
+		ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_io_uring.o k3_striped_io.o k3_safetensors.o \
 		k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tools/ergo_tp_follower.o: tools/ergo_tp_follower.cu ergo_tp.h ergo_mzg2.h \
 	ergo_rocm_ops.h ergo_ops.h ergo_config.h ergo_architecture.h \
-	k3_rocm_ops.h k3_safetensors.h k3_sha256.h
+	k3_rocm_ops.h k3_striped_io.h k3_safetensors.h k3_sha256.h
 tools/ergo_tp_follower.o: HIPFLAGS += -fno-fast-math
 tools/ergo_tp_follower: tools/ergo_tp_follower.o ergo_tp.o ergo_mzg2.o \
 		ergo_rocm_ops.o k3_rocm_ops.o ergo_ops.o ergo_config.o \
-		ergo_architecture.o k3_io_uring.o k3_safetensors.o k3_json.o k3_sha256.o
+		ergo_architecture.o k3_io_uring.o k3_striped_io.o k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tools/transcode_ergo_mzg2_layer.o: tools/transcode_ergo_mzg2_layer.cu \
 	ergo_mzg2.h ergo_manifest.h ergo_architecture.h k3_safetensors.h
@@ -788,7 +794,7 @@ tools/ergo_mzg2_contention_gate.o: HIPFLAGS += -fno-fast-math
 tools/ergo_mzg2_contention_gate: tools/ergo_mzg2_contention_gate.o \
 		ergo_worker.o ergo_bundle.o ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o \
 		ergo_ops.o ergo_kv.o ergo_config.o ergo_manifest.o \
-		ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_io_uring.o \
+		ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_io_uring.o k3_striped_io.o \
 		k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tools/ergo_chat_cli.o: tools/ergo_chat_cli.cu ergo_worker.h ergo_tokenizer.h ergo_speculate.h
@@ -796,7 +802,7 @@ tools/ergo_chat_cli.o: HIPFLAGS += -fno-fast-math
 tools/ergo_chat_cli: tools/ergo_chat_cli.o ergo_worker.o ergo_bundle.o \
 		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_tokenizer.o \
 		ergo_ops.o ergo_kv.o ergo_config.o ergo_manifest.o \
-		ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_io_uring.o \
+		ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_io_uring.o k3_striped_io.o \
 		k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 ergo_openai.o: ergo_openai.c ergo_openai.h ergo_tokenizer.h k3_json.h
@@ -811,7 +817,7 @@ tools/ergo_server: tools/ergo_server.o ergo_worker.o ergo_bundle.o \
 		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_tokenizer.o \
 		ergo_openai.o k3_server_slot.o ergo_ops.o ergo_kv.o ergo_config.o \
 		ergo_manifest.o ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o \
-		k3_io_uring.o k3_safetensors.o k3_json.o k3_sha256.o
+		k3_io_uring.o k3_striped_io.o k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
 tests/test_ergo_architecture.o: tests/test_ergo_architecture.c \
 	ergo_architecture.h k3_safetensors.h
@@ -1383,7 +1389,7 @@ tools/mimo26_gpu_run: tools/mimo26_gpu_run.o mimo26_gpu_worker.o \
 		mimo26_weights.o mimo26_kv.o mimo26_manifest.o \
 		mimo26_architecture.o mimo26_attention.o mimo26_ops.o \
 		mimo26_router.o glm53_fp8_oracle.o k3_safetensors.o k3_json.o \
-		k3_io_uring.o k3_expert_cache.o
+		k3_io_uring.o k3_striped_io.o k3_expert_cache.o
 	$(HIPCC) $(HIPFLAGS) -o $@ $^ $(ROCM_LDLIBS)
 
 tests/test_mimo26_gpu_qualify.o: tests/test_mimo26_gpu_qualify.cu \
@@ -1394,7 +1400,7 @@ tests/test_mimo26_gpu_qualify: tests/test_mimo26_gpu_qualify.o \
 		k3_rocm_ops.o mimo26_weights.o mimo26_kv.o mimo26_manifest.o \
 		mimo26_architecture.o mimo26_attention.o mimo26_ops.o \
 		mimo26_router.o glm53_fp8_oracle.o k3_safetensors.o k3_json.o \
-		k3_io_uring.o k3_expert_cache.o
+		k3_io_uring.o k3_striped_io.o k3_expert_cache.o
 	$(HIPCC) $(HIPFLAGS) -o $@ $^ $(ROCM_LDLIBS)
 
 # GPU operational qualification, mirroring mimo26-qualify on the CPU.
@@ -1409,7 +1415,7 @@ tools/mimo26_server: mimo26_server.o mimo26_server_slot.o \
 		mimo26_rocm_ops.o k3_rocm_ops.o mimo26_weights.o mimo26_kv.o \
 		mimo26_manifest.o mimo26_architecture.o mimo26_attention.o \
 		mimo26_ops.o mimo26_router.o glm53_fp8_oracle.o \
-		k3_safetensors.o k3_json.o k3_io_uring.o k3_expert_cache.o \
+		k3_safetensors.o k3_json.o k3_io_uring.o k3_striped_io.o k3_expert_cache.o \
 		k3_prefix_reuse.o k3_prefix_bundle.o
 	$(HIPCC) $(HIPFLAGS) -o $@ $^ $(ROCM_LDLIBS) $(ICU_LDLIBS)
 
@@ -1427,7 +1433,7 @@ tools/mimo26_context_gate: tools/mimo26_context_gate.o mimo26_gpu_worker.o \
 		k3_rocm_ops.o mimo26_weights.o mimo26_kv.o mimo26_manifest.o \
 		mimo26_architecture.o mimo26_attention.o mimo26_ops.o \
 		mimo26_router.o glm53_fp8_oracle.o k3_safetensors.o k3_json.o \
-		k3_io_uring.o k3_expert_cache.o
+		k3_io_uring.o k3_striped_io.o k3_expert_cache.o
 	$(HIPCC) $(HIPFLAGS) -o $@ $^ $(ROCM_LDLIBS) $(ICU_LDLIBS)
 
 # Fresh, isolated builds are required when changing the shared scratch ABI.
@@ -1435,7 +1441,7 @@ MIMO26_EM_GATE_OBJS = mimo26_gpu_worker.o mimo26_tokenizer.o \
 	mimo26_rocm_layer.o mimo26_rocm_ops.o k3_rocm_ops.o mimo26_weights.o \
 	mimo26_kv.o mimo26_manifest.o mimo26_architecture.o mimo26_attention.o \
 	mimo26_ops.o mimo26_router.o glm53_fp8_oracle.o k3_safetensors.o \
-	k3_json.o k3_io_uring.o k3_expert_cache.o
+	k3_json.o k3_io_uring.o k3_striped_io.o k3_expert_cache.o
 tests/mimo26_expert_major_gate.o: tests/mimo26_expert_major_gate.cu mimo26_gpu_worker.h mimo26_tokenizer.h
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -I. -c -o $@ $<
 tests/test_mimo26_worker_overrides.o: tests/test_mimo26_worker_overrides.cu mimo26_gpu_worker.h
@@ -1482,7 +1488,7 @@ tools/mimo26_gpu_eval: tools/mimo26_gpu_eval.o mimo26_gpu_worker.o \
 		mimo26_weights.o mimo26_kv.o mimo26_manifest.o \
 		mimo26_architecture.o mimo26_attention.o mimo26_ops.o \
 		mimo26_router.o glm53_fp8_oracle.o k3_safetensors.o k3_json.o \
-		k3_io_uring.o k3_expert_cache.o
+		k3_io_uring.o k3_striped_io.o k3_expert_cache.o
 	$(HIPCC) $(HIPFLAGS) -o $@ $^ $(ROCM_LDLIBS)
 
 # The whole GPU gate set, in dependency order.

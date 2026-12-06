@@ -5,7 +5,7 @@
 #include "ergo_rocm_ops.h"
 #include "ergo_speculate.h"
 #include "ergo_tp.h"
-#include "k3_io_uring.h"
+#include "k3_striped_io.h"
 #include "k3_rocm_ops.h"
 #include "k3_safetensors.h"
 #include "k3_sha256.h"
@@ -189,8 +189,7 @@ struct FollowerState {
 
     /* Optional local MZG2 NVMe streaming (Dual/Quad-NVMe TP=2+EP=2). */
     ergo_mzg2_store *mzg2_store;
-    k3_io_uring     *mzg2_ring;
-    bool             mzg2_dual_ring;
+    k3_striped_io   *mzg2_ring;
     uint8_t         *io_stage_host[kR1IoSlots];
     uint8_t         *io_stage_dev[kR1IoSlots];
     uint8_t         *io_temp_dev[kR1IoSlots];
@@ -562,9 +561,7 @@ bool run_local_nvme_tasks(FollowerState          *f,
 
     const uint16_t qd = 2u;
     bool slot_has_event[kR1IoSlots];
-    uint8_t slot_parts_left[kR1IoSlots];
     memset(slot_has_event, 0, sizeof slot_has_event);
-    memset(slot_parts_left, 0, sizeof slot_parts_left);
     uint32_t next_j = 0u;
     uint32_t done_j = 0u;
     uint32_t inflight = 0u;
@@ -581,12 +578,7 @@ bool run_local_nvme_tasks(FollowerState          *f,
     };
 
     auto drain_ignore = [&]() {
-        k3_io_completion tmp[kR1IoSlots * 2u];
-        char dummy[32];
-        while (k3_io_uring_outstanding(f->mzg2_ring) > 0u) {
-            uint16_t got = 0u;
-            if (!k3_io_uring_wait(f->mzg2_ring, tmp, kR1IoSlots * 2u, &got, dummy, sizeof dummy) || got == 0u) break;
-        }
+        k3_striped_io_drain_ignore(f->mzg2_ring);
     };
 
     auto submit_one = [&]() -> bool {
@@ -604,37 +596,17 @@ bool run_local_nvme_tasks(FollowerState          *f,
             slot_has_event[s] = false;
         }
         const uint32_t ji = next_j++;
-        const bool dual = (f->mzg2_dual_ring &&
-                           spans[ji].mirror_fd >= 0 &&
-                           spans[ji].split_bytes > 0u);
-        if (dual) {
-            k3_io_request reqs[2];
-            uint64_t boffs[2] = { 0u, spans[ji].split_bytes };
-            reqs[0].fd = spans[ji].direct_fd;
-            reqs[0].offset = spans[ji].offset;
-            reqs[0].bytes = spans[ji].split_bytes;
-            reqs[0].buffer_index = (uint16_t)s;
-            reqs[0].user_data = ((uint64_t)ji << 8u) | s;
-            reqs[1].fd = spans[ji].mirror_fd;
-            reqs[1].offset = spans[ji].offset + spans[ji].split_bytes;
-            reqs[1].bytes = spans[ji].bytes - spans[ji].split_bytes;
-            reqs[1].buffer_index = (uint16_t)(kR1IoSlots + s);
-            reqs[1].user_data = ((uint64_t)ji << 8u) | s;
-            if (!k3_io_uring_submit_batch_at(f->mzg2_ring, reqs, boffs, 2u, error, error_size)) {
-                return false;
-            }
-            slot_parts_left[s] = 2u;
-        } else {
-            k3_io_request req;
-            req.fd = spans[ji].direct_fd;
-            req.offset = spans[ji].offset;
-            req.bytes = spans[ji].bytes;
-            req.buffer_index = (uint16_t)s;
-            req.user_data = ((uint64_t)ji << 8u) | s;
-            if (!k3_io_uring_submit(f->mzg2_ring, &req, 1u, error, error_size)) {
-                return false;
-            }
-            slot_parts_left[s] = 1u;
+        k3_striped_io_req req;
+        req.fd0 = spans[ji].direct_fd;
+        req.fd1 = spans[ji].mirror_fd;
+        req.offset = spans[ji].offset;
+        req.bytes = spans[ji].bytes;
+        req.min_bytes = spans[ji].bytes;
+        req.split_bytes = spans[ji].split_bytes;
+        req.slot = (uint16_t)s;
+        req.user_data = ((uint64_t)ji << 8u) | s;
+        if (!k3_striped_io_submit(f->mzg2_ring, &req, error, error_size)) {
+            return false;
         }
         inflight++;
         return true;
@@ -695,28 +667,22 @@ bool run_local_nvme_tasks(FollowerState          *f,
     }
 
     while (done_j < num_tasks) {
-        k3_io_completion comps[kR1IoSlots * 2u];
+        k3_striped_io_done comps[kR1IoSlots];
         uint16_t got = 0u;
-        if (!k3_io_uring_wait(f->mzg2_ring, comps, kR1IoSlots * 2u, &got, error, error_size)) {
+        if (!k3_striped_io_wait(f->mzg2_ring, comps, kR1IoSlots, &got, error, error_size)) {
             drain_ignore();
             return false;
         }
         for (uint16_t ci = 0u; ci < got; ++ci) {
             const uint32_t ji = (uint32_t)(comps[ci].user_data >> 8u);
             const uint32_t s = (uint32_t)(comps[ci].user_data & 0xffu);
-            const bool is_d1 = (comps[ci].buffer_index >= kR1IoSlots);
-            const bool dual = (f->mzg2_dual_ring && spans[ji].mirror_fd >= 0 && spans[ji].split_bytes > 0u);
-            const uint32_t exp = is_d1 ? (spans[ji].bytes - spans[ji].split_bytes)
-                                       : (dual ? spans[ji].split_bytes : spans[ji].bytes);
-            if (comps[ci].result < 0 || (uint32_t)comps[ci].result < exp) {
-                snprintf(error, error_size, "R1 MZG2 drive%u short read res=%d exp=%u",
-                         is_d1 ? 1u : 0u, comps[ci].result, exp);
+            if (comps[ci].result < 0 || (uint32_t)comps[ci].result < spans[ji].bytes) {
+                snprintf(error, error_size, "R1 MZG2 short read res=%d exp=%u",
+                         comps[ci].result, spans[ji].bytes);
                 drain_ignore();
                 return false;
             }
-            if (--slot_parts_left[s] == 0u) {
-                if (!launch_slot(ji, s)) { drain_ignore(); return false; }
-            }
+            if (!launch_slot(ji, s)) { drain_ignore(); return false; }
         }
     }
     /* Launch any remaining cached hits before syncing final NVMe decode integrity. */
@@ -1150,7 +1116,7 @@ void destroy_follower(FollowerState *f)
     free(f->spec_swa_v);
     free(f->fill_stage_host); (void)hipFree(f->fill_stage_dev);
     if (f->fill_err_host) (void)hipHostFree(f->fill_err_host);
-    k3_io_uring_destroy(f->mzg2_ring);
+    k3_striped_io_destroy(f->mzg2_ring);
     if (f->mzg2_store) ergo_mzg2_store_destroy(f->mzg2_store);
     for (uint32_t s = 0u; s < kR1IoSlots; ++s) {
         if (f->io_stage_host[s]) (void)hipHostFree(f->io_stage_host[s]);
@@ -1503,7 +1469,7 @@ int main(int argc, char **argv)
         bool io_ok = hipHostMalloc(&f->io_err_host, kR1IoSlots * sizeof(uint32_t),
                                    hipHostMallocMapped) == hipSuccess &&
                      hipHostGetDevicePointer((void **)&f->io_err_dev, f->io_err_host, 0) == hipSuccess;
-        struct iovec iovs[kR1IoSlots * 2u];
+        struct iovec iovs[kR1IoSlots];
         for (uint32_t s = 0u; io_ok && s < kR1IoSlots; ++s) {
             io_ok = hipHostMalloc(&f->io_stage_host[s], kFillStageBytes,
                                   hipHostMallocMapped) == hipSuccess &&
@@ -1515,8 +1481,6 @@ int main(int argc, char **argv)
             if (io_ok) {
                 iovs[s].iov_base = f->io_stage_host[s];
                 iovs[s].iov_len = kFillStageBytes;
-                iovs[kR1IoSlots + s].iov_base = f->io_stage_host[s];
-                iovs[kR1IoSlots + s].iov_len = kFillStageBytes;
             }
         }
         if (mzg2_dir2) {
@@ -1526,14 +1490,13 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
-        f->mzg2_dual_ring = ergo_mzg2_store_has_mirror(f->mzg2_store);
-        const uint16_t ring_bufs = f->mzg2_dual_ring ? (uint16_t)(kR1IoSlots * 2u) : (uint16_t)kR1IoSlots;
-        if (!io_ok || !k3_io_uring_create(&f->mzg2_ring, iovs, ring_bufs, err, sizeof(err))) {
+        const bool dual = ergo_mzg2_store_has_mirror(f->mzg2_store);
+        if (!io_ok || !k3_striped_io_create(&f->mzg2_ring, iovs, kR1IoSlots, dual, err, sizeof(err))) {
             fprintf(stderr, "[ergo-r1] local MZG2 io_uring init failed: %s\n", err);
             destroy_follower(f);
             return 1;
         }
-        if (f->mzg2_dual_ring) {
+        if (dual) {
             fprintf(stderr, "[ergo-r1] local MZG2 2-drive single-ring striping enabled: %s + %s (%u/%u)\n",
                     mzg2_dir, mzg2_dir2, mzg2_split_pct, 100u - mzg2_split_pct);
         } else {

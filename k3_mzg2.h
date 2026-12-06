@@ -99,8 +99,10 @@ typedef struct k3_mzg2_store k3_mzg2_store;
 
 typedef struct {
     int direct_fd;
+    int mirror_direct_fd;
     uint64_t offset;
     uint32_t bytes;
+    uint32_t split_bytes;
 } k3_mzg2_span;
 
 /*
@@ -108,6 +110,11 @@ typedef struct {
  * sidecar directory. Unset/off leaves the SafeTensor fallback unchanged.
  * MOONSHINE_SOURCE_MANIFEST_SHA256 is required with a selected store and must
  * match every sidecar. MZG2 and MZG1 remain mutually exclusive.
+ *
+ * Optional dual-drive NVMe striping: set MOONSHINE_MZG2_MIRROR to an absolute
+ * mirrored sidecar file or directory on a second drive (and optionally
+ * MOONSHINE_MZG2_SPLIT_PCT, default 62), or call k3_mzg2_store_attach_mirror()
+ * explicitly after opening.
  */
 bool k3_mzg2_store_open_path(k3_mzg2_store **out,
                              const char *path,
@@ -118,6 +125,13 @@ bool k3_mzg2_store_open_path(k3_mzg2_store **out,
 bool k3_mzg2_store_open_optional(k3_mzg2_store **out,
                                  char *error,
                                  size_t error_size);
+bool k3_mzg2_store_attach_mirror(k3_mzg2_store *store,
+                                 const char *mirror_path,
+                                 uint32_t drive0_pct,
+                                 char *error,
+                                 size_t error_size);
+bool k3_mzg2_store_has_mirror(const k3_mzg2_store *store);
+uint32_t k3_mzg2_store_mirror_split_pct(const k3_mzg2_store *store);
 void k3_mzg2_store_destroy(k3_mzg2_store *store);
 uint32_t k3_mzg2_store_max_block_bytes(const k3_mzg2_store *store);
 bool k3_mzg2_store_span(const k3_mzg2_store *store,

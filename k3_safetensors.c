@@ -435,6 +435,7 @@ static bool k3_st_model_prepare(k3_st_model *model,
     for (size_t i = 0; i < shard_count; i++) {
         model->shards[i].fd = -1;
         model->shards[i].direct_fd = -1;
+        model->shards[i].mirror_direct_fd = -1;
     }
     return true;
 }
@@ -687,6 +688,9 @@ void k3_st_model_close(k3_st_model *model) {
     }
     free(model->tensors);
     for (size_t i = 0; i < model->shard_count; i++) {
+        if (model->shards[i].mirror_direct_fd >= 0) {
+            close(model->shards[i].mirror_direct_fd);
+        }
         if (model->shards[i].direct_fd >= 0) {
             close(model->shards[i].direct_fd);
         }
@@ -695,6 +699,135 @@ void k3_st_model_close(k3_st_model *model) {
     }
     free(model->shards);
     memset(model, 0, sizeof(*model));
+}
+
+bool k3_st_model_attach_mirror(k3_st_model *model,
+                               const char  *mirror_root,
+                               uint32_t     drive0_pct,
+                               char        *error,
+                               size_t       error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!model || !model->shards || model->shard_count == 0u ||
+        !mirror_root || mirror_root[0] == '\0') {
+        k3_set_error(error, error_size, "invalid SafeTensors mirror arguments");
+        return false;
+    }
+    if (model->has_mirror) {
+        k3_set_error(error, error_size, "SafeTensors mirror already attached");
+        return false;
+    }
+    struct stat root_st;
+    if (stat(mirror_root, &root_st) != 0 ||
+        (!S_ISDIR(root_st.st_mode) && !S_ISREG(root_st.st_mode))) {
+        k3_set_error(error, error_size, "stat mirror %s: %s",
+                     mirror_root, strerror(errno));
+        return false;
+    }
+    if (S_ISREG(root_st.st_mode) && model->shard_count != 1u) {
+        k3_set_error(error, error_size,
+                     "SafeTensors mirror file requires single-shard model");
+        return false;
+    }
+    int *opened = calloc(model->shard_count, sizeof(*opened));
+    if (!opened) {
+        k3_set_error(error, error_size, "out of memory for mirror descriptors");
+        return false;
+    }
+    for (size_t i = 0; i < model->shard_count; i++) opened[i] = -1;
+
+    for (size_t i = 0; i < model->shard_count; i++) {
+        const k3_st_shard *shard = &model->shards[i];
+        const char *base = strrchr(shard->path, '/');
+        base = base ? (base + 1) : shard->path;
+        char target[4096];
+        if (S_ISREG(root_st.st_mode)) {
+            int n = snprintf(target, sizeof(target), "%s", mirror_root);
+            if (n < 0 || (size_t)n >= sizeof(target)) {
+                k3_set_error(error, error_size, "mirror path too long");
+                goto fail;
+            }
+        } else {
+            int n = snprintf(target, sizeof(target), "%s/%s", mirror_root, base);
+            if (n < 0 || (size_t)n >= sizeof(target)) {
+                k3_set_error(error, error_size, "mirror path too long");
+                goto fail;
+            }
+        }
+        int fd = open(target, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) {
+            k3_set_error(error, error_size, "open mirror %s: %s",
+                         target, strerror(errno));
+            goto fail;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            (uint64_t)st.st_size != shard->file_bytes) {
+            close(fd);
+            k3_set_error(error, error_size,
+                         "mirror size mismatch for %s (got %lld, expected %" PRIu64 ")",
+                         target, (long long)st.st_size, shard->file_bytes);
+            goto fail;
+        }
+        uint8_t primary_hdr[72];
+        uint8_t mirror_hdr[72];
+        size_t check_bytes = shard->data_offset < sizeof(primary_hdr)
+            ? (size_t)shard->data_offset : sizeof(primary_hdr);
+        if (check_bytes < 8u ||
+            !k3_read_full(shard->fd, primary_hdr, check_bytes, 0u) ||
+            !k3_read_full(fd, mirror_hdr, check_bytes, 0u) ||
+            memcmp(primary_hdr, mirror_hdr, check_bytes) != 0) {
+            close(fd);
+            k3_set_error(error, error_size,
+                         "mirror header mismatch for %s", target);
+            goto fail;
+        }
+        int direct_fd = -1;
+        if (O_DIRECT != 0) {
+            direct_fd = open(
+                target, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_DIRECT);
+            if (direct_fd >= 0) {
+                struct stat dst;
+                if (fstat(direct_fd, &dst) != 0 || !S_ISREG(dst.st_mode) ||
+                    dst.st_dev != st.st_dev || dst.st_ino != st.st_ino ||
+                    dst.st_size != st.st_size) {
+                    close(direct_fd);
+                    close(fd);
+                    k3_set_error(error, error_size,
+                                 "mirror direct-I/O identity mismatch: %s", target);
+                    goto fail;
+                }
+            }
+        }
+        if (direct_fd >= 0) {
+            close(fd);
+            opened[i] = direct_fd;
+        } else {
+            opened[i] = fd;
+        }
+    }
+    for (size_t i = 0; i < model->shard_count; i++) {
+        model->shards[i].mirror_direct_fd = opened[i];
+    }
+    free(opened);
+    model->has_mirror = true;
+    model->mirror_drive0_pct =
+        (drive0_pct > 0u && drive0_pct < 100u) ? drive0_pct : 62u;
+    return true;
+
+fail:
+    for (size_t i = 0; i < model->shard_count; i++) {
+        if (opened[i] >= 0) close(opened[i]);
+    }
+    free(opened);
+    return false;
+}
+
+bool k3_st_model_has_mirror(const k3_st_model *model) {
+    return model ? model->has_mirror : false;
+}
+
+uint32_t k3_st_model_mirror_split_pct(const k3_st_model *model) {
+    return (model && model->has_mirror) ? model->mirror_drive0_pct : 100u;
 }
 
 const k3_st_tensor *k3_st_find(const k3_st_model *model, const char *name) {

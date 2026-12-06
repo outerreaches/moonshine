@@ -680,7 +680,7 @@ extern "C" bool k3_engine_export_state(
         !engine->causal_state_valid ||
         engine->decoded_layers != 0u ||
         engine->token_position > engine->context ||
-        k3_io_uring_outstanding(
+        k3_striped_io_inflight(
             engine->staging_ring) != 0u) {
         engine_error(error, error_size,
                      "invalid K3 state-export request");
@@ -860,7 +860,7 @@ extern "C" bool k3_engine_import_state(
     if (info) memset(info, 0, sizeof(*info));
     if (!engine || !path || path[0] == '\0' ||
         engine->decoded_layers != 0u ||
-        k3_io_uring_outstanding(
+        k3_striped_io_inflight(
             engine->staging_ring) != 0u) {
         engine_error(error, error_size,
                      "invalid K3 state-import request");
