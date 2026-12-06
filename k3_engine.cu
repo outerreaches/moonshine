@@ -2,7 +2,9 @@
 #include "k3_bundle.h"
 
 #include "k3_expert_cache.h"
+#include "ergo_expert_cache.h"
 #include "k3_striped_io.h"
+#include "k3_tp.h"
 #include "k3_mzg.h"
 #include "k3_mzg2.h"
 #include "k3_prefill.h"
@@ -253,6 +255,29 @@ struct k3_engine {
     bool q8_projections;
     bool causal_state_valid;
     FILE *decode_ledger;
+    /* Optional EP=2 (exclusive 2-tier L1+L2 global DLFU + dual/quad-NVMe) */
+    bool ep_enabled;
+    bool ep_r1_has_mzg2;
+    k3_tp_conn ep_conn;
+    ergo_expert_cache *ep_tiered_cache;
+    uint32_t ep_local_slots;
+    uint32_t ep_remote_slots;
+    uint16_t *ep_latent_host;
+    uint16_t *ep_out_host;
+    uint16_t *ep_out_dev;
+    uint32_t *ep_out_ids_dev;
+    uint32_t *ep_row_ids_host;
+    uint32_t *ep_out_ids_host;
+    void     *ep_demote_host;
+    uint64_t  ep_fill_seq;
+    uint32_t  ep_pending_fills;
+    struct {
+        bool     active;
+        uint64_t seq;
+        uint32_t remote_slot;
+        uint16_t layer;
+        uint16_t expert_id;
+    } ep_fill_slots[64];
     FILE *decode_routes;
     FILE *decode_cache;
     /* Content-free per-step router-logits capture (qualification tap). */
@@ -276,6 +301,11 @@ static uint64_t engine_model_layout_crc64(
     const k31_model_profile *profile);
 static bool rollback_decode_diagnostics_capture(k3_engine *engine);
 static bool rollback_prefill_diagnostics_capture(k3_engine *engine);
+static void ep_destroy(k3_engine *engine);
+static bool ep_init_optional(k3_engine *engine,
+                             uint16_t local_slots_per_layer,
+                             char *error,
+                             size_t error_size);
 
 static void engine_error(char *error,
                          size_t error_size,
@@ -597,6 +627,7 @@ extern "C" void k3_engine_destroy(k3_engine *engine) {
     }
     if (engine->logits) (void)hipFree(engine->logits);
     k3_rocm_blas_context_destroy(engine->blas);
+    ep_destroy(engine);
     if (engine->staging_ring) {
         k3_striped_io_destroy(engine->staging_ring);
     }
@@ -1325,6 +1356,10 @@ extern "C" bool k3_engine_create(
         k3_engine_destroy(engine);
         return false;
     }
+    if (!ep_init_optional(engine, cache_slots, error, error_size)) {
+        k3_engine_destroy(engine);
+        return false;
+    }
     clock_gettime(CLOCK_MONOTONIC, &startup_end);
     measured.cache_slots = (uint32_t)cache_slots;
     measured.cache_bytes = engine->cache_bytes;
@@ -1683,6 +1718,8 @@ static void abort_layer_moe(k3_engine *engine, uint16_t cache_layer) {
     (void)hipStreamSynchronize(engine->shared_stream);
     k3_expert_cache_abort(engine->cache_policy, cache_layer);
 }
+
+#include "k3_engine_ep.inc"
 
 static bool launch_kda_attention(
         k3_engine *engine,
@@ -2296,6 +2333,20 @@ static bool decode_routed_layer(
         }
     }
 
+    uint32_t miss_count = 0u;
+    uint32_t hit_mask = 0u;
+    uint64_t physical_read_bytes = 0u;
+
+    if (engine->ep_enabled) {
+        if (!ep_decode_moe_layer(
+                engine, layer, routed_down, shared_gate, shared_up, shared_down,
+                expert_ids, layouts, &hit_mask, &physical_read_bytes,
+                error, error_size)) {
+            return false;
+        }
+        miss_count = K3_ENGINE_TOP_K - (uint32_t)__builtin_popcount(hit_mask);
+    } else {
+
     k3_expert_cache_access accesses[K3_ENGINE_TOP_K];
     if (!k3_expert_cache_plan(
             engine->cache_policy, cache_layer, expert_ids,
@@ -2303,14 +2354,11 @@ static bool decode_routed_layer(
         return false;
     }
     uint32_t miss_ranks[K3_ENGINE_TOP_K];
-    uint32_t miss_count = 0u;
     for (uint32_t rank = 0; rank < K3_ENGINE_TOP_K; rank++) {
         if (!accesses[rank].hit) {
             miss_ranks[miss_count++] = rank;
         }
     }
-    uint32_t hit_mask = 0u;
-    uint64_t physical_read_bytes = 0u;
     for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; rank++) {
         if (accesses[rank].hit) {
             hit_mask |= UINT32_C(1) << rank;
@@ -2616,6 +2664,8 @@ static bool decode_routed_layer(
         }
     }
 
+    }
+
     if (!k3_rocm_weighted_sum_bf16(
             engine->moe_scratch[M_ROUTED],
             engine->moe_scratch[M_EXPERT_OUTPUTS],
@@ -2669,7 +2719,8 @@ static bool decode_routed_layer(
         abort_layer_moe(engine, cache_layer);
         return false;
     }
-    if (!k3_expert_cache_commit(
+    if (!engine->ep_enabled &&
+        !k3_expert_cache_commit(
             engine->cache_policy, cache_layer,
             error, error_size)) {
         abort_layer_moe(engine, cache_layer);
@@ -3557,6 +3608,20 @@ extern "C" bool k3_engine_reset_state(
                 engine->cache_policy,
                 error, error_size)) {
             return false;
+        }
+        if (engine->ep_enabled && engine->ep_tiered_cache) {
+            ep_drain_fill_acks(engine);
+            if (!ergo_expert_cache_reset(engine->ep_tiered_cache, error, error_size)) {
+                return false;
+            }
+            k3_tp_msg_hdr mh;
+            memset(&mh, 0, sizeof(mh));
+            mh.cmd = K3_TP_CMD_RESET_CACHE;
+            uint32_t ack = 0u;
+            if (!k3_tp_send_all(engine->ep_conn.fd0, &mh, sizeof(mh), error, error_size) ||
+                !k3_tp_recv_all(engine->ep_conn.fd0, &ack, sizeof(ack), error, error_size)) {
+                return false;
+            }
         }
     }
     engine->decoded_layers = 0u;

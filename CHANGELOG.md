@@ -11,6 +11,23 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
 
 ### Added
 
+- **Model-agnostic single-ring multi-NVMe striping (`k3_striped_io.[ch]`) &
+  shared dual-link USB4/TCP transport (`k3_tp.[ch]`) + K3/K3.1 Pro opt-in `EP=2`**:
+  - Extracted the unified single-ring dual-drive `io_uring` striping engine
+    (`k3_striped_io.[ch]`, `tests/test_k3_striped_io.c`) and wired it across
+    all three servable lanes: **Kimi K3 / K3.1 Pro** (`k3_mzg2_store_attach_mirror`
+    via `MOONSHINE_MZG2_MIRROR` / `MOONSHINE_MZG2_SPLIT_PCT`, plus raw SafeTensors
+    via `MOONSHINE_ST_MIRROR`), **MiMo V2.6 Flash** (`k3_st_model_attach_mirror`
+    via `MOONSHINE_ST_MIRROR` / `MIMO26_MIRROR_ROOT`), and **Amazon Ergo**
+    (`ergo_worker.cu`, `tools/ergo_tp_follower.cu`).
+  - Extracted the model-agnostic dual-link USB4 TCP transport primitives into
+    `k3_tp.[ch]` (`tests/test_k3_tp.c`), layered `ergo_tp.[ch]` directly on top,
+    and added opt-in **K3 / K3.1 Pro distributed `EP=2`** (`tools/k3_tp_follower.cu`,
+    `k3_engine_ep.inc`, activated via `MOONSHINE_EP_PEER0` / `MOONSHINE_EP_PEER1`):
+    exclusive 2-tier L1+L2 global Decayed-LFU expert RAM pool + 2- and 4-lane
+    local NVMe MZG2 streaming on Rank 1 with 100% bit-exact decode and prefill
+    and zero static-weight or KV-cache duplication on Rank 1.
+
 - **A new model lane: Amazon Ergo (`Amazon-FMR/Ergo`, 1.1T total / 55B active MoE)**,
   built via `make ergo` (separate from the default K3.1 build) and documented in
   `docs/ergo.md`. Supports both single-node unified-memory streaming and two-node

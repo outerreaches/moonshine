@@ -1,9 +1,7 @@
 #ifndef ERGO_TP_H
 #define ERGO_TP_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "k3_tp.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -97,51 +95,22 @@ typedef struct {
     uint32_t status;         /* 0 = OK, non-zero = error */
 } ergo_tp_fill_ack;
 
-typedef struct {
-    int  fd0;                /* Activation RPC socket (link0) */
-    int  fd1;                /* Optional secondary socket (link1, -1 if unused) */
-    int  listen_fd0;
-    int  listen_fd1;
-    bool is_server;
-} ergo_tp_conn;
+typedef k3_tp_conn ergo_tp_conn;
 
-/* Initialize connection struct to closed state. */
-void ergo_tp_conn_init(ergo_tp_conn *conn);
-void ergo_tp_conn_close(ergo_tp_conn *conn);
-
-/* Tune socket options (TCP_NODELAY, TCP_QUICKACK, SO_BUSY_POLL, 32 MiB buffers). */
-void ergo_tp_tune_socket(int fd);
-
-/* Rank 1 (follower): bind and listen on host0:port0 (and optional host1:port1 if port1 > 0).
- * Passing NULL or "" for host binds INADDR_ANY. If out_port0/out_port1 != NULL, writes bound port. */
-bool ergo_tp_listen(ergo_tp_conn *conn,
-                    const char   *host0,
-                    uint16_t      port0,
-                    const char   *host1,
-                    uint16_t      port1,
-                    uint16_t     *out_port0,
-                    uint16_t     *out_port1,
-                    char         *error,
-                    size_t        error_size);
-
-/* Rank 1 (follower): accept Rank 0 on link0 (and link1 if listening on link1).
- * Closes any previous accepted client fds first while keeping listeners open. */
-bool ergo_tp_accept(ergo_tp_conn *conn,
-                    char         *error,
-                    size_t        error_size);
-
-/* Rank 1: close accepted client fds while keeping listen sockets open for reconnection. */
-void ergo_tp_disconnect_client(ergo_tp_conn *conn);
-
-/* Rank 0 (master): connect to Rank 1 on host0:port0 (and optional host1:port1 if host1 != NULL). */
-bool ergo_tp_connect(ergo_tp_conn *conn,
-                     const char   *host0,
-                     uint16_t      port0,
-                     const char   *host1,
-                     uint16_t      port1,
-                     uint32_t      timeout_ms,
-                     char         *error,
-                     size_t        error_size);
+#define ergo_tp_conn_init        k3_tp_conn_init
+#define ergo_tp_conn_close       k3_tp_conn_close
+#define ergo_tp_disconnect_client k3_tp_disconnect_client
+#define ergo_tp_tune_socket      k3_tp_tune_socket
+#define ergo_tp_listen           k3_tp_listen
+#define ergo_tp_accept           k3_tp_accept
+#define ergo_tp_connect          k3_tp_connect
+#define ergo_tp_send_all         k3_tp_send_all
+#define ergo_tp_send_two         k3_tp_send_two
+#define ergo_tp_recv_all         k3_tp_recv_all
+#define ergo_tp_try_recv_all     k3_tp_try_recv_all
+#define ergo_tp_exchange_fd      k3_tp_exchange_fd
+#define ergo_tp_exchange         k3_tp_exchange
+#define ergo_tp_parse_endpoint   k3_tp_parse_endpoint
 
 /* Strict bidirectional handshake over fd0. Validates all split/model/config parameters.
  * On Rank 0: fills out_peer->r1_total_slots from Rank 1's handshake. */
@@ -150,42 +119,6 @@ bool ergo_tp_do_handshake(ergo_tp_conn            *conn,
                           ergo_tp_handshake       *out_peer,
                           char                    *error,
                           size_t                   error_size);
-
-/* Exact blocking send/recv all bytes on a single socket fd (handles EINTR/partial I/O). */
-bool ergo_tp_send_all(int fd, const void *buf, size_t len, char *error, size_t error_size);
-bool ergo_tp_send_two(int fd, const void *b0, size_t l0, const void *b1, size_t l1,
-                      char *error, size_t error_size);
-bool ergo_tp_recv_all(int fd, void *buf, size_t len, char *error, size_t error_size);
-
-/* Non-blocking try-recv of exact `len` bytes if data is immediately readable.
- * Returns 1 if full message received, 0 if no data ready yet, -1 on EOF/error. */
-int ergo_tp_try_recv_all(int fd, void *buf, size_t len, char *error, size_t error_size);
-
-/* Full-duplex concurrent send+recv of `len` bytes on a single fd using poll() + O_NONBLOCK.
- * Eliminates half-duplex stall for all-reduce exchanges. */
-bool ergo_tp_exchange_fd(int         fd,
-                         const void *send_buf,
-                         void       *recv_buf,
-                         size_t      len,
-                         char       *error,
-                         size_t      error_size);
-
-/* Full-duplex exchange across link0 (or striped 50/50 across link0+link1 when use_dual &&
- * fd1 >= 0 && len >= 65536). Caller must ensure link1 is not concurrently used by fill thread. */
-bool ergo_tp_exchange(ergo_tp_conn *conn,
-                      const void   *send_buf,
-                      void         *recv_buf,
-                      size_t        len,
-                      bool          use_dual,
-                      char         *error,
-                      size_t        error_size);
-
-/* Parse "host:port" or "host" (defaulting to default_port) into host_out and port_out. */
-bool ergo_tp_parse_endpoint(const char *spec,
-                            uint16_t    default_port,
-                            char       *host_out,
-                            size_t      host_out_size,
-                            uint16_t   *port_out);
 
 #ifdef __cplusplus
 }

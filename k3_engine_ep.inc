@@ -1,0 +1,532 @@
+/*
+ * Opt-in distributed EP=2 (Exclusive 2-tier L1+L2 global DLFU expert cache +
+ * dual/quad-NVMe MZG2 streaming over dual-link USB4 TCP) for K3 / K3.1 Pro.
+ *
+ * Activated when MOONSHINE_EP_PEER0 is set (e.g. "10.10.1.2:51820"), with
+ * optional MOONSHINE_EP_PEER1 (e.g. "10.10.2.2:51821") for async L2 demotions.
+ * When MOONSHINE_EP_PEER0 is unset, single-node K3 / K3.1 Pro runs unchanged.
+ */
+
+static void ep_drain_fill_acks(k3_engine *engine)
+{
+    if (!engine->ep_enabled || engine->ep_conn.fd1 < 0) return;
+    char dummy[128];
+    while (engine->ep_pending_fills > 0u) {
+        k3_tp_fill_ack ack;
+        int rc = k3_tp_try_recv_all(engine->ep_conn.fd1, &ack, sizeof(ack),
+                                    dummy, sizeof(dummy));
+        if (rc <= 0) break;
+        engine->ep_pending_fills--;
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            if (engine->ep_fill_slots[i].active &&
+                engine->ep_fill_slots[i].seq == ack.seq) {
+                if (ack.status == 0u) {
+                    ergo_expert_cache_complete_remote_fill(
+                        engine->ep_tiered_cache,
+                        engine->ep_fill_slots[i].remote_slot,
+                        engine->ep_fill_slots[i].layer,
+                        engine->ep_fill_slots[i].expert_id);
+                } else {
+                    ergo_expert_cache_cancel_remote_fill(
+                        engine->ep_tiered_cache,
+                        engine->ep_fill_slots[i].remote_slot);
+                }
+                engine->ep_fill_slots[i].active = false;
+                break;
+            }
+        }
+    }
+}
+
+static void ep_destroy(k3_engine *engine)
+{
+    if (!engine) return;
+    if (engine->ep_enabled) {
+        char dummy[128];
+        if (engine->ep_conn.fd1 >= 0) {
+            k3_tp_fill_hdr fh;
+            memset(&fh, 0, sizeof(fh));
+            fh.cmd = K3_TP_FILL_SHUTDOWN;
+            (void)k3_tp_send_all(engine->ep_conn.fd1, &fh, sizeof(fh),
+                                 dummy, sizeof(dummy));
+        }
+        if (engine->ep_conn.fd0 >= 0) {
+            k3_tp_msg_hdr mh;
+            memset(&mh, 0, sizeof(mh));
+            mh.cmd = K3_TP_CMD_SHUTDOWN;
+            (void)k3_tp_send_all(engine->ep_conn.fd0, &mh, sizeof(mh),
+                                 dummy, sizeof(dummy));
+        }
+        k3_tp_conn_close(&engine->ep_conn);
+    }
+    ergo_expert_cache_destroy(engine->ep_tiered_cache);
+    engine->ep_tiered_cache = NULL;
+    if (engine->ep_latent_host) {
+        (void)hipHostFree(engine->ep_latent_host);
+        engine->ep_latent_host = NULL;
+    }
+    if (engine->ep_out_host) {
+        (void)hipHostFree(engine->ep_out_host);
+        engine->ep_out_host = NULL;
+    }
+    if (engine->ep_out_dev) {
+        (void)hipFree(engine->ep_out_dev);
+        engine->ep_out_dev = NULL;
+    }
+    if (engine->ep_out_ids_dev) {
+        (void)hipFree(engine->ep_out_ids_dev);
+        engine->ep_out_ids_dev = NULL;
+    }
+    free(engine->ep_row_ids_host);
+    engine->ep_row_ids_host = NULL;
+    free(engine->ep_out_ids_host);
+    engine->ep_out_ids_host = NULL;
+    if (engine->ep_demote_host) {
+        (void)hipHostFree(engine->ep_demote_host);
+        engine->ep_demote_host = NULL;
+    }
+    engine->ep_enabled = false;
+}
+
+static bool ep_init_optional(k3_engine *engine,
+                             uint16_t local_slots_per_layer,
+                             char *error,
+                             size_t error_size)
+{
+    k3_tp_conn_init(&engine->ep_conn);
+    const char *peer0 = getenv("MOONSHINE_EP_PEER0");
+    if (!peer0 || peer0[0] == '\0' || strcmp(peer0, "off") == 0) {
+        return true;
+    }
+    const char *peer1 = getenv("MOONSHINE_EP_PEER1");
+    if (peer1 && (peer1[0] == '\0' || strcmp(peer1, "off") == 0)) {
+        peer1 = NULL;
+    }
+
+    char h0[128] = {0}, h1[128] = {0};
+    uint16_t p0 = 0u, p1 = 0u;
+    if (!k3_tp_parse_endpoint(peer0, K3_TP_DEFAULT_PORT0, h0, sizeof(h0), &p0)) {
+        engine_error(error, error_size, "invalid MOONSHINE_EP_PEER0 '%s'", peer0);
+        return false;
+    }
+    if (peer1 && !k3_tp_parse_endpoint(peer1, K3_TP_DEFAULT_PORT1, h1, sizeof(h1), &p1)) {
+        engine_error(error, error_size, "invalid MOONSHINE_EP_PEER1 '%s'", peer1);
+        return false;
+    }
+    if (!k3_tp_connect(&engine->ep_conn, h0, p0, peer1 ? h1 : NULL, peer1 ? p1 : 0u,
+                       15000u, error, error_size)) {
+        return false;
+    }
+
+    k3_tp_handshake local_hs;
+    memset(&local_hs, 0, sizeof(local_hs));
+    local_hs.magic = K3_TP_MAGIC;
+    local_hs.version = K3_TP_VERSION;
+    local_hs.role = 0u;
+    local_hs.moe_layers = K3_ENGINE_MOE_LAYERS;
+    local_hs.experts_per_layer = engine->experts_per_layer;
+    local_hs.top_k = K3_ENGINE_TOP_K;
+    local_hs.latent_dim = K3_ENGINE_LATENT;
+    local_hs.expert_hidden = K3_ENGINE_EXPERT_HIDDEN;
+    local_hs.expert_bytes = K3_ENGINE_EXPERT_BYTES;
+    local_hs.has_link1 = (engine->ep_conn.fd1 >= 0) ? 1u : 0u;
+    local_hs.model_layout_crc64 = engine->model_layout_crc64;
+
+    k3_tp_handshake peer_hs;
+    if (!k3_tp_do_handshake(&engine->ep_conn, &local_hs, &peer_hs, error, error_size)) {
+        k3_tp_conn_close(&engine->ep_conn);
+        return false;
+    }
+
+    if (!ergo_expert_cache_create_tiered(
+            &engine->ep_tiered_cache,
+            K3_ENGINE_MOE_LAYERS,
+            engine->experts_per_layer,
+            local_slots_per_layer,
+            peer_hs.r1_total_slots,
+            ERGO_CACHE_POLICY_GLOBAL_DLFU,
+            16.0,
+            true,
+            error, error_size)) {
+        k3_tp_conn_close(&engine->ep_conn);
+        return false;
+    }
+
+    const size_t max_rows = (size_t)512u * K3_ENGINE_TOP_K;
+    const size_t latent_bytes = (size_t)512u * K3_ENGINE_LATENT * sizeof(uint16_t);
+    const size_t out_bytes = max_rows * K3_ENGINE_LATENT * sizeof(uint16_t);
+    if (hipHostMalloc(&engine->ep_latent_host, latent_bytes, hipHostMallocMapped) != hipSuccess ||
+        hipHostMalloc(&engine->ep_out_host, out_bytes, hipHostMallocMapped) != hipSuccess ||
+        hipMalloc(&engine->ep_out_dev, out_bytes) != hipSuccess ||
+        hipMalloc(&engine->ep_out_ids_dev, max_rows * sizeof(uint32_t)) != hipSuccess ||
+        hipHostMalloc(&engine->ep_demote_host, K3_ENGINE_EXPERT_BYTES, hipHostMallocMapped) != hipSuccess) {
+        engine_error(error, error_size, "EP=2 host/device staging allocation failed");
+        ep_destroy(engine);
+        return false;
+    }
+    engine->ep_row_ids_host = (uint32_t *)malloc(max_rows * sizeof(uint32_t));
+    engine->ep_out_ids_host = (uint32_t *)malloc(max_rows * sizeof(uint32_t));
+    if (!engine->ep_row_ids_host || !engine->ep_out_ids_host) {
+        engine_error(error, error_size, "EP=2 row-index allocation failed");
+        ep_destroy(engine);
+        return false;
+    }
+
+    engine->ep_local_slots = ergo_expert_cache_local_slot_count(engine->ep_tiered_cache);
+    engine->ep_remote_slots = peer_hs.r1_total_slots;
+    engine->ep_r1_has_mzg2 = (peer_hs.r1_has_mzg2 != 0u);
+    engine->ep_enabled = true;
+    fprintf(stderr,
+            "[k3-ep2] connected to %s:%u (L1=%u slots, L2=%u slots, r1_mzg2=%u, link1=%u)\n",
+            h0, (unsigned)p0, engine->ep_local_slots, engine->ep_remote_slots,
+            (unsigned)engine->ep_r1_has_mzg2, (unsigned)(engine->ep_conn.fd1 >= 0));
+    return true;
+}
+
+static bool ep_decode_moe_layer(
+        k3_engine *engine,
+        uint32_t layer,
+        const k3_static_weight *routed_down,
+        const k3_static_weight *shared_gate,
+        const k3_static_weight *shared_up,
+        const k3_static_weight *shared_down,
+        const uint16_t expert_ids[K3_ENGINE_TOP_K],
+        const k3_engine_expert_layout layouts[K3_ENGINE_TOP_K],
+        uint32_t *out_hit_mask,
+        uint64_t *out_physical_read_bytes,
+        char *error,
+        size_t error_size)
+{
+    ep_drain_fill_acks(engine);
+
+    const uint16_t cache_layer = (uint16_t)(layer - 1u);
+    const size_t latent_bytes = (size_t)K3_ENGINE_LATENT * sizeof(uint16_t);
+
+    /* Compute M_LATENT first so we can send 4 KiB to Rank 1 immediately. */
+    if (!k3_static_weight_gemv_bf16(
+            routed_down, engine->moe_scratch[M_LATENT],
+            engine->scratch[S_POST_NORM],
+            engine->expert_stream) ||
+        hipMemcpyAsync(engine->ep_latent_host, engine->moe_scratch[M_LATENT],
+                       latent_bytes, hipMemcpyDeviceToHost,
+                       engine->expert_stream) != hipSuccess ||
+        hipStreamSynchronize(engine->expert_stream) != hipSuccess) {
+        engine_error(error, error_size, "layer-%u EP=2 routed_down failed", layer);
+        return false;
+    }
+
+    ergo_expert_cache_access accesses[K3_ENGINE_TOP_K];
+    if (!ergo_expert_cache_plan(engine->ep_tiered_cache, cache_layer,
+                                expert_ids, K3_ENGINE_TOP_K, accesses,
+                                error, error_size)) {
+        return false;
+    }
+
+    uint8_t protect_mask[K3_ENGINE_EXPERTS];
+    memset(protect_mask, 0, sizeof(protect_mask));
+    for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
+        protect_mask[expert_ids[r]] = 1u;
+    }
+
+    /* Partition top-16 into Rank 0 L1 hits, Rank 0 NVMe misses, and Rank 1 tasks. */
+    uint32_t r0_hit_ranks[K3_ENGINE_TOP_K];
+    uint32_t r0_hit_count = 0u;
+    uint32_t r0_miss_ranks[K3_ENGINE_TOP_K];
+    uint32_t r0_miss_count = 0u;
+
+    k3_tp_moe_task r1_tasks[K3_ENGINE_TOP_K];
+    uint32_t r1_task_ranks[K3_ENGINE_TOP_K];
+    uint32_t r1_admit_slots[K3_ENGINE_TOP_K];
+    uint32_t r1_task_count = 0u;
+    uint32_t total_misses = 0u;
+    uint32_t hit_mask = 0u;
+    uint64_t physical_read_bytes = 0u;
+
+    for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
+        if (accesses[r].hit) {
+            hit_mask |= (1u << r);
+            if (accesses[r].source_slot < engine->ep_local_slots) {
+                r0_hit_ranks[r0_hit_count++] = r;
+            } else {
+                r1_tasks[r1_task_count].r1_slot =
+                    accesses[r].source_slot - engine->ep_local_slots;
+                r1_tasks[r1_task_count].row_count = 1u;
+                r1_tasks[r1_task_count].expert_id = expert_ids[r];
+                r1_tasks[r1_task_count].flags = K3_TP_MOE_TASK_CACHE_HIT;
+                r1_task_ranks[r1_task_count] = r;
+                r1_admit_slots[r1_task_count] = ERGO_EXPERT_CACHE_NO_SLOT;
+                r1_task_count++;
+            }
+        } else {
+            physical_read_bytes += layouts[r].read_bytes;
+            const bool offload_r1 = engine->ep_r1_has_mzg2 &&
+                                    layouts[r].codec == K3_ENGINE_EXPERT_MZG2 &&
+                                    !accesses[r].admit &&
+                                    ((total_misses & 1u) == 1u);
+            total_misses++;
+            if (offload_r1) {
+                uint32_t r_slot = ERGO_EXPERT_CACHE_NO_SLOT;
+                uint32_t flags = K3_TP_MOE_TASK_LOCAL_NVME;
+                if (ergo_expert_cache_reserve_remote_decode_admit(
+                        engine->ep_tiered_cache, cache_layer, expert_ids[r],
+                        protect_mask, &r_slot)) {
+                    flags |= K3_TP_MOE_TASK_ADMIT_L2;
+                }
+                r1_tasks[r1_task_count].r1_slot =
+                    (r_slot != ERGO_EXPERT_CACHE_NO_SLOT) ? (r_slot - engine->ep_local_slots) : 0u;
+                r1_tasks[r1_task_count].row_count = 1u;
+                r1_tasks[r1_task_count].expert_id = expert_ids[r];
+                r1_tasks[r1_task_count].flags = flags;
+                r1_task_ranks[r1_task_count] = r;
+                r1_admit_slots[r1_task_count] = r_slot;
+                r1_task_count++;
+            } else {
+                r0_miss_ranks[r0_miss_count++] = r;
+            }
+        }
+    }
+
+    auto abort_ep = [&]() {
+        k3_striped_io_drain_ignore(engine->staging_ring);
+        (void)hipStreamSynchronize(engine->expert_stream);
+        (void)hipStreamSynchronize(engine->shared_stream);
+        for (uint32_t i = 0u; i < r1_task_count; ++i) {
+            if (r1_admit_slots[i] != ERGO_EXPERT_CACHE_NO_SLOT) {
+                ergo_expert_cache_cancel_remote_fill(engine->ep_tiered_cache, r1_admit_slots[i]);
+            }
+        }
+        ergo_expert_cache_abort(engine->ep_tiered_cache);
+    };
+
+    /* 1. Dispatch Rank-1 RPC immediately so Sparky runs in parallel with Gorgon! */
+    if (r1_task_count > 0u) {
+        k3_tp_msg_hdr hdr;
+        hdr.cmd = K3_TP_CMD_MOE_DECODE;
+        hdr.flags = 0u;
+        hdr.arg0 = layer;
+        hdr.arg1 = r1_task_count;
+        hdr.arg2 = 1u;
+        if (!k3_tp_send_two(engine->ep_conn.fd0, &hdr, sizeof(hdr),
+                            r1_tasks, r1_task_count * sizeof(k3_tp_moe_task),
+                            error, error_size) ||
+            !k3_tp_send_all(engine->ep_conn.fd0, engine->ep_latent_host,
+                            latent_bytes, error, error_size)) {
+            abort_ep();
+            return false;
+        }
+    }
+
+    /* 2. Submit Rank-0 local NVMe misses immediately. */
+    uint32_t next_miss = 0u;
+    k3_striped_io_req requests[K3_ENGINE_STREAM_QD];
+    uint16_t initial_count = 0u;
+    while (next_miss < r0_miss_count && initial_count < K3_ENGINE_STREAM_QD) {
+        const uint32_t rank = r0_miss_ranks[next_miss++];
+        requests[initial_count++] = make_expert_request(engine, rank, &layouts[rank]);
+    }
+    if (initial_count &&
+        !k3_striped_io_submit_batch(engine->staging_ring, requests, initial_count,
+                                    error, error_size)) {
+        abort_ep();
+        return false;
+    }
+
+    /* 3. Launch shared expert + Rank-0 L1 hits while NVMe and Rank 1 execute. */
+    if (!k3_static_weight_gemv_bf16(
+            shared_gate, engine->moe_scratch[M_SHARED_GATE],
+            engine->scratch[S_POST_NORM], engine->shared_stream) ||
+        !k3_static_weight_gemv_bf16(
+            shared_up, engine->moe_scratch[M_SHARED_UP],
+            engine->scratch[S_POST_NORM], engine->shared_stream) ||
+        !k3_rocm_situ_bf16(
+            engine->moe_scratch[M_SHARED_ACTIVATION],
+            engine->moe_scratch[M_SHARED_GATE],
+            engine->moe_scratch[M_SHARED_UP],
+            K3_ENGINE_SHARED_HIDDEN, 4.0f, 25.0f, engine->shared_stream) ||
+        !k3_static_weight_gemv_bf16(
+            shared_down, engine->moe_scratch[M_SHARED_OUTPUT],
+            engine->moe_scratch[M_SHARED_ACTIVATION], engine->shared_stream)) {
+        engine_error(error, error_size, "layer-%u EP=2 shared MoE launch failed", layer);
+        abort_ep();
+        return false;
+    }
+    for (uint32_t h = 0u; h < r0_hit_count; ++h) {
+        const uint32_t rank = r0_hit_ranks[h];
+        uint8_t *base = (uint8_t *)k3_engine_cache_slot(engine, accesses[rank].source_slot);
+        if (!base || !launch_expert(engine, rank, base, &layouts[rank])) {
+            engine_error(error, error_size, "layer-%u EP=2 L1 hit launch failed", layer);
+            abort_ep();
+            return false;
+        }
+    }
+
+    /* 4. Wait and launch Rank-0 NVMe misses. */
+    uint32_t completed_misses = 0u;
+    while (completed_misses < r0_miss_count) {
+        k3_striped_io_done completions[K3_ENGINE_STREAM_QD];
+        uint16_t completion_count = 0u;
+        if (!k3_striped_io_wait(engine->staging_ring, completions,
+                                K3_ENGINE_STREAM_QD, &completion_count,
+                                error, error_size)) {
+            abort_ep();
+            return false;
+        }
+        uint16_t refill_count = 0u;
+        while (next_miss < r0_miss_count && refill_count < completion_count) {
+            const uint32_t rank = r0_miss_ranks[next_miss++];
+            requests[refill_count++] = make_expert_request(engine, rank, &layouts[rank]);
+        }
+        if (refill_count &&
+            !k3_striped_io_submit_batch(engine->staging_ring, requests, refill_count,
+                                        error, error_size)) {
+            abort_ep();
+            return false;
+        }
+        for (uint16_t i = 0u; i < completion_count; ++i) {
+            const uint32_t rank = (uint32_t)completions[i].user_data;
+            const uint64_t required_bytes =
+                rank < K3_ENGINE_TOP_K ? expert_required_read_bytes(&layouts[rank]) : UINT64_MAX;
+            if (rank >= K3_ENGINE_TOP_K || completions[i].slot != rank ||
+                completions[i].result < 0 || (uint64_t)completions[i].result < required_bytes) {
+                engine_error(error, error_size, "layer-%u EP=2 R0 read failed rank=%u", layer, rank);
+                abort_ep();
+                return false;
+            }
+            void *cache_destination = accesses[rank].admit ?
+                k3_engine_cache_slot(engine, accesses[rank].destination_slot) : NULL;
+
+            /* Async demotion of evicted warm L1 victim over link1 before overwriting slot! */
+            if (accesses[rank].admit && accesses[rank].evicted &&
+                cache_destination && engine->ep_conn.fd1 >= 0 &&
+                engine->ep_pending_fills < 32u) {
+                uint32_t r_slot = ERGO_EXPERT_CACHE_NO_SLOT;
+                if (ergo_expert_cache_reserve_remote_demotion(
+                        engine->ep_tiered_cache,
+                        accesses[rank].victim_layer,
+                        accesses[rank].victim_expert,
+                        cache_layer, protect_mask, &r_slot)) {
+                    if (hipStreamSynchronize(engine->expert_stream) == hipSuccess &&
+                        hipMemcpy(engine->ep_demote_host, cache_destination,
+                                  K3_ENGINE_EXPERT_BYTES, hipMemcpyDeviceToHost) == hipSuccess) {
+                        uint64_t seq = ++engine->ep_fill_seq;
+                        k3_tp_fill_hdr fh;
+                        fh.cmd = K3_TP_FILL_RAW;
+                        fh.r1_slot = r_slot - engine->ep_local_slots;
+                        fh.layer = (uint32_t)accesses[rank].victim_layer + 1u;
+                        fh.expert_id = accesses[rank].victim_expert;
+                        fh.seq = seq;
+                        fh.payload_bytes = K3_ENGINE_EXPERT_BYTES;
+                        char ferr[128];
+                        if (k3_tp_send_two(engine->ep_conn.fd1, &fh, sizeof(fh),
+                                           engine->ep_demote_host, K3_ENGINE_EXPERT_BYTES,
+                                           ferr, sizeof(ferr))) {
+                            for (uint32_t s = 0u; s < 64u; ++s) {
+                                if (!engine->ep_fill_slots[s].active) {
+                                    engine->ep_fill_slots[s].active = true;
+                                    engine->ep_fill_slots[s].seq = seq;
+                                    engine->ep_fill_slots[s].remote_slot = r_slot;
+                                    engine->ep_fill_slots[s].layer = accesses[rank].victim_layer;
+                                    engine->ep_fill_slots[s].expert_id = accesses[rank].victim_expert;
+                                    engine->ep_pending_fills++;
+                                    break;
+                                }
+                            }
+                        } else {
+                            ergo_expert_cache_cancel_remote_fill(engine->ep_tiered_cache, r_slot);
+                        }
+                    } else {
+                        ergo_expert_cache_cancel_remote_fill(engine->ep_tiered_cache, r_slot);
+                    }
+                }
+            }
+
+            uint8_t *base = NULL;
+            if (layouts[rank].codec == K3_ENGINE_EXPERT_MZG2) {
+                engine->mzg2_errors_host[rank] = 0u;
+                void *decode_target = accesses[rank].admit ?
+                    cache_destination : engine->mzg2_prefill_output[0];
+                if (!decode_target ||
+                    !k3_mzg2_store_launch(
+                        engine->mzg2_store, layer, expert_ids[rank],
+                        engine->staging_host[rank], engine->staging_device[rank],
+                        layouts[rank].read_bytes, decode_target,
+                        &engine->mzg2_errors_device[rank],
+                        engine->expert_stream, error, error_size)) {
+                    abort_ep();
+                    return false;
+                }
+                base = (uint8_t *)decode_target;
+            } else {
+                base = (uint8_t *)engine->staging_device[rank] +
+                       (layouts[rank].physical_start - layouts[rank].aligned_start);
+            }
+            if (!launch_expert(engine, rank, base, &layouts[rank])) {
+                abort_ep();
+                return false;
+            }
+            if (accesses[rank].admit && layouts[rank].codec != K3_ENGINE_EXPERT_MZG2 &&
+                cache_destination) {
+                if (hipMemcpyAsync(cache_destination, base, K3_ENGINE_EXPERT_BYTES,
+                                   hipMemcpyDeviceToDevice, engine->expert_stream) != hipSuccess) {
+                    abort_ep();
+                    return false;
+                }
+            }
+            completed_misses++;
+        }
+    }
+
+    /* 5. Receive Rank-1 outputs and copy into exact canonical M_EXPERT_OUTPUTS[rank]. */
+    if (r1_task_count > 0u) {
+        if (!k3_tp_recv_all(engine->ep_conn.fd0, engine->ep_out_host,
+                            (size_t)r1_task_count * latent_bytes, error, error_size)) {
+            abort_ep();
+            return false;
+        }
+        for (uint32_t i = 0u; i < r1_task_count; ++i) {
+            const uint32_t rank = r1_task_ranks[i];
+            uint8_t *dst = (uint8_t *)engine->moe_scratch[M_EXPERT_OUTPUTS] +
+                           (uint64_t)rank * latent_bytes;
+            if (hipMemcpyAsync(dst,
+                               (const uint8_t *)engine->ep_out_host + (size_t)i * latent_bytes,
+                               latent_bytes, hipMemcpyHostToDevice,
+                               engine->expert_stream) != hipSuccess) {
+                abort_ep();
+                return false;
+            }
+        }
+    }
+
+    if (hipStreamSynchronize(engine->expert_stream) != hipSuccess) {
+        engine_error(error, error_size, "layer-%u EP=2 expert stream sync failed", layer);
+        abort_ep();
+        return false;
+    }
+    if (engine->mzg2_store) {
+        for (uint32_t i = 0u; i < r0_miss_count; ++i) {
+            const uint32_t rank = r0_miss_ranks[i];
+            if (layouts[rank].codec == K3_ENGINE_EXPERT_MZG2 &&
+                engine->mzg2_errors_host[rank] != 0u) {
+                engine_error(error, error_size, "layer-%u EP=2 MZG2 error 0x%x",
+                             layer, engine->mzg2_errors_host[rank]);
+                abort_ep();
+                return false;
+            }
+        }
+    }
+
+    if (!ergo_expert_cache_commit(engine->ep_tiered_cache, error, error_size)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < r1_task_count; ++i) {
+        if (r1_admit_slots[i] != ERGO_EXPERT_CACHE_NO_SLOT) {
+            ergo_expert_cache_complete_remote_decode_admit(
+                engine->ep_tiered_cache, r1_admit_slots[i],
+                cache_layer, (uint16_t)r1_tasks[i].expert_id);
+        }
+    }
+
+    if (out_hit_mask) *out_hit_mask = hit_mask;
+    if (out_physical_read_bytes) *out_physical_read_bytes = physical_read_bytes;
+    return true;
+}

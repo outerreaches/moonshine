@@ -1171,6 +1171,96 @@ static bool prefill_stream_routed_layer(
                      "layer-%u prefill selected no experts", layer);
         return false;
     }
+
+    /* Optional EP=2 prefill dispatch: offload Rank-1 L2 hits + 50% of MZG2
+     * experts to Rank 1 over link0 while Rank 0 streams its local half! */
+    k3_tp_moe_task ep_r1_tasks[K3_ENGINE_EXPERTS];
+    uint32_t ep_r1_task_count = 0u;
+    uint32_t ep_r1_total_rows = 0u;
+    if (engine->ep_enabled && workspace->token_count <= 512u) {
+        ep_drain_fill_acks(engine);
+        const uint16_t cache_layer = (uint16_t)(layer - 1u);
+        uint32_t r0_count = 0u;
+        uint32_t miss_toggle = 0u;
+        for (uint32_t idx = 0u; idx < layout_count; ++idx) {
+            const uint16_t eid = layouts[idx].expert;
+            const uint32_t slot = ergo_expert_cache_lookup(
+                engine->ep_tiered_cache, cache_layer, eid);
+            bool send_r1 = false;
+            uint32_t task_flags = K3_TP_MOE_TASK_CACHE_HIT;
+            uint32_t r1_slot = 0u;
+            if (slot != ERGO_EXPERT_CACHE_NO_SLOT &&
+                slot >= engine->ep_local_slots) {
+                send_r1 = true;
+                r1_slot = slot - engine->ep_local_slots;
+                task_flags = K3_TP_MOE_TASK_CACHE_HIT;
+            } else if (slot == ERGO_EXPERT_CACHE_NO_SLOT &&
+                       engine->ep_r1_has_mzg2 &&
+                       layouts[idx].layout.codec == K3_ENGINE_EXPERT_MZG2) {
+                if ((miss_toggle++ & 1u) == 1u) {
+                    send_r1 = true;
+                    task_flags = K3_TP_MOE_TASK_LOCAL_NVME;
+                }
+            }
+            if (send_r1) {
+                uint32_t rows_for_expert = 0u;
+                for (uint32_t token = 0u; token < workspace->token_count; ++token) {
+                    const uint32_t *routes =
+                        workspace->route_ids_host + (size_t)token * K3_ENGINE_TOP_K;
+                    for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; ++rank) {
+                        if (routes[rank] == eid) {
+                            engine->ep_row_ids_host[ep_r1_total_rows] = token;
+                            engine->ep_out_ids_host[ep_r1_total_rows] =
+                                token * K3_ENGINE_TOP_K + rank;
+                            ep_r1_total_rows++;
+                            rows_for_expert++;
+                        }
+                    }
+                }
+                if (rows_for_expert > 0u) {
+                    ep_r1_tasks[ep_r1_task_count].r1_slot = r1_slot;
+                    ep_r1_tasks[ep_r1_task_count].row_count = rows_for_expert;
+                    ep_r1_tasks[ep_r1_task_count].expert_id = eid;
+                    ep_r1_tasks[ep_r1_task_count].flags = task_flags;
+                    ep_r1_task_count++;
+                }
+            } else {
+                layouts[r0_count++] = layouts[idx];
+            }
+        }
+        layout_count = r0_count;
+        if (ep_r1_task_count > 0u) {
+            const size_t latent_bytes =
+                (size_t)workspace->token_count * K3_ENGINE_LATENT * sizeof(uint16_t);
+            const size_t row_id_bytes =
+                (size_t)ep_r1_total_rows * sizeof(uint32_t);
+            if (hipMemcpyAsync(engine->ep_latent_host,
+                               workspace->moe_scratch[M_LATENT],
+                               latent_bytes, hipMemcpyDeviceToHost,
+                               engine->expert_stream) != hipSuccess ||
+                hipStreamSynchronize(engine->expert_stream) != hipSuccess) {
+                engine_error(error, error_size,
+                             "layer-%u EP=2 prefill latent copy failed", layer);
+                return false;
+            }
+            k3_tp_msg_hdr hdr;
+            hdr.cmd = K3_TP_CMD_MOE_PREFILL;
+            hdr.flags = 0u;
+            hdr.arg0 = layer;
+            hdr.arg1 = ep_r1_task_count;
+            hdr.arg2 = workspace->token_count;
+            if (!k3_tp_send_two(engine->ep_conn.fd0, &hdr, sizeof(hdr),
+                                ep_r1_tasks,
+                                ep_r1_task_count * sizeof(k3_tp_moe_task),
+                                error, error_size) ||
+                !k3_tp_send_two(engine->ep_conn.fd0,
+                                engine->ep_latent_host, latent_bytes,
+                                engine->ep_row_ids_host, row_id_bytes,
+                                error, error_size)) {
+                return false;
+            }
+        }
+    }
     const uint32_t requests_before = stats->expert_read_requests;
     const uint64_t bytes_before = stats->routed_physical_read_bytes;
     uint64_t expected_physical_bytes = 0u;
@@ -1233,7 +1323,8 @@ static bool prefill_stream_routed_layer(
     }
     struct timespec subphase_start;
     clock_gettime(CLOCK_MONOTONIC, &subphase_start);
-    if (!k3_striped_io_submit_batch(
+    if (initial > 0u &&
+        !k3_striped_io_submit_batch(
             engine->staging_ring, requests, initial,
             error, error_size)) {
         return false;
@@ -1547,6 +1638,31 @@ static bool prefill_stream_routed_layer(
                 stats->routed_physical_read_bytes - bytes_before),
             (unsigned long long)expected_physical_bytes);
         return false;
+    }
+    if (ep_r1_task_count > 0u) {
+        const size_t out_bytes =
+            (size_t)ep_r1_total_rows * K3_ENGINE_LATENT * sizeof(uint16_t);
+        const size_t idx_bytes =
+            (size_t)ep_r1_total_rows * sizeof(uint32_t);
+        if (!k3_tp_recv_all(engine->ep_conn.fd0, engine->ep_out_host,
+                            out_bytes, error, error_size)) {
+            return false;
+        }
+        if (hipMemcpyAsync(engine->ep_out_dev, engine->ep_out_host,
+                           out_bytes, hipMemcpyHostToDevice,
+                           engine->expert_stream) != hipSuccess ||
+            hipMemcpyAsync(engine->ep_out_ids_dev, engine->ep_out_ids_host,
+                           idx_bytes, hipMemcpyHostToDevice,
+                           engine->expert_stream) != hipSuccess ||
+            !k3_rocm_scatter_rows_bf16(
+                workspace->moe_scratch[M_EXPERT_OUTPUTS],
+                engine->ep_out_dev, engine->ep_out_ids_dev,
+                ep_r1_total_rows, K3_ENGINE_LATENT,
+                engine->expert_stream)) {
+            engine_error(error, error_size,
+                         "layer-%u EP=2 prefill scatter failed", layer);
+            return false;
+        }
     }
     return true;
 }
