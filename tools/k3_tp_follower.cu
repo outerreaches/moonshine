@@ -9,6 +9,7 @@
 #include "k3_tp.h"
 
 #include <hip/hip_runtime.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -681,8 +682,11 @@ int main(int argc, char **argv)
         }
     }
 
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     char h0[128] = {0}, h1[128] = {0};
@@ -827,6 +831,12 @@ int main(int argc, char **argv)
             h0, (unsigned)p0, bind1 ? " + link1=" : "", bind1 ? bind1 : "");
 
     while (!g_stop) {
+        struct pollfd pfd;
+        pfd.fd = conn.listen_fd0;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, 250);
+        if (prc <= 0) continue;
         if (!k3_tp_accept(&conn, err, sizeof(err))) {
             if (g_stop) break;
             fprintf(stderr, "[k3-r1] accept error: %s\n", err);
