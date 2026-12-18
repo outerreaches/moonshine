@@ -4,6 +4,7 @@
 #include "ergo_expert_cache.h"
 #include "nc5f_architecture.h"
 #include "nc5f_batch_ops.h"
+#include "nc5f_prefill_ops.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -30,6 +31,7 @@ typedef struct {
     bool               shortcut_prefetch;  /* true = early-router io_uring prefetch before attn */
     bool               force_raw_gguf;     /* Ignore mzg2_dir even if provided (for A/B) */
     bool               enable_rollback;    /* Allocate 3 GDP rollback snapshots even without MTP */
+    uint32_t           prefill_chunk_size; /* 0 -> default 64 (max NC5F_MAX_PREFILL_CHUNK=128) */
 } nc5f_worker_config;
 
 typedef struct {
@@ -136,6 +138,28 @@ bool nc5f_worker_prefill(nc5f_worker     *w,
                          char            *error,
                          size_t           error_size);
 
+/* Same as nc5f_worker_prefill, invoking on_chunk(done, total, ud) after each chunk.
+ * Returning false from on_chunk cancels prefill early (sets *cancelled_out = true). */
+typedef bool (*nc5f_prefill_progress_fn)(size_t done, size_t total, void *ud);
+
+bool nc5f_worker_prefill_ex(nc5f_worker             *w,
+                            const uint32_t          *prompt_ids,
+                            size_t                   n_prompt,
+                            bool                     use_batch,
+                            nc5f_prefill_progress_fn on_chunk,
+                            void                    *on_chunk_ud,
+                            bool                    *cancelled_out,
+                            uint32_t                *out_first_token,
+                            float                   *out_first_logit,
+                            nc5f_step_stats         *stats,
+                            char                    *error,
+                            size_t                   error_size);
+
+uint32_t nc5f_worker_max_context(const nc5f_worker *w);
+uint32_t nc5f_worker_seq_pos(const nc5f_worker *w);
+bool     nc5f_worker_using_mzg2(const nc5f_worker *w);
+bool     nc5f_worker_is_static_q8(const nc5f_worker *w);
+
 /*
  * One native MTP speculative step: drafts K in [1..3] tokens using resident blk.52 +
  * shared trunk output_head, verifies [last_token, draft_0..draft_{K-1}] in a single B=K+1
@@ -148,6 +172,9 @@ bool nc5f_worker_speculate_step(nc5f_worker     *w,
                                 nc5f_spec_stats *stats,
                                 char            *error,
                                 size_t           error_size);
+
+/* Copy the most recent single-token/last-token F32 logits [262144] to host (for sampling). */
+bool nc5f_worker_copy_last_logits_f32(const nc5f_worker *w, float *out_logits_f32, char *error, size_t error_size);
 
 uint64_t nc5f_worker_vm_swap_kib(void);
 uint64_t nc5f_worker_vm_rss_kib(void);

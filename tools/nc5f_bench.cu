@@ -368,6 +368,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--mtp-k") == 0 && i + 1 < argc) mtp_k = (uint32_t)strtoul(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--mtp-sweep") == 0) mtp_sweep = true;
         else if (strcmp(argv[i], "--batch-prefill") == 0) batch_prefill = true;
+        else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.prefill_chunk_size = (uint32_t)strtoul(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--test-batch-exact") == 0) { test_batch_exact = true; cfg.enable_rollback = true; }
         else if (strcmp(argv[i], "--mirror") == 0) cfg.mzg2_dir2_is_mirror = true;
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) cfg.slots_per_layer = (uint32_t)strtoul(argv[++i], nullptr, 10);

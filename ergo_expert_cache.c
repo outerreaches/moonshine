@@ -373,7 +373,7 @@ bool ergo_expert_cache_plan(ergo_expert_cache        *c,
                              : c->global_weight_scale)
             : (c->layer_weight_scale[layer] * c->inv_decay_per_token);
 
-    MissCandidate misses[256];
+    MissCandidate misses[512];
     uint16_t miss_n = 0u;
     uint32_t hits = 0u;
     uint32_t touch_n = 0u;
@@ -397,7 +397,7 @@ bool ergo_expert_cache_plan(ergo_expert_cache        *c,
             accesses[r].source_slot = em->slot;
             hits++;
         } else if (first_seen) {
-            if (miss_n < 256u) {
+            if (miss_n < 512u) {
                 misses[miss_n].expert = e;
                 misses[miss_n].rank = r;
                 misses[miss_n].prospective_score = em->raw_score + step_weight;

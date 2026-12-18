@@ -284,6 +284,8 @@ static bool parse_one_shard(nc5f_gguf_shard   *sh,
                             nc5f_gguf_tensor **out_tensors,
                             size_t            *out_count,
                             size_t            *out_cap,
+                            char               source_manifest_out[65],
+                            bool              *static_only_out,
                             char              *error,
                             size_t             error_size)
 {
@@ -335,6 +337,7 @@ static bool parse_one_shard(nc5f_gguf_shard   *sh,
             return false;
         }
         bool is_align = (strcmp(key, "general.alignment") == 0 && vtype == GGUF_TYPE_UINT32);
+        bool is_src_sha = (strcmp(key, "moonshine.source_manifest_sha256") == 0 && vtype == GGUF_TYPE_STRING);
         free(key);
         if (is_align) {
             uint32_t a = 32u;
@@ -343,6 +346,16 @@ static bool parse_one_shard(nc5f_gguf_shard   *sh,
                 return false;
             }
             sh->alignment = a;
+        } else if (is_src_sha) {
+            char *sha = NULL;
+            if (!br_read_string(&br, &sha, 128u) || strlen(sha) != 64u) {
+                free(sha);
+                set_err(error, error_size, "invalid moonshine.source_manifest_sha256 in %s", path);
+                return false;
+            }
+            if (source_manifest_out) memcpy(source_manifest_out, sha, 65u);
+            if (static_only_out) *static_only_out = true;
+            free(sha);
         } else {
             if (!br_skip_value(&br, vtype, 0)) {
                 set_err(error, error_size, "failed skipping KV %llu in %s",
@@ -446,9 +459,12 @@ bool nc5f_gguf_open_files(nc5f_gguf_model *model,
     model->shard_count = path_count;
 
     size_t cap = 0u;
+    char source_manifest[65];
+    memset(source_manifest, 0, sizeof source_manifest);
     for (size_t i = 0u; i < path_count; ++i) {
         if (!parse_one_shard(&model->shards[i], (uint32_t)i, paths[i],
                              &model->tensors, &model->tensor_count, &cap,
+                             source_manifest, &model->static_only,
                              error, error_size)) {
             nc5f_gguf_close(model);
             return false;
@@ -464,7 +480,9 @@ bool nc5f_gguf_open_files(nc5f_gguf_model *model,
         }
         model->total_tensor_bytes += model->tensors[i].byte_length;
     }
-    if (!compute_manifest_sha256(model, model->manifest_sha256, error, error_size)) {
+    if (model->static_only) {
+        memcpy(model->manifest_sha256, source_manifest, 65u);
+    } else if (!compute_manifest_sha256(model, model->manifest_sha256, error, error_size)) {
         nc5f_gguf_close(model);
         return false;
     }

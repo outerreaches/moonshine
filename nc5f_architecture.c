@@ -291,11 +291,13 @@ bool nc5f_architecture_validate(const nc5f_gguf_model    *model,
             r.gdp_layers++;
             r.no_ffn_layers++;
         } else if (k == NC5F_LAYER_DSA_MOE) {
-            expected = NC5F_MOE_STATIC_TENSOR_COUNT + NC5F_MOE_ROUTED_TENSOR_COUNT;
+            expected = NC5F_MOE_STATIC_TENSOR_COUNT +
+                       (model->static_only ? 0u : NC5F_MOE_ROUTED_TENSOR_COUNT);
             r.dsa_layers++;
             r.moe_layers++;
         } else {
-            expected = NC5F_MOE_STATIC_TENSOR_COUNT + NC5F_MOE_ROUTED_TENSOR_COUNT;
+            expected = NC5F_MOE_STATIC_TENSOR_COUNT +
+                       (model->static_only ? 0u : NC5F_MOE_ROUTED_TENSOR_COUNT);
             r.gdp_layers++;
             r.moe_layers++;
         }
@@ -306,15 +308,21 @@ bool nc5f_architecture_validate(const nc5f_gguf_model    *model,
         }
     }
 
+    const size_t exp_tensors = model->static_only
+        ? (NC5F_TOTAL_TENSOR_COUNT - NC5F_MOE_LAYER_COUNT * NC5F_MOE_ROUTED_TENSOR_COUNT)
+        : NC5F_TOTAL_TENSOR_COUNT;
+    const uint64_t exp_routed = model->static_only ? 0u : NC5F_ROUTED_TENSOR_BYTES;
+    const uint64_t exp_total  = model->static_only ? NC5F_STATIC_TENSOR_BYTES : NC5F_TOTAL_TENSOR_BYTES;
+
     if (r.global_count != NC5F_GLOBAL_TENSOR_COUNT ||
-        model->tensor_count != NC5F_TOTAL_TENSOR_COUNT ||
-        r.total_bytes != NC5F_TOTAL_TENSOR_BYTES ||
-        r.routed_bytes != NC5F_ROUTED_TENSOR_BYTES ||
+        model->tensor_count != exp_tensors ||
+        r.total_bytes != exp_total ||
+        r.routed_bytes != exp_routed ||
         r.static_bytes != NC5F_STATIC_TENSOR_BYTES) {
         set_err(error, error_size,
-                "aggregate contract mismatch: tensors=%zu (exp %u) total=%llu (exp %llu)",
-                model->tensor_count, NC5F_TOTAL_TENSOR_COUNT,
-                (unsigned long long)r.total_bytes, (unsigned long long)NC5F_TOTAL_TENSOR_BYTES);
+                "aggregate contract mismatch: tensors=%zu (exp %zu) total=%llu (exp %llu)",
+                model->tensor_count, exp_tensors,
+                (unsigned long long)r.total_bytes, (unsigned long long)exp_total);
         return false;
     }
 

@@ -46,6 +46,7 @@ typedef struct {
     size_t            tensor_count;
     uint64_t          total_tensor_bytes;
     char              manifest_sha256[65];
+    bool              static_only;
 } nc5f_gguf_model;
 
 /* Exact encoded byte length for a GGML tensor shape + type; 0 if unsupported/overflow. */
