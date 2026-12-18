@@ -1,6 +1,7 @@
 #include "nc5f_worker.h"
 #include "k3_io_uring.h"
 #include "k3_rocm_ops.h"
+#include "nc5f_batch_ops.h"
 #include "nc5f_gguf.h"
 #include "nc5f_mzg2.h"
 #include "nc5f_rocm_ops.h"
@@ -16,7 +17,9 @@
 
 namespace {
 
-constexpr uint32_t kStagingSlots = NC5F_EXPERTS_PER_TOKEN; /* 10 slots -> zero mid-layer reuse */
+constexpr uint32_t kStagingSlots = 16u; /* 16 slots = 100% steady-state B=1..4 misses in 1 wave */
+constexpr uint32_t kMaxBatch = NC5F_MAX_VERIFY_BATCH;
+constexpr uint32_t kMaxUnique = kMaxBatch * NC5F_EXPERTS_PER_TOKEN; /* 40 */
 constexpr uint64_t kRawSubCap = ((NC5F_EXPERT_UP_RAW_BYTES + 8192u + 4095u) / 4096u) * 4096u;
 
 static inline uint64_t align_up(uint64_t v, uint64_t a)
@@ -101,11 +104,65 @@ struct LayerWeights {
     StaticMat ffn_down_shexp;
 };
 
+struct MtpLayer {
+    bool      loaded = false;
+    uint32_t  kv_pos = 0u;
+
+    /* blk.52 nextn projection & norms */
+    float    *enorm = nullptr;            /* F32 [5632] */
+    float    *hnorm = nullptr;            /* F32 [5632] */
+    float    *shared_head_norm = nullptr; /* F32 [5632] */
+    StaticMat eh_proj;                    /* [5632, 11264] */
+
+    /* blk.52 DSA attention */
+    float    *attn_norm = nullptr;
+    StaticMat attn_q;
+    StaticMat attn_k;
+    StaticMat attn_v;
+    StaticMat attn_output;
+    StaticMat indexer_q_b;
+    StaticMat indexer_k;
+    float    *indexer_proj = nullptr;
+    float    *indexer_q_norm_w = nullptr;
+    float    *indexer_q_norm_b = nullptr;
+    float    *indexer_k_norm_w = nullptr;
+    float    *indexer_k_norm_b = nullptr;
+
+    /* blk.52 MoE (512 resident OCP MXFP4 experts + shared FFN) */
+    float    *ffn_norm = nullptr;
+    float    *ffn_routed_norm = nullptr;
+    float    *ffn_gate_inp = nullptr;     /* F32 [512, 5632] */
+    float    *exp_probs_b = nullptr;      /* F32 [512] */
+    StaticMat ffn_latent_down;
+    StaticMat ffn_latent_up;
+    StaticMat ffn_up_shexp;
+    StaticMat ffn_down_shexp;
+    uint8_t  *experts = nullptr;          /* 512 * NC5F_EXPERT_TOTAL_BYTES (5.578 GiB) */
+
+    /* blk.52 KV cache & scratch */
+    uint16_t *k_cache = nullptr;          /* [max_ctx, 256] BF16 */
+    uint16_t *v_cache = nullptr;          /* [max_ctx, 256] BF16 */
+    uint16_t *idx_k = nullptr;            /* [max_ctx, 128] BF16 */
+    uint16_t *eh_bf16 = nullptr;          /* [11264] BF16 */
+    float    *x_f32 = nullptr;            /* [5632] F32 */
+    float    *res_f32 = nullptr;          /* [5632] F32 */
+    float    *cur_out_f32 = nullptr;      /* [5632] F32 */
+    float    *pending_h_f32 = nullptr;    /* [5632] F32 (exact trunk h at kv_pos - 1) */
+    float    *draft_h_a_f32 = nullptr;    /* [5632] F32 ping-pong draft hidden */
+    float    *draft_h_b_f32 = nullptr;    /* [5632] F32 ping-pong draft hidden */
+};
+
+struct UniqueExpert {
+    uint16_t          expert_id;
+    nc5f_expert_group grp;
+};
+
 struct PendingMiss {
-    uint32_t k_idx;          /* 0..9 index in top10 */
+    uint32_t uniq_idx;       /* index into uniq[0..n_uniq-1] */
+    uint32_t miss_global_idx;/* index in [0..kMaxUnique-1] for mzg2_err_d */
     uint32_t expert_id;
     uint32_t dst_slot;       /* cache slot, or total_slots (scratch) */
-    uint32_t staging_idx;    /* 0..9 */
+    uint32_t staging_idx;    /* 0..kStagingSlots-1 */
     bool     is_mzg2;
     uint32_t expected_sqes;  /* 1 or 2 */
     uint32_t done_sqes;
@@ -144,6 +201,45 @@ static bool static_gemv_f32(const StaticMat &m,
     }
     return nc5f_rocm_fast_bf16_gemv_f32(out_f32, static_cast<const uint16_t *>(m.data),
                                         in_bf16, m.rows, m.cols, stream);
+}
+
+static bool static_gemm_bf16(const StaticMat &m,
+                             uint16_t        *out_bf16,
+                             const uint16_t  *in_bf16,
+                             uint32_t         B,
+                             hipStream_t      stream)
+{
+    if (m.is_q8) {
+        return nc5f_rocm_q8_128_gemm_b_bf16(out_bf16, static_cast<const int8_t *>(m.data),
+                                            m.scales, in_bf16, B, m.rows, m.cols, stream);
+    }
+    return nc5f_rocm_bf16_gemm_b_bf16(out_bf16, static_cast<const uint16_t *>(m.data),
+                                      in_bf16, B, m.rows, m.cols, stream);
+}
+
+static bool static_gemm_f32(const StaticMat &m,
+                            float           *out_f32,
+                            const uint16_t  *in_bf16,
+                            uint32_t         B,
+                            hipStream_t      stream)
+{
+    if (m.is_q8) {
+        return nc5f_rocm_q8_128_gemm_b_f32(out_f32, static_cast<const int8_t *>(m.data),
+                                           m.scales, in_bf16, B, m.rows, m.cols, stream);
+    }
+    return nc5f_rocm_bf16_gemm_b_f32(out_f32, static_cast<const uint16_t *>(m.data),
+                                     in_bf16, B, m.rows, m.cols, stream);
+}
+
+static bool f32_gemm_bf16_in(float          *out_f32,
+                             const float    *weights_f32,
+                             const uint16_t *in_bf16,
+                             uint32_t        B,
+                             uint32_t        rows,
+                             uint32_t        cols,
+                             hipStream_t     stream)
+{
+    return nc5f_rocm_f32_gemm_b_bf16_in(out_f32, weights_f32, in_bf16, B, rows, cols, stream);
 }
 
 static bool load_f32_tensor(const nc5f_gguf_model *gguf,
@@ -190,26 +286,27 @@ static bool load_static_mat(const nc5f_gguf_model *gguf,
 {
     const nc5f_gguf_tensor *t = nc5f_gguf_find_tensor(gguf, name);
     if (!t || t->ggml_type != NC5F_GGML_TYPE_BF16 || t->n_dims != 2u) {
-        set_err(error, error_size, "missing/bad BF16 matrix: %s", name);
+        set_err(error, error_size, "missing/bad BF16 matrix tensor: %s", name);
         return false;
     }
     const uint32_t cols = static_cast<uint32_t>(t->ne[0]);
     const uint32_t rows = static_cast<uint32_t>(t->ne[1]);
+    if (use_q8 && (cols % 128u != 0u)) use_q8 = false;
+
+    out->is_q8 = use_q8;
     out->rows = rows;
     out->cols = cols;
-    out->is_q8 = use_q8 && ((cols % 128u) == 0u);
 
     const uint64_t row_bytes = static_cast<uint64_t>(cols) * 2u;
     const uint32_t max_chunk_rows = static_cast<uint32_t>(scratch_cap / row_bytes);
     if (max_chunk_rows == 0u) {
-        set_err(error, error_size, "scratch too small for %s", name);
+        set_err(error, error_size, "scratch too small for row of %s", name);
         return false;
     }
 
-    if (!out->is_q8) {
-        if (hipMalloc(&out->data, static_cast<size_t>(t->byte_length)) != hipSuccess) {
-            set_err(error, error_size, "hipMalloc BF16 failed for %s (%llu B)",
-                    name, (unsigned long long)t->byte_length);
+    if (!use_q8) {
+        if (hipMalloc(&out->data, (size_t)t->byte_length) != hipSuccess) {
+            set_err(error, error_size, "hipMalloc BF16 failed for %s", name);
             return false;
         }
         uint32_t r0 = 0u;
@@ -223,7 +320,7 @@ static bool load_static_mat(const nc5f_gguf_model *gguf,
             }
             if (hipMemcpy(static_cast<uint8_t *>(out->data) + static_cast<uint64_t>(r0) * row_bytes,
                           host_scratch, (size_t)bytes, hipMemcpyHostToDevice) != hipSuccess) {
-                set_err(error, error_size, "H2D copy failed for %s", name);
+                set_err(error, error_size, "hipMemcpy BF16 failed for %s", name);
                 return false;
             }
             r0 += chunk;
@@ -231,11 +328,11 @@ static bool load_static_mat(const nc5f_gguf_model *gguf,
         return true;
     }
 
-    /* Streaming Q8_128 quantization on GPU in <=256 MiB chunks (zero peak RAM spike!). */
-    const uint64_t q_bytes = static_cast<uint64_t>(rows) * cols;
-    const uint64_t s_bytes = static_cast<uint64_t>(rows) * (cols / 128u) * sizeof(float);
-    if (hipMalloc(&out->data, (size_t)q_bytes) != hipSuccess ||
-        hipMalloc(&out->scales, (size_t)s_bytes) != hipSuccess) {
+    const size_t q8_bytes = static_cast<size_t>(rows) * cols;
+    const size_t sc_bytes = static_cast<size_t>(rows) * (cols / 128u) * sizeof(float);
+    if (hipMalloc(&out->data, q8_bytes) != hipSuccess ||
+        hipMalloc(&out->scales, sc_bytes) != hipSuccess) {
+        free_static_mat(*out);
         set_err(error, error_size, "hipMalloc Q8_128 failed for %s", name);
         return false;
     }
@@ -280,6 +377,183 @@ static uint64_t read_proc_status_kib(const char *key)
     return val;
 }
 
+static void free_mtp_layer(MtpLayer &m)
+{
+    if (m.enorm) (void)hipFree(m.enorm);
+    if (m.hnorm) (void)hipFree(m.hnorm);
+    if (m.shared_head_norm) (void)hipFree(m.shared_head_norm);
+    free_static_mat(m.eh_proj);
+    if (m.attn_norm) (void)hipFree(m.attn_norm);
+    free_static_mat(m.attn_q);
+    free_static_mat(m.attn_k);
+    free_static_mat(m.attn_v);
+    free_static_mat(m.attn_output);
+    free_static_mat(m.indexer_q_b);
+    free_static_mat(m.indexer_k);
+    if (m.indexer_proj) (void)hipFree(m.indexer_proj);
+    if (m.indexer_q_norm_w) (void)hipFree(m.indexer_q_norm_w);
+    if (m.indexer_q_norm_b) (void)hipFree(m.indexer_q_norm_b);
+    if (m.indexer_k_norm_w) (void)hipFree(m.indexer_k_norm_w);
+    if (m.indexer_k_norm_b) (void)hipFree(m.indexer_k_norm_b);
+    if (m.ffn_norm) (void)hipFree(m.ffn_norm);
+    if (m.ffn_routed_norm) (void)hipFree(m.ffn_routed_norm);
+    if (m.ffn_gate_inp) (void)hipFree(m.ffn_gate_inp);
+    if (m.exp_probs_b) (void)hipFree(m.exp_probs_b);
+    free_static_mat(m.ffn_latent_down);
+    free_static_mat(m.ffn_latent_up);
+    free_static_mat(m.ffn_up_shexp);
+    free_static_mat(m.ffn_down_shexp);
+    if (m.experts) (void)hipFree(m.experts);
+    if (m.k_cache) (void)hipFree(m.k_cache);
+    if (m.v_cache) (void)hipFree(m.v_cache);
+    if (m.idx_k) (void)hipFree(m.idx_k);
+    if (m.eh_bf16) (void)hipFree(m.eh_bf16);
+    if (m.x_f32) (void)hipFree(m.x_f32);
+    if (m.res_f32) (void)hipFree(m.res_f32);
+    if (m.cur_out_f32) (void)hipFree(m.cur_out_f32);
+    if (m.pending_h_f32) (void)hipFree(m.pending_h_f32);
+    if (m.draft_h_a_f32) (void)hipFree(m.draft_h_a_f32);
+    if (m.draft_h_b_f32) (void)hipFree(m.draft_h_b_f32);
+    m = {};
+}
+
+static bool load_mtp_layer(MtpLayer    &m,
+                           const char  *mtp_path,
+                           bool         static_q8,
+                           uint32_t     max_context,
+                           void        *host_scratch,
+                           void        *dev_scratch,
+                           size_t       scratch_cap,
+                           hipStream_t  stream,
+                           char        *error,
+                           size_t       error_size)
+{
+    nc5f_gguf_model mg{};
+    if (!nc5f_gguf_open_path(&mg, mtp_path, error, error_size)) {
+        return false;
+    }
+
+    bool ok =
+        load_f32_tensor(&mg, "blk.52.nextn.enorm.weight", &m.enorm, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.nextn.hnorm.weight", &m.hnorm, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.nextn.shared_head_norm.weight", &m.shared_head_norm, host_scratch, scratch_cap, error, error_size) &&
+        load_static_mat(&mg, "blk.52.nextn.eh_proj.weight", static_q8, &m.eh_proj, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.attn_norm.weight", &m.attn_norm, host_scratch, scratch_cap, error, error_size) &&
+        load_static_mat(&mg, "blk.52.attn_q.weight", static_q8, &m.attn_q, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, "blk.52.attn_k.weight", static_q8, &m.attn_k, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, "blk.52.attn_v.weight", static_q8, &m.attn_v, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, "blk.52.attn_output.weight", static_q8, &m.attn_output, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, "blk.52.indexer.attn_q_b.weight", static_q8, &m.indexer_q_b, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, "blk.52.indexer.attn_k.weight", static_q8, &m.indexer_k, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.indexer.proj.weight", &m.indexer_proj, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.indexer.q_norm.weight", &m.indexer_q_norm_w, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.indexer.q_norm.bias", &m.indexer_q_norm_b, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.indexer.k_norm.weight", &m.indexer_k_norm_w, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.indexer.k_norm.bias", &m.indexer_k_norm_b, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.ffn_norm.weight", &m.ffn_norm, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.ffn_routed_norm.weight", &m.ffn_routed_norm, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.ffn_gate_inp.weight", &m.ffn_gate_inp, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, "blk.52.exp_probs_b.bias", &m.exp_probs_b, host_scratch, scratch_cap, error, error_size) &&
+        load_static_mat(&mg, "blk.52.ffn_latent_down.weight", static_q8, &m.ffn_latent_down, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, "blk.52.ffn_latent_up.weight", static_q8, &m.ffn_latent_up, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, "blk.52.ffn_up_shexp.weight", static_q8, &m.ffn_up_shexp, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, "blk.52.ffn_down_shexp.weight", static_q8, &m.ffn_down_shexp, host_scratch, dev_scratch, scratch_cap, stream, error, error_size);
+
+    if (!ok) {
+        nc5f_gguf_close(&mg);
+        return false;
+    }
+
+    /* Load and OCP-repack all 512 blk.52 routed MXFP4 experts (5.578 GiB resident in VRAM). */
+    const nc5f_gguf_tensor *t_up = nc5f_gguf_find_tensor(&mg, "blk.52.ffn_up_exps.weight");
+    const nc5f_gguf_tensor *t_dn = nc5f_gguf_find_tensor(&mg, "blk.52.ffn_down_exps.weight");
+    if (!t_up || !t_dn || t_up->ggml_type != NC5F_GGML_TYPE_MXFP4 || t_dn->ggml_type != NC5F_GGML_TYPE_MXFP4 ||
+        t_up->byte_length != static_cast<uint64_t>(NC5F_ROUTED_EXPERTS_PER_LAYER) * NC5F_EXPERT_UP_RAW_BYTES ||
+        t_dn->byte_length != static_cast<uint64_t>(NC5F_ROUTED_EXPERTS_PER_LAYER) * NC5F_EXPERT_DOWN_RAW_BYTES) {
+        nc5f_gguf_close(&mg);
+        set_err(error, error_size, "invalid blk.52 routed MXFP4 tensors");
+        return false;
+    }
+
+    const size_t exp_pool_bytes = static_cast<size_t>(NC5F_ROUTED_EXPERTS_PER_LAYER) * NC5F_EXPERT_TOTAL_BYTES;
+    if (hipMalloc(&m.experts, exp_pool_bytes) != hipSuccess) {
+        nc5f_gguf_close(&mg);
+        set_err(error, error_size, "hipMalloc MTP experts (%.2f GiB) failed",
+                (double)exp_pool_bytes / (1024.0 * 1024.0 * 1024.0));
+        return false;
+    }
+
+    const uint32_t pair_bytes = NC5F_EXPERT_UP_RAW_BYTES + NC5F_EXPERT_DOWN_RAW_BYTES;
+    uint32_t batch_e = static_cast<uint32_t>(scratch_cap / pair_bytes);
+    if (batch_e == 0u) batch_e = 1u;
+    if (batch_e > 16u) batch_e = 16u;
+
+    uint32_t e0 = 0u;
+    while (e0 < NC5F_ROUTED_EXPERTS_PER_LAYER) {
+        uint32_t cnt = NC5F_ROUTED_EXPERTS_PER_LAYER - e0;
+        if (cnt > batch_e) cnt = batch_e;
+        const size_t up_chunk = static_cast<size_t>(cnt) * NC5F_EXPERT_UP_RAW_BYTES;
+        const size_t dn_chunk = static_cast<size_t>(cnt) * NC5F_EXPERT_DOWN_RAW_BYTES;
+        uint8_t *h_up = static_cast<uint8_t *>(host_scratch);
+        uint8_t *h_dn = h_up + up_chunk;
+        uint8_t *d_up = static_cast<uint8_t *>(dev_scratch);
+        uint8_t *d_dn = d_up + up_chunk;
+
+        if (!nc5f_gguf_pread_shard(&mg, t_up->shard,
+                                   t_up->byte_offset + static_cast<uint64_t>(e0) * NC5F_EXPERT_UP_RAW_BYTES,
+                                   h_up, up_chunk, error, error_size) ||
+            !nc5f_gguf_pread_shard(&mg, t_dn->shard,
+                                   t_dn->byte_offset + static_cast<uint64_t>(e0) * NC5F_EXPERT_DOWN_RAW_BYTES,
+                                   h_dn, dn_chunk, error, error_size)) {
+            nc5f_gguf_close(&mg);
+            return false;
+        }
+        if (hipMemcpyAsync(d_up, h_up, up_chunk + dn_chunk, hipMemcpyHostToDevice, stream) != hipSuccess) {
+            nc5f_gguf_close(&mg);
+            set_err(error, error_size, "hipMemcpy MTP experts failed");
+            return false;
+        }
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            uint8_t *dst = m.experts + static_cast<uint64_t>(e0 + j) * NC5F_EXPERT_TOTAL_BYTES;
+            if (!nc5f_rocm_gguf_mxfp4_unpack_ocp(dst,
+                                                 d_up + static_cast<uint64_t>(j) * NC5F_EXPERT_UP_RAW_BYTES,
+                                                 d_dn + static_cast<uint64_t>(j) * NC5F_EXPERT_DOWN_RAW_BYTES,
+                                                 stream)) {
+                nc5f_gguf_close(&mg);
+                set_err(error, error_size, "MTP MXFP4 unpack failed E%u", e0 + j);
+                return false;
+            }
+        }
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            nc5f_gguf_close(&mg);
+            set_err(error, error_size, "MTP unpack sync failed");
+            return false;
+        }
+        e0 += cnt;
+    }
+
+    nc5f_gguf_close(&mg);
+
+    const bool aok =
+        hipMalloc(&m.k_cache, static_cast<size_t>(max_context) * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&m.v_cache, static_cast<size_t>(max_context) * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&m.idx_k, static_cast<size_t>(max_context) * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&m.eh_bf16, 2u * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&m.x_f32, NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&m.res_f32, NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&m.cur_out_f32, NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&m.pending_h_f32, NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&m.draft_h_a_f32, NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&m.draft_h_b_f32, NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess;
+    if (!aok) {
+        set_err(error, error_size, "MTP KV/scratch alloc failed");
+        return false;
+    }
+    m.loaded = true;
+    m.kv_pos = 0u;
+    return true;
+}
+
 } // namespace
 
 struct nc5f_worker {
@@ -293,8 +567,10 @@ struct nc5f_worker {
     bool     static_q8 = false;
     bool     shortcut_prefetch = true;
     bool     force_raw_gguf = false;
+    bool     has_snapshots = false;
     uint32_t max_context = 8192u;
     uint32_t seq_pos = 0u;
+    uint32_t last_batch_B = 0u;
     uint32_t total_cache_slots = 0u;
 
     /* Global static weights */
@@ -306,18 +582,20 @@ struct nc5f_worker {
     /* Per-layer static weights */
     LayerWeights layers[NC5F_LAYER_COUNT];
 
-    /* Expert cache VRAM pool: (total_cache_slots + 1) * NC5F_EXPERT_TOTAL_BYTES
-     * Last slot (index total_cache_slots) is scratch for non-admitted misses. */
+    /* Optional native blk.52 MTP drafter */
+    MtpLayer mtp;
+
+    /* Expert cache VRAM pool: (total_cache_slots + 1) * NC5F_EXPERT_TOTAL_BYTES */
     uint8_t *expert_pool = nullptr;
 
-    /* io_uring registered HIP-mapped staging buffers (10 slots, 20 iovecs). */
+    /* io_uring registered HIP-mapped staging buffers (16 slots, 32 iovecs). */
     void     *stage_host[kStagingSlots]{};
     void     *stage_dev[kStagingSlots]{};
     uint64_t  stage_slot_bytes = 0u;
     uint32_t *mzg2_err_h = nullptr;
     uint32_t *mzg2_err_d = nullptr;
 
-    /* Mapped host/device buffers for router top-10 & argmax. */
+    /* Mapped host/device buffers for batched router top-10 (B*10) & argmax (B). */
     uint16_t *top10_ids_h = nullptr;
     uint16_t *top10_ids_d = nullptr;
     float    *top10_w_h = nullptr;
@@ -327,53 +605,57 @@ struct nc5f_worker {
     float    *argmax_val_h = nullptr;
     float    *argmax_val_d = nullptr;
 
-    /* Recurrent GDP state (40 layers) & DSA KV cache (12 layers). */
-    float    *gdp_conv_state[NC5F_GDP_LAYER_COUNT]{}; /* [3, 28160] F32 each */
-    float    *gdp_ssm_state[NC5F_GDP_LAYER_COUNT]{};  /* [40, 64, 128] F32 each */
-    uint16_t *dsa_k_cache[NC5F_DSA_LAYER_COUNT]{};    /* [max_ctx, 256] BF16 */
-    uint16_t *dsa_v_cache[NC5F_DSA_LAYER_COUNT]{};    /* [max_ctx, 256] BF16 */
-    uint16_t *dsa_idx_k[NC5F_DSA_LAYER_COUNT]{};      /* [max_ctx, 128] BF16 */
+    /* Recurrent GDP state (40 layers) + optional 3 rollback snapshots + DSA KV cache (12 layers). */
+    float    *gdp_conv_state[NC5F_GDP_LAYER_COUNT]{};
+    float    *gdp_ssm_state[NC5F_GDP_LAYER_COUNT]{};
+    float    *gdp_conv_snap[kMaxBatch - 1u][NC5F_GDP_LAYER_COUNT]{};
+    float    *gdp_ssm_snap[kMaxBatch - 1u][NC5F_GDP_LAYER_COUNT]{};
+    uint16_t *dsa_k_cache[NC5F_DSA_LAYER_COUNT]{};
+    uint16_t *dsa_v_cache[NC5F_DSA_LAYER_COUNT]{};
+    uint16_t *dsa_idx_k[NC5F_DSA_LAYER_COUNT]{};
 
-    /* Activation scratch buffers (single-token decode). */
-    float    *streams_f32 = nullptr;      /* [3, 5632] */
-    uint16_t *x_bf16 = nullptr;           /* [5632] */
-    uint16_t *shortcut_bf16 = nullptr;    /* [5632] */
-    uint16_t *latent_in_bf16 = nullptr;   /* [1536] */
-    uint16_t *latent_norm_bf16 = nullptr; /* [1536] */
-    float    *latent_accum_f32 = nullptr; /* [1536] */
-    uint16_t *exp_inter_bf16 = nullptr;   /* [7168] */
-    uint16_t *dense_inter_bf16 = nullptr; /* [22528] */
-    uint16_t *shared_out_bf16 = nullptr;  /* [5632] */
-    uint16_t *ffn_out_bf16 = nullptr;     /* [5632] */
-    uint16_t *attn_out_bf16 = nullptr;    /* [5632] */
-    float    *router_logits_f32 = nullptr;/* [512] */
-    float    *logits_f32 = nullptr;       /* [262144] */
+    /* Batched activation scratch buffers (sized for B <= 4). */
+    float    *streams_f32 = nullptr;      /* [B, 3, 5632] */
+    uint16_t *x_bf16 = nullptr;           /* [B, 5632] */
+    float    *h_final_f32 = nullptr;      /* [B, 5632] post-output_norm F32 for MTP */
+    uint16_t *shortcut_bf16 = nullptr;    /* [B, 5632] */
+    uint16_t *latent_in_bf16 = nullptr;   /* [B, 1536] */
+    uint16_t *latent_norm_bf16 = nullptr; /* [B, 1536] */
+    float    *latent_accum_f32 = nullptr; /* [B, 10, 1536] */
+    uint16_t *exp_inter_bf16 = nullptr;   /* [B, 7168] */
+    uint16_t *dense_inter_bf16 = nullptr; /* [B, 19456] */
+    uint16_t *shared_out_bf16 = nullptr;  /* [B, 5632] */
+    uint16_t *ffn_out_bf16 = nullptr;     /* [B, 5632] */
+    uint16_t *attn_out_bf16 = nullptr;    /* [B, 5632] */
+    float    *router_logits_f32 = nullptr;/* [B, 512] */
+    float    *logits_f32 = nullptr;       /* [B, 262144] */
 
-    /* GDP scratch */
-    uint16_t *gdp_q = nullptr;     /* [5120] */
-    uint16_t *gdp_k = nullptr;     /* [15360] */
-    uint16_t *gdp_v = nullptr;     /* [7680] */
-    uint16_t *gdp_gate = nullptr;  /* [2560] */
-    uint16_t *gdp_alpha = nullptr; /* [40] */
-    uint16_t *gdp_beta = nullptr;  /* [120] */
-    float    *gdp_conv_out = nullptr; /* [28160] */
-    uint16_t *gdp_out = nullptr;   /* [2560] */
+    /* GDP scratch (sized for B <= 4) */
+    uint16_t *gdp_q = nullptr;            /* [B, 5120] */
+    uint16_t *gdp_k = nullptr;            /* [B, 15360] */
+    uint16_t *gdp_v = nullptr;            /* [B, 7680] */
+    uint16_t *gdp_gate = nullptr;         /* [B, 2560] */
+    uint16_t *gdp_alpha = nullptr;        /* [B, 40] */
+    uint16_t *gdp_beta = nullptr;         /* [B, 120] */
+    float    *gdp_conv_out = nullptr;     /* [28160] (reused per b) */
+    uint16_t *gdp_out = nullptr;          /* [B, 2560] */
 
-    /* DSA scratch */
-    uint16_t *dsa_q = nullptr;         /* [8192] */
-    uint16_t *dsa_k = nullptr;         /* [256] */
-    uint16_t *dsa_v = nullptr;         /* [256] */
-    uint16_t *dsa_attn_val = nullptr;  /* [8192] */
-    uint16_t *dsa_q_ln = nullptr;      /* [5632] */
-    uint16_t *dsa_idx_q = nullptr;     /* [1024] */
-    uint16_t *dsa_idx_k_raw = nullptr; /* [128] */
-    float    *dsa_idx_w = nullptr;     /* [8] */
-    float    *dsa_idx_scores = nullptr;/* [max_context] */
-    int32_t  *dsa_topk_idx = nullptr;  /* [2048] */
+    /* DSA scratch (sized for B <= 4) */
+    uint16_t *dsa_q = nullptr;            /* [B, 8192] */
+    uint16_t *dsa_k = nullptr;            /* [B, 256] */
+    uint16_t *dsa_v = nullptr;            /* [B, 256] */
+    uint16_t *dsa_attn_val = nullptr;     /* [B, 8192] */
+    uint16_t *dsa_q_ln = nullptr;         /* [B, 5632] */
+    uint16_t *dsa_idx_q = nullptr;        /* [B, 1024] */
+    uint16_t *dsa_idx_k_raw = nullptr;    /* [B, 128] */
+    float    *dsa_idx_w = nullptr;        /* [B, 8] */
+    float    *dsa_idx_scores = nullptr;   /* [max_context] */
+    int32_t  *dsa_topk_idx = nullptr;     /* [2048] */
 };
 
 extern "C" uint64_t nc5f_worker_vm_swap_kib(void) { return read_proc_status_kib("VmSwap:"); }
 extern "C" uint64_t nc5f_worker_vm_rss_kib(void)  { return read_proc_status_kib("VmRSS:"); }
+extern "C" bool     nc5f_worker_has_mtp(const nc5f_worker *w) { return w && w->mtp.loaded; }
 
 extern "C" void nc5f_worker_destroy(nc5f_worker *w)
 {
@@ -398,6 +680,7 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
     if (w->output_norm_f32) (void)hipFree(w->output_norm_f32);
     if (w->hc_head_read_f32) (void)hipFree(w->hc_head_read_f32);
     free_static_mat(w->output_head);
+    free_mtp_layer(w->mtp);
 
     for (uint32_t l = 0u; l < NC5F_LAYER_COUNT; ++l) {
         LayerWeights &lw = w->layers[l];
@@ -443,6 +726,10 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
     for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
         if (w->gdp_conv_state[i]) (void)hipFree(w->gdp_conv_state[i]);
         if (w->gdp_ssm_state[i]) (void)hipFree(w->gdp_ssm_state[i]);
+        for (uint32_t s = 0u; s < kMaxBatch - 1u; ++s) {
+            if (w->gdp_conv_snap[s][i]) (void)hipFree(w->gdp_conv_snap[s][i]);
+            if (w->gdp_ssm_snap[s][i]) (void)hipFree(w->gdp_ssm_snap[s][i]);
+        }
     }
     for (uint32_t i = 0u; i < NC5F_DSA_LAYER_COUNT; ++i) {
         if (w->dsa_k_cache[i]) (void)hipFree(w->dsa_k_cache[i]);
@@ -452,6 +739,7 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
 
     (void)hipFree(w->streams_f32);
     (void)hipFree(w->x_bf16);
+    (void)hipFree(w->h_final_f32);
     (void)hipFree(w->shortcut_bf16);
     (void)hipFree(w->latent_in_bf16);
     (void)hipFree(w->latent_norm_bf16);
@@ -505,6 +793,7 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
     w->force_raw_gguf = cfg->force_raw_gguf;
     w->max_context = cfg->max_context;
     w->total_cache_slots = NC5F_MOE_LAYER_COUNT * cfg->slots_per_layer;
+    w->has_snapshots = cfg->enable_rollback || (cfg->mtp_gguf_path && cfg->mtp_gguf_path[0]);
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -550,7 +839,7 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         return false;
     }
 
-    /* 1. Load static weights using a reusable 256 MiB host + dev scratch buffer. */
+    /* 1. Load trunk static weights + optional MTP blk.52 using reusable 256 MiB host+dev scratch. */
     const size_t kScratchCap = 256u * 1024u * 1024u;
     void *host_scratch = malloc(kScratchCap);
     void *dev_scratch = nullptr;
@@ -563,84 +852,115 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
     }
 
     bool ok = true;
-    /* Global tensors: keep token_embd BF16, output_norm/hc_head_read F32, output_head BF16 or Q8. */
-    {
-        StaticMat emb_tmp{};
-        ok = load_static_mat(&w->gguf, "token_embd.weight", false, &emb_tmp,
-                             host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
-        w->token_embd_bf16 = static_cast<uint16_t *>(emb_tmp.data);
-    }
-    if (ok) ok = load_f32_tensor(&w->gguf, "output_norm.weight", &w->output_norm_f32, host_scratch, kScratchCap, error, error_size);
-    if (ok) ok = load_f32_tensor(&w->gguf, "hc_head_read.weight", &w->hc_head_read_f32, host_scratch, kScratchCap, error, error_size);
-    if (ok) ok = load_static_mat(&w->gguf, "output.weight", w->static_q8, &w->output_head,
-                                 host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+    /* token_embd stays BF16 (lookup only). */
+    StaticMat embd_tmp{};
+    ok = ok && load_static_mat(&w->gguf, "token_embd.weight", false, &embd_tmp,
+                               host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+    w->token_embd_bf16 = static_cast<uint16_t *>(embd_tmp.data);
+    ok = ok && load_f32_tensor(&w->gguf, "output_norm.weight", &w->output_norm_f32,
+                               host_scratch, kScratchCap, error, error_size);
+    ok = ok && load_f32_tensor(&w->gguf, "hc_head_read.weight", &w->hc_head_read_f32,
+                               host_scratch, kScratchCap, error, error_size);
+    ok = ok && load_static_mat(&w->gguf, "output.weight", w->static_q8, &w->output_head,
+                               host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
 
     char tname[128];
-    auto load_mat = [&](uint32_t l, const char *sub, StaticMat *dst) -> bool {
-        snprintf(tname, sizeof tname, "blk.%u.%s", l, sub);
-        return load_static_mat(&w->gguf, tname, w->static_q8, dst,
-                               host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
-    };
-    auto load_f32 = [&](uint32_t l, const char *sub, float **dst) -> bool {
-        snprintf(tname, sizeof tname, "blk.%u.%s", l, sub);
-        return load_f32_tensor(&w->gguf, tname, dst, host_scratch, kScratchCap, error, error_size);
-    };
-
     for (uint32_t l = 0u; ok && l < NC5F_LAYER_COUNT; ++l) {
         LayerWeights &lw = w->layers[l];
         lw.kind = nc5f_layer_classify(l);
-        ok = load_f32(l, "attn_norm.weight", &lw.attn_norm) &&
-             load_f32(l, "hc_attn_read.weight", &lw.hc_attn_read) &&
-             load_f32(l, "hc_attn_write.weight", &lw.hc_attn_write) &&
-             load_f32(l, "hc_attn_mix.weight", &lw.hc_attn_mix) &&
-             load_mat(l, "attn_q.weight", &lw.attn_q) &&
-             load_mat(l, "attn_k.weight", &lw.attn_k) &&
-             load_mat(l, "attn_v.weight", &lw.attn_v) &&
-             load_mat(l, "attn_output.weight", &lw.attn_output);
-        if (!ok) break;
+        snprintf(tname, sizeof tname, "blk.%u.attn_norm.weight", l);
+        ok = ok && load_f32_tensor(&w->gguf, tname, &lw.attn_norm, host_scratch, kScratchCap, error, error_size);
+        snprintf(tname, sizeof tname, "blk.%u.hc_attn_read.weight", l);
+        ok = ok && load_f32_tensor(&w->gguf, tname, &lw.hc_attn_read, host_scratch, kScratchCap, error, error_size);
+        snprintf(tname, sizeof tname, "blk.%u.hc_attn_write.weight", l);
+        ok = ok && load_f32_tensor(&w->gguf, tname, &lw.hc_attn_write, host_scratch, kScratchCap, error, error_size);
+        snprintf(tname, sizeof tname, "blk.%u.hc_attn_mix.weight", l);
+        ok = ok && load_f32_tensor(&w->gguf, tname, &lw.hc_attn_mix, host_scratch, kScratchCap, error, error_size);
+
+        snprintf(tname, sizeof tname, "blk.%u.attn_q.weight", l);
+        ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.attn_q, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+        snprintf(tname, sizeof tname, "blk.%u.attn_k.weight", l);
+        ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.attn_k, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+        snprintf(tname, sizeof tname, "blk.%u.attn_v.weight", l);
+        ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.attn_v, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+        snprintf(tname, sizeof tname, "blk.%u.attn_output.weight", l);
+        ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.attn_output, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
 
         if (nc5f_layer_is_gdp(l)) {
-            ok = load_mat(l, "attn_gate.weight", &lw.attn_gate) &&
-                 load_mat(l, "ssm_alpha.weight", &lw.ssm_alpha) &&
-                 load_mat(l, "ssm_beta.weight", &lw.ssm_beta) &&
-                 load_f32(l, "ssm_conv1d.weight", &lw.ssm_conv1d) &&
-                 load_f32(l, "ssm_a.weight", &lw.ssm_a) &&
-                 load_f32(l, "ssm_dt.bias", &lw.ssm_dt_bias) &&
-                 load_f32(l, "ssm_norm.weight", &lw.ssm_norm);
+            snprintf(tname, sizeof tname, "blk.%u.attn_gate.weight", l);
+            ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.attn_gate, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.ssm_alpha.weight", l);
+            ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.ssm_alpha, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.ssm_beta.weight", l);
+            ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.ssm_beta, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.ssm_conv1d.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.ssm_conv1d, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.ssm_a.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.ssm_a, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.ssm_dt.bias", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.ssm_dt_bias, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.ssm_norm.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.ssm_norm, host_scratch, kScratchCap, error, error_size);
         } else {
-            ok = load_mat(l, "indexer.attn_q_b.weight", &lw.indexer_q_b) &&
-                 load_mat(l, "indexer.attn_k.weight", &lw.indexer_k) &&
-                 load_f32(l, "indexer.proj.weight", &lw.indexer_proj) &&
-                 load_f32(l, "indexer.q_norm.weight", &lw.indexer_q_norm_w) &&
-                 load_f32(l, "indexer.q_norm.bias", &lw.indexer_q_norm_b) &&
-                 load_f32(l, "indexer.k_norm.weight", &lw.indexer_k_norm_w) &&
-                 load_f32(l, "indexer.k_norm.bias", &lw.indexer_k_norm_b);
+            snprintf(tname, sizeof tname, "blk.%u.indexer.attn_q_b.weight", l);
+            ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.indexer_q_b, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.indexer.attn_k.weight", l);
+            ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.indexer_k, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.indexer.proj.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.indexer_proj, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.indexer.q_norm.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.indexer_q_norm_w, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.indexer.q_norm.bias", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.indexer_q_norm_b, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.indexer.k_norm.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.indexer_k_norm_w, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.indexer.k_norm.bias", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.indexer_k_norm_b, host_scratch, kScratchCap, error, error_size);
         }
-        if (!ok) break;
 
-        if (lw.kind == NC5F_LAYER_GDP_ONLY) continue;
+        if (!nc5f_layer_is_no_ffn(l)) {
+            snprintf(tname, sizeof tname, "blk.%u.ffn_norm.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.ffn_norm, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.hc_ffn_read.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.hc_ffn_read, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.hc_ffn_write.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.hc_ffn_write, host_scratch, kScratchCap, error, error_size);
+            snprintf(tname, sizeof tname, "blk.%u.hc_ffn_mix.weight", l);
+            ok = ok && load_f32_tensor(&w->gguf, tname, &lw.hc_ffn_mix, host_scratch, kScratchCap, error, error_size);
 
-        ok = load_f32(l, "ffn_norm.weight", &lw.ffn_norm) &&
-             load_f32(l, "hc_ffn_read.weight", &lw.hc_ffn_read) &&
-             load_f32(l, "hc_ffn_write.weight", &lw.hc_ffn_write) &&
-             load_f32(l, "hc_ffn_mix.weight", &lw.hc_ffn_mix);
-        if (!ok) break;
-
-        if (lw.kind == NC5F_LAYER_GDP_DENSE) {
-            ok = load_mat(l, "ffn_up.weight", &lw.ffn_up) &&
-                 load_mat(l, "ffn_down.weight", &lw.ffn_down);
-        } else {
-            ok = load_f32(l, "hc_moe_read.weight", &lw.hc_moe_read) &&
-                 load_f32(l, "ffn_pre_exp_norm.weight", &lw.ffn_pre_exp_norm) &&
-                 load_f32(l, "ffn_routed_norm.weight", &lw.ffn_routed_norm) &&
-                 load_f32(l, "ffn_gate_inp.weight", &lw.ffn_gate_inp) &&
-                 load_f32(l, "exp_probs_b.bias", &lw.exp_probs_b) &&
-                 load_mat(l, "ffn_latent_down.weight", &lw.ffn_latent_down) &&
-                 load_mat(l, "ffn_latent_up.weight", &lw.ffn_latent_up) &&
-                 load_mat(l, "ffn_up_shexp.weight", &lw.ffn_up_shexp) &&
-                 load_mat(l, "ffn_down_shexp.weight", &lw.ffn_down_shexp);
+            if (nc5f_layer_is_dense_ffn(l)) {
+                snprintf(tname, sizeof tname, "blk.%u.ffn_up.weight", l);
+                ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.ffn_up, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+                snprintf(tname, sizeof tname, "blk.%u.ffn_down.weight", l);
+                ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.ffn_down, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+            } else {
+                snprintf(tname, sizeof tname, "blk.%u.hc_moe_read.weight", l);
+                ok = ok && load_f32_tensor(&w->gguf, tname, &lw.hc_moe_read, host_scratch, kScratchCap, error, error_size);
+                snprintf(tname, sizeof tname, "blk.%u.ffn_pre_exp_norm.weight", l);
+                ok = ok && load_f32_tensor(&w->gguf, tname, &lw.ffn_pre_exp_norm, host_scratch, kScratchCap, error, error_size);
+                snprintf(tname, sizeof tname, "blk.%u.ffn_routed_norm.weight", l);
+                ok = ok && load_f32_tensor(&w->gguf, tname, &lw.ffn_routed_norm, host_scratch, kScratchCap, error, error_size);
+                snprintf(tname, sizeof tname, "blk.%u.ffn_gate_inp.weight", l);
+                ok = ok && load_f32_tensor(&w->gguf, tname, &lw.ffn_gate_inp, host_scratch, kScratchCap, error, error_size);
+                snprintf(tname, sizeof tname, "blk.%u.exp_probs_b.bias", l);
+                ok = ok && load_f32_tensor(&w->gguf, tname, &lw.exp_probs_b, host_scratch, kScratchCap, error, error_size);
+                snprintf(tname, sizeof tname, "blk.%u.ffn_latent_down.weight", l);
+                ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.ffn_latent_down, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+                snprintf(tname, sizeof tname, "blk.%u.ffn_latent_up.weight", l);
+                ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.ffn_latent_up, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+                snprintf(tname, sizeof tname, "blk.%u.ffn_up_shexp.weight", l);
+                ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.ffn_up_shexp, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+                snprintf(tname, sizeof tname, "blk.%u.ffn_down_shexp.weight", l);
+                ok = ok && load_static_mat(&w->gguf, tname, w->static_q8, &lw.ffn_down_shexp, host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+            }
         }
     }
+
+    if (ok && cfg->mtp_gguf_path && cfg->mtp_gguf_path[0]) {
+        ok = load_mtp_layer(w->mtp, cfg->mtp_gguf_path, w->static_q8, w->max_context,
+                            host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+    }
+
     free(host_scratch);
     (void)hipFree(dev_scratch);
     if (!ok) {
@@ -648,24 +968,23 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         return false;
     }
 
-    /* 2. Allocate expert cache pool + Global-DLFU controller. */
-    const uint64_t pool_bytes =
-        static_cast<uint64_t>(w->total_cache_slots + 1u) * NC5F_EXPERT_TOTAL_BYTES;
-    if (hipMalloc(&w->expert_pool, static_cast<size_t>(pool_bytes)) != hipSuccess) {
-        set_err(error, error_size, "hipMalloc expert_pool failed (%.2f GiB)",
+    /* 2. Allocate Global-DLFU expert cache controller + VRAM pool (+1 scratch slot). */
+    const double hl = (cfg->dlfu_half_life > 0.0) ? cfg->dlfu_half_life : 32.0;
+    if (!ergo_expert_cache_create(&w->cache, NC5F_MOE_LAYER_COUNT, NC5F_ROUTED_EXPERTS_PER_LAYER,
+                                  static_cast<uint16_t>(cfg->slots_per_layer), cfg->cache_policy,
+                                  hl, true, error, error_size)) {
+        nc5f_worker_destroy(w);
+        return false;
+    }
+    const size_t pool_bytes = static_cast<size_t>(w->total_cache_slots + 1u) * NC5F_EXPERT_TOTAL_BYTES;
+    if (hipMalloc(&w->expert_pool, pool_bytes) != hipSuccess) {
+        set_err(error, error_size, "hipMalloc expert_pool (%.2f GiB) failed",
                 (double)pool_bytes / (1024.0 * 1024.0 * 1024.0));
         nc5f_worker_destroy(w);
         return false;
     }
-    double hl = cfg->dlfu_half_life > 0.0 ? cfg->dlfu_half_life : 32.0;
-    if (!ergo_expert_cache_create(&w->cache, NC5F_MOE_LAYER_COUNT, NC5F_ROUTED_EXPERTS_PER_LAYER,
-                                  static_cast<uint16_t>(cfg->slots_per_layer),
-                                  cfg->cache_policy, hl, false, error, error_size)) {
-        nc5f_worker_destroy(w);
-        return false;
-    }
 
-    /* 3. Allocate io_uring registered staging slots (20 fixed buffers for up to 10 dual-span misses). */
+    /* 3. Allocate io_uring registered staging slots (16 slots, 32 fixed buffers). */
     const uint64_t mzg2_max = w->mzg2 ? align_up(nc5f_mzg2_store_max_block_bytes(w->mzg2), 4096u) : 0u;
     w->stage_slot_bytes = (mzg2_max > 2u * kRawSubCap) ? mzg2_max : (2u * kRawSubCap);
     struct iovec iovs[kStagingSlots * 2u];
@@ -676,7 +995,6 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
             nc5f_worker_destroy(w);
             return false;
         }
-        /* Both iovecs map the full staging slot so submit_batch_at can address any 4K offset! */
         iovs[s * 2u + 0u].iov_base = w->stage_host[s];
         iovs[s * 2u + 0u].iov_len = (size_t)w->stage_slot_bytes;
         iovs[s * 2u + 1u].iov_base = w->stage_host[s];
@@ -687,28 +1005,40 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         return false;
     }
 
-    /* 4. Allocate mapped host/dev small control buffers + KV/GDP states + activations. */
-    if (hipHostMalloc(&w->mzg2_err_h, NC5F_MOE_LAYER_COUNT * kStagingSlots * sizeof(uint32_t), hipHostMallocMapped) != hipSuccess ||
+    /* 4. Allocate mapped control buffers + KV/GDP states (+ rollback snapshots) + batched activations. */
+    if (hipHostMalloc(&w->mzg2_err_h, NC5F_MOE_LAYER_COUNT * kMaxUnique * sizeof(uint32_t), hipHostMallocMapped) != hipSuccess ||
         hipHostGetDevicePointer((void **)&w->mzg2_err_d, w->mzg2_err_h, 0) != hipSuccess ||
-        hipHostMalloc(&w->top10_ids_h, NC5F_EXPERTS_PER_TOKEN * sizeof(uint16_t), hipHostMallocMapped) != hipSuccess ||
+        hipHostMalloc(&w->top10_ids_h, kMaxBatch * NC5F_EXPERTS_PER_TOKEN * sizeof(uint16_t), hipHostMallocMapped) != hipSuccess ||
         hipHostGetDevicePointer((void **)&w->top10_ids_d, w->top10_ids_h, 0) != hipSuccess ||
-        hipHostMalloc(&w->top10_w_h, NC5F_EXPERTS_PER_TOKEN * sizeof(float), hipHostMallocMapped) != hipSuccess ||
+        hipHostMalloc(&w->top10_w_h, kMaxBatch * NC5F_EXPERTS_PER_TOKEN * sizeof(float), hipHostMallocMapped) != hipSuccess ||
         hipHostGetDevicePointer((void **)&w->top10_w_d, w->top10_w_h, 0) != hipSuccess ||
-        hipHostMalloc(&w->argmax_idx_h, sizeof(uint32_t), hipHostMallocMapped) != hipSuccess ||
+        hipHostMalloc(&w->argmax_idx_h, kMaxBatch * sizeof(uint32_t), hipHostMallocMapped) != hipSuccess ||
         hipHostGetDevicePointer((void **)&w->argmax_idx_d, w->argmax_idx_h, 0) != hipSuccess ||
-        hipHostMalloc(&w->argmax_val_h, sizeof(float), hipHostMallocMapped) != hipSuccess ||
+        hipHostMalloc(&w->argmax_val_h, kMaxBatch * sizeof(float), hipHostMallocMapped) != hipSuccess ||
         hipHostGetDevicePointer((void **)&w->argmax_val_d, w->argmax_val_h, 0) != hipSuccess) {
         set_err(error, error_size, "mapped control alloc failed");
         nc5f_worker_destroy(w);
         return false;
     }
 
+    const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
+    const size_t ssm_bytes = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
     for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
-        if (hipMalloc(&w->gdp_conv_state[i], 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float)) != hipSuccess ||
-            hipMalloc(&w->gdp_ssm_state[i], NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float)) != hipSuccess) {
+        if (hipMalloc(&w->gdp_conv_state[i], conv_bytes) != hipSuccess ||
+            hipMalloc(&w->gdp_ssm_state[i], ssm_bytes) != hipSuccess) {
             set_err(error, error_size, "GDP state alloc failed");
             nc5f_worker_destroy(w);
             return false;
+        }
+        if (w->has_snapshots) {
+            for (uint32_t s = 0u; s < kMaxBatch - 1u; ++s) {
+                if (hipMalloc(&w->gdp_conv_snap[s][i], conv_bytes) != hipSuccess ||
+                    hipMalloc(&w->gdp_ssm_snap[s][i], ssm_bytes) != hipSuccess) {
+                    set_err(error, error_size, "GDP rollback snapshot alloc failed");
+                    nc5f_worker_destroy(w);
+                    return false;
+                }
+            }
         }
     }
     for (uint32_t i = 0u; i < NC5F_DSA_LAYER_COUNT; ++i) {
@@ -721,36 +1051,37 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         }
     }
 
-    bool aok =
-        hipMalloc(&w->streams_f32, NC5F_HC_STREAMS * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->x_bf16, NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->shortcut_bf16, NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->latent_in_bf16, NC5F_MOE_LATENT_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->latent_norm_bf16, NC5F_MOE_LATENT_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->latent_accum_f32, NC5F_EXPERTS_PER_TOKEN * NC5F_MOE_LATENT_SIZE * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->exp_inter_bf16, NC5F_MOE_INTERMEDIATE_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dense_inter_bf16, NC5F_DENSE_INTERMEDIATE_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->shared_out_bf16, NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->ffn_out_bf16, NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->attn_out_bf16, NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->router_logits_f32, NC5F_ROUTED_EXPERTS_PER_LAYER * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->logits_f32, NC5F_VOCAB_SIZE * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->gdp_q, NC5F_GDP_Q_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_k, NC5F_GDP_K_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_v, NC5F_GDP_V_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_gate, NC5F_GDP_INNER_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_alpha, NC5F_GDP_HEAD_COUNT * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_beta, NC5F_GDP_HEAD_COUNT * NC5F_GDP_HOUSEHOLDER_R * sizeof(uint16_t)) == hipSuccess &&
+    const bool aok =
+        hipMalloc(&w->streams_f32, kMaxBatch * NC5F_HC_STREAMS * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&w->x_bf16, kMaxBatch * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->h_final_f32, kMaxBatch * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&w->shortcut_bf16, kMaxBatch * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->latent_in_bf16, kMaxBatch * NC5F_MOE_LATENT_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->latent_norm_bf16, kMaxBatch * NC5F_MOE_LATENT_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->latent_accum_f32, kMaxBatch * NC5F_EXPERTS_PER_TOKEN * NC5F_MOE_LATENT_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&w->exp_inter_bf16, kMaxBatch * NC5F_MOE_INTERMEDIATE_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->dense_inter_bf16, kMaxBatch * NC5F_DENSE_INTERMEDIATE_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->shared_out_bf16, kMaxBatch * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->ffn_out_bf16, kMaxBatch * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->attn_out_bf16, kMaxBatch * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->router_logits_f32, kMaxBatch * NC5F_ROUTED_EXPERTS_PER_LAYER * sizeof(float)) == hipSuccess &&
+        hipMalloc(&w->logits_f32, kMaxBatch * NC5F_VOCAB_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&w->gdp_q, kMaxBatch * NC5F_GDP_Q_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->gdp_k, kMaxBatch * NC5F_GDP_K_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->gdp_v, kMaxBatch * NC5F_GDP_V_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->gdp_gate, kMaxBatch * NC5F_GDP_INNER_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->gdp_alpha, kMaxBatch * NC5F_GDP_HEAD_COUNT * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->gdp_beta, kMaxBatch * NC5F_GDP_HEAD_COUNT * NC5F_GDP_HOUSEHOLDER_R * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->gdp_conv_out, NC5F_GDP_CONV_CHANNELS * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->gdp_out, NC5F_GDP_INNER_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_q, NC5F_DSA_Q_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_k, NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_v, NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_attn_val, NC5F_DSA_Q_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_q_ln, NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_idx_q, NC5F_DSA_INDEXER_HEADS * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_idx_k_raw, NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_idx_w, NC5F_DSA_INDEXER_HEADS * sizeof(float)) == hipSuccess &&
+        hipMalloc(&w->gdp_out, kMaxBatch * NC5F_GDP_INNER_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->dsa_q, kMaxBatch * NC5F_DSA_Q_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->dsa_k, kMaxBatch * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->dsa_v, kMaxBatch * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->dsa_attn_val, kMaxBatch * NC5F_DSA_Q_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->dsa_q_ln, kMaxBatch * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->dsa_idx_q, kMaxBatch * NC5F_DSA_INDEXER_HEADS * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->dsa_idx_k_raw, kMaxBatch * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
+        hipMalloc(&w->dsa_idx_w, kMaxBatch * NC5F_DSA_INDEXER_HEADS * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->dsa_idx_scores, (size_t)w->max_context * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->dsa_topk_idx, NC5F_DSA_INDEXER_TOP_K * sizeof(int32_t)) == hipSuccess;
     if (!aok) {
@@ -766,12 +1097,13 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
 
     clock_gettime(CLOCK_MONOTONIC, &t1);
     printf("nc5f_worker ready in %.2fs: static=%s slots=%u/L (%.2f GiB cache) mzg2_experts=%llu "
-           "shortcut_prefetch=%s VmRSS=%.2f GiB VmSwap=%llu KiB\n",
+           "mtp=%s shortcut_prefetch=%s VmRSS=%.2f GiB VmSwap=%llu KiB\n",
            elapsed_ms(t0, t1) / 1000.0,
            w->static_q8 ? "Q8_128" : "BF16",
            cfg->slots_per_layer,
            (double)pool_bytes / (1024.0 * 1024.0 * 1024.0),
            (unsigned long long)(w->mzg2 ? nc5f_mzg2_store_expert_count(w->mzg2) : 0u),
+           w->mtp.loaded ? "ON(blk.52)" : "OFF",
            w->shortcut_prefetch ? "ON" : "OFF",
            (double)nc5f_worker_vm_rss_kib() / (1024.0 * 1024.0),
            (unsigned long long)nc5f_worker_vm_swap_kib());
@@ -811,134 +1143,235 @@ extern "C" bool nc5f_worker_reset_state(nc5f_worker *w, bool reset_cache, char *
         return false;
     }
     w->seq_pos = 0u;
+    w->last_batch_B = 0u;
+    w->mtp.kv_pos = 0u;
     if (reset_cache) {
         if (!ergo_expert_cache_reset(w->cache, error, error_size)) return false;
     }
     return true;
 }
 
-static bool run_attention_block(nc5f_worker *w, uint32_t layer, char *error, size_t error_size)
+static bool hc_read_norm_dispatch(uint16_t *out_bf16, float *out_f32_opt,
+                                  const float *streams, const float *hc_read, const float *norm_w,
+                                  uint32_t B, hipStream_t s)
+{
+    if (B == 1u) {
+        return nc5f_rocm_hc_read_rmsnorm(out_bf16, out_f32_opt, streams, hc_read, norm_w,
+                                         NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
+    }
+    return nc5f_rocm_hc_read_rmsnorm_batch(out_bf16, out_f32_opt, streams, hc_read, norm_w,
+                                           B, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
+}
+
+static bool hc_write_dispatch(float *streams, const float *hc_mix, const float *hc_write,
+                              const uint16_t *update_bf16, uint32_t B, hipStream_t s)
+{
+    if (B == 1u) {
+        return nc5f_rocm_hc_write_bf16(streams, hc_mix, hc_write, update_bf16, NC5F_HIDDEN_SIZE, s);
+    }
+    return nc5f_rocm_hc_write_bf16_batch(streams, hc_mix, hc_write, update_bf16, B, NC5F_HIDDEN_SIZE, s);
+}
+
+static bool run_attention_block_batch(nc5f_worker *w,
+                                      uint32_t     layer,
+                                      uint32_t     B,
+                                      bool         save_snapshots,
+                                      char        *error,
+                                      size_t       error_size)
 {
     const LayerWeights &lw = w->layers[layer];
     hipStream_t s = w->stream;
 
-    if (!nc5f_rocm_hc_read_rmsnorm(w->x_bf16, nullptr, w->streams_f32,
-                                   lw.hc_attn_read, lw.attn_norm,
-                                   NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s)) {
+    if (!hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_attn_read, lw.attn_norm, B, s)) {
         set_err(error, error_size, "attn hc_read_rmsnorm failed L%u", layer);
         return false;
     }
 
     if (nc5f_layer_is_gdp(layer)) {
         const int32_t gi = nc5f_layer_gdp_index(layer);
-        if (!static_gemv_bf16(lw.attn_q, w->gdp_q, w->x_bf16, s) ||
-            !static_gemv_bf16(lw.attn_k, w->gdp_k, w->x_bf16, s) ||
-            !static_gemv_bf16(lw.attn_v, w->gdp_v, w->x_bf16, s) ||
-            !static_gemv_bf16(lw.attn_gate, w->gdp_gate, w->x_bf16, s) ||
-            !static_gemv_bf16(lw.ssm_alpha, w->gdp_alpha, w->x_bf16, s) ||
-            !static_gemv_bf16(lw.ssm_beta, w->gdp_beta, w->x_bf16, s) ||
-            !nc5f_rocm_gdp_conv1d_silu_f32(w->gdp_conv_out, w->gdp_conv_state[gi],
-                                           w->gdp_q, w->gdp_k, w->gdp_v, lw.ssm_conv1d, s) ||
-            !nc5f_rocm_gdp_delta_step_bf16(w->gdp_out, w->gdp_ssm_state[gi],
-                                           w->gdp_conv_out, w->gdp_alpha, w->gdp_beta,
-                                           w->gdp_gate, lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
-                                           NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s) ||
-            !static_gemv_bf16(lw.attn_output, w->attn_out_bf16, w->gdp_out, s)) {
-            set_err(error, error_size, "GDP block failed L%u", layer);
+        if (!static_gemm_bf16(lw.attn_q, w->gdp_q, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.attn_k, w->gdp_k, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.attn_v, w->gdp_v, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.attn_gate, w->gdp_gate, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.ssm_alpha, w->gdp_alpha, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.ssm_beta, w->gdp_beta, w->x_bf16, B, s)) {
+            set_err(error, error_size, "GDP projections failed L%u", layer);
+            return false;
+        }
+        const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
+        const size_t ssm_bytes = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
+        for (uint32_t b = 0u; b < B; ++b) {
+            if (!nc5f_rocm_gdp_conv1d_silu_f32(w->gdp_conv_out, w->gdp_conv_state[gi],
+                                               w->gdp_q + static_cast<uint64_t>(b) * NC5F_GDP_Q_DIM,
+                                               w->gdp_k + static_cast<uint64_t>(b) * NC5F_GDP_K_DIM,
+                                               w->gdp_v + static_cast<uint64_t>(b) * NC5F_GDP_V_DIM,
+                                               lw.ssm_conv1d, s) ||
+                !nc5f_rocm_gdp_delta_step_bf16(w->gdp_out + static_cast<uint64_t>(b) * NC5F_GDP_INNER_SIZE,
+                                               w->gdp_ssm_state[gi],
+                                               w->gdp_conv_out,
+                                               w->gdp_alpha + static_cast<uint64_t>(b) * NC5F_GDP_HEAD_COUNT,
+                                               w->gdp_beta + static_cast<uint64_t>(b) * NC5F_GDP_HEAD_COUNT * NC5F_GDP_HOUSEHOLDER_R,
+                                               w->gdp_gate + static_cast<uint64_t>(b) * NC5F_GDP_INNER_SIZE,
+                                               lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                                               NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s)) {
+                set_err(error, error_size, "GDP recurrence failed L%u b=%u", layer, b);
+                return false;
+            }
+            if (save_snapshots && b + 1u < B) {
+                if (hipMemcpyAsync(w->gdp_conv_snap[b][gi], w->gdp_conv_state[gi], conv_bytes,
+                                   hipMemcpyDeviceToDevice, s) != hipSuccess ||
+                    hipMemcpyAsync(w->gdp_ssm_snap[b][gi], w->gdp_ssm_state[gi], ssm_bytes,
+                                   hipMemcpyDeviceToDevice, s) != hipSuccess) {
+                    set_err(error, error_size, "GDP snapshot copy failed L%u b=%u", layer, b);
+                    return false;
+                }
+            }
+        }
+        if (!static_gemm_bf16(lw.attn_output, w->attn_out_bf16, w->gdp_out, B, s)) {
+            set_err(error, error_size, "GDP attn_output failed L%u", layer);
             return false;
         }
     } else {
         const int32_t di = nc5f_layer_dsa_index(layer);
-        const uint32_t n_kv = w->seq_pos + 1u;
-        if (!static_gemv_bf16(lw.attn_q, w->dsa_q, w->x_bf16, s) ||
-            !static_gemv_bf16(lw.attn_k, w->dsa_k, w->x_bf16, s) ||
-            !static_gemv_bf16(lw.attn_v, w->dsa_v, w->x_bf16, s) ||
-            !static_gemv_bf16(lw.indexer_k, w->dsa_idx_k_raw, w->x_bf16, s) ||
-            !nc5f_rocm_dsa_kv_append(w->dsa_k_cache[di], w->dsa_v_cache[di], w->dsa_idx_k[di],
-                                     w->dsa_k, w->dsa_v, w->dsa_idx_k_raw,
-                                     lw.indexer_k_norm_w, lw.indexer_k_norm_b,
-                                     w->seq_pos, NC5F_LAYER_NORM_EPS, s)) {
-            set_err(error, error_size, "DSA proj/kv failed L%u", layer);
+        if (!static_gemm_bf16(lw.attn_q, w->dsa_q, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.attn_k, w->dsa_k, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.attn_v, w->dsa_v, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.indexer_k, w->dsa_idx_k_raw, w->x_bf16, B, s)) {
+            set_err(error, error_size, "DSA proj failed L%u", layer);
             return false;
         }
-        const int32_t *idx_ptr = nullptr;
-        uint32_t n_active = n_kv;
-        if (n_kv > NC5F_DSA_INDEXER_TOP_K) {
-            if (!nc5f_rocm_layernorm_bf16_to_bf16(w->dsa_q_ln, w->x_bf16,
-                                                  lw.indexer_q_norm_w, lw.indexer_q_norm_b,
-                                                  NC5F_HIDDEN_SIZE, NC5F_LAYER_NORM_EPS, s) ||
-                !static_gemv_bf16(lw.indexer_q_b, w->dsa_idx_q, w->dsa_q_ln, s) ||
-                !nc5f_rocm_f32_gemv_bf16_in(w->dsa_idx_w, lw.indexer_proj, w->x_bf16,
-                                            NC5F_DSA_INDEXER_HEADS, NC5F_HIDDEN_SIZE, s) ||
-                !nc5f_rocm_dsa_indexer_top_k(w->dsa_topk_idx, w->dsa_idx_scores,
-                                             w->dsa_idx_q, w->dsa_idx_k[di], w->dsa_idx_w,
-                                             n_kv, NC5F_DSA_INDEXER_TOP_K, s)) {
-                set_err(error, error_size, "DSA indexer failed L%u", layer);
+        const bool need_indexer = (w->seq_pos + B > NC5F_DSA_INDEXER_TOP_K);
+        if (need_indexer) {
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (!nc5f_rocm_layernorm_bf16_to_bf16(
+                        w->dsa_q_ln + static_cast<uint64_t>(b) * NC5F_HIDDEN_SIZE,
+                        w->x_bf16 + static_cast<uint64_t>(b) * NC5F_HIDDEN_SIZE,
+                        lw.indexer_q_norm_w, lw.indexer_q_norm_b,
+                        NC5F_HIDDEN_SIZE, NC5F_LAYER_NORM_EPS, s)) {
+                    set_err(error, error_size, "DSA indexer layernorm failed L%u", layer);
+                    return false;
+                }
+            }
+            if (!static_gemm_bf16(lw.indexer_q_b, w->dsa_idx_q, w->dsa_q_ln, B, s) ||
+                !f32_gemm_bf16_in(w->dsa_idx_w, lw.indexer_proj, w->x_bf16, B,
+                                  NC5F_DSA_INDEXER_HEADS, NC5F_HIDDEN_SIZE, s)) {
+                set_err(error, error_size, "DSA indexer proj failed L%u", layer);
                 return false;
             }
-            idx_ptr = w->dsa_topk_idx;
-            n_active = NC5F_DSA_INDEXER_TOP_K;
         }
-        if (!nc5f_rocm_dsa_mqa_decode_bf16(w->dsa_attn_val, w->dsa_q,
-                                           w->dsa_k_cache[di], w->dsa_v_cache[di],
-                                           idx_ptr, n_active, s) ||
-            !static_gemv_bf16(lw.attn_output, w->attn_out_bf16, w->dsa_attn_val, s)) {
-            set_err(error, error_size, "DSA MQA decode failed L%u", layer);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t pos_b = w->seq_pos + b;
+            const uint32_t n_kv = pos_b + 1u;
+            if (!nc5f_rocm_dsa_kv_append(w->dsa_k_cache[di], w->dsa_v_cache[di], w->dsa_idx_k[di],
+                                         w->dsa_k + static_cast<uint64_t>(b) * NC5F_DSA_HEAD_DIM,
+                                         w->dsa_v + static_cast<uint64_t>(b) * NC5F_DSA_HEAD_DIM,
+                                         w->dsa_idx_k_raw + static_cast<uint64_t>(b) * NC5F_DSA_INDEXER_HEAD_DIM,
+                                         lw.indexer_k_norm_w, lw.indexer_k_norm_b,
+                                         pos_b, NC5F_LAYER_NORM_EPS, s)) {
+                set_err(error, error_size, "DSA kv_append failed L%u b=%u", layer, b);
+                return false;
+            }
+            const int32_t *idx_ptr = nullptr;
+            uint32_t n_active = n_kv;
+            if (n_kv > NC5F_DSA_INDEXER_TOP_K) {
+                if (!nc5f_rocm_dsa_indexer_top_k(
+                        w->dsa_topk_idx, w->dsa_idx_scores,
+                        w->dsa_idx_q + static_cast<uint64_t>(b) * NC5F_DSA_INDEXER_HEADS * NC5F_DSA_INDEXER_HEAD_DIM,
+                        w->dsa_idx_k[di],
+                        w->dsa_idx_w + static_cast<uint64_t>(b) * NC5F_DSA_INDEXER_HEADS,
+                        n_kv, NC5F_DSA_INDEXER_TOP_K, s)) {
+                    set_err(error, error_size, "DSA indexer top_k failed L%u b=%u", layer, b);
+                    return false;
+                }
+                idx_ptr = w->dsa_topk_idx;
+                n_active = NC5F_DSA_INDEXER_TOP_K;
+            }
+            if (!nc5f_rocm_dsa_mqa_decode_bf16(
+                    w->dsa_attn_val + static_cast<uint64_t>(b) * NC5F_DSA_Q_DIM,
+                    w->dsa_q + static_cast<uint64_t>(b) * NC5F_DSA_Q_DIM,
+                    w->dsa_k_cache[di], w->dsa_v_cache[di],
+                    idx_ptr, n_active, s)) {
+                set_err(error, error_size, "DSA MQA decode failed L%u b=%u", layer, b);
+                return false;
+            }
+        }
+        if (!static_gemm_bf16(lw.attn_output, w->attn_out_bf16, w->dsa_attn_val, B, s)) {
+            set_err(error, error_size, "DSA attn_output failed L%u", layer);
             return false;
         }
     }
 
-    if (!nc5f_rocm_hc_write_bf16(w->streams_f32, lw.hc_attn_mix, lw.hc_attn_write,
-                                 w->attn_out_bf16, NC5F_HIDDEN_SIZE, s)) {
+    if (!hc_write_dispatch(w->streams_f32, lw.hc_attn_mix, lw.hc_attn_write, w->attn_out_bf16, B, s)) {
         set_err(error, error_size, "attn hc_write failed L%u", layer);
         return false;
     }
     return true;
 }
 
-static bool run_expert_gemv(nc5f_worker *w, uint32_t slot, uint32_t k_idx, float weight)
+static bool run_unique_expert(nc5f_worker *w, uint32_t slot, const UniqueExpert &ue)
 {
     const uint8_t *base = w->expert_pool + static_cast<uint64_t>(slot) * NC5F_EXPERT_TOTAL_BYTES;
-    const uint8_t *up_pk = base;
-    const uint8_t *up_sc = base + NC5F_EXPERT_UP_PACKED_BYTES;
-    const uint8_t *dn_pk = up_sc + NC5F_EXPERT_UP_SCALE_BYTES;
-    const uint8_t *dn_sc = dn_pk + NC5F_EXPERT_DOWN_PACKED_BYTES;
-    float *dst = w->latent_accum_f32 + static_cast<uint64_t>(k_idx) * NC5F_MOE_LATENT_SIZE;
-    return nc5f_rocm_fast_mxfp4_gemv_bf16(w->exp_inter_bf16, up_pk, up_sc, w->latent_in_bf16,
-                                          NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE,
-                                          true, w->stream) &&
-           nc5f_rocm_fast_mxfp4_gemv_write_f32(dst, dn_pk, dn_sc, w->exp_inter_bf16,
-                                               NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE,
-                                               weight, w->stream);
+    return nc5f_rocm_mxfp4_expert_grouped(w->exp_inter_bf16, w->latent_accum_f32, base,
+                                          w->latent_in_bf16, &ue.grp, w->stream);
 }
 
-static bool submit_layer_misses(nc5f_worker              *w,
-                                uint32_t                  layer,
-                                const ergo_expert_cache_access *acc,
-                                PendingMiss              *misses,
-                                uint32_t                 *out_miss_count,
-                                uint32_t                 *out_sqe_count,
-                                nc5f_step_stats          *stats,
-                                char                     *error,
-                                size_t                    error_size)
+static uint32_t build_unique_experts(const uint16_t *top10_ids_Bx10,
+                                     const float    *top10_w_Bx10,
+                                     uint32_t        B,
+                                     UniqueExpert   *uniq,
+                                     uint16_t       *uniq_ids)
+{
+    uint32_t n_uniq = 0u;
+    for (uint32_t b = 0u; b < B; ++b) {
+        for (uint32_t k = 0u; k < NC5F_EXPERTS_PER_TOKEN; ++k) {
+            const uint16_t eid = top10_ids_Bx10[b * NC5F_EXPERTS_PER_TOKEN + k];
+            const float wt = top10_w_Bx10[b * NC5F_EXPERTS_PER_TOKEN + k];
+            uint32_t found = n_uniq;
+            for (uint32_t u = 0u; u < n_uniq; ++u) {
+                if (uniq[u].expert_id == eid) { found = u; break; }
+            }
+            if (found == n_uniq) {
+                uniq[n_uniq].expert_id = eid;
+                uniq[n_uniq].grp.count = 0u;
+                uniq_ids[n_uniq] = eid;
+                n_uniq++;
+            }
+            nc5f_expert_group &g = uniq[found].grp;
+            const uint32_t idx = g.count++;
+            g.tok_idx[idx] = b;
+            g.k_idx[idx] = k;
+            g.weight[idx] = wt;
+        }
+    }
+    return n_uniq;
+}
+
+static bool submit_miss_wave(nc5f_worker                    *w,
+                             uint32_t                        layer,
+                             const UniqueExpert             *uniq,
+                             const ergo_expert_cache_access *acc,
+                             const uint32_t                 *miss_uniq_indices,
+                             uint32_t                        wave_offset,
+                             uint32_t                        wave_count,
+                             PendingMiss                    *misses,
+                             uint32_t                       *out_sqe_count,
+                             nc5f_step_stats                *stats,
+                             char                           *error,
+                             size_t                          error_size)
 {
     k3_io_request reqs[kStagingSlots * 2u];
     uint64_t boffs[kStagingSlots * 2u];
     uint16_t n_req = 0u;
-    uint32_t n_miss = 0u;
 
-    for (uint32_t k = 0u; k < NC5F_EXPERTS_PER_TOKEN; ++k) {
-        if (acc[k].hit) {
-            stats->cache_hits++;
-            continue;
-        }
-        stats->cache_misses++;
-        PendingMiss &pm = misses[n_miss];
+    for (uint32_t wi = 0u; wi < wave_count; ++wi) {
+        const uint32_t u = miss_uniq_indices[wave_offset + wi];
+        PendingMiss &pm = misses[wi];
         pm = {};
-        pm.k_idx = k;
-        pm.expert_id = w->top10_ids_h[k];
-        pm.dst_slot = acc[k].admit ? acc[k].destination_slot : w->total_cache_slots;
-        pm.staging_idx = n_miss;
+        pm.uniq_idx = u;
+        pm.miss_global_idx = wave_offset + wi;
+        pm.expert_id = uniq[u].expert_id;
+        pm.dst_slot = acc[u].admit ? acc[u].destination_slot : w->total_cache_slots;
+        pm.staging_idx = wi;
 
         nc5f_mzg2_span msp{};
         if (!w->force_raw_gguf && w->mzg2 &&
@@ -952,7 +1385,7 @@ static bool submit_layer_misses(nc5f_worker              *w,
                 reqs[n_req].offset = msp.offset;
                 reqs[n_req].bytes = msp.split_bytes;
                 reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 0u);
-                reqs[n_req].user_data = n_miss;
+                reqs[n_req].user_data = wi;
                 boffs[n_req] = 0u;
                 n_req++;
 
@@ -960,7 +1393,7 @@ static bool submit_layer_misses(nc5f_worker              *w,
                 reqs[n_req].offset = msp.offset + msp.split_bytes;
                 reqs[n_req].bytes = msp.bytes - msp.split_bytes;
                 reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 1u);
-                reqs[n_req].user_data = n_miss;
+                reqs[n_req].user_data = wi;
                 boffs[n_req] = msp.split_bytes;
                 n_req++;
             } else {
@@ -969,7 +1402,7 @@ static bool submit_layer_misses(nc5f_worker              *w,
                 reqs[n_req].offset = msp.offset;
                 reqs[n_req].bytes = msp.bytes;
                 reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 0u);
-                reqs[n_req].user_data = n_miss;
+                reqs[n_req].user_data = wi;
                 boffs[n_req] = 0u;
                 n_req++;
             }
@@ -994,7 +1427,7 @@ static bool submit_layer_misses(nc5f_worker              *w,
             reqs[n_req].offset = up_al;
             reqs[n_req].bytes = static_cast<uint32_t>(up_len);
             reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 0u);
-            reqs[n_req].user_data = n_miss;
+            reqs[n_req].user_data = wi;
             boffs[n_req] = 0u;
             n_req++;
 
@@ -1002,11 +1435,10 @@ static bool submit_layer_misses(nc5f_worker              *w,
             reqs[n_req].offset = dn_al;
             reqs[n_req].bytes = static_cast<uint32_t>(dn_len);
             reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 1u);
-            reqs[n_req].user_data = n_miss;
+            reqs[n_req].user_data = wi;
             boffs[n_req] = kRawSubCap;
             n_req++;
         }
-        n_miss++;
     }
 
     if (n_req > 0u) {
@@ -1014,22 +1446,23 @@ static bool submit_layer_misses(nc5f_worker              *w,
             return false;
         }
     }
-    *out_miss_count = n_miss;
     *out_sqe_count = n_req;
     return true;
 }
 
-static bool drain_misses_and_compute_pass2(nc5f_worker     *w,
-                                           uint32_t         layer,
-                                           PendingMiss     *misses,
-                                           uint32_t         n_miss,
-                                           uint32_t         total_sqes,
-                                           nc5f_step_stats *stats,
-                                           char            *error,
-                                           size_t           error_size)
+static bool drain_miss_wave(nc5f_worker        *w,
+                            uint32_t            layer,
+                            const UniqueExpert *uniq,
+                            PendingMiss        *misses,
+                            uint32_t            wave_count,
+                            uint32_t            total_sqes,
+                            nc5f_step_stats    *stats,
+                            char               *error,
+                            size_t              error_size)
 {
+    (void)wave_count;
     uint32_t done_sqes = 0u;
-    bool had_mzg2 = false;
+    const uint32_t moe_idx = static_cast<uint32_t>(nc5f_layer_moe_index(layer));
     while (done_sqes < total_sqes) {
         k3_io_completion comps[kStagingSlots * 2u];
         uint16_t got = 0u;
@@ -1047,19 +1480,18 @@ static bool drain_misses_and_compute_pass2(nc5f_worker     *w,
                 set_err(error, error_size, "io_uring read failed L%u res=%d", layer, comps[c].result);
                 return false;
             }
-            const uint32_t mi = static_cast<uint32_t>(comps[c].user_data);
-            PendingMiss &pm = misses[mi];
+            const uint32_t wi = static_cast<uint32_t>(comps[c].user_data);
+            PendingMiss &pm = misses[wi];
             pm.done_sqes++;
             if (pm.done_sqes == pm.expected_sqes && !pm.launched) {
                 pm.launched = true;
                 uint8_t *dst = w->expert_pool + static_cast<uint64_t>(pm.dst_slot) * NC5F_EXPERT_TOTAL_BYTES;
                 if (pm.is_mzg2) {
-                    had_mzg2 = true;
                     if (!nc5f_mzg2_store_launch(w->mzg2, layer, pm.expert_id,
                                                 w->stage_host[pm.staging_idx],
                                                 w->stage_dev[pm.staging_idx],
                                                 pm.mzg2_bytes, dst,
-                                                w->mzg2_err_d + static_cast<uint32_t>(nc5f_layer_moe_index(layer)) * kStagingSlots + pm.staging_idx,
+                                                w->mzg2_err_d + moe_idx * kMaxUnique + pm.miss_global_idx,
                                                 w->stream, error, error_size)) {
                         return false;
                     }
@@ -1073,100 +1505,120 @@ static bool drain_misses_and_compute_pass2(nc5f_worker     *w,
                         return false;
                     }
                 }
-                if (!run_expert_gemv(w, pm.dst_slot, pm.k_idx, w->top10_w_h[pm.k_idx])) {
-                    set_err(error, error_size, "pass-2 expert GEMV failed L%u E%u", layer, pm.expert_id);
+                if (!run_unique_expert(w, pm.dst_slot, uniq[pm.uniq_idx])) {
+                    set_err(error, error_size, "pass-2 expert GEMM failed L%u E%u", layer, pm.expert_id);
                     return false;
                 }
             }
         }
     }
-    (void)had_mzg2; (void)n_miss;
     return true;
 }
 
-extern "C" bool nc5f_worker_step_token(nc5f_worker     *w,
-                                       uint32_t         token_id,
+extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
+                                       const uint32_t  *token_ids,
+                                       uint32_t         B,
                                        bool             compute_logits,
-                                       float           *out_logits_f32_opt,
+                                       bool             save_snapshots,
+                                       uint32_t        *out_next_ids,
+                                       float           *out_next_logits,
+                                       float           *out_last_logits_f32_opt,
                                        nc5f_step_stats *stats_out,
                                        char            *error,
                                        size_t           error_size)
 {
-    if (!w || token_id >= NC5F_VOCAB_SIZE || w->seq_pos >= w->max_context) {
-        set_err(error, error_size, "invalid token_id (%u) or context full (%u/%u)",
-                token_id, w ? w->seq_pos : 0u, w ? w->max_context : 0u);
+    if (!w || !token_ids || B == 0u || B > kMaxBatch) {
+        set_err(error, error_size, "invalid nc5f_worker_step_batch args (B=%u)", B);
+        return false;
+    }
+    if (w->seq_pos + B > w->max_context) {
+        set_err(error, error_size, "seq_pos=%u + B=%u exceeds max_context=%u", w->seq_pos, B, w->max_context);
+        return false;
+    }
+    if (save_snapshots && B > 1u && !w->has_snapshots) {
+        set_err(error, error_size, "rollback snapshots not allocated (enable_rollback or mtp_gguf_path required)");
         return false;
     }
 
-    nc5f_step_stats st{};
-    memset(w->mzg2_err_h, 0, NC5F_MOE_LAYER_COUNT * kStagingSlots * sizeof(uint32_t));
+    for (uint32_t b = 0u; b < B; ++b) {
+        if (token_ids[b] >= NC5F_VOCAB_SIZE) {
+            set_err(error, error_size, "invalid token_id[%u]=%u", b, token_ids[b]);
+            return false;
+        }
+    }
+
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-
+    nc5f_step_stats st{};
     hipStream_t s = w->stream;
-    if (!nc5f_rocm_embed_init_hc(w->streams_f32, w->token_embd_bf16, token_id,
-                                 NC5F_HIDDEN_SIZE, s)) {
-        set_err(error, error_size, "embed_init_hc failed");
-        return false;
+
+    memset(w->mzg2_err_h, 0, NC5F_MOE_LAYER_COUNT * kMaxUnique * sizeof(uint32_t));
+
+    if (B == 1u) {
+        if (!nc5f_rocm_embed_init_hc(w->streams_f32, w->token_embd_bf16, token_ids[0], NC5F_HIDDEN_SIZE, s)) {
+            set_err(error, error_size, "embed_init_hc failed");
+            return false;
+        }
+    } else {
+        if (!nc5f_rocm_embed_init_hc_batch(w->streams_f32, w->token_embd_bf16, token_ids, B, NC5F_HIDDEN_SIZE, s)) {
+            set_err(error, error_size, "embed_init_hc_batch failed");
+            return false;
+        }
     }
 
     for (uint32_t l = 0u; l < NC5F_LAYER_COUNT; ++l) {
         const LayerWeights &lw = w->layers[l];
 
-        if (lw.kind == NC5F_LAYER_GDP_ONLY) {
-            if (!run_attention_block(w, l, error, error_size)) return false;
+        if (nc5f_layer_is_no_ffn(l)) {
+            if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size)) return false;
             continue;
         }
 
-        if (lw.kind == NC5F_LAYER_GDP_DENSE) {
-            if (!run_attention_block(w, l, error, error_size)) return false;
-            if (!nc5f_rocm_hc_read_rmsnorm(w->x_bf16, nullptr, w->streams_f32,
-                                           lw.hc_ffn_read, lw.ffn_norm,
-                                           NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
-                !static_gemv_bf16(lw.ffn_up, w->dense_inter_bf16, w->x_bf16, s) ||
-                !nc5f_rocm_relu2_clamp16_bf16(w->dense_inter_bf16, NC5F_DENSE_INTERMEDIATE_SIZE,
-                                              NC5F_RELU_CLAMP, s) ||
-                !static_gemv_bf16(lw.ffn_down, w->ffn_out_bf16, w->dense_inter_bf16, s) ||
-                !nc5f_rocm_hc_write_bf16(w->streams_f32, lw.hc_ffn_mix, lw.hc_ffn_write,
-                                         w->ffn_out_bf16, NC5F_HIDDEN_SIZE, s)) {
+        if (nc5f_layer_is_dense_ffn(l)) {
+            if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size)) return false;
+            if (!hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
+                !static_gemm_bf16(lw.ffn_up, w->dense_inter_bf16, w->x_bf16, B, s) ||
+                !nc5f_rocm_relu2_clamp16_bf16(w->dense_inter_bf16, B * NC5F_DENSE_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
+                !static_gemm_bf16(lw.ffn_down, w->ffn_out_bf16, w->dense_inter_bf16, B, s) ||
+                !hc_write_dispatch(w->streams_f32, lw.hc_ffn_mix, lw.hc_ffn_write, w->ffn_out_bf16, B, s)) {
                 set_err(error, error_size, "dense FFN failed L%u", l);
                 return false;
             }
             continue;
         }
 
-        /* Shortcut Latent ReLU^2 MoE layer (DSA+MoE or GDP+MoE). */
+        /* Shortcut-MoE layer (36 layers) */
         const uint16_t moe_idx = static_cast<uint16_t>(nc5f_layer_moe_index(l));
-        ergo_expert_cache_access acc[NC5F_EXPERTS_PER_TOKEN]{};
-        PendingMiss misses[NC5F_EXPERTS_PER_TOKEN]{};
-        uint32_t n_miss = 0u, total_sqes = 0u;
-
-        /* 1. Compute pre-attention shortcut = RMSNorm(hc_moe_read . streams, ffn_pre_exp_norm). */
-        if (!nc5f_rocm_hc_read_rmsnorm(w->shortcut_bf16, nullptr, w->streams_f32,
-                                       lw.hc_moe_read, lw.ffn_pre_exp_norm,
-                                       NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s)) {
-            set_err(error, error_size, "shortcut hc_read_rmsnorm failed L%u", l);
+        if (!hc_read_norm_dispatch(w->shortcut_bf16, nullptr, w->streams_f32,
+                                   lw.hc_moe_read, lw.ffn_pre_exp_norm, B, s)) {
+            set_err(error, error_size, "shortcut hc_read failed L%u", l);
             return false;
         }
 
-        if (w->shortcut_prefetch) {
-            /* EARLY-ROUTER SHORTCUT PREFETCH PATH:
-             * Run router + latent_down BEFORE attention, submit io_uring reads immediately,
-             * then hide NVMe latency under GDP/DSA + shared expert + pass-1 cache hits! */
-            if (!nc5f_rocm_f32_gemv_bf16_in(w->router_logits_f32, lw.ffn_gate_inp,
-                                            w->shortcut_bf16, NC5F_ROUTED_EXPERTS_PER_LAYER,
-                                            NC5F_HIDDEN_SIZE, s) ||
-                !nc5f_rocm_router_top10_f32(w->top10_ids_d, w->top10_w_d,
-                                            w->router_logits_f32, lw.exp_probs_b,
-                                            NC5F_ROUTED_EXPERTS_PER_LAYER,
-                                            NC5F_EXPERTS_PER_TOKEN, NC5F_EXPERT_WEIGHTS_SCALE, s) ||
-                hipEventRecord(w->router_ev, s) != hipSuccess) {
-                set_err(error, error_size, "early router failed L%u", l);
+        UniqueExpert uniq[kMaxUnique];
+        uint16_t uniq_ids[kMaxUnique];
+        ergo_expert_cache_access acc[kMaxUnique];
+        uint32_t miss_uniq[kMaxUnique];
+        PendingMiss misses[kStagingSlots];
+        uint32_t n_uniq = 0u, n_miss = 0u, wave0_count = 0u, wave0_sqes = 0u;
+
+        auto launch_router_and_sync = [&]() -> bool {
+            if (!f32_gemm_bf16_in(w->router_logits_f32, lw.ffn_gate_inp, w->shortcut_bf16,
+                                  B, NC5F_ROUTED_EXPERTS_PER_LAYER, NC5F_HIDDEN_SIZE, s)) {
+                set_err(error, error_size, "router gemm failed L%u", l);
                 return false;
             }
-            /* Enqueue latent_down + attention + shared expert AFTER router_ev?
-             * Sync router_ev immediately (it finishes in ~0.12 ms after previous layer completes!)
-             * so NVMe SQEs enter the kernel queue BEFORE GDP/DSA starts! */
+            const bool rt_ok = (B == 1u)
+                ? nc5f_rocm_router_top10_f32(w->top10_ids_d, w->top10_w_d, w->router_logits_f32,
+                                             lw.exp_probs_b, NC5F_ROUTED_EXPERTS_PER_LAYER,
+                                             NC5F_EXPERTS_PER_TOKEN, NC5F_EXPERT_WEIGHTS_SCALE, s)
+                : nc5f_rocm_router_top10_batch(w->top10_ids_d, w->top10_w_d, w->router_logits_f32,
+                                               lw.exp_probs_b, B, NC5F_ROUTED_EXPERTS_PER_LAYER,
+                                               NC5F_EXPERTS_PER_TOKEN, NC5F_EXPERT_WEIGHTS_SCALE, s);
+            if (!rt_ok || hipEventRecord(w->router_ev, s) != hipSuccess) {
+                set_err(error, error_size, "router top10/event failed L%u", l);
+                return false;
+            }
             struct timespec r0, r1;
             clock_gettime(CLOCK_MONOTONIC, &r0);
             if (hipEventSynchronize(w->router_ev) != hipSuccess) {
@@ -1175,87 +1627,119 @@ extern "C" bool nc5f_worker_step_token(nc5f_worker     *w,
             }
             clock_gettime(CLOCK_MONOTONIC, &r1);
             st.router_sync_ms += elapsed_ms(r0, r1);
+            return true;
+        };
 
-            if (!ergo_expert_cache_plan(w->cache, moe_idx, w->top10_ids_h,
-                                        NC5F_EXPERTS_PER_TOKEN, acc, error, error_size) ||
-                !submit_layer_misses(w, l, acc, misses, &n_miss, &total_sqes, &st, error, error_size)) {
+        auto plan_cache_and_collect_misses = [&]() -> bool {
+            n_uniq = build_unique_experts(w->top10_ids_h, w->top10_w_h, B, uniq, uniq_ids);
+            st.unique_experts += n_uniq;
+            if (!ergo_expert_cache_plan(w->cache, moe_idx, uniq_ids, static_cast<uint16_t>(n_uniq),
+                                        acc, error, error_size)) {
+                return false;
+            }
+            n_miss = 0u;
+            for (uint32_t u = 0u; u < n_uniq; ++u) {
+                if (acc[u].hit) {
+                    st.cache_hits++;
+                } else {
+                    st.cache_misses++;
+                    miss_uniq[n_miss++] = u;
+                }
+            }
+            return true;
+        };
+
+        if (w->shortcut_prefetch) {
+            if (!launch_router_and_sync()) return false;
+            if (!plan_cache_and_collect_misses()) {
                 ergo_expert_cache_abort(w->cache);
                 return false;
             }
+            wave0_count = (n_miss > kStagingSlots) ? kStagingSlots : n_miss;
+            if (wave0_count > 0u) {
+                if (!submit_miss_wave(w, l, uniq, acc, miss_uniq, 0u, wave0_count,
+                                      misses, &wave0_sqes, &st, error, error_size)) {
+                    ergo_expert_cache_abort(w->cache);
+                    return false;
+                }
+            }
 
-            /* WHILE NVMe DMA STREAMS MISSES: run latent_down + GDP/DSA + shared expert + Pass-1 hits! */
-            if (!static_gemv_bf16(lw.ffn_latent_down, w->latent_in_bf16, w->shortcut_bf16, s) ||
-                !run_attention_block(w, l, error, error_size) ||
-                !nc5f_rocm_hc_read_rmsnorm(w->x_bf16, nullptr, w->streams_f32,
-                                           lw.hc_ffn_read, lw.ffn_norm,
-                                           NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
-                !static_gemv_bf16(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, s) ||
-                !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, NC5F_SHARED_INTERMEDIATE_SIZE,
-                                              NC5F_RELU_CLAMP, s) ||
-                !static_gemv_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, s) ||
-                false) {
+            /* Overlap latent_down + attention + shared FFN + Pass-1 hits while NVMe streams misses! */
+            if (!static_gemm_bf16(lw.ffn_latent_down, w->latent_in_bf16, w->shortcut_bf16, B, s) ||
+                !run_attention_block_batch(w, l, B, save_snapshots, error, error_size) ||
+                !hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
+                !static_gemm_bf16(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
+                !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, B * NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
+                !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, B, s)) {
                 ergo_expert_cache_abort(w->cache);
                 set_err(error, error_size, "overlap work failed L%u", l);
                 return false;
             }
-            for (uint32_t k = 0u; k < NC5F_EXPERTS_PER_TOKEN; ++k) {
-                if (acc[k].hit) {
-                    if (!run_expert_gemv(w, acc[k].source_slot, k, w->top10_w_h[k])) {
+            for (uint32_t u = 0u; u < n_uniq; ++u) {
+                if (acc[u].hit) {
+                    if (!run_unique_expert(w, acc[u].source_slot, uniq[u])) {
                         ergo_expert_cache_abort(w->cache);
-                        set_err(error, error_size, "pass-1 hit GEMV failed L%u", l);
+                        set_err(error, error_size, "pass-1 hit expert failed L%u", l);
                         return false;
                     }
                 }
             }
-            if (total_sqes > 0u) {
-                if (!drain_misses_and_compute_pass2(w, l, misses, n_miss, total_sqes, &st, error, error_size)) {
+            if (wave0_sqes > 0u) {
+                if (!drain_miss_wave(w, l, uniq, misses, wave0_count, wave0_sqes, &st, error, error_size)) {
+                    ergo_expert_cache_abort(w->cache);
+                    return false;
+                }
+            }
+            /* Rare cold-cache overflow waves (> 16 unique misses in one layer). */
+            for (uint32_t off = wave0_count; off < n_miss; off += kStagingSlots) {
+                if (hipStreamSynchronize(s) != hipSuccess) {
+                    ergo_expert_cache_abort(w->cache);
+                    set_err(error, error_size, "overflow wave sync failed L%u", l);
+                    return false;
+                }
+                const uint32_t wcnt = (n_miss - off > kStagingSlots) ? kStagingSlots : (n_miss - off);
+                uint32_t wsqes = 0u;
+                if (!submit_miss_wave(w, l, uniq, acc, miss_uniq, off, wcnt, misses, &wsqes, &st, error, error_size) ||
+                    !drain_miss_wave(w, l, uniq, misses, wcnt, wsqes, &st, error, error_size)) {
                     ergo_expert_cache_abort(w->cache);
                     return false;
                 }
             }
             if (!ergo_expert_cache_commit(w->cache, error, error_size)) return false;
         } else {
-            /* NO-PREFETCH A/B BASELINE:
-             * Run attention + shared expert FIRST, then router + blocking io_uring reads! */
-            if (!run_attention_block(w, l, error, error_size) ||
-                !nc5f_rocm_hc_read_rmsnorm(w->x_bf16, nullptr, w->streams_f32,
-                                           lw.hc_ffn_read, lw.ffn_norm,
-                                           NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
-                !static_gemv_bf16(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, s) ||
-                !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, NC5F_SHARED_INTERMEDIATE_SIZE,
-                                              NC5F_RELU_CLAMP, s) ||
-                !static_gemv_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, s) ||
-                !static_gemv_bf16(lw.ffn_latent_down, w->latent_in_bf16, w->shortcut_bf16, s) ||
-                !nc5f_rocm_f32_gemv_bf16_in(w->router_logits_f32, lw.ffn_gate_inp,
-                                            w->shortcut_bf16, NC5F_ROUTED_EXPERTS_PER_LAYER,
-                                            NC5F_HIDDEN_SIZE, s) ||
-                !nc5f_rocm_router_top10_f32(w->top10_ids_d, w->top10_w_d,
-                                            w->router_logits_f32, lw.exp_probs_b,
-                                            NC5F_ROUTED_EXPERTS_PER_LAYER,
-                                            NC5F_EXPERTS_PER_TOKEN, NC5F_EXPERT_WEIGHTS_SCALE, s) ||
-                hipEventRecord(w->router_ev, s) != hipSuccess ||
-                hipEventSynchronize(w->router_ev) != hipSuccess) {
-                set_err(error, error_size, "baseline attn/router failed L%u", l);
+            /* NO-PREFETCH A/B BASELINE */
+            if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size) ||
+                !hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
+                !static_gemm_bf16(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
+                !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, B * NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
+                !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, B, s) ||
+                !static_gemm_bf16(lw.ffn_latent_down, w->latent_in_bf16, w->shortcut_bf16, B, s)) {
+                set_err(error, error_size, "baseline attn/shared failed L%u", l);
                 return false;
             }
-            if (!ergo_expert_cache_plan(w->cache, moe_idx, w->top10_ids_h,
-                                        NC5F_EXPERTS_PER_TOKEN, acc, error, error_size) ||
-                !submit_layer_misses(w, l, acc, misses, &n_miss, &total_sqes, &st, error, error_size) ||
-                false) {
+            if (!launch_router_and_sync()) return false;
+            if (!plan_cache_and_collect_misses()) {
                 ergo_expert_cache_abort(w->cache);
                 return false;
             }
-            for (uint32_t k = 0u; k < NC5F_EXPERTS_PER_TOKEN; ++k) {
-                if (acc[k].hit) {
-                    if (!run_expert_gemv(w, acc[k].source_slot, k, w->top10_w_h[k])) {
+            for (uint32_t u = 0u; u < n_uniq; ++u) {
+                if (acc[u].hit) {
+                    if (!run_unique_expert(w, acc[u].source_slot, uniq[u])) {
                         ergo_expert_cache_abort(w->cache);
-                        set_err(error, error_size, "pass-1 hit GEMV failed L%u", l);
+                        set_err(error, error_size, "baseline hit expert failed L%u", l);
                         return false;
                     }
                 }
             }
-            if (total_sqes > 0u) {
-                if (!drain_misses_and_compute_pass2(w, l, misses, n_miss, total_sqes, &st, error, error_size)) {
+            for (uint32_t off = 0u; off < n_miss; off += kStagingSlots) {
+                if (off > 0u && hipStreamSynchronize(s) != hipSuccess) {
+                    ergo_expert_cache_abort(w->cache);
+                    return false;
+                }
+                const uint32_t wcnt = (n_miss - off > kStagingSlots) ? kStagingSlots : (n_miss - off);
+                uint32_t wsqes = 0u;
+                if (!submit_miss_wave(w, l, uniq, acc, miss_uniq, off, wcnt, misses, &wsqes, &st, error, error_size) ||
+                    !drain_miss_wave(w, l, uniq, misses, wcnt, wsqes, &st, error, error_size)) {
                     ergo_expert_cache_abort(w->cache);
                     return false;
                 }
@@ -1263,35 +1747,48 @@ extern "C" bool nc5f_worker_step_token(nc5f_worker     *w,
             if (!ergo_expert_cache_commit(w->cache, error, error_size)) return false;
         }
 
-        /* Latent RMSNorm + latent_up + shared merge + HC FFN write. */
-        if (!nc5f_rocm_sum10_rmsnorm_f32_to_bf16(w->latent_norm_bf16, w->latent_accum_f32,
-                                                lw.ffn_routed_norm, NC5F_MOE_LATENT_SIZE,
-                                                NC5F_EXPERTS_PER_TOKEN, NC5F_RMS_NORM_EPS, s) ||
-            !static_gemv_bf16(lw.ffn_latent_up, w->ffn_out_bf16, w->latent_norm_bf16, s) ||
-            !nc5f_rocm_add_bf16(w->ffn_out_bf16, w->ffn_out_bf16, w->shared_out_bf16,
-                                NC5F_HIDDEN_SIZE, s) ||
-            !nc5f_rocm_hc_write_bf16(w->streams_f32, lw.hc_ffn_mix, lw.hc_ffn_write,
-                                     w->ffn_out_bf16, NC5F_HIDDEN_SIZE, s)) {
+        const bool sum_ok = (B == 1u)
+            ? nc5f_rocm_sum10_rmsnorm_f32_to_bf16(w->latent_norm_bf16, w->latent_accum_f32,
+                                                  lw.ffn_routed_norm, NC5F_MOE_LATENT_SIZE,
+                                                  NC5F_EXPERTS_PER_TOKEN, NC5F_RMS_NORM_EPS, s)
+            : nc5f_rocm_sum10_rmsnorm_batch(w->latent_norm_bf16, w->latent_accum_f32,
+                                            lw.ffn_routed_norm, B, NC5F_MOE_LATENT_SIZE,
+                                            NC5F_EXPERTS_PER_TOKEN, NC5F_RMS_NORM_EPS, s);
+        if (!sum_ok ||
+            !static_gemm_bf16(lw.ffn_latent_up, w->ffn_out_bf16, w->latent_norm_bf16, B, s) ||
+            !nc5f_rocm_add_bf16(w->ffn_out_bf16, w->ffn_out_bf16, w->shared_out_bf16, B * NC5F_HIDDEN_SIZE, s) ||
+            !hc_write_dispatch(w->streams_f32, lw.hc_ffn_mix, lw.hc_ffn_write, w->ffn_out_bf16, B, s)) {
             set_err(error, error_size, "MoE merge/hc_write failed L%u", l);
             return false;
         }
     }
 
+    if (compute_logits || w->mtp.loaded) {
+        if (!hc_read_norm_dispatch(w->x_bf16, w->mtp.loaded ? w->h_final_f32 : nullptr,
+                                   w->streams_f32, w->hc_head_read_f32, w->output_norm_f32, B, s)) {
+            set_err(error, error_size, "final hc_read_rmsnorm failed");
+            return false;
+        }
+    }
+
     if (compute_logits) {
-        if (!nc5f_rocm_hc_read_rmsnorm(w->x_bf16, nullptr, w->streams_f32,
-                                       w->hc_head_read_f32, w->output_norm_f32,
-                                       NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
-            !static_gemv_f32(w->output_head, w->logits_f32, w->x_bf16, s) ||
-            !nc5f_rocm_argmax_f32(w->argmax_idx_d, w->argmax_val_d, w->logits_f32,
-                                  NC5F_VOCAB_SIZE, s) ||
-            hipStreamSynchronize(s) != hipSuccess) {
+        const bool lm_ok = static_gemm_f32(w->output_head, w->logits_f32, w->x_bf16, B, s);
+        const bool am_ok = (B == 1u)
+            ? nc5f_rocm_argmax_f32(w->argmax_idx_d, w->argmax_val_d, w->logits_f32, NC5F_VOCAB_SIZE, s)
+            : nc5f_rocm_argmax_f32_batch(w->argmax_idx_d, w->argmax_val_d, w->logits_f32, B, NC5F_VOCAB_SIZE, s);
+        if (!lm_ok || !am_ok || hipStreamSynchronize(s) != hipSuccess) {
             set_err(error, error_size, "lm_head/argmax failed");
             return false;
         }
-        st.next_token_id = *w->argmax_idx_h;
-        st.next_token_logit = *w->argmax_val_h;
-        if (out_logits_f32_opt) {
-            if (hipMemcpy(out_logits_f32_opt, w->logits_f32,
+        for (uint32_t b = 0u; b < B; ++b) {
+            if (out_next_ids) out_next_ids[b] = w->argmax_idx_h[b];
+            if (out_next_logits) out_next_logits[b] = w->argmax_val_h[b];
+        }
+        st.next_token_id = w->argmax_idx_h[B - 1u];
+        st.next_token_logit = w->argmax_val_h[B - 1u];
+        if (out_last_logits_f32_opt) {
+            if (hipMemcpy(out_last_logits_f32_opt,
+                          w->logits_f32 + static_cast<uint64_t>(B - 1u) * NC5F_VOCAB_SIZE,
                           NC5F_VOCAB_SIZE * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
                 set_err(error, error_size, "logits D2H failed");
                 return false;
@@ -1305,16 +1802,383 @@ extern "C" bool nc5f_worker_step_token(nc5f_worker     *w,
     }
 
     if (st.mzg2_misses > 0u) {
-        for (uint32_t ei = 0u; ei < NC5F_MOE_LAYER_COUNT * kStagingSlots; ++ei) {
+        for (uint32_t ei = 0u; ei < NC5F_MOE_LAYER_COUNT * kMaxUnique; ++ei) {
             if (w->mzg2_err_h[ei] != 0u) {
                 set_err(error, error_size, "MZG2 GPU decode error_flags=0x%x slot=%u", w->mzg2_err_h[ei], ei);
                 return false;
             }
         }
     }
-    w->seq_pos++;
+
+    w->seq_pos += B;
+    w->last_batch_B = B;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     st.total_ms = elapsed_ms(t0, t1);
     if (stats_out) *stats_out = st;
+    return true;
+}
+
+extern "C" bool nc5f_worker_step_token(nc5f_worker     *w,
+                                       uint32_t         token_id,
+                                       bool             compute_logits,
+                                       float           *out_logits_f32_opt,
+                                       nc5f_step_stats *stats_out,
+                                       char            *error,
+                                       size_t           error_size)
+{
+    uint32_t nid = 0u;
+    float nlog = 0.0f;
+    return nc5f_worker_step_batch(w, &token_id, 1u, compute_logits, false,
+                                  &nid, &nlog, out_logits_f32_opt, stats_out, error, error_size);
+}
+
+extern "C" bool nc5f_worker_rollback(nc5f_worker *w,
+                                     uint32_t     keep_count,
+                                     char        *error,
+                                     size_t       error_size)
+{
+    if (!w || !w->has_snapshots || keep_count == 0u || keep_count >= w->last_batch_B) {
+        set_err(error, error_size, "invalid rollback keep_count=%u (last_batch_B=%u)",
+                keep_count, w ? w->last_batch_B : 0u);
+        return false;
+    }
+    const uint32_t snap_idx = keep_count - 1u;
+    const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
+    const size_t ssm_bytes = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
+    for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
+        if (hipMemcpyAsync(w->gdp_conv_state[i], w->gdp_conv_snap[snap_idx][i], conv_bytes,
+                           hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+            hipMemcpyAsync(w->gdp_ssm_state[i], w->gdp_ssm_snap[snap_idx][i], ssm_bytes,
+                           hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "GDP rollback copy failed");
+            return false;
+        }
+    }
+    const uint32_t discard = w->last_batch_B - keep_count;
+    w->seq_pos -= discard;
+    w->last_batch_B = keep_count;
+    return true;
+}
+
+static bool run_mtp_step_internal(nc5f_worker *w,
+                                  uint32_t     token_id,
+                                  const float *h_in_f32_or_null,
+                                  uint32_t     pos,
+                                  bool         kv_only,
+                                  float       *out_h_f32,
+                                  uint32_t    *out_next_id,
+                                  float       *out_next_logit,
+                                  char        *error,
+                                  size_t       error_size)
+{
+    MtpLayer &m = w->mtp;
+    hipStream_t s = w->stream;
+    if (pos >= w->max_context) {
+        set_err(error, error_size, "MTP pos=%u >= max_context=%u", pos, w->max_context);
+        return false;
+    }
+    if (!nc5f_rocm_mtp_concat_enorm_hnorm_bf16(m.eh_bf16, w->token_embd_bf16, token_id,
+                                               h_in_f32_or_null, m.enorm, m.hnorm,
+                                               NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
+        !static_gemv_f32(m.eh_proj, m.x_f32, m.eh_bf16, s) ||
+        !nc5f_rocm_rmsnorm_f32_dual(w->x_bf16, nullptr, m.x_f32, m.attn_norm,
+                                    NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
+        !static_gemv_bf16(m.attn_k, w->dsa_k, w->x_bf16, s) ||
+        !static_gemv_bf16(m.attn_v, w->dsa_v, w->x_bf16, s) ||
+        !static_gemv_bf16(m.indexer_k, w->dsa_idx_k_raw, w->x_bf16, s) ||
+        !nc5f_rocm_dsa_kv_append(m.k_cache, m.v_cache, m.idx_k,
+                                 w->dsa_k, w->dsa_v, w->dsa_idx_k_raw,
+                                 m.indexer_k_norm_w, m.indexer_k_norm_b,
+                                 pos, NC5F_LAYER_NORM_EPS, s)) {
+        set_err(error, error_size, "MTP eh/kv_append failed pos=%u", pos);
+        return false;
+    }
+
+    if (kv_only) return true;
+
+    const uint32_t n_kv = pos + 1u;
+    if (!static_gemv_bf16(m.attn_q, w->dsa_q, w->x_bf16, s)) {
+        set_err(error, error_size, "MTP attn_q failed");
+        return false;
+    }
+    const int32_t *idx_ptr = nullptr;
+    uint32_t n_active = n_kv;
+    if (n_kv > NC5F_DSA_INDEXER_TOP_K) {
+        if (!nc5f_rocm_layernorm_bf16_to_bf16(w->dsa_q_ln, w->x_bf16,
+                                              m.indexer_q_norm_w, m.indexer_q_norm_b,
+                                              NC5F_HIDDEN_SIZE, NC5F_LAYER_NORM_EPS, s) ||
+            !static_gemv_bf16(m.indexer_q_b, w->dsa_idx_q, w->dsa_q_ln, s) ||
+            !nc5f_rocm_f32_gemv_bf16_in(w->dsa_idx_w, m.indexer_proj, w->x_bf16,
+                                        NC5F_DSA_INDEXER_HEADS, NC5F_HIDDEN_SIZE, s) ||
+            !nc5f_rocm_dsa_indexer_top_k(w->dsa_topk_idx, w->dsa_idx_scores,
+                                         w->dsa_idx_q, m.idx_k, w->dsa_idx_w,
+                                         n_kv, NC5F_DSA_INDEXER_TOP_K, s)) {
+            set_err(error, error_size, "MTP DSA indexer failed");
+            return false;
+        }
+        idx_ptr = w->dsa_topk_idx;
+        n_active = NC5F_DSA_INDEXER_TOP_K;
+    }
+
+    if (!nc5f_rocm_dsa_mqa_decode_bf16(w->dsa_attn_val, w->dsa_q, m.k_cache, m.v_cache,
+                                       idx_ptr, n_active, s) ||
+        !static_gemv_bf16(m.attn_output, w->attn_out_bf16, w->dsa_attn_val, s) ||
+        !nc5f_rocm_add_f32_bf16(m.res_f32, m.x_f32, w->attn_out_bf16, NC5F_HIDDEN_SIZE, s) ||
+        !nc5f_rocm_rmsnorm_f32_dual(w->x_bf16, nullptr, m.res_f32, m.ffn_norm,
+                                    NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s)) {
+        set_err(error, error_size, "MTP attn/ffn_norm failed");
+        return false;
+    }
+
+    /* Shared FFN + router + latent_down (blk.52 has no ffn_pre_exp_norm, so routed = cur). */
+    if (!static_gemv_bf16(m.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, s) ||
+        !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
+        !static_gemv_bf16(m.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, s) ||
+        !static_gemv_bf16(m.ffn_latent_down, w->latent_in_bf16, w->x_bf16, s) ||
+        !nc5f_rocm_f32_gemv_bf16_in(w->router_logits_f32, m.ffn_gate_inp, w->x_bf16,
+                                    NC5F_ROUTED_EXPERTS_PER_LAYER, NC5F_HIDDEN_SIZE, s) ||
+        !nc5f_rocm_router_top10_f32(w->top10_ids_d, w->top10_w_d, w->router_logits_f32,
+                                    m.exp_probs_b, NC5F_ROUTED_EXPERTS_PER_LAYER,
+                                    NC5F_EXPERTS_PER_TOKEN, NC5F_EXPERT_WEIGHTS_SCALE, s) ||
+        hipEventRecord(w->router_ev, s) != hipSuccess ||
+        hipEventSynchronize(w->router_ev) != hipSuccess) {
+        set_err(error, error_size, "MTP shared/router failed");
+        return false;
+    }
+
+    /* Run 10 resident MXFP4 experts (zero SSD I/O!). */
+    for (uint32_t k = 0u; k < NC5F_EXPERTS_PER_TOKEN; ++k) {
+        const uint8_t *base = m.experts + static_cast<uint64_t>(w->top10_ids_h[k]) * NC5F_EXPERT_TOTAL_BYTES;
+        const uint8_t *up_pk = base;
+        const uint8_t *up_sc = base + NC5F_EXPERT_UP_PACKED_BYTES;
+        const uint8_t *dn_pk = up_sc + NC5F_EXPERT_UP_SCALE_BYTES;
+        const uint8_t *dn_sc = dn_pk + NC5F_EXPERT_DOWN_PACKED_BYTES;
+        float *dst = w->latent_accum_f32 + static_cast<uint64_t>(k) * NC5F_MOE_LATENT_SIZE;
+        if (!nc5f_rocm_fast_mxfp4_gemv_bf16(w->exp_inter_bf16, up_pk, up_sc, w->latent_in_bf16,
+                                            NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE, true, s) ||
+            !nc5f_rocm_fast_mxfp4_gemv_write_f32(dst, dn_pk, dn_sc, w->exp_inter_bf16,
+                                                 NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE,
+                                                 w->top10_w_h[k], s)) {
+            set_err(error, error_size, "MTP routed expert GEMV failed");
+            return false;
+        }
+    }
+
+    if (!nc5f_rocm_sum10_rmsnorm_f32_to_bf16(w->latent_norm_bf16, w->latent_accum_f32,
+                                            m.ffn_routed_norm, NC5F_MOE_LATENT_SIZE,
+                                            NC5F_EXPERTS_PER_TOKEN, NC5F_RMS_NORM_EPS, s) ||
+        !static_gemv_bf16(m.ffn_latent_up, w->ffn_out_bf16, w->latent_norm_bf16, s) ||
+        !nc5f_rocm_add3_f32_bf16(m.cur_out_f32, m.res_f32, w->shared_out_bf16, w->ffn_out_bf16,
+                                 NC5F_HIDDEN_SIZE, s) ||
+        !nc5f_rocm_rmsnorm_f32_dual(w->x_bf16, out_h_f32, m.cur_out_f32, m.shared_head_norm,
+                                    NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
+        !static_gemv_f32(w->output_head, w->logits_f32, w->x_bf16, s) ||
+        !nc5f_rocm_argmax_f32(w->argmax_idx_d, w->argmax_val_d, w->logits_f32, NC5F_VOCAB_SIZE, s) ||
+        hipStreamSynchronize(s) != hipSuccess) {
+        set_err(error, error_size, "MTP head/argmax failed");
+        return false;
+    }
+
+    if (out_next_id) *out_next_id = w->argmax_idx_h[0];
+    if (out_next_logit) *out_next_logit = w->argmax_val_h[0];
+    return true;
+}
+
+extern "C" bool nc5f_worker_prefill(nc5f_worker     *w,
+                                    const uint32_t  *prompt_ids,
+                                    size_t           n_prompt,
+                                    bool             use_batch,
+                                    uint32_t        *out_first_token,
+                                    float           *out_first_logit,
+                                    nc5f_step_stats *stats_out,
+                                    char            *error,
+                                    size_t           error_size)
+{
+    if (!w || !prompt_ids || n_prompt == 0u) {
+        set_err(error, error_size, "invalid nc5f_worker_prefill args");
+        return false;
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    nc5f_step_stats tot{};
+
+    const uint32_t max_chunk = use_batch ? kMaxBatch : 1u;
+    size_t pos = 0u;
+    uint32_t last_tok = 0u;
+    float last_logit = 0.0f;
+
+    while (pos < n_prompt) {
+        uint32_t chunk = static_cast<uint32_t>(n_prompt - pos);
+        if (chunk > max_chunk) chunk = max_chunk;
+        const bool is_last = (pos + chunk == n_prompt);
+
+        uint32_t nids[kMaxBatch]{};
+        float nlogs[kMaxBatch]{};
+        nc5f_step_stats cst{};
+        if (!nc5f_worker_step_batch(w, prompt_ids + pos, chunk, is_last, false,
+                                    nids, nlogs, nullptr, &cst, error, error_size)) {
+            return false;
+        }
+        tot.router_sync_ms += cst.router_sync_ms;
+        tot.io_wait_ms += cst.io_wait_ms;
+        tot.cache_hits += cst.cache_hits;
+        tot.cache_misses += cst.cache_misses;
+        tot.mzg2_misses += cst.mzg2_misses;
+        tot.raw_misses += cst.raw_misses;
+        tot.unique_experts += cst.unique_experts;
+
+        if (is_last) {
+            last_tok = nids[chunk - 1u];
+            last_logit = nlogs[chunk - 1u];
+        }
+
+        if (w->mtp.loaded) {
+            for (uint32_t j = 0u; j < chunk; ++j) {
+                const uint32_t abs_pos = static_cast<uint32_t>(pos + j);
+                const float *h_prev = nullptr;
+                if (abs_pos == 0u) {
+                    h_prev = nullptr;
+                } else if (j == 0u) {
+                    h_prev = w->mtp.pending_h_f32;
+                } else {
+                    h_prev = w->h_final_f32 + static_cast<uint64_t>(j - 1u) * NC5F_HIDDEN_SIZE;
+                }
+                if (!run_mtp_step_internal(w, prompt_ids[abs_pos], h_prev, abs_pos, true,
+                                           nullptr, nullptr, nullptr, error, error_size)) {
+                    return false;
+                }
+            }
+            if (hipMemcpyAsync(w->mtp.pending_h_f32,
+                               w->h_final_f32 + static_cast<uint64_t>(chunk - 1u) * NC5F_HIDDEN_SIZE,
+                               NC5F_HIDDEN_SIZE * sizeof(float), hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+                hipStreamSynchronize(w->stream) != hipSuccess) {
+                set_err(error, error_size, "MTP prefill pending_h copy failed");
+                return false;
+            }
+            w->mtp.kv_pos = static_cast<uint32_t>(pos + chunk);
+        }
+        pos += chunk;
+    }
+
+    if (out_first_token) *out_first_token = last_tok;
+    if (out_first_logit) *out_first_logit = last_logit;
+    tot.next_token_id = last_tok;
+    tot.next_token_logit = last_logit;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    tot.total_ms = elapsed_ms(t0, t1);
+    if (stats_out) *stats_out = tot;
+    return true;
+}
+
+extern "C" bool nc5f_worker_speculate_step(nc5f_worker     *w,
+                                           uint32_t         last_token,
+                                           uint32_t         K,
+                                           nc5f_spec_stats *stats_out,
+                                           char            *error,
+                                           size_t           error_size)
+{
+    if (!w || !w->mtp.loaded || K == 0u || K >= kMaxBatch) {
+        set_err(error, error_size, "invalid nc5f_worker_speculate_step args (mtp=%d K=%u)",
+                w ? (int)w->mtp.loaded : 0, K);
+        return false;
+    }
+    if (w->seq_pos + K + 1u > w->max_context) {
+        set_err(error, error_size, "speculate exceeds max_context");
+        return false;
+    }
+
+    struct timespec t0, td0, td1, tv0, tv1, tr0, tr1, tc0, tc1, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    nc5f_spec_stats sp{};
+    sp.k_drafted = K;
+
+    const uint32_t pos0 = w->seq_pos;
+
+    /* 1. Draft K tokens sequentially on resident blk.52 + trunk output_head. */
+    clock_gettime(CLOCK_MONOTONIC, &td0);
+    uint32_t draft_ids[kMaxBatch]{};
+    float draft_logits[kMaxBatch]{};
+    for (uint32_t d = 0u; d < K; ++d) {
+        const uint32_t tok_in = (d == 0u) ? last_token : draft_ids[d - 1u];
+        const float *h_in = (d == 0u) ? w->mtp.pending_h_f32
+                                      : ((d & 1u) ? w->mtp.draft_h_a_f32 : w->mtp.draft_h_b_f32);
+        float *h_out = ((d & 1u) == 0u) ? w->mtp.draft_h_a_f32 : w->mtp.draft_h_b_f32;
+        if (!run_mtp_step_internal(w, tok_in, h_in, pos0 + d, false,
+                                   h_out, &draft_ids[d], &draft_logits[d], error, error_size)) {
+            return false;
+        }
+        sp.draft_ids[d] = draft_ids[d];
+    }
+    clock_gettime(CLOCK_MONOTONIC, &td1);
+    sp.draft_ms = elapsed_ms(td0, td1);
+
+    /* 2. Verify [last_token, draft_0 .. draft_{K-1}] in ONE B=K+1 batched trunk pass. */
+    clock_gettime(CLOCK_MONOTONIC, &tv0);
+    uint32_t verify_toks[kMaxBatch];
+    verify_toks[0] = last_token;
+    for (uint32_t d = 0u; d < K; ++d) verify_toks[d + 1u] = draft_ids[d];
+
+    uint32_t next_ids[kMaxBatch]{};
+    float next_logits[kMaxBatch]{};
+    nc5f_step_stats vst{};
+    if (!nc5f_worker_step_batch(w, verify_toks, K + 1u, true, true,
+                                next_ids, next_logits, nullptr, &vst, error, error_size)) {
+        return false;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &tv1);
+    sp.verify_ms = elapsed_ms(tv0, tv1);
+    sp.verify_io_wait_ms = vst.io_wait_ms;
+    sp.verify_router_ms = vst.router_sync_ms;
+    sp.cache_hits = vst.cache_hits;
+    sp.cache_misses = vst.cache_misses;
+    sp.mzg2_misses = vst.mzg2_misses;
+    sp.raw_misses = vst.raw_misses;
+    sp.unique_experts = vst.unique_experts;
+
+    /* 3. Exact greedy acceptance. */
+    uint32_t a = 0u;
+    while (a < K && next_ids[a] == draft_ids[a]) {
+        a++;
+    }
+    sp.accepted_drafts = a;
+    sp.emitted_tokens = a + 1u;
+    for (uint32_t j = 0u; j <= a; ++j) {
+        sp.emitted_ids[j] = next_ids[j];
+        sp.emitted_logits[j] = next_logits[j];
+    }
+
+    /* 4. Rollback trunk GDP/DSA state if a < K. */
+    clock_gettime(CLOCK_MONOTONIC, &tr0);
+    if (a < K) {
+        if (!nc5f_worker_rollback(w, a + 1u, error, error_size)) {
+            return false;
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &tr1);
+    sp.rollback_ms = elapsed_ms(tr0, tr1);
+
+    /* 5. Exact MTP KV catch-up for pos0 + 1 .. pos0 + a (pos0 already exact from d=0!) + save pending_h. */
+    clock_gettime(CLOCK_MONOTONIC, &tc0);
+    for (uint32_t j = 1u; j <= a; ++j) {
+        if (!run_mtp_step_internal(w, draft_ids[j - 1u],
+                                   w->h_final_f32 + static_cast<uint64_t>(j - 1u) * NC5F_HIDDEN_SIZE,
+                                   pos0 + j, true, nullptr, nullptr, nullptr, error, error_size)) {
+            return false;
+        }
+    }
+    if (hipMemcpyAsync(w->mtp.pending_h_f32,
+                       w->h_final_f32 + static_cast<uint64_t>(a) * NC5F_HIDDEN_SIZE,
+                       NC5F_HIDDEN_SIZE * sizeof(float), hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+        hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "MTP catch-up sync failed");
+        return false;
+    }
+    w->mtp.kv_pos = pos0 + a + 1u;
+    clock_gettime(CLOCK_MONOTONIC, &tc1);
+    sp.mtp_catchup_ms = elapsed_ms(tc0, tc1);
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    sp.total_ms = elapsed_ms(t0, t1);
+    if (stats_out) *stats_out = sp;
     return true;
 }

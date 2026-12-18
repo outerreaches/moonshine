@@ -1,0 +1,174 @@
+#ifndef NC5F_BATCH_OPS_H
+#define NC5F_BATCH_OPS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Small-batch (B = 1..4) weight-reuse HIP kernels for Mistral 5 Flash MTP verification
+ * (K = 1, 2, 3 -> B = 2, 3, 4 tokens verified in a single trunk pass) plus MTP blk.52 ops.
+ *
+ * Every weight matrix is read ONCE from unified memory across all B tokens in the batch,
+ * preserving bit-exact per-token reduction order.
+ */
+#define NC5F_MAX_VERIFY_BATCH 4u
+
+typedef struct {
+    uint32_t count;                            /* 1..4 tokens sharing this expert */
+    uint32_t tok_idx[NC5F_MAX_VERIFY_BATCH];   /* token index in [0..B-1] */
+    uint32_t k_idx[NC5F_MAX_VERIFY_BATCH];     /* slot index in [0..9] */
+    float    weight[NC5F_MAX_VERIFY_BATCH];    /* routing weight for each token */
+} nc5f_expert_group;
+
+bool nc5f_rocm_q8_128_gemm_b_bf16(uint16_t       *out_bf16,
+                                  const int8_t   *q8,
+                                  const float    *scales,
+                                  const uint16_t *input_bf16,
+                                  uint32_t        B,
+                                  uint32_t        rows,
+                                  uint32_t        cols,
+                                  void           *stream);
+
+bool nc5f_rocm_q8_128_gemm_b_f32(float          *out_f32,
+                                 const int8_t   *q8,
+                                 const float    *scales,
+                                 const uint16_t *input_bf16,
+                                 uint32_t        B,
+                                 uint32_t        rows,
+                                 uint32_t        cols,
+                                 void           *stream);
+
+bool nc5f_rocm_bf16_gemm_b_bf16(uint16_t       *out_bf16,
+                                const uint16_t *weights,
+                                const uint16_t *input_bf16,
+                                uint32_t        B,
+                                uint32_t        rows,
+                                uint32_t        cols,
+                                void           *stream);
+
+bool nc5f_rocm_bf16_gemm_b_f32(float          *out_f32,
+                               const uint16_t *weights,
+                               const uint16_t *input_bf16,
+                               uint32_t        B,
+                               uint32_t        rows,
+                               uint32_t        cols,
+                               void           *stream);
+
+bool nc5f_rocm_f32_gemm_b_bf16_in(float          *out_f32,
+                                  const float    *weights_f32,
+                                  const uint16_t *input_bf16,
+                                  uint32_t        B,
+                                  uint32_t        rows,
+                                  uint32_t        cols,
+                                  void           *stream);
+
+/* Grouped MXFP4 routed expert execution across 1..4 tokens sharing one expert (reads weights ONCE!). */
+bool nc5f_rocm_mxfp4_expert_grouped(uint16_t               *inter_Bx7168,
+                                    float                  *latent_slots_Bx10x1536,
+                                    const uint8_t          *expert_slot_base,
+                                    const uint16_t         *latent_in_Bx1536,
+                                    const nc5f_expert_group *grp,
+                                    void                   *stream);
+
+/* Batched HC / norm / router / argmax (B = 1..4). */
+bool nc5f_rocm_embed_init_hc_batch(float          *streams_Bx3xH,
+                                   const uint16_t *token_embd_bf16,
+                                   const uint32_t *token_ids_host,
+                                   uint32_t        B,
+                                   uint32_t        hidden_size,
+                                   void           *stream);
+
+bool nc5f_rocm_hc_read_rmsnorm_batch(uint16_t    *out_bf16,
+                                     float       *out_f32_opt,
+                                     const float *streams_Bx3xH,
+                                     const float *hc_read_f32,
+                                     const float *norm_w_f32,
+                                     uint32_t     B,
+                                     uint32_t     hidden_size,
+                                     float        eps,
+                                     void        *stream);
+
+bool nc5f_rocm_hc_write_bf16_batch(float          *streams_Bx3xH,
+                                   const float    *hc_mix_f32,
+                                   const float    *hc_write_f32,
+                                   const uint16_t *update_BxH,
+                                   uint32_t        B,
+                                   uint32_t        hidden_size,
+                                   void           *stream);
+
+bool nc5f_rocm_sum10_rmsnorm_batch(uint16_t    *out_BxD,
+                                   const float *slots_Bx10xD,
+                                   const float *weight_f32,
+                                   uint32_t     B,
+                                   uint32_t     dim,
+                                   uint32_t     n_slots,
+                                   float        eps,
+                                   void        *stream);
+
+bool nc5f_rocm_router_top10_batch(uint16_t    *out_ids_Bx10,
+                                  float       *out_w_Bx10,
+                                  const float *logits_BxE,
+                                  const float *exp_probs_b,
+                                  uint32_t     B,
+                                  uint32_t     n_experts,
+                                  uint32_t     top_k,
+                                  float        weight_scale,
+                                  void        *stream);
+
+bool nc5f_rocm_argmax_f32_batch(uint32_t    *out_ids_B,
+                                float       *out_vals_B,
+                                const float *logits_BxV,
+                                uint32_t     B,
+                                uint32_t     vocab_size,
+                                void        *stream);
+
+/* MTP blk.52 helpers */
+bool nc5f_rocm_mtp_concat_enorm_hnorm_bf16(uint16_t       *out_2H_bf16,
+                                           const uint16_t *token_embd_bf16,
+                                           uint32_t        token_id,
+                                           const float    *h_f32_or_null, /* NULL -> zeros */
+                                           const float    *enorm_w_f32,
+                                           const float    *hnorm_w_f32,
+                                           uint32_t        hidden_size,
+                                           float           eps,
+                                           void           *stream);
+
+bool nc5f_rocm_rmsnorm_bf16_to_bf16(uint16_t       *out_bf16,
+                                    float          *out_f32_opt,
+                                    const uint16_t *x_bf16,
+                                    const float    *weight_f32,
+                                    uint32_t        dim,
+                                    float           eps,
+                                    void           *stream);
+
+bool nc5f_rocm_add_f32_bf16(float          *dst_f32,
+                            const float    *a_f32,
+                            const uint16_t *b_bf16,
+                            uint32_t        count,
+                            void           *stream);
+
+bool nc5f_rocm_add3_f32_bf16(float          *dst_f32,
+                             const float    *a_f32,
+                             const uint16_t *b_bf16,
+                             const uint16_t *c_bf16,
+                             uint32_t        count,
+                             void           *stream);
+
+bool nc5f_rocm_rmsnorm_f32_dual(uint16_t    *out_bf16,
+                                float       *out_f32_opt,
+                                const float *x_f32,
+                                const float *weight_f32,
+                                uint32_t     dim,
+                                float        eps,
+                                void        *stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

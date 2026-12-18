@@ -3,6 +3,7 @@
 
 #include "ergo_expert_cache.h"
 #include "nc5f_architecture.h"
+#include "nc5f_batch_ops.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -18,6 +19,7 @@ typedef struct {
     const char        *model_dir;          /* Required: 6-shard Flash GGUF directory */
     const char        *mzg2_dir;           /* Optional: partial or full MZG2 directory */
     const char        *mzg2_dir2;          /* Optional: second MZG2 dir (mirror or split) */
+    const char        *mtp_gguf_path;      /* Optional: mtp-NemoChonk-Flash-*-BF16.gguf */
     bool               mzg2_dir2_is_mirror;/* true = dual-NVMe mirror, false = split layers */
     uint32_t           drive0_pct;         /* Mirror split % (10..90, default 50) */
     uint32_t           max_context;        /* DSA KV cache capacity (e.g. 8192..65536) */
@@ -27,6 +29,7 @@ typedef struct {
     bool               static_q8;          /* Quantize BF16 static matmuls to Q8_128 */
     bool               shortcut_prefetch;  /* true = early-router io_uring prefetch before attn */
     bool               force_raw_gguf;     /* Ignore mzg2_dir even if provided (for A/B) */
+    bool               enable_rollback;    /* Allocate 3 GDP rollback snapshots even without MTP */
 } nc5f_worker_config;
 
 typedef struct {
@@ -37,9 +40,31 @@ typedef struct {
     uint32_t cache_misses;
     uint32_t mzg2_misses;
     uint32_t raw_misses;
+    uint32_t unique_experts;  /* Sum of unique routed experts across 36 MoE layers */
     uint32_t next_token_id;
     float    next_token_logit;
 } nc5f_step_stats;
+
+typedef struct {
+    double   total_ms;
+    double   draft_ms;
+    double   verify_ms;
+    double   verify_io_wait_ms;
+    double   verify_router_ms;
+    double   rollback_ms;
+    double   mtp_catchup_ms;
+    uint32_t k_drafted;
+    uint32_t accepted_drafts; /* 0..K */
+    uint32_t emitted_tokens;  /* accepted_drafts + 1 */
+    uint32_t cache_hits;
+    uint32_t cache_misses;
+    uint32_t mzg2_misses;
+    uint32_t raw_misses;
+    uint32_t unique_experts;
+    uint32_t draft_ids[NC5F_MAX_VERIFY_BATCH];
+    uint32_t emitted_ids[NC5F_MAX_VERIFY_BATCH];
+    float    emitted_logits[NC5F_MAX_VERIFY_BATCH];
+} nc5f_spec_stats;
 
 bool nc5f_worker_create(nc5f_worker             **out,
                         const nc5f_worker_config *cfg,
@@ -48,11 +73,13 @@ bool nc5f_worker_create(nc5f_worker             **out,
 
 void nc5f_worker_destroy(nc5f_worker *w);
 
-/* Runtime A/B toggle for Shortcut-MoE prefetch (no model reload needed!). */
+bool nc5f_worker_has_mtp(const nc5f_worker *w);
+
+/* Runtime A/B toggles (no model reload needed!). */
 void nc5f_worker_set_shortcut_prefetch(nc5f_worker *w, bool enabled);
 void nc5f_worker_set_force_raw(nc5f_worker *w, bool force_raw);
 
-/* Reset KV + GDP recurrent state for a fresh prompt (optionally reset expert cache too). */
+/* Reset KV + GDP + MTP state for a fresh prompt (optionally reset expert cache too). */
 bool nc5f_worker_reset_state(nc5f_worker *w, bool reset_cache, char *error, size_t error_size);
 
 /*
@@ -67,6 +94,60 @@ bool nc5f_worker_step_token(nc5f_worker     *w,
                             nc5f_step_stats *stats,
                             char            *error,
                             size_t           error_size);
+
+/*
+ * Run B in [1..4] consecutive tokens through all 52 layers with weight-reuse static GEMMs
+ * and grouped MXFP4 routed expert execution. Advances seq_pos by B.
+ * If save_snapshots is true (requires MTP or enable_rollback), saves post-token GDP state
+ * snapshots for keep_count in [1..B-1] so nc5f_worker_rollback() can restore cleanly.
+ */
+bool nc5f_worker_step_batch(nc5f_worker     *w,
+                            const uint32_t  *token_ids,
+                            uint32_t         B,
+                            bool             compute_logits,
+                            bool             save_snapshots,
+                            uint32_t        *out_next_ids,
+                            float           *out_next_logits,
+                            float           *out_last_logits_f32_opt,
+                            nc5f_step_stats *stats,
+                            char            *error,
+                            size_t           error_size);
+
+/*
+ * Roll back the most recent save_snapshots=true batch step to keep only `keep_count`
+ * tokens (1 <= keep_count < last_batch_B). Restores GDP state and rewinds seq_pos.
+ */
+bool nc5f_worker_rollback(nc5f_worker *w,
+                          uint32_t     keep_count,
+                          char        *error,
+                          size_t       error_size);
+
+/*
+ * Batched prefill (B <= 4) over prompt_ids[0..n_prompt-1] plus exact MTP KV catch-up
+ * when MTP is loaded. Produces the first generated token and leaves MTP ready to draft.
+ */
+bool nc5f_worker_prefill(nc5f_worker     *w,
+                         const uint32_t  *prompt_ids,
+                         size_t           n_prompt,
+                         bool             use_batch,
+                         uint32_t        *out_first_token,
+                         float           *out_first_logit,
+                         nc5f_step_stats *stats,
+                         char            *error,
+                         size_t           error_size);
+
+/*
+ * One native MTP speculative step: drafts K in [1..3] tokens using resident blk.52 +
+ * shared trunk output_head, verifies [last_token, draft_0..draft_{K-1}] in a single B=K+1
+ * trunk pass, greedily accepts a in [0..K] drafts + 1 bonus token, rolls back GDP/DSA if a < K,
+ * and catches up MTP KV for accepted tokens.
+ */
+bool nc5f_worker_speculate_step(nc5f_worker     *w,
+                                uint32_t         last_token,
+                                uint32_t         K,
+                                nc5f_spec_stats *stats,
+                                char            *error,
+                                size_t           error_size);
 
 uint64_t nc5f_worker_vm_swap_kib(void);
 uint64_t nc5f_worker_vm_rss_kib(void);
