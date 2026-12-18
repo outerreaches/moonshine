@@ -1,0 +1,1454 @@
+#include "ergo_openai.h"
+#include "nc5f_tokenizer.h"
+#include "nc5f_worker.h"
+extern "C" {
+#include "k3_json.h"
+#include "k3_server_slot.h"
+}
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr uint16_t kDefaultPort      = 8080u;
+constexpr uint32_t kDefaultMaxOutput = 8192u;
+constexpr uint32_t kMaxOutputCap     = 65536u;
+constexpr size_t   kMaxHeaders       = 64u * 1024u;
+constexpr size_t   kMaxBody          = 16u * 1024u * 1024u;
+constexpr int      kSocketTimeoutSec = 30;
+
+volatile sig_atomic_t g_stop      = 0;
+volatile int          g_listen_fd = -1;
+
+void on_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+    if (g_listen_fd >= 0) {
+        (void)shutdown(g_listen_fd, SHUT_RDWR);
+    }
+}
+
+double elapsed_s(struct timespec a, struct timespec b)
+{
+    return (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) * 1e-9;
+}
+
+struct ServerConfig {
+    nc5f_worker_config worker;
+    const char        *host;
+    const char        *api_key;
+    const char        *model_id;
+    const char        *reasoning_effort;
+    uint16_t           port;
+    uint32_t           max_output_tokens;
+    uint32_t           mtp_k;
+    bool               mtp_k_set;
+};
+
+struct HttpRequest {
+    char   method[16];
+    char   path[2048];
+    char  *body;
+    size_t body_size;
+    char  *authorization;
+};
+
+void http_request_free(HttpRequest *r)
+{
+    if (!r) return;
+    free(r->body);
+    free(r->authorization);
+    memset(r, 0, sizeof *r);
+}
+
+struct ServerState {
+    ServerConfig         cfg;
+    nc5f_tokenizer      *tok;
+    nc5f_worker         *worker;
+    char                 system_fingerprint[128];
+    float               *host_logits; /* [NC5F_VOCAB_SIZE] for temperature > 0 */
+
+    pthread_mutex_t      mu;
+    pthread_cond_t       cv;
+    k3_server_slot_state slot;
+    bool                 ready;
+    bool                 quarantined;
+    uint64_t             completion_seq;
+    uint64_t             requests_served;
+    uint64_t             total_prompt_tokens;
+    uint64_t             total_completion_tokens;
+
+    int                  pending_fd;
+    HttpRequest          pending_req;
+    bool                 has_pending;
+};
+
+/* ---------------- Socket & HTTP I/O helpers ---------------- */
+
+bool write_all_fd(int fd, const void *buf, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0u;
+    while (sent < n) {
+        ssize_t w = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        sent += (size_t)w;
+    }
+    return true;
+}
+
+bool client_disconnected(int fd)
+{
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLERR | POLLHUP;
+    pfd.revents = 0;
+    const int r = poll(&pfd, 1, 0);
+    if (r < 0) return errno != EINTR;
+    if (r == 0) return false;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char b = 0;
+        ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+    }
+    return false;
+}
+
+void send_http_json(int fd, int status, const char *status_text,
+                    const char *body, size_t body_len)
+{
+    char hdr[512];
+    const int n = snprintf(
+        hdr, sizeof hdr,
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %zu\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        status, status_text, body_len);
+    if (n > 0) {
+        (void)write_all_fd(fd, hdr, (size_t)n);
+        if (body && body_len > 0u) (void)write_all_fd(fd, body, body_len);
+    }
+}
+
+void send_http_cors_options(int fd)
+{
+    static const char kResp[] =
+        "HTTP/1.1 204 No Content\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    (void)write_all_fd(fd, kResp, sizeof(kResp) - 1u);
+}
+
+void send_http_error(int fd, int status, const char *status_text,
+                     const char *type, const char *code, const char *msg)
+{
+    char *json = NULL;
+    size_t len = 0u;
+    if (ergo_openai_build_error_json(type, code, msg, &json, &len)) {
+        send_http_json(fd, status, status_text, json, len);
+        free(json);
+    } else {
+        static const char kFallback[] = "{\"error\":{\"message\":\"internal error\"}}";
+        send_http_json(fd, status, status_text, kFallback, sizeof(kFallback) - 1u);
+    }
+}
+
+bool send_sse_headers(int fd)
+{
+    static const char kHdr[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "\r\n";
+    return write_all_fd(fd, kHdr, sizeof(kHdr) - 1u);
+}
+
+bool read_http_request(int fd, HttpRequest *req, int *out_err_status)
+{
+    memset(req, 0, sizeof *req);
+    *out_err_status = 400;
+
+    char *buf = (char *)malloc(kMaxHeaders + 1u);
+    if (!buf) { *out_err_status = 500; return false; }
+    size_t got = 0u;
+    char *hdr_end = NULL;
+    while (got < kMaxHeaders) {
+        ssize_t n = recv(fd, buf + got, kMaxHeaders - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { free(buf); return false; }
+        got += (size_t)n;
+        buf[got] = '\0';
+        hdr_end = strstr(buf, "\r\n\r\n");
+        if (hdr_end) break;
+    }
+    if (!hdr_end) {
+        free(buf);
+        *out_err_status = 431;
+        return false;
+    }
+    const size_t hdr_len = (size_t)(hdr_end - buf) + 4u;
+
+    char *line_end = strstr(buf, "\r\n");
+    if (!line_end) { free(buf); return false; }
+    *line_end = '\0';
+    char ver[32];
+    if (sscanf(buf, "%15s %2047s %31s", req->method, req->path, ver) != 3) {
+        free(buf);
+        return false;
+    }
+    char *q = strchr(req->path, '?');
+    if (q) *q = '\0';
+
+    size_t content_length = 0u;
+    char *p = line_end + 2u;
+    while (p < hdr_end) {
+        char *next = strstr(p, "\r\n");
+        if (!next) break;
+        *next = '\0';
+        if (strncasecmp(p, "Content-Length:", 15) == 0) {
+            content_length = strtoull(p + 15, NULL, 10);
+        } else if (strncasecmp(p, "Authorization:", 14) == 0) {
+            const char *v = p + 14;
+            while (*v == ' ' || *v == '\t') v++;
+            free(req->authorization);
+            req->authorization = strdup(v);
+        }
+        p = next + 2u;
+    }
+
+    if (content_length > kMaxBody) {
+        free(buf);
+        http_request_free(req);
+        *out_err_status = 413;
+        return false;
+    }
+    if (content_length > 0u) {
+        req->body = (char *)malloc(content_length + 1u);
+        if (!req->body) {
+            free(buf);
+            http_request_free(req);
+            *out_err_status = 500;
+            return false;
+        }
+        const size_t already = got - hdr_len;
+        const size_t take = already < content_length ? already : content_length;
+        if (take > 0u) memcpy(req->body, buf + hdr_len, take);
+        size_t pos = take;
+        while (pos < content_length) {
+            ssize_t n = recv(fd, req->body + pos, content_length - pos, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                free(buf);
+                http_request_free(req);
+                return false;
+            }
+            pos += (size_t)n;
+        }
+        req->body[content_length] = '\0';
+        req->body_size = content_length;
+    }
+    free(buf);
+    return true;
+}
+
+bool check_auth(const ServerConfig *cfg, const HttpRequest *req)
+{
+    if (!cfg->api_key || cfg->api_key[0] == '\0') return true;
+    if (!req->authorization || strncmp(req->authorization, "Bearer ", 7u) != 0) {
+        return false;
+    }
+    return strcmp(req->authorization + 7u, cfg->api_key) == 0;
+}
+
+/* ---------------- Fast host sampler (temperature / top_k / top_p) ---------------- */
+
+uint64_t xorshift64star(uint64_t *state)
+{
+    uint64_t x = *state;
+    if (x == 0u) x = UINT64_C(0x9e3779b97f4a7c15);
+    x ^= x >> 12u;
+    x ^= x << 25u;
+    x ^= x >> 27u;
+    *state = x;
+    return x * UINT64_C(2685821657736338717);
+}
+
+struct LogitCand {
+    float    val;
+    uint32_t id;
+};
+
+uint32_t sample_logits_f32(const float *logits,
+                           uint32_t     vocab,
+                           float        temperature,
+                           uint32_t     top_k,
+                           float        top_p,
+                           uint64_t    *rng_state)
+{
+    if (temperature <= 1e-6f) {
+        uint32_t best_id = 0u;
+        float best_val = logits[0];
+        for (uint32_t i = 1u; i < vocab; ++i) {
+            if (logits[i] > best_val) { best_val = logits[i]; best_id = i; }
+        }
+        return best_id;
+    }
+
+    float max_v = logits[0];
+    uint32_t max_id = 0u;
+    for (uint32_t i = 1u; i < vocab; ++i) {
+        if (logits[i] > max_v) { max_v = logits[i]; max_id = i; }
+    }
+
+    /* Filter logits within exp(-20) (~2e-9) of peak to avoid sorting 262,144 negligible items. */
+    const float inv_t = 1.0f / temperature;
+    const float thresh = max_v - 20.0f * temperature;
+    std::vector<LogitCand> cands;
+    cands.reserve(1024u);
+    for (uint32_t i = 0u; i < vocab; ++i) {
+        if (logits[i] >= thresh) {
+            cands.push_back({ logits[i], i });
+        }
+    }
+    if (cands.empty()) return max_id;
+
+    if (top_k > 0u && top_k < cands.size()) {
+        std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(),
+                         [](const LogitCand &a, const LogitCand &b) { return a.val > b.val; });
+        cands.resize(top_k);
+    }
+    std::sort(cands.begin(), cands.end(),
+              [](const LogitCand &a, const LogitCand &b) { return a.val > b.val; });
+
+    double sum_p = 0.0;
+    std::vector<double> probs(cands.size());
+    for (size_t i = 0u; i < cands.size(); ++i) {
+        const double p = exp((double)(cands[i].val - max_v) * (double)inv_t);
+        probs[i] = p;
+        sum_p += p;
+    }
+    if (sum_p <= 0.0) return max_id;
+
+    size_t keep = cands.size();
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double cum = 0.0;
+        const double cutoff = (double)top_p * sum_p;
+        for (size_t i = 0u; i < cands.size(); ++i) {
+            cum += probs[i];
+            if (cum >= cutoff) {
+                keep = i + 1u;
+                sum_p = cum;
+                break;
+            }
+        }
+    }
+
+    const double u = (double)(xorshift64star(rng_state) >> 11u) * (1.0 / 9007199254740992.0);
+    const double target = u * sum_p;
+    double acc = 0.0;
+    for (size_t i = 0u; i < keep; ++i) {
+        acc += probs[i];
+        if (acc >= target) return cands[i].id;
+    }
+    return cands[keep - 1u].id;
+}
+
+/* ---------------- UTF-8 safe split helper for SSE streaming ---------------- */
+
+size_t utf8_complete_prefix(const std::string &s)
+{
+    const size_t n = s.size();
+    if (n == 0u) return 0u;
+    /* Scan back up to 3 trailing bytes for an incomplete multibyte lead byte. */
+    size_t back = (n < 4u) ? n : 4u;
+    for (size_t k = 1u; k <= back; ++k) {
+        const uint8_t c = (uint8_t)s[n - k];
+        if (c < 0x80u) return n; /* ASCII ends cleanly */
+        if ((c & 0xC0u) != 0x80u) {
+            /* Found lead byte at index (n - k) */
+            size_t need = 1u;
+            if ((c & 0xE0u) == 0xC0u)      need = 2u;
+            else if ((c & 0xF0u) == 0xE0u) need = 3u;
+            else if ((c & 0xF8u) == 0xF0u) need = 4u;
+            return (k >= need) ? n : (n - k);
+        }
+    }
+    return n;
+}
+
+/* ---------------- Mistral 5 Flash Streaming + Non-streaming Emitter ---------------- */
+
+struct StreamEmitter {
+    const nc5f_tokenizer     *tok;
+    const ergo_openai_request *req;
+    int                       fd;
+    bool                      sse_started;
+    const char               *comp_id;
+    time_t                    created;
+    const char               *model_name;
+    const char               *fingerprint;
+
+    enum State { ST_CONTENT = 0, ST_THINK, ST_TOOL_NAME, ST_TOOL_CALL_ID, ST_TOOL_ARGS };
+    State                     state;
+    std::string               utf8_reason;
+    std::string               content_buf; /* holds UTF-8 + stop-seq holdback */
+    std::string               tc_name;
+    std::string               tc_args;
+    size_t                    max_stop_len;
+    size_t                    tool_idx;
+    bool                      stopped;
+    bool                      stopped_on_stop_seq;
+    size_t                    stop_trim_bytes; /* bytes to trim from end of parsed content */
+    const char               *finish_reason;
+    std::vector<uint32_t>     gen_ids;
+
+    void init(const nc5f_tokenizer *t, const ergo_openai_request *r, int client_fd,
+              bool sse, const char *cid, time_t cr, const char *mname, const char *fp)
+    {
+        tok = t; req = r; fd = client_fd; sse_started = sse;
+        comp_id = cid; created = cr; model_name = mname; fingerprint = fp;
+        state = ST_CONTENT;
+        utf8_reason.clear();
+        content_buf.clear();
+        tc_name.clear();
+        tc_args.clear();
+        tool_idx = 0u;
+        stopped = false;
+        stopped_on_stop_seq = false;
+        stop_trim_bytes = 0u;
+        finish_reason = "length";
+        max_stop_len = 0u;
+        for (size_t i = 0u; i < req->stop_count; ++i) {
+            if (req->stop_seqs[i]) {
+                const size_t sl = strlen(req->stop_seqs[i]);
+                if (sl > max_stop_len) max_stop_len = sl;
+            }
+        }
+    }
+
+    void emit_sse_delta(const char *r_ptr, size_t r_len, const char *c_ptr, size_t c_len)
+    {
+        if (!sse_started) return;
+        if (r_len == 0u && c_len == 0u) return;
+        char *f = NULL; size_t fl = 0u; char err[128];
+        if (ergo_openai_build_sse_chunk(comp_id, created, model_name, fingerprint,
+                                        false, r_ptr, r_len, c_ptr, c_len,
+                                        NULL, false, 0u, 0u, 0u, &f, &fl, err, sizeof err)) {
+            (void)write_all_fd(fd, f, fl);
+            free(f);
+        }
+    }
+
+    void flush_reasoning(bool force_all)
+    {
+        if (utf8_reason.empty()) return;
+        const size_t n = force_all ? utf8_reason.size() : utf8_complete_prefix(utf8_reason);
+        if (n > 0u) {
+            emit_sse_delta(utf8_reason.data(), n, NULL, 0u);
+            utf8_reason.erase(0u, n);
+        }
+    }
+
+    void flush_content(bool force_all)
+    {
+        if (content_buf.empty()) return;
+        if (force_all) {
+            emit_sse_delta(NULL, 0u, content_buf.data(), content_buf.size());
+            content_buf.clear();
+            return;
+        }
+        const size_t hold = (max_stop_len > 1u) ? (max_stop_len - 1u) : 0u;
+        if (content_buf.size() <= hold) return;
+        const size_t avail = content_buf.size() - hold;
+        std::string head = content_buf.substr(0u, avail);
+        const size_t valid = utf8_complete_prefix(head);
+        if (valid > 0u) {
+            emit_sse_delta(NULL, 0u, content_buf.data(), valid);
+            content_buf.erase(0u, valid);
+        }
+    }
+
+    void flush_tool_call()
+    {
+        if (tc_name.empty()) return;
+        char *name_esc = NULL; size_t nlen = 0u; char dummy[64];
+        if (k3_json_escape(tc_name.data(), tc_name.size(), &name_esc, &nlen, dummy, sizeof dummy)) {
+            std::string tc_json = "{\"name\":";
+            tc_json.append(name_esc, nlen);
+            tc_json.append(",\"arguments\":");
+            free(name_esc);
+            const std::string a = tc_args.empty() ? "{}" : tc_args;
+            k3_json_document doc;
+            memset(&doc, 0, sizeof doc);
+            if (k3_json_parse(&doc, a.data(), a.size(), dummy, sizeof dummy) && doc.root >= 0 &&
+                (doc.tokens[doc.root].type == K3_JSON_OBJECT ||
+                 doc.tokens[doc.root].type == K3_JSON_ARRAY)) {
+                tc_json.append(a);
+            } else {
+                char *aesc = NULL; size_t alen = 0u;
+                if (k3_json_escape(a.data(), a.size(), &aesc, &alen, dummy, sizeof dummy)) {
+                    tc_json.append(aesc, alen);
+                    free(aesc);
+                } else {
+                    tc_json.append("\"{}\"");
+                }
+            }
+            k3_json_document_free(&doc);
+            tc_json.push_back('}');
+
+            if (sse_started) {
+                char *f = NULL; size_t fl = 0u; char err[128];
+                if (ergo_openai_build_sse_tool_call_chunk(
+                        comp_id, created, model_name, fingerprint,
+                        tool_idx, tc_json.c_str(), &f, &fl, err, sizeof err)) {
+                    (void)write_all_fd(fd, f, fl);
+                    free(f);
+                }
+            }
+            tool_idx++;
+        }
+        tc_name.clear();
+        tc_args.clear();
+    }
+
+    void check_stop_sequences()
+    {
+        if (req->stop_count == 0u || content_buf.empty()) return;
+        size_t best_pos = std::string::npos;
+        for (size_t i = 0u; i < req->stop_count; ++i) {
+            if (!req->stop_seqs[i] || !req->stop_seqs[i][0]) continue;
+            const size_t pos = content_buf.find(req->stop_seqs[i]);
+            if (pos != std::string::npos && pos < best_pos) {
+                best_pos = pos;
+            }
+        }
+        if (best_pos != std::string::npos) {
+            stop_trim_bytes = content_buf.size() - best_pos;
+            if (best_pos > 0u) {
+                emit_sse_delta(NULL, 0u, content_buf.data(), best_pos);
+            }
+            content_buf.clear();
+            stopped = true;
+            stopped_on_stop_seq = true;
+            finish_reason = "stop";
+        }
+    }
+
+    void push_token(uint32_t id)
+    {
+        if (stopped) return;
+        gen_ids.push_back(id);
+
+        if (id == NC5F_TOKEN_EOS) {
+            if (state == ST_THINK) flush_reasoning(true);
+            else if (state == ST_CONTENT) flush_content(true);
+            else flush_tool_call();
+            stopped = true;
+            finish_reason = (tool_idx > 0u) ? "tool_calls" : "stop";
+            return;
+        }
+        if (id == NC5F_TOKEN_THINK) {
+            if (state == ST_CONTENT) flush_content(true);
+            else if (state >= ST_TOOL_NAME) flush_tool_call();
+            state = ST_THINK;
+            return;
+        }
+        if (id == NC5F_TOKEN_THINK_END) {
+            flush_reasoning(true);
+            state = ST_CONTENT;
+            return;
+        }
+        if (id == NC5F_TOKEN_TOOL_CALLS) {
+            if (state == ST_THINK) flush_reasoning(true);
+            else if (state == ST_CONTENT) flush_content(true);
+            else flush_tool_call();
+            state = ST_TOOL_NAME;
+            return;
+        }
+        if (id == NC5F_TOKEN_CALL_ID && state == ST_TOOL_NAME) {
+            state = ST_TOOL_CALL_ID;
+            return;
+        }
+        if (id == NC5F_TOKEN_ARGS && (state == ST_TOOL_NAME || state == ST_TOOL_CALL_ID)) {
+            state = ST_TOOL_ARGS;
+            return;
+        }
+
+        const uint8_t *piece = NULL;
+        size_t psz = 0u;
+        bool is_sp = false;
+        if (!nc5f_tokenizer_piece(tok, id, &piece, &psz, &is_sp) || is_sp || psz == 0u) {
+            return;
+        }
+
+        if (state == ST_THINK) {
+            utf8_reason.append((const char *)piece, psz);
+            flush_reasoning(false);
+        } else if (state == ST_TOOL_NAME) {
+            tc_name.append((const char *)piece, psz);
+        } else if (state == ST_TOOL_ARGS) {
+            tc_args.append((const char *)piece, psz);
+        } else if (state == ST_CONTENT) {
+            content_buf.append((const char *)piece, psz);
+            check_stop_sequences();
+            if (!stopped) flush_content(false);
+        }
+    }
+
+    void finalize_stream()
+    {
+        if (state == ST_THINK) flush_reasoning(true);
+        else if (state == ST_CONTENT) flush_content(true);
+        else if (state >= ST_TOOL_NAME) flush_tool_call();
+        if (!stopped && tool_idx > 0u) finish_reason = "tool_calls";
+    }
+};
+
+/* ---------------- Prefill keepalive & cancel callback ---------------- */
+
+struct PrefillCbCtx {
+    int             fd;
+    bool            sse_started;
+    struct timespec last_ka;
+};
+
+bool prefill_chunk_cb(size_t done, size_t total, void *ud)
+{
+    (void)done;
+    (void)total;
+    PrefillCbCtx *c = (PrefillCbCtx *)ud;
+    if (g_stop) return false;
+    if (c->sse_started && client_disconnected(c->fd)) return false;
+    if (c->sse_started) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (elapsed_s(c->last_ka, now) >= 5.0) {
+            if (!write_all_fd(c->fd, ": keepalive\n\n", 13u)) return false;
+            c->last_ka = now;
+        }
+    }
+    return true;
+}
+
+/* Extract Mistral-specific optional fields (reasoning_effort, json_schema) from request JSON. */
+void extract_mistral_extras(const char *json, size_t json_size,
+                            const char *default_effort,
+                            bool        enable_thinking,
+                            std::string &out_effort,
+                            std::string &out_json_schema)
+{
+    out_effort = default_effort ? default_effort : "high";
+    out_json_schema.clear();
+
+    k3_json_document doc;
+    memset(&doc, 0, sizeof doc);
+    char dummy[64];
+    if (!k3_json_parse(&doc, json, json_size, dummy, sizeof dummy) ||
+        doc.root < 0 || doc.tokens[doc.root].type != K3_JSON_OBJECT) {
+        k3_json_document_free(&doc);
+        return;
+    }
+
+    bool saw_effort = false;
+    const int32_t re_tok = k3_json_object_get(&doc, doc.root, "reasoning_effort");
+    if (re_tok >= 0 && doc.tokens[re_tok].type == K3_JSON_STRING) {
+        char *s = NULL;
+        if (k3_json_string_dup(&doc, re_tok, &s, dummy, sizeof dummy) && s) {
+            if (strcmp(s, "low") == 0 || strcmp(s, "high") == 0 || strcmp(s, "max") == 0) {
+                out_effort = s;
+                saw_effort = true;
+            }
+            free(s);
+        }
+    }
+    if (!saw_effort && !enable_thinking) {
+        out_effort = "low";
+    }
+
+    const int32_t rf_tok = k3_json_object_get(&doc, doc.root, "response_format");
+    if (rf_tok >= 0 && doc.tokens[rf_tok].type == K3_JSON_OBJECT) {
+        const int32_t js_tok = k3_json_object_get(&doc, rf_tok, "json_schema");
+        if (js_tok >= 0 && doc.tokens[js_tok].type == K3_JSON_OBJECT) {
+            const int32_t sc_tok = k3_json_object_get(&doc, js_tok, "schema");
+            const int32_t use_tok = (sc_tok >= 0) ? sc_tok : js_tok;
+            const size_t st = doc.tokens[use_tok].start;
+            const size_t en = doc.tokens[use_tok].end;
+            if (en > st) out_json_schema.assign(doc.source + st, en - st);
+        }
+    }
+    k3_json_document_free(&doc);
+}
+
+/* ---------------- HTTP Route Handlers ---------------- */
+
+void handle_health(int fd, ServerState *st)
+{
+    ergo_expert_cache_stats cs;
+    memset(&cs, 0, sizeof cs);
+    nc5f_worker_cache_stats(st->worker, &cs);
+    const double rss_gib = (double)nc5f_worker_vm_rss_kib() / (1024.0 * 1024.0);
+    const uint64_t swap_kib = nc5f_worker_vm_swap_kib();
+    const uint64_t total_lookups = cs.hits + cs.misses;
+    const double hit_rate = total_lookups ? (100.0 * (double)cs.hits / (double)total_lookups) : 0.0;
+
+    pthread_mutex_lock(&st->mu);
+    const bool ready = st->ready && !st->quarantined;
+    const char *phase = st->quarantined ? "quarantined"
+                                        : k3_server_slot_phase_name(st->slot.phase);
+    const bool inflight = k3_server_slot_busy(&st->slot);
+    const uint64_t reqs = st->requests_served;
+    const uint64_t ptoks = st->total_prompt_tokens;
+    const uint64_t ctoks = st->total_completion_tokens;
+    pthread_mutex_unlock(&st->mu);
+
+    char body[2048];
+    const int n = snprintf(
+        body, sizeof body,
+        "{"
+        "\"ready\":%s,"
+        "\"phase\":\"%s\","
+        "\"inflight\":%s,"
+        "\"model\":\"%s\","
+        "\"max_context\":%u,"
+        "\"seq_pos\":%u,"
+        "\"slots_per_layer\":%u,"
+        "\"prefill_chunk\":%u,"
+        "\"static_q8\":%s,"
+        "\"mzg2\":%s,"
+        "\"mtp\":%s,"
+        "\"mtp_k\":%u,"
+        "\"shortcut_prefetch\":%s,"
+        "\"requests_served\":%llu,"
+        "\"total_prompt_tokens\":%llu,"
+        "\"total_completion_tokens\":%llu,"
+        "\"cache_hits\":%llu,"
+        "\"cache_misses\":%llu,"
+        "\"cache_hit_pct\":%.2f,"
+        "\"vm_rss_gib\":%.3f,"
+        "\"vm_swap_kib\":%llu"
+        "}",
+        ready ? "true" : "false",
+        phase,
+        inflight ? "true" : "false",
+        st->cfg.model_id,
+        nc5f_worker_max_context(st->worker),
+        nc5f_worker_seq_pos(st->worker),
+        st->cfg.worker.slots_per_layer,
+        st->cfg.worker.prefill_chunk_size,
+        nc5f_worker_is_static_q8(st->worker) ? "true" : "false",
+        nc5f_worker_using_mzg2(st->worker) ? "true" : "false",
+        nc5f_worker_has_mtp(st->worker) ? "true" : "false",
+        st->cfg.mtp_k,
+        st->cfg.worker.shortcut_prefetch ? "true" : "false",
+        (unsigned long long)reqs,
+        (unsigned long long)ptoks,
+        (unsigned long long)ctoks,
+        (unsigned long long)cs.hits,
+        (unsigned long long)cs.misses,
+        hit_rate,
+        rss_gib,
+        (unsigned long long)swap_kib);
+    send_http_json(fd, ready ? 200 : 503, ready ? "OK" : "Service Unavailable",
+                   body, (size_t)n);
+}
+
+void handle_models(int fd, const ServerState *st)
+{
+    char body[512];
+    const int n = snprintf(
+        body, sizeof body,
+        "{\"object\":\"list\",\"data\":[{\"id\":\"%s\","
+        "\"object\":\"model\",\"created\":1766000000,\"owned_by\":\"moonshine\"}]}",
+        st->cfg.model_id);
+    send_http_json(fd, 200, "OK", body, (size_t)n);
+}
+
+void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
+{
+    char err[512];
+    ergo_openai_request req;
+    memset(&req, 0, sizeof req);
+    if (!ergo_openai_parse_request(hreq->body, hreq->body_size,
+                                   st->cfg.max_output_tokens, kMaxOutputCap,
+                                   &req, err, sizeof err)) {
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "bad_request", err);
+        return;
+    }
+
+    std::string effort, json_schema;
+    extract_mistral_extras(hreq->body, hreq->body_size,
+                           st->cfg.reasoning_effort, req.enable_thinking,
+                           effort, json_schema);
+
+    nc5f_chat_options copts;
+    memset(&copts, 0, sizeof copts);
+    copts.tools_json = req.tools_json;
+    copts.reasoning_effort = effort.c_str();
+    copts.json_schema = json_schema.empty() ? NULL : json_schema.c_str();
+
+    ergo_token_buffer prompt = { NULL, 0u, 0u };
+    if (!nc5f_chat_render(st->tok, req.messages, req.message_count,
+                          &copts, &prompt, err, sizeof err)) {
+        ergo_openai_request_free(&req);
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "template_error", err);
+        return;
+    }
+
+    const uint32_t max_ctx = nc5f_worker_max_context(st->worker);
+    if (prompt.count == 0u || prompt.count >= max_ctx) {
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                        "context_length_exceeded",
+                        "prompt length exceeds configured context window");
+        return;
+    }
+
+    uint32_t max_gen = req.max_tokens;
+    if (prompt.count + max_gen > max_ctx) {
+        max_gen = (uint32_t)(max_ctx - prompt.count);
+    }
+
+    const time_t created = time(NULL);
+    char comp_id[64];
+    snprintf(comp_id, sizeof comp_id, "chatcmpl-nc5f-%llu",
+             (unsigned long long)(++st->completion_seq));
+    const char *model_name = (req.model && strcmp(req.model, ERGO_OPENAI_MODEL_ID) != 0)
+                                 ? req.model
+                                 : st->cfg.model_id;
+
+    bool sse_started = false;
+    if (req.stream) {
+        if (!send_sse_headers(fd)) {
+            ergo_token_buffer_free(&prompt);
+            ergo_openai_request_free(&req);
+            return;
+        }
+        sse_started = true;
+        char *f = NULL; size_t fl = 0u;
+        if (ergo_openai_build_sse_chunk(comp_id, created, model_name,
+                                        st->system_fingerprint, true,
+                                        NULL, 0u, NULL, 0u, NULL, false,
+                                        0u, 0u, 0u, &f, &fl, err, sizeof err)) {
+            (void)write_all_fd(fd, f, fl);
+            free(f);
+        }
+    }
+
+    /* Reset KV/GDP/MTP while keeping the Global-DLFU expert cache warm! */
+    if (!nc5f_worker_reset_state(st->worker, false, err, sizeof err)) {
+        if (!sse_started) {
+            send_http_error(fd, 500, "Internal Server Error", "server_error", "reset_failed", err);
+        }
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        return;
+    }
+
+    /* 1. Chunked WMMA Prefill */
+    struct timespec t_req0, t_pf1, t_gen1;
+    clock_gettime(CLOCK_MONOTONIC, &t_req0);
+    PrefillCbCtx cb_ctx = { fd, sse_started, t_req0 };
+    bool cancelled = false;
+    uint32_t first_tok = 0u;
+    float first_logit = 0.0f;
+    nc5f_step_stats pf_stats;
+    memset(&pf_stats, 0, sizeof pf_stats);
+
+    const bool pf_ok = nc5f_worker_prefill_ex(
+        st->worker, prompt.ids, prompt.count, true,
+        prefill_chunk_cb, &cb_ctx, &cancelled,
+        &first_tok, &first_logit, &pf_stats, err, sizeof err);
+    clock_gettime(CLOCK_MONOTONIC, &t_pf1);
+
+    if (cancelled) {
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        return;
+    }
+    if (!pf_ok) {
+        pthread_mutex_lock(&st->mu);
+        st->quarantined = true;
+        pthread_mutex_unlock(&st->mu);
+        if (!sse_started) {
+            send_http_error(fd, 500, "Internal Server Error", "server_error", "prefill_failed", err);
+        }
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        return;
+    }
+
+    /* 2. Autoregressive Decode (MTP speculative greedy OR host temperature/top_p/top_k) */
+    uint64_t rng = req.has_seed
+                       ? req.seed
+                       : ((uint64_t)created ^ (st->completion_seq * UINT64_C(0x9e3779b97f4a7c15)));
+    const bool greedy = (req.temperature <= 1e-6f);
+    const bool use_mtp = greedy && nc5f_worker_has_mtp(st->worker) && (st->cfg.mtp_k > 0u);
+
+    if (!greedy) {
+        if (!nc5f_worker_copy_last_logits_f32(st->worker, st->host_logits, err, sizeof err)) {
+            if (!sse_started) {
+                send_http_error(fd, 500, "Internal Server Error", "server_error", "logits_failed", err);
+            }
+            ergo_token_buffer_free(&prompt);
+            ergo_openai_request_free(&req);
+            return;
+        }
+        first_tok = sample_logits_f32(st->host_logits, NC5F_VOCAB_SIZE,
+                                      req.temperature, req.top_k, req.top_p, &rng);
+    }
+
+    StreamEmitter em;
+    em.init(st->tok, &req, fd, sse_started, comp_id, created, model_name, st->system_fingerprint);
+    em.push_token(first_tok);
+    uint32_t last_tok = first_tok;
+
+    bool decode_ok = true;
+    uint64_t mtp_drafted = 0u, mtp_accepted = 0u;
+    uint64_t dec_hits = 0u, dec_misses = 0u;
+
+    while (!em.stopped && em.gen_ids.size() < max_gen) {
+        if (g_stop || (sse_started && client_disconnected(fd))) {
+            cancelled = true;
+            break;
+        }
+        const uint32_t cur_pos = nc5f_worker_seq_pos(st->worker);
+        if (cur_pos + 1u >= max_ctx) {
+            em.finish_reason = "length";
+            break;
+        }
+
+        if (use_mtp) {
+            uint32_t k = st->cfg.mtp_k;
+            const uint32_t rem_gen = max_gen - (uint32_t)em.gen_ids.size();
+            const uint32_t rem_ctx = max_ctx - cur_pos - 1u;
+            if (k + 1u > rem_ctx) k = (rem_ctx > 0u) ? (rem_ctx - 1u) : 0u;
+            if (rem_gen == 1u) k = 0u;
+
+            if (k > 0u) {
+                nc5f_spec_stats sp;
+                memset(&sp, 0, sizeof sp);
+                if (!nc5f_worker_speculate_step(st->worker, last_tok, k, &sp, err, sizeof err)) {
+                    decode_ok = false;
+                    break;
+                }
+                mtp_drafted += sp.k_drafted;
+                mtp_accepted += sp.accepted_drafts;
+                dec_hits += sp.cache_hits;
+                dec_misses += sp.cache_misses;
+                for (uint32_t j = 0u; j < sp.emitted_tokens && !em.stopped && em.gen_ids.size() < max_gen; ++j) {
+                    em.push_token(sp.emitted_ids[j]);
+                    last_tok = sp.emitted_ids[j];
+                }
+                continue;
+            }
+        }
+
+        /* Single-token path (temperature > 0, no MTP, or final token) */
+        nc5f_step_stats ss;
+        memset(&ss, 0, sizeof ss);
+        if (!nc5f_worker_step_token(st->worker, last_tok, true,
+                                    greedy ? NULL : st->host_logits,
+                                    &ss, err, sizeof err)) {
+            decode_ok = false;
+            break;
+        }
+        dec_hits += ss.cache_hits;
+        dec_misses += ss.cache_misses;
+        uint32_t next_id = greedy
+                               ? ss.next_token_id
+                               : sample_logits_f32(st->host_logits, NC5F_VOCAB_SIZE,
+                                                   req.temperature, req.top_k, req.top_p, &rng);
+        em.push_token(next_id);
+        last_tok = next_id;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t_gen1);
+
+    if (cancelled) {
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        return;
+    }
+    if (!decode_ok) {
+        pthread_mutex_lock(&st->mu);
+        st->quarantined = true;
+        pthread_mutex_unlock(&st->mu);
+        if (!sse_started) {
+            send_http_error(fd, 500, "Internal Server Error", "server_error", "decode_failed", err);
+        }
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        return;
+    }
+
+    em.finalize_stream();
+    const uint32_t prompt_toks = (uint32_t)prompt.count;
+    const uint32_t comp_toks   = (uint32_t)em.gen_ids.size();
+
+    if (sse_started) {
+        char *f = NULL; size_t fl = 0u;
+        if (ergo_openai_build_sse_chunk(comp_id, created, model_name,
+                                        st->system_fingerprint, false,
+                                        NULL, 0u, NULL, 0u, em.finish_reason,
+                                        true, prompt_toks, 0u, comp_toks,
+                                        &f, &fl, err, sizeof err)) {
+            (void)write_all_fd(fd, f, fl);
+            free(f);
+        }
+        static const char kDone[] = "data: [DONE]\n\n";
+        (void)write_all_fd(fd, kDone, sizeof(kDone) - 1u);
+    } else {
+        ergo_parsed_response parsed;
+        if (!nc5f_response_parse(st->tok, em.gen_ids.data(), em.gen_ids.size(),
+                                 &parsed, err, sizeof err)) {
+            send_http_error(fd, 500, "Internal Server Error", "server_error", "parse_failed", err);
+        } else {
+            size_t content_sz = parsed.content_size;
+            if (em.stopped_on_stop_seq && content_sz >= em.stop_trim_bytes) {
+                content_sz -= em.stop_trim_bytes;
+            }
+            const char *fr = em.finish_reason;
+            if (parsed.tool_call_count > 0u && strcmp(fr, "length") != 0) {
+                fr = "tool_calls";
+            }
+            ergo_openai_completion comp;
+            memset(&comp, 0, sizeof comp);
+            comp.completion_id = comp_id;
+            comp.created = created;
+            comp.model = model_name;
+            comp.system_fingerprint = st->system_fingerprint;
+            comp.finish_reason = fr;
+            comp.reasoning = parsed.reasoning;
+            comp.reasoning_size = parsed.reasoning_size;
+            comp.content = parsed.content;
+            comp.content_size = content_sz;
+            comp.tool_call_jsons = (const char *const *)parsed.tool_call_jsons;
+            comp.tool_call_count = parsed.tool_call_count;
+            comp.prompt_tokens = prompt_toks;
+            comp.cached_tokens = 0u;
+            comp.completion_tokens = comp_toks;
+
+            char *resp_json = NULL;
+            size_t resp_len = 0u;
+            if (ergo_openai_build_completion_json(&comp, &resp_json, &resp_len, err, sizeof err)) {
+                send_http_json(fd, 200, "OK", resp_json, resp_len);
+                free(resp_json);
+            } else {
+                send_http_error(fd, 500, "Internal Server Error", "server_error", "encode_failed", err);
+            }
+            ergo_parsed_response_free(&parsed);
+        }
+    }
+
+    pthread_mutex_lock(&st->mu);
+    st->requests_served++;
+    st->total_prompt_tokens += prompt_toks;
+    st->total_completion_tokens += comp_toks;
+    pthread_mutex_unlock(&st->mu);
+
+    const double pf_s  = elapsed_s(t_req0, t_pf1);
+    const double gen_s = elapsed_s(t_pf1, t_gen1);
+    const double pf_tps  = (pf_s > 0.0) ? ((double)prompt_toks / pf_s) : 0.0;
+    const double gen_tps = (gen_s > 0.0 && comp_toks > 1u) ? ((double)(comp_toks - 1u) / gen_s) : 0.0;
+    const double hit_pct = (dec_hits + dec_misses)
+                               ? (100.0 * (double)dec_hits / (double)(dec_hits + dec_misses))
+                               : 100.0;
+    const double acc_pct = mtp_drafted ? (100.0 * (double)mtp_accepted / (double)mtp_drafted) : 0.0;
+    fprintf(stderr,
+            "[REQ %s] stream=%d temp=%.2f effort=%s prompt=%u (%.2fs, %.1f t/s) "
+            "gen=%u (%.2fs, %.2f t/s) mtp=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s VmSwap=%llu KiB\n",
+            comp_id, req.stream ? 1 : 0, req.temperature, effort.c_str(),
+            prompt_toks, pf_s, pf_tps, comp_toks, gen_s, gen_tps,
+            (unsigned long long)mtp_accepted, (unsigned long long)mtp_drafted, acc_pct,
+            hit_pct, em.finish_reason, (unsigned long long)nc5f_worker_vm_swap_kib());
+
+    ergo_token_buffer_free(&prompt);
+    ergo_openai_request_free(&req);
+}
+
+void *inference_worker_thread(void *arg)
+{
+    ServerState *st = (ServerState *)arg;
+    for (;;) {
+        pthread_mutex_lock(&st->mu);
+        while (!st->has_pending && !g_stop) {
+            pthread_cond_wait(&st->cv, &st->mu);
+        }
+        if (g_stop && !st->has_pending) {
+            pthread_mutex_unlock(&st->mu);
+            break;
+        }
+        int fd = st->pending_fd;
+        HttpRequest req = st->pending_req;
+        memset(&st->pending_req, 0, sizeof st->pending_req);
+        st->pending_fd = -1;
+        st->has_pending = false;
+        pthread_mutex_unlock(&st->mu);
+
+        execute_chat_completion(st, fd, &req);
+        http_request_free(&req);
+        close(fd);
+
+        pthread_mutex_lock(&st->mu);
+        (void)k3_server_slot_finish_current(&st->slot, g_stop != 0);
+        pthread_cond_broadcast(&st->cv);
+        pthread_mutex_unlock(&st->mu);
+    }
+    return NULL;
+}
+
+int create_listen_socket(const char *host, uint16_t port)
+{
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    char port_str[16];
+    snprintf(port_str, sizeof port_str, "%u", (unsigned)port);
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return -1;
+
+    int lfd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0) continue;
+        int yes = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+        if (bind(s, ai->ai_addr, ai->ai_addrlen) == 0 && listen(s, 32) == 0) {
+            lfd = s;
+            break;
+        }
+        close(s);
+    }
+    freeaddrinfo(res);
+    return lfd;
+}
+
+void print_usage(const char *prog)
+{
+    fprintf(stderr,
+            "Usage: %s --model-dir <dir> [options]\n"
+            "  --mzg2-dir <dir>           MZG2 compressed expert store\n"
+            "  --mzg2-dir2 <dir>          Second MZG2 dir (use --mirror for dual-NVMe mirror)\n"
+            "  --mirror                   Treat --mzg2-dir2 as a mirrored drive\n"
+            "  --drive0-pct <10..90>      Mirror split percentage for drive 0 (default 50)\n"
+            "  --mtp <path>               blk.52 MTP GGUF path\n"
+            "  --mtp-k <0..3>             MTP draft length for greedy decode (default 2 with --mtp)\n"
+            "  --slots <N>                Expert cache slots per layer (default 360)\n"
+            "  --ctx <N>                  DSA context window (default 16384)\n"
+            "  --static-q8                Quantize BF16 static weights to Q8_128 (recommended)\n"
+            "  --prefill-chunk <1..128>   WMMA prefill chunk size (default 64)\n"
+            "  --reasoning-effort <lvl>   Default reasoning effort: low|high|max (default high)\n"
+            "  --model-id <name>          Served model name (default Mistral-5-Flash)\n"
+            "  --host <addr>              Bind address (default 127.0.0.1)\n"
+            "  --port <N>                 Bind port (default 8080)\n"
+            "  --api-key <secret>         Optional Bearer token\n"
+            "  --max-output-tokens <N>    Default max_tokens (default 8192)\n"
+            "  --no-shortcut              Disable Shortcut-MoE prefetch\n"
+            "  --force-raw                Ignore MZG2 store (A/B debugging)\n",
+            prog);
+}
+
+} /* namespace */
+
+int main(int argc, char **argv)
+{
+    ServerConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.worker.max_context = 16384u;
+    cfg.worker.slots_per_layer = 360u;
+    cfg.worker.cache_policy = ERGO_CACHE_POLICY_GLOBAL_DLFU;
+    cfg.worker.dlfu_half_life = 32.0;
+    cfg.worker.shortcut_prefetch = true;
+    cfg.worker.drive0_pct = 50u;
+    cfg.worker.prefill_chunk_size = 64u;
+    cfg.host = "127.0.0.1";
+    cfg.port = kDefaultPort;
+    cfg.model_id = "Mistral-5-Flash";
+    cfg.reasoning_effort = "high";
+    cfg.max_output_tokens = kDefaultMaxOutput;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) cfg.worker.model_dir = argv[++i];
+        else if (strcmp(argv[i], "--mzg2-dir") == 0 && i + 1 < argc) cfg.worker.mzg2_dir = argv[++i];
+        else if (strcmp(argv[i], "--mzg2-dir2") == 0 && i + 1 < argc) cfg.worker.mzg2_dir2 = argv[++i];
+        else if (strcmp(argv[i], "--mirror") == 0) cfg.worker.mzg2_dir2_is_mirror = true;
+        else if (strcmp(argv[i], "--drive0-pct") == 0 && i + 1 < argc) cfg.worker.drive0_pct = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) cfg.worker.mtp_gguf_path = argv[++i];
+        else if (strcmp(argv[i], "--mtp-k") == 0 && i + 1 < argc) { cfg.mtp_k = (uint32_t)strtoul(argv[++i], NULL, 10); cfg.mtp_k_set = true; }
+        else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) cfg.worker.slots_per_layer = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) cfg.worker.max_context = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--static-q8") == 0) cfg.worker.static_q8 = true;
+        else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.worker.prefill_chunk_size = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) cfg.reasoning_effort = argv[++i];
+        else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) cfg.model_id = argv[++i];
+        else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) cfg.host = argv[++i];
+        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) cfg.port = (uint16_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--api-key") == 0 && i + 1 < argc) cfg.api_key = argv[++i];
+        else if (strcmp(argv[i], "--max-output-tokens") == 0 && i + 1 < argc) cfg.max_output_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--no-shortcut") == 0) cfg.worker.shortcut_prefetch = false;
+        else if (strcmp(argv[i], "--force-raw") == 0) cfg.worker.force_raw_gguf = true;
+        else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "unknown arg: %s\n", argv[i]);
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (!cfg.worker.model_dir) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    if (!cfg.mtp_k_set) {
+        cfg.mtp_k = cfg.worker.mtp_gguf_path ? 2u : 0u;
+    }
+    if (cfg.mtp_k > 3u) cfg.mtp_k = 3u;
+    if (cfg.worker.prefill_chunk_size == 0u || cfg.worker.prefill_chunk_size > NC5F_MAX_PREFILL_CHUNK) {
+        cfg.worker.prefill_chunk_size = 64u;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    char err[512];
+    ServerState st;
+    memset(&st, 0, sizeof st);
+    st.cfg = cfg;
+    st.pending_fd = -1;
+    pthread_mutex_init(&st.mu, NULL);
+    pthread_cond_init(&st.cv, NULL);
+    k3_server_slot_init(&st.slot);
+
+    st.host_logits = (float *)malloc((size_t)NC5F_VOCAB_SIZE * sizeof(float));
+    if (!st.host_logits) {
+        fprintf(stderr, "[ERROR] OOM allocating host logits buffer\n");
+        return 1;
+    }
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (!nc5f_tokenizer_create(&st.tok, cfg.worker.model_dir, err, sizeof err)) {
+        fprintf(stderr, "[ERROR] tokenizer load failed: %s\n", err);
+        free(st.host_logits);
+        return 1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    fprintf(stderr, "[INIT] loaded tekken-num3 tokenizer in %.1f ms (vocab=%u)\n",
+            elapsed_s(t0, t1) * 1e3, nc5f_tokenizer_vocab_size(st.tok));
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (!nc5f_worker_create(&st.worker, &cfg.worker, err, sizeof err)) {
+        fprintf(stderr, "[ERROR] worker create failed: %s\n", err);
+        nc5f_tokenizer_destroy(st.tok);
+        free(st.host_logits);
+        return 1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    snprintf(st.system_fingerprint, sizeof st.system_fingerprint,
+             "moonshine-nc5f-%s-%s%s",
+             nc5f_worker_is_static_q8(st.worker) ? "q8" : "bf16",
+             nc5f_worker_using_mzg2(st.worker) ? "mzg2" : "raw",
+             nc5f_worker_has_mtp(st.worker) ? "-mtp" : "");
+
+    const int lfd = create_listen_socket(cfg.host, cfg.port);
+    if (lfd < 0) {
+        fprintf(stderr, "[ERROR] bind/listen %s:%u failed: %s\n",
+                cfg.host, (unsigned)cfg.port, strerror(errno));
+        nc5f_worker_destroy(st.worker);
+        nc5f_tokenizer_destroy(st.tok);
+        free(st.host_logits);
+        return 1;
+    }
+    g_listen_fd = lfd;
+
+    pthread_mutex_lock(&st.mu);
+    st.ready = true;
+    pthread_mutex_unlock(&st.mu);
+
+    pthread_t worker_tid;
+    if (pthread_create(&worker_tid, NULL, inference_worker_thread, &st) != 0) {
+        fprintf(stderr, "[ERROR] pthread_create failed\n");
+        close(lfd);
+        nc5f_worker_destroy(st.worker);
+        nc5f_tokenizer_destroy(st.tok);
+        free(st.host_logits);
+        return 1;
+    }
+
+    fprintf(stderr,
+            "[READY] moonshine nc5f_server on http://%s:%u (model=%s, %.2fs load, "
+            "static=%s, slots=%u/L, ctx=%u, chunk=%u, mzg2=%s, mtp=%s(K=%u), "
+            "shortcut=%s, VmRSS=%.2f GiB, VmSwap=%llu KiB)\n",
+            cfg.host, (unsigned)cfg.port, cfg.model_id, elapsed_s(t0, t1),
+            nc5f_worker_is_static_q8(st.worker) ? "Q8_128" : "BF16",
+            cfg.worker.slots_per_layer, cfg.worker.max_context,
+            cfg.worker.prefill_chunk_size,
+            nc5f_worker_using_mzg2(st.worker) ? "ON" : "OFF",
+            nc5f_worker_has_mtp(st.worker) ? "ON" : "OFF", cfg.mtp_k,
+            cfg.worker.shortcut_prefetch ? "ON" : "OFF",
+            (double)nc5f_worker_vm_rss_kib() / (1024.0 * 1024.0),
+            (unsigned long long)nc5f_worker_vm_swap_kib());
+
+    while (!g_stop) {
+        struct sockaddr_storage ss;
+        socklen_t slen = sizeof ss;
+        int cfd = accept(lfd, (struct sockaddr *)&ss, &slen);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            if (g_stop) break;
+            continue;
+        }
+        struct timeval tv;
+        tv.tv_sec = kSocketTimeoutSec;
+        tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+        HttpRequest hreq;
+        int err_status = 400;
+        if (!read_http_request(cfd, &hreq, &err_status)) {
+            send_http_error(cfd, err_status,
+                            err_status == 413 ? "Payload Too Large" : "Bad Request",
+                            "invalid_request_error", "http_parse", "malformed HTTP request");
+            close(cfd);
+            continue;
+        }
+
+        if (strcmp(hreq.method, "OPTIONS") == 0) {
+            send_http_cors_options(cfd);
+            http_request_free(&hreq);
+            close(cfd);
+            continue;
+        }
+        if (strcmp(hreq.method, "GET") == 0 && strcmp(hreq.path, "/health") == 0) {
+            handle_health(cfd, &st);
+            http_request_free(&hreq);
+            close(cfd);
+            continue;
+        }
+        if (!check_auth(&cfg, &hreq)) {
+            send_http_error(cfd, 401, "Unauthorized", "authentication_error",
+                            "invalid_api_key", "missing or invalid Bearer token");
+            http_request_free(&hreq);
+            close(cfd);
+            continue;
+        }
+        if (strcmp(hreq.method, "GET") == 0 && strcmp(hreq.path, "/v1/models") == 0) {
+            handle_models(cfd, &st);
+            http_request_free(&hreq);
+            close(cfd);
+            continue;
+        }
+        if (strcmp(hreq.method, "POST") == 0 && strcmp(hreq.path, "/v1/chat/completions") == 0) {
+            pthread_mutex_lock(&st.mu);
+            if (st.quarantined) {
+                pthread_mutex_unlock(&st.mu);
+                send_http_error(cfd, 503, "Service Unavailable", "server_error",
+                                "quarantined", "worker quarantined after internal error");
+                http_request_free(&hreq);
+                close(cfd);
+                continue;
+            }
+            const k3_server_slot_admission adm = k3_server_slot_admit(&st.slot);
+            if (adm == K3_SERVER_SLOT_REJECT_BUSY) {
+                pthread_mutex_unlock(&st.mu);
+                send_http_error(cfd, 429, "Too Many Requests", "rate_limit_error",
+                                "server_busy", "single-slot server busy (1 request active + 1 queued)");
+                http_request_free(&hreq);
+                close(cfd);
+                continue;
+            }
+            if (adm == K3_SERVER_SLOT_REJECT_STOPPING) {
+                pthread_mutex_unlock(&st.mu);
+                send_http_error(cfd, 503, "Service Unavailable", "server_error",
+                                "server_stopping", "server is shutting down");
+                http_request_free(&hreq);
+                close(cfd);
+                continue;
+            }
+            /* Wait until previous handoff is picked up if queued. */
+            while (st.has_pending && !g_stop) {
+                pthread_cond_wait(&st.cv, &st.mu);
+            }
+            if (g_stop) {
+                pthread_mutex_unlock(&st.mu);
+                send_http_error(cfd, 503, "Service Unavailable", "server_error",
+                                "server_stopping", "server is shutting down");
+                http_request_free(&hreq);
+                close(cfd);
+                continue;
+            }
+            st.pending_fd = cfd;
+            st.pending_req = hreq;
+            st.has_pending = true;
+            pthread_cond_broadcast(&st.cv);
+            pthread_mutex_unlock(&st.mu);
+            continue;
+        }
+
+        send_http_error(cfd, 404, "Not Found", "invalid_request_error",
+                        "not_found", "unknown endpoint");
+        http_request_free(&hreq);
+        close(cfd);
+    }
+
+    fprintf(stderr, "[SHUTDOWN] stopping moonshine nc5f_server...\n");
+    pthread_mutex_lock(&st.mu);
+    k3_server_slot_stop(&st.slot);
+    pthread_cond_broadcast(&st.cv);
+    pthread_mutex_unlock(&st.mu);
+
+    pthread_join(worker_tid, NULL);
+    close(lfd);
+    nc5f_worker_destroy(st.worker);
+    nc5f_tokenizer_destroy(st.tok);
+    free(st.host_logits);
+    pthread_mutex_destroy(&st.mu);
+    pthread_cond_destroy(&st.cv);
+    fprintf(stderr, "[SHUTDOWN] clean exit.\n");
+    return 0;
+}

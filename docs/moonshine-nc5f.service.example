@@ -1,0 +1,45 @@
+# Moonshine Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) — Example systemd Unit
+#
+# Copy to /etc/systemd/system/moonshine-nc5f.service, update paths and User/Group,
+# and reload systemd (`systemctl daemon-reload`). Keep disabled at boot until qualified.
+#
+# Target profile: single-node 192 GiB unified-memory APU (gfx1151, 1x Gen4 NVMe, VmSwap=0 KiB)
+#   - Prefill (WMMA chunk=64/128): 65-75 t/s
+#   - Decode  (Q8 + MTP K=2):      12.9-16.6 t/s (95-99% Global-DLFU hit, 0 KiB swap)
+
+[Unit]
+Description=Moonshine Mistral 5 Flash OpenAI Server (Single-Node MZG2 + MTP)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# User=moonshine
+# Group=moonshine
+WorkingDirectory=/opt/moonshine
+Environment=ROCM_PATH=/opt/rocm
+Environment=LD_LIBRARY_PATH=/opt/rocm/lib
+ExecStart=/opt/moonshine/tools/nc5f_server \
+    --model-dir /path/to/mistral5-flash \
+    --mzg2-dir /path/to/nc5f-mzg2 \
+    --mtp /path/to/mistral5-flash/mtp-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf \
+    --mtp-k 2 \
+    --slots 360 \
+    --ctx 16384 \
+    --static-q8 \
+    --prefill-chunk 64 \
+    --reasoning-effort high \
+    --model-id Mistral-5-Flash \
+    --host 127.0.0.1 \
+    --port 8080
+
+# Guardrails: zero swap, unlimited memlock for pinned HIP/io_uring buffers, clean SIGINT shutdown
+MemorySwapMax=0
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

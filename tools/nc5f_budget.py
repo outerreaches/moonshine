@@ -40,10 +40,10 @@ def main():
         ("Strix 128G BF16+MTP",   128, False, "q4k",  12.0),
         ("Strix 128G Q8",         128, True,  "none", 12.0),
         ("Strix 128G Q8+MTP",     128, True,  "q4k",  12.0),
-        ("Gorgon 192G BF16",      192, False, "none", 14.0),
-        ("Gorgon 192G BF16+MTP",  192, False, "q4k",  14.0),
-        ("Gorgon 192G Q8",        192, True,  "none", 14.0),
-        ("Gorgon 192G Q8+MTP",    192, True,  "q4k",  14.0),
+        ("Gorgon Halo 192G BF16",      192, False, "none", 14.0),
+        ("Gorgon Halo 192G BF16+MTP",  192, False, "q4k",  14.0),
+        ("Gorgon Halo 192G Q8",        192, True,  "none", 14.0),
+        ("Gorgon Halo 192G Q8+MTP",    192, True,  "q4k",  14.0),
     ]:
         sb, kb, mb, av, ts, pl, pct = plan(ram, args.ctx, q8, mtp, hr)
         print(f"{name:32s} | {sb/1024**3:6.2f}G | {kb/1024**3:6.2f}G | {mb/1024**3:5.2f}G | "

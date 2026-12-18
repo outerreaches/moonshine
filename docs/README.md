@@ -35,6 +35,13 @@ documentation; where one disagrees with the code, the code is newer.
 |---|---|
 | [ergo.md](ergo.md) | Model contract, standalone MZG2-Ergo bundle, single-node serving, two-node Hybrid `TP=2 + EP=2`, paired disk KV checkpoints, and qualification gates |
 
+## Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`)
+
+| Doc | What it covers |
+|---|---|
+| [mistral5-flash.md](mistral5-flash.md) | 1,348-tensor GGUF contract, 4-plane 256-symbol MZG2-Flash store, Shortcut-MoE prefetch, WMMA chunked prefill + GDP rollback, resident `blk.52` MTP, static-only GGUF compaction, and single-node 128/192 GiB serving |
+| [moonshine-nc5f.service.example](moonshine-nc5f.service.example) | Example `systemd` unit with zero-swap and `SIGINT` shutdown guardrails |
+
 ## MiMo V2.6 Flash
 
 | Doc | What it covers |

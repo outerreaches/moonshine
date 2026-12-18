@@ -1790,6 +1790,10 @@ clean:
 		tests/ergo_tp2_parity_gate tests/ergo_tp2_parity_gate.o \
 		tests/test_ergo_official tests/test_ergo_rocm_ops \
 		ergo_*.o $(ERGO_CPU_TESTS) \
+		nc5f_*.o tools/nc5f_*.o tools/transcode_nc5f_mzg2_layer.o \
+		tools/nc5f_server tools/nc5f_bench tools/nc5f_node_probe \
+		tools/transcode_nc5f_mzg2_layer tools/nc5f_mzg2_contention_gate \
+		tests/test_nc5f_architecture tests/test_nc5f_tokenizer \
 		$(K3_OBJS) $(GLM53_OBJS) tests/*.o $(ALL_TESTS)
 
 mimo26_tokenizer.o: mimo26_tokenizer.c mimo26_tokenizer.h k3_json.h
@@ -1798,3 +1802,69 @@ tests/test_mimo26_tokenizer_c.o: tests/test_mimo26_tokenizer_c.c \
 tests/test_mimo26_tokenizer_c: tests/test_mimo26_tokenizer_c.o \
 		mimo26_tokenizer.o k3_json.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) $(ICU_LDLIBS)
+
+# ---- Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) ----
+NC5F_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -I.
+NC5F_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I.
+
+NC5F_CORE_OBJS := \
+	nc5f_worker.o nc5f_prefill_ops.o nc5f_batch_ops.o nc5f_rocm_ops.o \
+	nc5f_fast_gemv.o nc5f_mzg2.o nc5f_architecture.o nc5f_gguf.o \
+	ergo_rocm_ops.o ergo_expert_cache.o k3_io_uring.o k3_rocm_ops.o
+
+nc5f_gguf.o: nc5f_gguf.c nc5f_gguf.h
+	$(CC) $(NC5F_CFLAGS) -c $< -o $@
+nc5f_architecture.o: nc5f_architecture.c nc5f_architecture.h nc5f_gguf.h
+	$(CC) $(NC5F_CFLAGS) -c $< -o $@
+nc5f_tokenizer.o: nc5f_tokenizer.c nc5f_tokenizer.h ergo_tokenizer.h k3_json.h
+	$(CC) $(NC5F_CFLAGS) -c $< -o $@
+nc5f_mzg2.o: nc5f_mzg2.cu nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+nc5f_rocm_ops.o: nc5f_rocm_ops.cu nc5f_rocm_ops.h nc5f_architecture.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+nc5f_fast_gemv.o: nc5f_fast_gemv.cu nc5f_rocm_ops.h nc5f_architecture.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+nc5f_batch_ops.o: nc5f_batch_ops.cu nc5f_batch_ops.h nc5f_rocm_ops.h nc5f_architecture.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+nc5f_prefill_ops.o: nc5f_prefill_ops.cu nc5f_prefill_ops.h nc5f_architecture.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+nc5f_worker.o: nc5f_worker.cu nc5f_worker.h nc5f_prefill_ops.h nc5f_batch_ops.h nc5f_rocm_ops.h nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+
+tools/nc5f_bench.o: tools/nc5f_bench.cu nc5f_worker.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+tools/nc5f_server.o: tools/nc5f_server.cu nc5f_worker.h nc5f_tokenizer.h ergo_openai.h k3_server_slot.h k3_json.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+tools/nc5f_node_probe.o: tools/nc5f_node_probe.cu nc5f_worker.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+tools/transcode_nc5f_mzg2_layer.o: tools/transcode_nc5f_mzg2_layer.cu nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+tools/nc5f_mzg2_contention_gate.o: tools/nc5f_mzg2_contention_gate.cu nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h
+	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
+
+tools/nc5f_bench: tools/nc5f_bench.o $(NC5F_CORE_OBJS)
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas -lpthread -lm
+
+tools/nc5f_server: tools/nc5f_server.o $(NC5F_CORE_OBJS) \
+		nc5f_tokenizer.o ergo_openai.o ergo_tokenizer.o k3_json.o k3_server_slot.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas $(ICU_LDLIBS) -lpthread -lm
+
+tools/nc5f_node_probe: tools/nc5f_node_probe.o $(NC5F_CORE_OBJS)
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas -lpthread -lm
+
+tools/transcode_nc5f_mzg2_layer: tools/transcode_nc5f_mzg2_layer.o nc5f_mzg2.o nc5f_architecture.o nc5f_gguf.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+tools/nc5f_mzg2_contention_gate: tools/nc5f_mzg2_contention_gate.o nc5f_mzg2.o nc5f_architecture.o nc5f_gguf.o k3_io_uring.o ergo_rocm_ops.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+tests/test_nc5f_architecture: tests/test_nc5f_architecture.c nc5f_architecture.o nc5f_gguf.o
+	$(CC) $(NC5F_CFLAGS) -o $@ $^ -lm
+
+tests/test_nc5f_tokenizer: tests/test_nc5f_tokenizer.c nc5f_tokenizer.o ergo_tokenizer.o k3_json.o
+	$(CC) $(NC5F_CFLAGS) -o $@ $^ $(ICU_LDLIBS) -lm
+
+.PHONY: nc5f
+nc5f: tools/nc5f_server tools/nc5f_bench tools/nc5f_node_probe \
+      tools/transcode_nc5f_mzg2_layer tools/nc5f_mzg2_contention_gate \
+      tests/test_nc5f_architecture tests/test_nc5f_tokenizer

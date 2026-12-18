@@ -34,7 +34,7 @@ compatibility, but is not a public K3.1 API value.
 
 ## Which model are you running?
 
-This tree contains **four model lanes at different maturities**, and they do not
+This tree contains **five model lanes at different maturities**, and they do not
 share an entry point. Read this before following any command below, because `make`
 alone builds only the K3.1 binaries and the K3.1 instructions will not run the
 others.
@@ -43,6 +43,7 @@ others.
 |---|---|---|---|
 | **Kimi K3.1 Pro** | `moonshine-chat`, `moonshine-server` | `make` (default) | The current research-preview engine documented throughout this README; natural-context evidence ends at 63,971 tokens |
 | **Amazon Ergo (1.1T / 55B active)** | `tools/ergo_server`, `tools/ergo_tp_follower`, `tools/ergo_supervise.py` | `make ergo` — **not** in the default build | Single-node & two-node **Hybrid `TP=2 + EP=2`**, qualified to 24,780 tokens with paired disk KV checkpoints and `SIGKILL` recovery. See [Running Amazon Ergo](#running-amazon-ergo) and [docs/ergo.md](docs/ergo.md) |
+| **Mistral 5 Flash (422B / 24B active)** | `tools/nc5f_server`, `tools/nc5f_bench`, `tools/transcode_nc5f_mzg2_layer` | `make nc5f` — **not** in the default build | Single-node 128/192 GiB streaming (36-layer 256-sym MZG2-Flash, Shortcut-MoE prefetch, WMMA `B<=128` prefill, resident `blk.52` MTP, direct-GGUF `tekken-num3`, optional static-only GGUF compaction); E2E qualified to 12,507 tokens. See [docs/mistral5-flash.md](docs/mistral5-flash.md) |
 | **MiMo V2.6 Flash** | `tools/mimo26_server`, `tools/mimo26_supervise.py` | `make tools/mimo26_server` — **not** in the default build | Served, immutable releases, qualified. See [Running MiMo V2.6 Flash](#running-mimo-v26-flash) |
 | **GLM 5.3 Flash** | none in this tree | component objects only | **Not servable from here.** See [GLM 5.3 Flash status](#glm-53-flash-status) |
 

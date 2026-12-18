@@ -80,3 +80,18 @@ tests/mimo26_*_gate
 # rule: the linked output is ignored, the source keeps its extension.
 tests/mimo26_mxfp4_oracle_sweep
 tests/replay_mimo26_projection
+
+/tools/nc5f_*
+!/tools/nc5f_*.c
+!/tools/nc5f_*.cu
+!/tools/nc5f_*.h
+!/tools/nc5f_*.py
+/tools/transcode_nc5f_*
+!/tools/transcode_nc5f_*.c
+!/tools/transcode_nc5f_*.cu
+!/tools/transcode_nc5f_*.h
+!/tools/transcode_nc5f_*.py
+tests/test_nc5f_*
+!tests/test_nc5f_*.c
+!tests/test_nc5f_*.cu
+!tests/test_nc5f_*.py

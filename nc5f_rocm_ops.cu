@@ -83,12 +83,6 @@ __device__ __forceinline__ float warp_sum32(float v)
     return v;
 }
 
-__device__ __forceinline__ float warp_max32(float v)
-{
-    for (int d = 16; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor(v, d, 32));
-    return v;
-}
-
 /* 1. Embedding -> 3 identical F32 HC streams. */
 __global__ void embed_init_hc_kernel(float          *streams,
                                      const uint16_t *embd,
