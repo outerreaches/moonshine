@@ -1,0 +1,1169 @@
+#include "nc5f_rocm_ops.h"
+#include "nc5f_architecture.h"
+
+#include <hip/hip_runtime.h>
+
+#include <float.h>
+#include <math.h>
+#include <stdint.h>
+
+namespace {
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t bits)
+{
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16u);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rne(float value)
+{
+    const uint32_t bits = __float_as_uint(value);
+    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u) {
+        return static_cast<uint16_t>((bits >> 16u) | 0x0040u);
+    }
+    const uint32_t rounding = ((bits >> 16u) & 1u) + 0x7FFFu;
+    return static_cast<uint16_t>((bits + rounding) >> 16u);
+}
+
+__device__ __forceinline__ float relu2_clamp16(float x, float limit)
+{
+    if (x <= 0.0f) return 0.0f;
+    float y = limit * tanhf(x / limit);
+    return y * y;
+}
+
+__device__ __forceinline__ float silu_f32(float x)
+{
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float softplus_f32(float x)
+{
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+__device__ __constant__ float kNc5fFp4Lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+__device__ __forceinline__ float e8m0_to_f32(uint8_t e)
+{
+    const uint32_t bits = (e == 0u) ? UINT32_C(0x00400000) : (static_cast<uint32_t>(e) << 23u);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float dot8_fp4_bf16(uint32_t pk, uint4 in4)
+{
+    float s = 0.0f;
+    s += kNc5fFp4Lut[ pk        & 0xfu] * bf16_to_f32(static_cast<uint16_t>(in4.x & 0xffffu));
+    s += kNc5fFp4Lut[(pk >>  4) & 0xfu] * bf16_to_f32(static_cast<uint16_t>(in4.x >> 16u));
+    s += kNc5fFp4Lut[(pk >>  8) & 0xfu] * bf16_to_f32(static_cast<uint16_t>(in4.y & 0xffffu));
+    s += kNc5fFp4Lut[(pk >> 12) & 0xfu] * bf16_to_f32(static_cast<uint16_t>(in4.y >> 16u));
+    s += kNc5fFp4Lut[(pk >> 16) & 0xfu] * bf16_to_f32(static_cast<uint16_t>(in4.z & 0xffffu));
+    s += kNc5fFp4Lut[(pk >> 20) & 0xfu] * bf16_to_f32(static_cast<uint16_t>(in4.z >> 16u));
+    s += kNc5fFp4Lut[(pk >> 24) & 0xfu] * bf16_to_f32(static_cast<uint16_t>(in4.w & 0xffffu));
+    s += kNc5fFp4Lut[(pk >> 28) & 0xfu] * bf16_to_f32(static_cast<uint16_t>(in4.w >> 16u));
+    return s;
+}
+
+__device__ __forceinline__ uint4 load_u4_safe(const uint8_t *src)
+{
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        return *reinterpret_cast<const uint4 *>(src);
+    }
+    const uint64_t *h = reinterpret_cast<const uint64_t *>(src);
+    const uint64_t lo = h[0], hi = h[1];
+    return make_uint4(static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32u),
+                      static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32u));
+}
+
+__device__ __forceinline__ float warp_sum32(float v)
+{
+    for (int d = 16; d > 0; d >>= 1) v += __shfl_xor(v, d, 32);
+    return v;
+}
+
+__device__ __forceinline__ float warp_max32(float v)
+{
+    for (int d = 16; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor(v, d, 32));
+    return v;
+}
+
+/* 1. Embedding -> 3 identical F32 HC streams. */
+__global__ void embed_init_hc_kernel(float          *streams,
+                                     const uint16_t *embd,
+                                     uint32_t        token_id,
+                                     uint32_t        hidden)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden) return;
+    const float v = bf16_to_f32(embd[static_cast<uint64_t>(token_id) * hidden + i]);
+    streams[i] = v;
+    streams[hidden + i] = v;
+    streams[2u * hidden + i] = v;
+}
+
+/* 2. HC Read (3 streams) + RMSNorm -> BF16 (+ optional F32). */
+__global__ void hc_read_rmsnorm_kernel(uint16_t    *out_bf16,
+                                       float       *out_f32,
+                                       const float *streams,
+                                       const float *hc_read,
+                                       const float *norm_w,
+                                       uint32_t     hidden,
+                                       float        eps)
+{
+    __shared__ double s_red[256];
+    const uint32_t tid = threadIdx.x;
+    const float w0 = hc_read[0], w1 = hc_read[1], w2 = hc_read[2];
+    const float *s0 = streams;
+    const float *s1 = streams + hidden;
+    const float *s2 = streams + 2u * hidden;
+
+    double local = 0.0;
+    for (uint32_t i = tid; i < hidden; i += blockDim.x) {
+        const float x = w0 * s0[i] + w1 * s1[i] + w2 * s2[i];
+        local += static_cast<double>(x) * static_cast<double>(x);
+    }
+    s_red[tid] = local;
+    __syncthreads();
+    for (uint32_t w = 128u; w > 0u; w >>= 1u) {
+        if (tid < w) s_red[tid] += s_red[tid + w];
+        __syncthreads();
+    }
+    const float inv_rms = rsqrtf(static_cast<float>(s_red[0] / static_cast<double>(hidden)) + eps);
+    for (uint32_t i = tid; i < hidden; i += blockDim.x) {
+        const float x = (w0 * s0[i] + w1 * s1[i] + w2 * s2[i]) * inv_rms * norm_w[i];
+        out_bf16[i] = f32_to_bf16_rne(x);
+        if (out_f32) out_f32[i] = x;
+    }
+}
+
+/* 3. HC Mix + Write in-place on 3 F32 streams. */
+__global__ void hc_write_bf16_kernel(float          *streams,
+                                     const float    *hc_mix,
+                                     const float    *hc_write,
+                                     const uint16_t *update_bf16,
+                                     uint32_t        hidden)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden) return;
+    const float x0 = streams[i];
+    const float x1 = streams[hidden + i];
+    const float x2 = streams[2u * hidden + i];
+    const float u  = bf16_to_f32(update_bf16[i]);
+    const float y0 = hc_mix[0] * x0 + hc_mix[1] * x1 + hc_mix[2] * x2 + hc_write[0] * u;
+    const float y1 = hc_mix[3] * x0 + hc_mix[4] * x1 + hc_mix[5] * x2 + hc_write[1] * u;
+    const float y2 = hc_mix[6] * x0 + hc_mix[7] * x1 + hc_mix[8] * x2 + hc_write[2] * u;
+    streams[i] = y0;
+    streams[hidden + i] = y1;
+    streams[2u * hidden + i] = y2;
+}
+
+/* 4. In-place soft-clamped ReLU^2 on BF16. */
+__global__ void relu2_clamp16_bf16_kernel(uint16_t *data, uint32_t count, float limit)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float x = bf16_to_f32(data[i]);
+    data[i] = f32_to_bf16_rne(relu2_clamp16(x, limit));
+}
+
+/* 5. F32 RMSNorm -> BF16. */
+__global__ void rmsnorm_f32_to_bf16_kernel(uint16_t    *out,
+                                           const float *x,
+                                           const float *w,
+                                           uint32_t     dim,
+                                           float        eps)
+{
+    __shared__ double s_red[256];
+    const uint32_t tid = threadIdx.x;
+    double local = 0.0;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        local += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+    }
+    s_red[tid] = local;
+    __syncthreads();
+    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        __syncthreads();
+    }
+    const float inv_rms = rsqrtf(static_cast<float>(s_red[0] / static_cast<double>(dim)) + eps);
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        out[i] = f32_to_bf16_rne(x[i] * inv_rms * w[i]);
+    }
+}
+
+/* 6. BF16 add. */
+__global__ void add_bf16_kernel(uint16_t *out, const uint16_t *a, const uint16_t *b, uint32_t count)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    out[i] = f32_to_bf16_rne(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
+}
+
+/* 7. F32 matrix x BF16 vector -> F32 output (router & indexer.proj). */
+__global__ __launch_bounds__(128)
+void f32_gemv_bf16_in_kernel(float          *out,
+                             const float    *weights,
+                             const uint16_t *input,
+                             uint32_t        cols)
+{
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const float *wrow = weights + static_cast<uint64_t>(row) * cols;
+    float acc = 0.0f;
+    for (uint32_t c = tid * 4u; c + 3u < cols; c += blockDim.x * 4u) {
+        const float4 w4 = *reinterpret_cast<const float4 *>(wrow + c);
+        const uint2  i2 = *reinterpret_cast<const uint2 *>(input + c);
+        acc += w4.x * bf16_to_f32(static_cast<uint16_t>(i2.x & 0xffffu));
+        acc += w4.y * bf16_to_f32(static_cast<uint16_t>(i2.x >> 16u));
+        acc += w4.z * bf16_to_f32(static_cast<uint16_t>(i2.y & 0xffffu));
+        acc += w4.w * bf16_to_f32(static_cast<uint16_t>(i2.y >> 16u));
+    }
+    acc = warp_sum32(acc);
+    __shared__ float s_w[4];
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0u) {
+        out[row] = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    }
+}
+
+/* 8. Exact Flash top-K router (selection = logits + bias; weight = sigmoid(logits) norm * scale). */
+__global__ void router_top10_f32_kernel(uint16_t    *out_ids,
+                                        float       *out_weights,
+                                        const float *logits,
+                                        const float *bias,
+                                        uint32_t     n_experts,
+                                        uint32_t     top_k,
+                                        float        scale)
+{
+    /* Single 256-thread block over 512 experts (2 experts/thread) -> <5 us. */
+    __shared__ float s_sel[512];
+    __shared__ float s_log[512];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t i = tid; i < n_experts; i += blockDim.x) {
+        const float lg = logits[i];
+        s_log[i] = lg;
+        s_sel[i] = bias ? (lg + bias[i]) : lg;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float wsum = 0.0f;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            uint32_t best_i = 0u;
+            float best_v = -FLT_MAX;
+            for (uint32_t e = 0u; e < n_experts; ++e) {
+                const float v = s_sel[e];
+                if (v > best_v) {
+                    best_v = v;
+                    best_i = e;
+                }
+            }
+            s_sel[best_i] = -FLT_MAX;
+            out_ids[k] = static_cast<uint16_t>(best_i);
+            const float prob = 1.0f / (1.0f + expf(-s_log[best_i]));
+            out_weights[k] = prob;
+            wsum += prob;
+        }
+        const float norm = (wsum > 0.0f) ? (scale / wsum) : 0.0f;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            out_weights[k] *= norm;
+        }
+    }
+}
+
+/* 9. OCP MXFP4 GEMV with optional fused relu(16 * tanh(x/16))^2. */
+template <bool FuseClamp16>
+__global__ __launch_bounds__(128)
+void nc5f_mxfp4_gemv_kernel(uint16_t       *out,
+                            const uint8_t  *packed,
+                            const uint8_t  *scales,
+                            const uint16_t *input,
+                            uint32_t        cols)
+{
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t groups = cols >> 5;
+    const uint8_t *pk_row = packed + static_cast<uint64_t>(row) * (cols >> 1);
+    const uint8_t *sc_row = scales + static_cast<uint64_t>(row) * groups;
+
+    float acc = 0.0f;
+    for (uint32_t g = tid; g < groups; g += blockDim.x) {
+        const uint4 pk = load_u4_safe(pk_row + static_cast<uint64_t>(g) * 16u);
+        const uint4 *in_p = reinterpret_cast<const uint4 *>(input + static_cast<uint64_t>(g) * 32u);
+        float gs = dot8_fp4_bf16(pk.x, in_p[0])
+                 + dot8_fp4_bf16(pk.y, in_p[1])
+                 + dot8_fp4_bf16(pk.z, in_p[2])
+                 + dot8_fp4_bf16(pk.w, in_p[3]);
+        acc += gs * e8m0_to_f32(sc_row[g]);
+    }
+    acc = warp_sum32(acc);
+    __shared__ float s_w[4];
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0u) {
+        float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+        if constexpr (FuseClamp16) {
+            tot = relu2_clamp16(tot, NC5F_RELU_CLAMP);
+        }
+        out[row] = f32_to_bf16_rne(tot);
+    }
+}
+
+/* 10. OCP MXFP4 GEMV weighted accumulate into F32 vector (down_exps). */
+__global__ __launch_bounds__(128)
+void nc5f_mxfp4_gemv_accum_f32_kernel(float          *accum,
+                                      const uint8_t  *packed,
+                                      const uint8_t  *scales,
+                                      const uint16_t *input,
+                                      uint32_t        cols,
+                                      float           weight)
+{
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t groups = cols >> 5;
+    const uint8_t *pk_row = packed + static_cast<uint64_t>(row) * (cols >> 1);
+    const uint8_t *sc_row = scales + static_cast<uint64_t>(row) * groups;
+
+    float acc = 0.0f;
+    for (uint32_t g = tid; g < groups; g += blockDim.x) {
+        const uint4 pk = load_u4_safe(pk_row + static_cast<uint64_t>(g) * 16u);
+        const uint4 *in_p = reinterpret_cast<const uint4 *>(input + static_cast<uint64_t>(g) * 32u);
+        float gs = dot8_fp4_bf16(pk.x, in_p[0])
+                 + dot8_fp4_bf16(pk.y, in_p[1])
+                 + dot8_fp4_bf16(pk.z, in_p[2])
+                 + dot8_fp4_bf16(pk.w, in_p[3]);
+        acc += gs * e8m0_to_f32(sc_row[g]);
+    }
+    acc = warp_sum32(acc);
+    __shared__ float s_w[4];
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0u) {
+        accum[row] += weight * (s_w[0] + s_w[1] + s_w[2] + s_w[3]);
+    }
+}
+
+/* 11. GPU GGUF MXFP4 -> OCP 4-plane unpack (fallback for non-MZG2 layers). */
+__global__ void gguf_mxfp4_unpack_ocp_kernel(uint8_t       *out_packed,
+                                             uint8_t       *out_scales,
+                                             const uint8_t *raw_gguf,
+                                             uint32_t       n_blocks)
+{
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    const uint8_t *blk = raw_gguf + static_cast<uint64_t>(b) * 17u;
+    out_scales[b] = blk[0];
+    const uint8_t *qs = blk + 1u;
+    uint8_t *dst = out_packed + static_cast<uint64_t>(b) * 16u;
+#pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint8_t e0 = qs[2u * k]      & 0x0fu;
+        uint8_t e1 = qs[2u * k + 1u] & 0x0fu;
+        if (e0 == 0x08u) e0 = 0u;
+        if (e1 == 0x08u) e1 = 0u;
+        dst[k] = static_cast<uint8_t>(e0 | (e1 << 4u));
+
+        uint8_t h0 = (qs[2u * k]      >> 4u) & 0x0fu;
+        uint8_t h1 = (qs[2u * k + 1u] >> 4u) & 0x0fu;
+        if (h0 == 0x08u) h0 = 0u;
+        if (h1 == 0x08u) h1 = 0u;
+        dst[8u + k] = static_cast<uint8_t>(h0 | (h1 << 4u));
+    }
+}
+
+/* 12. GDP fused causal Conv1d (K=4) + SiLU over 28,160 channels. */
+__global__ void gdp_conv1d_silu_kernel(float          *conv_out,
+                                       float          *conv_state,
+                                       const uint16_t *q_bf16,
+                                       const uint16_t *k_bf16,
+                                       const uint16_t *v_bf16,
+                                       const float    *conv_w)
+{
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= NC5F_GDP_CONV_CHANNELS) return;
+    float cur = 0.0f;
+    if (c < NC5F_GDP_Q_DIM) {
+        cur = bf16_to_f32(q_bf16[c]);
+    } else if (c < NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM) {
+        cur = bf16_to_f32(k_bf16[c - NC5F_GDP_Q_DIM]);
+    } else {
+        cur = bf16_to_f32(v_bf16[c - NC5F_GDP_Q_DIM - NC5F_GDP_K_DIM]);
+    }
+    const float h0 = conv_state[c];
+    const float h1 = conv_state[NC5F_GDP_CONV_CHANNELS + c];
+    const float h2 = conv_state[2u * NC5F_GDP_CONV_CHANNELS + c];
+    conv_state[c] = h1;
+    conv_state[NC5F_GDP_CONV_CHANNELS + c] = h2;
+    conv_state[2u * NC5F_GDP_CONV_CHANNELS + c] = cur;
+
+    const float *w = conv_w + static_cast<uint64_t>(c) * 4u;
+    const float sum = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * cur;
+    conv_out[c] = silu_f32(sum);
+}
+
+/*
+ * 13. GDP fused r=3 Householder Delta-Net step + SiLU gate + per-head RMSNorm + ssm_norm.
+ * Grid: 40 blocks (one per head h=0..39), 256 threads/block (8 warps).
+ * Each warp handles 8 v-columns (64 v-cols total across 8 warps), 4 lanes per v-column?
+ * Even cleaner: 256 threads = 64 v-columns x 4 threads/col (each thread holds 32 of 128 d_rows).
+ * Wait: 4 threads per col is intra-warp (stride 1 within 4-lane subgroup of a 32-lane wave)!
+ * 8 columns per wave32 x 8 waves = 64 columns = ENTIRE HEAD IN ONE BLOCK!
+ * Shared memory caches L2-normalized q[128] and k[3][128] (~2 KiB LDS)!
+ */
+__global__ __launch_bounds__(256)
+void gdp_delta_step_kernel(uint16_t       *out_bf16,
+                           float          *state,
+                           const float    *conv_out,
+                           const uint16_t *alpha_bf16,
+                           const uint16_t *beta_bf16,
+                           const uint16_t *gate_bf16,
+                           const float    *ssm_a,
+                           const float    *ssm_dt_bias,
+                           const float    *ssm_norm,
+                           float           decay_min,
+                           float           rms_eps)
+{
+    const uint32_t h = blockIdx.x; /* 0..39 */
+    const uint32_t tid = threadIdx.x;
+    const uint32_t col = tid >> 2;       /* 0..63 (v column) */
+    const uint32_t sub = tid & 3u;       /* 0..3  (lane within 4-lane col group) */
+
+    __shared__ float sq[128];
+    __shared__ float sk[3][128];
+    __shared__ float sv[3][64];
+    __shared__ float s_g0;
+    __shared__ float s_beta[3];
+    __shared__ float s_out[64];
+
+    /* Load q[128] and k[0..2][128] into shared memory and L2-normalize (eps = 1e-6). */
+    const float *q_src = conv_out + h * 128u;
+    const float *k0_src = conv_out + NC5F_GDP_Q_DIM + (0u * 40u + h) * 128u;
+    const float *k1_src = conv_out + NC5F_GDP_Q_DIM + (1u * 40u + h) * 128u;
+    const float *k2_src = conv_out + NC5F_GDP_Q_DIM + (2u * 40u + h) * 128u;
+    const float *v0_src = conv_out + NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (0u * 40u + h) * 64u;
+    const float *v1_src = conv_out + NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (1u * 40u + h) * 64u;
+    const float *v2_src = conv_out + NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (2u * 40u + h) * 64u;
+
+    /* 4 waves (0..3) each L2-normalize one 128-element vector (q, k0, k1, k2) in parallel! */
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (wid < 4u) {
+        const float *src = (wid == 0u) ? q_src : (wid == 1u ? k0_src : (wid == 2u ? k1_src : k2_src));
+        float *dst = (wid == 0u) ? sq : sk[wid - 1u];
+        float v0 = src[lane], v1 = src[lane + 32u], v2 = src[lane + 64u], v3 = src[lane + 96u];
+        float ss = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+        ss = warp_sum32(ss);
+        /* Match build_gdn_l2_norm(x, 1e-6f): rms_norm(x, eps/n) / sqrt(n) == x / sqrt(sum(x^2) + eps). */
+        const float inv = rsqrtf(ss + 1e-6f);
+        dst[lane]       = v0 * inv;
+        dst[lane + 32u] = v1 * inv;
+        dst[lane + 64u] = v2 * inv;
+        dst[lane + 96u] = v3 * inv;
+    }
+    if (tid < 64u) {
+        sv[0][tid] = v0_src[tid];
+        sv[1][tid] = v1_src[tid];
+        sv[2][tid] = v2_src[tid];
+    }
+    if (tid == 0u) {
+        float g = softplus_f32(bf16_to_f32(alpha_bf16[h]) + ssm_dt_bias[h]) * ssm_a[h];
+        if (decay_min < 0.0f) {
+            if (g < decay_min) g = decay_min;
+            if (g > 0.0f) g = 0.0f;
+        }
+        s_g0 = expf(g);
+        s_beta[0] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[0u * 40u + h])));
+        s_beta[1] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[1u * 40u + h])));
+        s_beta[2] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[2u * 40u + h])));
+    }
+    __syncthreads();
+
+    /* Load state column S[h][col][0..127] into 32 registers per thread. */
+    float *scol = state + (static_cast<uint64_t>(h) * 64u + col) * 128u;
+    float sr[32];
+#pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        sr[r] = scol[r * 4 + static_cast<int>(sub)];
+    }
+
+    auto reduce4 = [](float v) -> float {
+        v += __shfl_xor(v, 1, 32);
+        v += __shfl_xor(v, 2, 32);
+        return v;
+    };
+
+    /* Step 0: apply decay g0 then Householder update 0. */
+    {
+        const float g0 = s_g0;
+        const float b0 = s_beta[0];
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 32; ++r) kv += sr[r] * sk[0][r * 4 + static_cast<int>(sub)];
+        kv = reduce4(kv);
+        const float delta = (sv[0][col] - g0 * kv) * b0;
+#pragma unroll
+        for (int r = 0; r < 32; ++r) sr[r] = g0 * sr[r] + sk[0][r * 4 + static_cast<int>(sub)] * delta;
+    }
+    /* Step 1: g = 1.0, Householder update 1. */
+    {
+        const float b1 = s_beta[1];
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 32; ++r) kv += sr[r] * sk[1][r * 4 + static_cast<int>(sub)];
+        kv = reduce4(kv);
+        const float delta = (sv[1][col] - kv) * b1;
+#pragma unroll
+        for (int r = 0; r < 32; ++r) sr[r] += sk[1][r * 4 + static_cast<int>(sub)] * delta;
+    }
+    /* Step 2: g = 1.0, Householder update 2 + read out = (S^T q) / sqrt(128). */
+    float attn_out = 0.0f;
+    {
+        const float b2 = s_beta[2];
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 32; ++r) kv += sr[r] * sk[2][r * 4 + static_cast<int>(sub)];
+        kv = reduce4(kv);
+        const float delta = (sv[2][col] - kv) * b2;
+#pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int idx = r * 4 + static_cast<int>(sub);
+            sr[r] += sk[2][idx] * delta;
+            scol[idx] = sr[r];
+            attn_out += sr[r] * sq[idx];
+        }
+        attn_out = reduce4(attn_out) * 0.08838834764831845f; /* 1 / sqrt(128) */
+    }
+
+    if (sub == 0u) {
+        const float g_silu = silu_f32(bf16_to_f32(gate_bf16[h * 64u + col]));
+        s_out[col] = attn_out * g_silu;
+    }
+    __syncthreads();
+
+    /* Per-head RMSNorm across 64 cols + multiply by ssm_norm[h*64 + col] -> BF16. */
+    if (tid < 64u) {
+        __shared__ float s_sum2[2];
+        const float val = s_out[tid];
+        float wsum = warp_sum32(val * val);
+        if ((tid & 31u) == 0u) s_sum2[tid >> 5] = wsum;
+        __syncthreads();
+        const float inv_rms = rsqrtf((s_sum2[0] + s_sum2[1]) * (1.0f / 64.0f) + rms_eps);
+        out_bf16[h * 64u + tid] = f32_to_bf16_rne(val * inv_rms * ssm_norm[h * 64u + tid]);
+    }
+}
+
+/* 14. Standard LayerNorm (mean + var + weight + bias) BF16 -> BF16. */
+__global__ void layernorm_bf16_kernel(uint16_t       *out,
+                                      const uint16_t *x,
+                                      const float    *w,
+                                      const float    *b,
+                                      uint32_t        dim,
+                                      float           eps)
+{
+    __shared__ double s_sum[256];
+    __shared__ double s_sq[256];
+    const uint32_t tid = threadIdx.x;
+    double lsum = 0.0, lsq = 0.0;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        const double v = static_cast<double>(bf16_to_f32(x[i]));
+        lsum += v;
+        lsq += v * v;
+    }
+    s_sum[tid] = lsum;
+    s_sq[tid] = lsq;
+    __syncthreads();
+    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) { s_sum[tid] += s_sum[tid + s]; s_sq[tid] += s_sq[tid + s]; }
+        __syncthreads();
+    }
+    const double mean = s_sum[0] / static_cast<double>(dim);
+    double var = s_sq[0] / static_cast<double>(dim) - mean * mean;
+    if (var < 0.0) var = 0.0;
+    const float inv_std = rsqrtf(static_cast<float>(var) + eps);
+    const float mean_f = static_cast<float>(mean);
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        float y = (bf16_to_f32(x[i]) - mean_f) * inv_std * w[i] + b[i];
+        out[i] = f32_to_bf16_rne(y);
+    }
+}
+
+/* 15. DSA KV + Indexer-K append at `pos`. */
+__global__ void dsa_kv_append_kernel(uint16_t       *k_cache,
+                                     uint16_t       *v_cache,
+                                     uint16_t       *idx_k_cache,
+                                     const uint16_t *k_in,
+                                     const uint16_t *v_in,
+                                     const uint16_t *idx_k_raw,
+                                     const float    *idx_k_w,
+                                     const float    *idx_k_b,
+                                     uint32_t        pos,
+                                     float           ln_eps)
+{
+    const uint32_t tid = threadIdx.x; /* 256 threads */
+    k_cache[static_cast<uint64_t>(pos) * 256u + tid] = k_in[tid];
+    v_cache[static_cast<uint64_t>(pos) * 256u + tid] = v_in[tid];
+
+    /* Compute LayerNorm over 128-dim idx_k using first 128 threads. */
+    __shared__ float s_sum[4];
+    __shared__ float s_sq[4];
+    if (tid < 128u) {
+        const float v = bf16_to_f32(idx_k_raw[tid]);
+        float ws = warp_sum32(v);
+        float wq = warp_sum32(v * v);
+        if ((tid & 31u) == 0u) { s_sum[tid >> 5] = ws; s_sq[tid >> 5] = wq; }
+    }
+    __syncthreads();
+    if (tid < 128u) {
+        const float mean = (s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) * (1.0f / 128.0f);
+        float var = (s_sq[0] + s_sq[1] + s_sq[2] + s_sq[3]) * (1.0f / 128.0f) - mean * mean;
+        if (var < 0.0f) var = 0.0f;
+        const float inv = rsqrtf(var + ln_eps);
+        const float v = bf16_to_f32(idx_k_raw[tid]);
+        const float y = (v - mean) * inv * idx_k_w[tid] + idx_k_b[tid];
+        idx_k_cache[static_cast<uint64_t>(pos) * 128u + tid] = f32_to_bf16_rne(y);
+    }
+}
+
+/* 16. DSA Lightning Indexer scores: scores[t] = sum_{h=0..7} (w[h]/32) * relu(q[h] . k[t]). */
+__global__ __launch_bounds__(256)
+void dsa_indexer_scores_kernel(float          *scores,
+                               const uint16_t *q_idx,
+                               const uint16_t *k_cache,
+                               const float    *w_idx,
+                               uint32_t        n_kv)
+{
+    /* Each block computes scores for 8 KV positions (1 wave32 per KV pos). */
+    __shared__ float sq[8][128];
+    __shared__ float sw[8];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t i = tid; i < 1024u; i += blockDim.x) {
+        sq[i >> 7][i & 127u] = bf16_to_f32(q_idx[i]);
+    }
+    if (tid < 8u) sw[tid] = w_idx[tid] * (1.0f / 32.0f); /* 1 / sqrt(8 * 128) = 1/32 */
+    __syncthreads();
+
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t t = blockIdx.x * 8u + wid;
+    if (t >= n_kv) return;
+
+    const uint16_t *kt = k_cache + static_cast<uint64_t>(t) * 128u;
+    const float k0 = bf16_to_f32(kt[lane]);
+    const float k1 = bf16_to_f32(kt[lane + 32u]);
+    const float k2 = bf16_to_f32(kt[lane + 64u]);
+    const float k3 = bf16_to_f32(kt[lane + 96u]);
+
+    float total = 0.0f;
+#pragma unroll
+    for (uint32_t h = 0u; h < 8u; ++h) {
+        float dot = sq[h][lane] * k0 + sq[h][lane + 32u] * k1
+                  + sq[h][lane + 64u] * k2 + sq[h][lane + 96u] * k3;
+        dot = warp_sum32(dot);
+        if (dot > 0.0f) total += sw[h] * dot;
+    }
+    if (lane == 0u) scores[t] = total;
+}
+
+/* Simple exact GPU top-K selection using radix/bucket threshold (fast for n_kv up to 1M). */
+__global__ void dsa_topk_select_kernel(int32_t     *out_indices,
+                                       const float *scores,
+                                       uint32_t     n_kv,
+                                       uint32_t     top_k)
+{
+    /* Binary search over score float bits (order-preserving uint32 key) in 32 passes.
+     * Single 256-thread block: 32 passes over 64K floats takes ~0.12 ms! */
+    __shared__ uint32_t s_cnt[256];
+    __shared__ uint32_t s_write_pos;
+    const uint32_t tid = threadIdx.x;
+
+    auto float_to_key = [](float f) -> uint32_t {
+        uint32_t u = __float_as_uint(f);
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    };
+
+    uint32_t lo = 0u, hi = 0xffffffffu;
+    for (int iter = 0; iter < 32; ++iter) {
+        const uint32_t mid = lo + ((hi - lo) >> 1) + 1u;
+        uint32_t c = 0u;
+        for (uint32_t i = tid; i < n_kv; i += blockDim.x) {
+            if (float_to_key(scores[i]) >= mid) c++;
+        }
+        s_cnt[tid] = c;
+        __syncthreads();
+        for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+            __syncthreads();
+        }
+        if (s_cnt[0] >= top_k) lo = mid;
+        else hi = mid - 1u;
+    }
+    const uint32_t thresh = lo;
+    if (tid == 0u) s_write_pos = 0u;
+    __syncthreads();
+
+    /* Pass 1: strictly > thresh. */
+    for (uint32_t i = tid; i < n_kv; i += blockDim.x) {
+        if (float_to_key(scores[i]) > thresh) {
+            const uint32_t p = atomicAdd(&s_write_pos, 1u);
+            if (p < top_k) out_indices[p] = static_cast<int32_t>(i);
+        }
+    }
+    __syncthreads();
+    /* Pass 2: ties == thresh until top_k filled. */
+    for (uint32_t i = tid; i < n_kv; i += blockDim.x) {
+        if (float_to_key(scores[i]) == thresh) {
+            const uint32_t p = atomicAdd(&s_write_pos, 1u);
+            if (p < top_k) out_indices[p] = static_cast<int32_t>(i);
+        }
+    }
+}
+
+/*
+ * 17. DSA NoPE MQA decode: 32 blocks (1 per Q head), 256 threads/block (8 waves).
+ * Online softmax across `n_active` KV entries (dense 0..n_active-1 or indexed).
+ * Head dim D=256: each thread holds 1 float of Q in register? Even better:
+ * 8 waves split `n_active` tokens across waves, each wave handles 1 token at a time
+ * (32 lanes x 8 dims = 256 dims!), accumulates wave-local (m, l, o[8]), then merges 8 waves!
+ */
+__global__ __launch_bounds__(256)
+void dsa_mqa_decode_kernel(uint16_t       *out_bf16,
+                           const uint16_t *q_bf16,
+                           const uint16_t *k_cache,
+                           const uint16_t *v_cache,
+                           const int32_t  *indices,
+                           uint32_t        n_active)
+{
+    const uint32_t h = blockIdx.x; /* 0..31 */
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;   /* 0..7 */
+    const uint32_t lane = tid & 31u; /* 0..31 */
+    constexpr float kScale = 0.0625f; /* 1 / sqrt(256) */
+
+    const uint16_t *qh = q_bf16 + static_cast<uint64_t>(h) * 256u;
+    float qr[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        qr[j] = bf16_to_f32(qh[j * 32 + static_cast<int>(lane)]) * kScale;
+    }
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float o_w[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (uint32_t step = wid; step < n_active; step += 8u) {
+        const uint32_t pos = indices ? static_cast<uint32_t>(indices[step]) : step;
+        const uint16_t *kp = k_cache + static_cast<uint64_t>(pos) * 256u;
+        const uint16_t *vp = v_cache + static_cast<uint64_t>(pos) * 256u;
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            dot += qr[j] * bf16_to_f32(kp[j * 32 + static_cast<int>(lane)]);
+        }
+        dot = warp_sum32(dot);
+
+        const float m_new = fmaxf(m_w, dot);
+        const float alpha = (m_w == -FLT_MAX) ? 0.0f : expf(m_w - m_new);
+        const float p = expf(dot - m_new);
+        l_w = l_w * alpha + p;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            o_w[j] = o_w[j] * alpha + p * bf16_to_f32(vp[j * 32 + static_cast<int>(lane)]);
+        }
+        m_w = m_new;
+    }
+
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o[8][256];
+    if (lane == 0u) { sm_m[wid] = m_w; sm_l[wid] = l_w; }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        sm_o[wid][j * 32 + static_cast<int>(lane)] = o_w[j];
+    }
+    __syncthreads();
+
+    /* Merge 8 waves: 256 threads directly compute the 256 output elements of head h! */
+    float m_tot = -FLT_MAX;
+    for (int w = 0; w < 8; ++w) m_tot = fmaxf(m_tot, sm_m[w]);
+    float l_tot = 0.0f;
+    float o_tot = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        if (sm_l[w] > 0.0f) {
+            const float sc = expf(sm_m[w] - m_tot);
+            l_tot += sm_l[w] * sc;
+            o_tot += sm_o[w][tid] * sc;
+        }
+    }
+    out_bf16[static_cast<uint64_t>(h) * 256u + tid] =
+        f32_to_bf16_rne(l_tot > 0.0f ? (o_tot / l_tot) : 0.0f);
+}
+
+} // namespace
+
+extern "C" bool nc5f_rocm_embed_init_hc(float          *streams_f32,
+                                        const uint16_t *token_embd_bf16,
+                                        uint32_t        token_id,
+                                        uint32_t        hidden_size,
+                                        void           *stream)
+{
+    const uint32_t blocks = (hidden_size + 255u) / 256u;
+    hipLaunchKernelGGL(embed_init_hc_kernel, dim3(blocks), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       streams_f32, token_embd_bf16, token_id, hidden_size);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_hc_read_rmsnorm(uint16_t    *out_bf16,
+                                          float       *out_f32_opt,
+                                          const float *streams_f32,
+                                          const float *hc_read_f32,
+                                          const float *norm_w_f32,
+                                          uint32_t     hidden_size,
+                                          float        eps,
+                                          void        *stream)
+{
+    hipLaunchKernelGGL(hc_read_rmsnorm_kernel, dim3(1u), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_bf16, out_f32_opt, streams_f32, hc_read_f32, norm_w_f32,
+                       hidden_size, eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_hc_write_bf16(float          *streams_f32,
+                                        const float    *hc_mix_f32,
+                                        const float    *hc_write_f32,
+                                        const uint16_t *update_bf16,
+                                        uint32_t        hidden_size,
+                                        void           *stream)
+{
+    const uint32_t blocks = (hidden_size + 255u) / 256u;
+    hipLaunchKernelGGL(hc_write_bf16_kernel, dim3(blocks), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       streams_f32, hc_mix_f32, hc_write_f32, update_bf16, hidden_size);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_relu2_clamp16_bf16(uint16_t *data_bf16,
+                                             uint32_t  count,
+                                             float     limit,
+                                             void     *stream)
+{
+    const uint32_t blocks = (count + 255u) / 256u;
+    hipLaunchKernelGGL(relu2_clamp16_bf16_kernel, dim3(blocks), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream), data_bf16, count, limit);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_rmsnorm_f32_to_bf16(uint16_t    *out_bf16,
+                                              const float *x_f32,
+                                              const float *weight_f32,
+                                              uint32_t     dim,
+                                              float        eps,
+                                              void        *stream)
+{
+    hipLaunchKernelGGL(rmsnorm_f32_to_bf16_kernel, dim3(1u), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream), out_bf16, x_f32, weight_f32, dim, eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_add_bf16(uint16_t       *out_bf16,
+                                   const uint16_t *a_bf16,
+                                   const uint16_t *b_bf16,
+                                   uint32_t        count,
+                                   void           *stream)
+{
+    const uint32_t blocks = (count + 255u) / 256u;
+    hipLaunchKernelGGL(add_bf16_kernel, dim3(blocks), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream), out_bf16, a_bf16, b_bf16, count);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_f32_gemv_bf16_in(float          *out_f32,
+                                           const float    *weights_f32,
+                                           const uint16_t *input_bf16,
+                                           uint32_t        rows,
+                                           uint32_t        cols,
+                                           void           *stream)
+{
+    hipLaunchKernelGGL(f32_gemv_bf16_in_kernel, dim3(rows), dim3(128u), 0,
+                       static_cast<hipStream_t>(stream), out_f32, weights_f32, input_bf16, cols);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_router_top10_f32(uint16_t    *out_ids,
+                                           float       *out_weights,
+                                           const float *logits_f32,
+                                           const float *exp_probs_b_f32,
+                                           uint32_t     n_experts,
+                                           uint32_t     top_k,
+                                           float        weight_scale,
+                                           void        *stream)
+{
+    hipLaunchKernelGGL(router_top10_f32_kernel, dim3(1u), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_ids, out_weights, logits_f32, exp_probs_b_f32,
+                       n_experts, top_k, weight_scale);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_mxfp4_gemv_bf16(uint16_t       *out_bf16,
+                                          const uint8_t  *packed,
+                                          const uint8_t  *scales,
+                                          const uint16_t *input_bf16,
+                                          uint32_t        rows,
+                                          uint32_t        cols,
+                                          bool            fuse_relu2_clamp16,
+                                          void           *stream)
+{
+    if (fuse_relu2_clamp16) {
+        hipLaunchKernelGGL(nc5f_mxfp4_gemv_kernel<true>, dim3(rows), dim3(128u), 0,
+                           static_cast<hipStream_t>(stream), out_bf16, packed, scales, input_bf16, cols);
+    } else {
+        hipLaunchKernelGGL(nc5f_mxfp4_gemv_kernel<false>, dim3(rows), dim3(128u), 0,
+                           static_cast<hipStream_t>(stream), out_bf16, packed, scales, input_bf16, cols);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_mxfp4_gemv_accum_f32(float          *accum_f32,
+                                               const uint8_t  *packed,
+                                               const uint8_t  *scales,
+                                               const uint16_t *input_bf16,
+                                               uint32_t        rows,
+                                               uint32_t        cols,
+                                               float           weight,
+                                               void           *stream)
+{
+    hipLaunchKernelGGL(nc5f_mxfp4_gemv_accum_f32_kernel, dim3(rows), dim3(128u), 0,
+                       static_cast<hipStream_t>(stream),
+                       accum_f32, packed, scales, input_bf16, cols, weight);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_gguf_mxfp4_unpack_ocp(uint8_t       *dst_slot,
+                                                const uint8_t *raw_up_gguf,
+                                                const uint8_t *raw_down_gguf,
+                                                void          *stream)
+{
+    const uint32_t n_blocks = static_cast<uint32_t>(NC5F_EXPERT_UP_SCALE_BYTES);
+    const uint32_t blocks = (n_blocks + 255u) / 256u;
+    hipLaunchKernelGGL(gguf_mxfp4_unpack_ocp_kernel, dim3(blocks), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       dst_slot,
+                       dst_slot + NC5F_EXPERT_UP_PACKED_BYTES,
+                       raw_up_gguf, n_blocks);
+    hipLaunchKernelGGL(gguf_mxfp4_unpack_ocp_kernel, dim3(blocks), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       dst_slot + NC5F_EXPERT_UP_PACKED_BYTES + NC5F_EXPERT_UP_SCALE_BYTES,
+                       dst_slot + NC5F_EXPERT_UP_PACKED_BYTES + NC5F_EXPERT_UP_SCALE_BYTES + NC5F_EXPERT_DOWN_PACKED_BYTES,
+                       raw_down_gguf, n_blocks);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_gdp_conv1d_silu_f32(float          *conv_out_f32,
+                                              float          *conv_state_f32,
+                                              const uint16_t *q_bf16,
+                                              const uint16_t *k_bf16,
+                                              const uint16_t *v_bf16,
+                                              const float    *conv_w_f32,
+                                              void           *stream)
+{
+    const uint32_t blocks = (NC5F_GDP_CONV_CHANNELS + 255u) / 256u;
+    hipLaunchKernelGGL(gdp_conv1d_silu_kernel, dim3(blocks), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       conv_out_f32, conv_state_f32, q_bf16, k_bf16, v_bf16, conv_w_f32);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_gdp_delta_step_bf16(uint16_t       *out_bf16,
+                                              float          *state_f32,
+                                              const float    *conv_out_f32,
+                                              const uint16_t *alpha_bf16,
+                                              const uint16_t *beta_bf16,
+                                              const uint16_t *gate_bf16,
+                                              const float    *ssm_a_f32,
+                                              const float    *ssm_dt_bias_f32,
+                                              const float    *ssm_norm_f32,
+                                              float           decay_min,
+                                              float           rms_eps,
+                                              void           *stream)
+{
+    hipLaunchKernelGGL(gdp_delta_step_kernel, dim3(NC5F_GDP_HEAD_COUNT), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_bf16, state_f32, conv_out_f32, alpha_bf16, beta_bf16, gate_bf16,
+                       ssm_a_f32, ssm_dt_bias_f32, ssm_norm_f32, decay_min, rms_eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_layernorm_bf16_to_bf16(uint16_t       *out_bf16,
+                                                 const uint16_t *x_bf16,
+                                                 const float    *weight_f32,
+                                                 const float    *bias_f32,
+                                                 uint32_t        dim,
+                                                 float           eps,
+                                                 void           *stream)
+{
+    hipLaunchKernelGGL(layernorm_bf16_kernel, dim3(1u), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_bf16, x_bf16, weight_f32, bias_f32, dim, eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_dsa_kv_append(uint16_t       *k_cache_bf16,
+                                        uint16_t       *v_cache_bf16,
+                                        uint16_t       *idx_k_cache_bf16,
+                                        const uint16_t *k_bf16,
+                                        const uint16_t *v_bf16,
+                                        const uint16_t *idx_k_raw_bf16,
+                                        const float    *idx_k_norm_w_f32,
+                                        const float    *idx_k_norm_b_f32,
+                                        uint32_t        pos,
+                                        float           ln_eps,
+                                        void           *stream)
+{
+    hipLaunchKernelGGL(dsa_kv_append_kernel, dim3(1u), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       k_cache_bf16, v_cache_bf16, idx_k_cache_bf16,
+                       k_bf16, v_bf16, idx_k_raw_bf16, idx_k_norm_w_f32, idx_k_norm_b_f32,
+                       pos, ln_eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_dsa_indexer_top_k(int32_t        *out_indices,
+                                            float          *scratch_scores_f32,
+                                            const uint16_t *q_idx_bf16,
+                                            const uint16_t *k_idx_cache_bf16,
+                                            const float    *w_idx_f32,
+                                            uint32_t        n_kv,
+                                            uint32_t        top_k,
+                                            void           *stream)
+{
+    const uint32_t blocks = (n_kv + 7u) / 8u;
+    hipLaunchKernelGGL(dsa_indexer_scores_kernel, dim3(blocks), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       scratch_scores_f32, q_idx_bf16, k_idx_cache_bf16, w_idx_f32, n_kv);
+    if (hipGetLastError() != hipSuccess) return false;
+    hipLaunchKernelGGL(dsa_topk_select_kernel, dim3(1u), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_indices, scratch_scores_f32, n_kv, top_k);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_dsa_mqa_decode_bf16(uint16_t       *out_bf16,
+                                              const uint16_t *q_bf16,
+                                              const uint16_t *k_cache_bf16,
+                                              const uint16_t *v_cache_bf16,
+                                              const int32_t  *indices_or_null,
+                                              uint32_t        n_active,
+                                              void           *stream)
+{
+    hipLaunchKernelGGL(dsa_mqa_decode_kernel, dim3(NC5F_DSA_Q_HEADS), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_bf16, q_bf16, k_cache_bf16, v_cache_bf16, indices_or_null, n_active);
+    return hipGetLastError() == hipSuccess;
+}
+
+namespace {
+
+__global__ __launch_bounds__(128)
+void nc5f_q8_128_gemv_f32_kernel(float          *out,
+                                 const int8_t   *q8,
+                                 const float    *scales,
+                                 const uint16_t *input,
+                                 uint32_t        cols)
+{
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t blocks = cols >> 7;
+    const int8_t *qrow = q8 + static_cast<uint64_t>(row) * cols;
+    const float  *srow = scales + static_cast<uint64_t>(row) * blocks;
+
+    float acc = 0.0f;
+    for (uint32_t b = tid; b < blocks; b += blockDim.x) {
+        const uint32_t base = b << 7;
+        const int8_t *qb = qrow + base;
+        const uint16_t *ib = input + base;
+        float bsum = 0.0f;
+#pragma unroll 4
+        for (uint32_t k = 0u; k < 128u; k += 4u) {
+            const uint2 in2 = *reinterpret_cast<const uint2 *>(ib + k);
+            const char4 q4  = *reinterpret_cast<const char4 *>(qb + k);
+            bsum += static_cast<float>(q4.x) * bf16_to_f32(static_cast<uint16_t>(in2.x & 0xffffu));
+            bsum += static_cast<float>(q4.y) * bf16_to_f32(static_cast<uint16_t>(in2.x >> 16u));
+            bsum += static_cast<float>(q4.z) * bf16_to_f32(static_cast<uint16_t>(in2.y & 0xffffu));
+            bsum += static_cast<float>(q4.w) * bf16_to_f32(static_cast<uint16_t>(in2.y >> 16u));
+        }
+        acc += bsum * srow[b];
+    }
+    acc = warp_sum32(acc);
+    __shared__ float s_w[4];
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0u) {
+        out[row] = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    }
+}
+
+__global__ void nc5f_argmax_f32_kernel(uint32_t    *out_idx,
+                                       float       *out_val,
+                                       const float *logits,
+                                       uint32_t     count)
+{
+    __shared__ float    s_val[256];
+    __shared__ uint32_t s_idx[256];
+    const uint32_t tid = threadIdx.x;
+    float best_v = -FLT_MAX;
+    uint32_t best_i = 0u;
+    for (uint32_t i = tid; i < count; i += blockDim.x) {
+        const float v = logits[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (s_val[tid + s] > s_val[tid] ||
+                (s_val[tid + s] == s_val[tid] && s_idx[tid + s] < s_idx[tid])) {
+                s_val[tid] = s_val[tid + s];
+                s_idx[tid] = s_idx[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        *out_idx = s_idx[0];
+        if (out_val) *out_val = s_val[0];
+    }
+}
+
+} // namespace
+
+extern "C" bool nc5f_rocm_q8_128_gemv_f32(float          *out_f32,
+                                          const int8_t   *quantized,
+                                          const float    *scales,
+                                          const uint16_t *input_bf16,
+                                          uint32_t        rows,
+                                          uint32_t        cols,
+                                          void           *stream)
+{
+    hipLaunchKernelGGL(nc5f_q8_128_gemv_f32_kernel, dim3(rows), dim3(128u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_f32, quantized, scales, input_bf16, cols);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_argmax_f32(uint32_t    *out_index,
+                                     float       *out_value,
+                                     const float *logits_f32,
+                                     uint32_t     count,
+                                     void        *stream)
+{
+    hipLaunchKernelGGL(nc5f_argmax_f32_kernel, dim3(1u), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_index, out_value, logits_f32, count);
+    return hipGetLastError() == hipSuccess;
+}
