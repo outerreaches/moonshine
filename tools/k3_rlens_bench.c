@@ -200,6 +200,7 @@ static void build_eval_prompt(int prompt_id, const char **out_name,
 typedef struct {
     char            name[96];
     k3_rlens_config cfg;
+    float           dlfu_hl;
 } bench_arm;
 
 static bool parse_arm(const char *spec, bench_arm *out) {
@@ -215,6 +216,7 @@ static bool parse_arm(const char *spec, bench_arm *out) {
     out->cfg.fire_at_inflight = 1u;
     out->cfg.skip_layer1 = false;
     out->cfg.parity_hash = true;
+    out->dlfu_hl = 0.0f;
 
     if (strcmp(spec, "OFF") == 0) return true;
 
@@ -223,7 +225,8 @@ static bool parse_arm(const char *spec, bench_arm *out) {
     char *save_inner = NULL;
     char *tok = strtok_r(copy, ":", &save_inner);
     if (!tok) return false;
-    if (strcmp(tok, "B1A_D05") == 0) { out->cfg.mode = K3_RLENS_B1A_D05; out->cfg.qd = 1u; }
+    if (strcmp(tok, "OFF") == 0) { out->cfg.mode = K3_RLENS_OFF; }
+    else if (strcmp(tok, "B1A_D05") == 0) { out->cfg.mode = K3_RLENS_B1A_D05; out->cfg.qd = 1u; }
     else if (strcmp(tok, "B1B_D1") == 0) { out->cfg.mode = K3_RLENS_B1B_D1; out->cfg.qd = 2u; }
     else if (strcmp(tok, "R0_D05") == 0) { out->cfg.mode = K3_RLENS_R0_D05; out->cfg.qd = 1u; }
     else if (strcmp(tok, "R0_D1") == 0) { out->cfg.mode = K3_RLENS_R0_D1; out->cfg.qd = 2u; }
@@ -242,6 +245,7 @@ static bool parse_arm(const char *spec, bench_arm *out) {
         else if (strncmp(tok, "btau=", 5) == 0) out->cfg.d05_boundary_tau = strtof(tok + 5, NULL);
         else if (strncmp(tok, "skip=", 5) == 0) out->cfg.skip_attnres_boundary = (atoi(tok + 5) != 0);
         else if (strncmp(tok, "skip1=", 6) == 0) out->cfg.skip_layer1 = (atoi(tok + 6) != 0);
+        else if (strncmp(tok, "dlfu=", 5) == 0) out->dlfu_hl = strtof(tok + 5, NULL);
         else return false;
     }
     return true;
@@ -250,6 +254,7 @@ static bool parse_arm(const char *spec, bench_arm *out) {
 typedef struct {
     char                   name[96];
     k3_rlens_mode          mode;
+    float                  dlfu_hl;
     uint32_t               n_tokens;
     uint32_t              *tokens;
     double                *tok_ms;
@@ -269,6 +274,7 @@ static bool run_arm(k3_engine *engine, const char *state_path, uint32_t first_to
     memcpy(res->name, arm->name, sizeof(res->name) - 1u);
     res->name[sizeof(res->name) - 1u] = '\0';
     res->mode = arm->cfg.mode;
+    res->dlfu_hl = arm->dlfu_hl;
     res->tokens = (uint32_t *)calloc(max_tokens ? max_tokens : 1u, sizeof(uint32_t));
     res->tok_ms = (double *)calloc(max_tokens ? max_tokens : 1u, sizeof(double));
     if (!res->tokens || !res->tok_ms) {
@@ -276,6 +282,10 @@ static bool run_arm(k3_engine *engine, const char *state_path, uint32_t first_to
         return false;
     }
 
+    if (!k3_engine_set_cache_dlfu(engine, arm->dlfu_hl)) {
+        snprintf(err, err_sz, "set_cache_dlfu failed");
+        return false;
+    }
     if (!k3_engine_reset_state(engine, true, err, err_sz)) return false;
     k3_engine_state_file_info finfo;
     if (!k3_engine_import_state(engine, state_path, &finfo, err, err_sz)) return false;
@@ -377,13 +387,18 @@ static bool check_exact(const arm_result *ref, const arm_result *cand) {
         ref->digest.mla_cache_hash == cand->digest.mla_cache_hash &&
         ref->digest.dsa_index_cache_hash == cand->digest.dsa_index_cache_hash &&
         ref->digest.attn_res_hash == cand->digest.attn_res_hash;
-    const bool h_step =
-        ref->stats.route_fnv64 == cand->stats.route_fnv64 &&
-        ref->stats.weight_fnv64 == cand->stats.weight_fnv64 &&
-        ref->stats.cache_fnv64 == cand->stats.cache_fnv64 &&
-        ref->stats.logit_fnv64 == cand->stats.logit_fnv64;
-    const bool m_ok = (ref->stats.demand_misses == cand->stats.demand_misses) &&
-                      (ref->stats.demand_read_bytes == cand->stats.demand_read_bytes);
+    const bool same_policy = (fabsf(ref->dlfu_hl - cand->dlfu_hl) < 1e-6f);
+    const bool h_step = same_policy
+        ? (ref->stats.route_fnv64 == cand->stats.route_fnv64 &&
+           ref->stats.weight_fnv64 == cand->stats.weight_fnv64 &&
+           ref->stats.cache_fnv64 == cand->stats.cache_fnv64 &&
+           ref->stats.logit_fnv64 == cand->stats.logit_fnv64)
+        : (ref->stats.weight_fnv64 == cand->stats.weight_fnv64 &&
+           ref->stats.logit_fnv64 == cand->stats.logit_fnv64);
+    const bool m_ok = same_policy
+        ? ((ref->stats.demand_misses == cand->stats.demand_misses) &&
+           (ref->stats.demand_read_bytes == cand->stats.demand_read_bytes))
+        : true;
     const double gain_pct = ((ref->wall_s / cand->wall_s) - 1.0) * 100.0;
     const double saved_ms = (ref->wall_s - cand->wall_s) * 1e3 / (double)(n ? n : 1u);
     const double p95_delta = cand->p95_ms - ref->p95_ms;

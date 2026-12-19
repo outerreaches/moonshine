@@ -993,6 +993,69 @@ static bool replay_validation_unit_test(void) {
     return true;
 }
 
+static bool dlfu_unit_test(void) {
+    char error[256];
+    k3_expert_cache *cache = NULL;
+    CHECK(k3_expert_cache_create(&cache, 1u, 3u, error, sizeof(error)), error);
+    CHECK(!k3_expert_cache_set_dlfu(NULL, 6.0f), "NULL cache rejected");
+    CHECK(!k3_expert_cache_set_dlfu(cache, -1.0f), "negative half-life rejected");
+    CHECK(!k3_expert_cache_set_dlfu(cache, (float)NAN), "NaN half-life rejected");
+    CHECK(k3_expert_cache_set_dlfu(cache, 6.0f), "enable DLFU hl=6");
+
+    /* Warm expert 10 four times, then insert 20 and 30 so 10 is LRU-oldest
+       but highest frequency. */
+    const uint16_t e10[] = { 10u };
+    const uint16_t e20[] = { 20u };
+    const uint16_t e30[] = { 30u };
+    const uint16_t e40[] = { 40u };
+    const uint16_t e50[] = { 50u };
+    k3_expert_cache_access acc[3];
+    for (int i = 0; i < 4; i++) {
+        CHECK(commit_batch(cache, 0u, e10, 1u, acc), "warm e10");
+    }
+    CHECK(commit_batch(cache, 0u, e20, 1u, acc), "insert e20");
+    CHECK(commit_batch(cache, 0u, e30, 1u, acc), "insert e30");
+
+    /* Admitting 40 must keep frequent 10 and evict cold 20 (unlike pure LRU). */
+    CHECK(commit_batch(cache, 0u, e40, 1u, acc), "admit e40 under DLFU");
+    CHECK(!acc[0].hit && acc[0].admit, "e40 admitted");
+
+    /* Pending plan + abort must not mutate live DLFU state or scores. */
+    CHECK(k3_expert_cache_plan(cache, 0u, e50, 1u, acc, error, sizeof(error)),
+          error);
+    k3_expert_cache_abort(cache, 0u);
+
+    const uint16_t probe_kept[] = { 10u, 30u, 40u };
+    CHECK(k3_expert_cache_plan(cache, 0u, probe_kept, 3u, acc, error, sizeof(error)),
+          error);
+    CHECK(acc[0].hit && acc[1].hit && acc[2].hit,
+          "DLFU must retain frequent e10, e30, e40 after e50 abort");
+    k3_expert_cache_abort(cache, 0u);
+
+    CHECK(k3_expert_cache_plan(cache, 0u, e20, 1u, acc, error, sizeof(error)),
+          error);
+    CHECK(!acc[0].hit, "DLFU must have evicted cold e20");
+    k3_expert_cache_abort(cache, 0u);
+
+    /* Switching back to hl=0.0f restores pure LRU (10 evicted when oldest). */
+    CHECK(k3_expert_cache_reset(cache, error, sizeof(error)), error);
+    CHECK(k3_expert_cache_set_dlfu(cache, 0.0f), "disable DLFU");
+    for (int i = 0; i < 4; i++) {
+        CHECK(commit_batch(cache, 0u, e10, 1u, acc), "lru warm e10");
+    }
+    CHECK(commit_batch(cache, 0u, e20, 1u, acc), "lru insert e20");
+    CHECK(commit_batch(cache, 0u, e30, 1u, acc), "lru insert e30");
+    CHECK(commit_batch(cache, 0u, e40, 1u, acc), "lru admit e40");
+    CHECK(k3_expert_cache_plan(cache, 0u, e10, 1u, acc, error, sizeof(error)),
+          error);
+    CHECK(!acc[0].hit, "pure LRU must evict oldest e10");
+    k3_expert_cache_abort(cache, 0u);
+
+    k3_expert_cache_destroy(cache);
+    printf("K3 expert cache DLFU unit test: PASS\n");
+    return true;
+}
+
 static bool parse_capacity_argument(
         const char *text,
         uint16_t *capacity) {
@@ -1008,7 +1071,9 @@ static bool parse_capacity_argument(
 }
 
 int main(int argc, char **argv) {
-    if (!unit_test() || !replay_validation_unit_test()) return 1;
+    if (!unit_test() || !replay_validation_unit_test() || !dlfu_unit_test()) {
+        return 1;
+    }
     if (argc == 1) return 0;
     if (argc != 3 && argc != 6 && argc != 7) {
         fprintf(

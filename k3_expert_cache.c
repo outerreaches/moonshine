@@ -1,10 +1,13 @@
 #include "k3_expert_cache.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define K3_CACHE_EMPTY UINT16_MAX
+#define K3_DLFU_POW_CAP 64u
+#define K3_DLFU_MAX_BATCH 64u
 
 typedef struct {
     uint16_t expert;
@@ -18,6 +21,8 @@ typedef struct {
     uint16_t hits;
     uint16_t admissions;
     uint16_t evictions;
+    uint16_t touched_count;
+    uint16_t touched_ids[K3_DLFU_MAX_BATCH];
 } k3_cache_pending;
 
 struct k3_expert_cache {
@@ -29,6 +34,14 @@ struct k3_expert_cache {
     k3_cache_entry *pending_entries;
     k3_cache_pending *pending;
     k3_expert_cache_stats stats;
+    /* Opt-in Per-Layer Decayed-LFU state (half_life <= 0.0f => pure LRU). */
+    float dlfu_half_life;
+    float dlfu_decay;
+    float dlfu_pow[K3_DLFU_POW_CAP];
+    uint32_t dlfu_stride;
+    float *dlfu_scores;
+    uint32_t *dlfu_last_step;
+    uint32_t *dlfu_layer_step;
 };
 
 static void k3_cache_error(char *error, size_t error_size,
@@ -59,8 +72,79 @@ static uint32_t k3_cache_global_slot(const k3_expert_cache *cache,
     return (uint32_t)layer * cache->capacity + slot;
 }
 
+static bool k3_dlfu_ensure_stride(k3_expert_cache *cache, uint32_t min_id) {
+    if (min_id < cache->dlfu_stride && cache->dlfu_scores &&
+        cache->dlfu_last_step && cache->dlfu_layer_step) {
+        return true;
+    }
+    uint32_t nstride = cache->dlfu_stride ? cache->dlfu_stride : 1024u;
+    while (nstride <= min_id) nstride *= 2u;
+    size_t total = (size_t)cache->layer_count * nstride;
+    float *nscores = (float *)calloc(total, sizeof(float));
+    uint32_t *nlast = (uint32_t *)calloc(total, sizeof(uint32_t));
+    uint32_t *nstep = cache->dlfu_layer_step
+                          ? cache->dlfu_layer_step
+                          : (uint32_t *)calloc(cache->layer_count, sizeof(uint32_t));
+    if (!nscores || !nlast || !nstep) {
+        free(nscores);
+        free(nlast);
+        if (!cache->dlfu_layer_step) free(nstep);
+        return false;
+    }
+    if (cache->dlfu_scores && cache->dlfu_last_step && cache->dlfu_stride > 0u) {
+        for (uint16_t l = 0u; l < cache->layer_count; l++) {
+            memcpy(nscores + (size_t)l * nstride,
+                   cache->dlfu_scores + (size_t)l * cache->dlfu_stride,
+                   (size_t)cache->dlfu_stride * sizeof(float));
+            memcpy(nlast + (size_t)l * nstride,
+                   cache->dlfu_last_step + (size_t)l * cache->dlfu_stride,
+                   (size_t)cache->dlfu_stride * sizeof(uint32_t));
+        }
+    }
+    free(cache->dlfu_scores);
+    free(cache->dlfu_last_step);
+    cache->dlfu_scores = nscores;
+    cache->dlfu_last_step = nlast;
+    cache->dlfu_layer_step = nstep;
+    cache->dlfu_stride = nstride;
+    return true;
+}
+
+static inline float k3_dlfu_decayed_score(const k3_expert_cache *cache,
+                                          uint16_t layer,
+                                          uint16_t expert,
+                                          uint32_t cur_step) {
+    if (!cache->dlfu_scores || expert >= cache->dlfu_stride) return 0.0f;
+    const size_t idx = (size_t)layer * cache->dlfu_stride + expert;
+    const float base = cache->dlfu_scores[idx];
+    if (base <= 0.0f) return 0.0f;
+    const uint32_t dt = cur_step - cache->dlfu_last_step[idx];
+    if (dt < K3_DLFU_POW_CAP) return base * cache->dlfu_pow[dt];
+    return base * powf(cache->dlfu_decay, (float)dt);
+}
+
+bool k3_expert_cache_set_dlfu(k3_expert_cache *cache, float half_life) {
+    if (!cache || !isfinite(half_life) || half_life < 0.0f) return false;
+    if (half_life == 0.0f) {
+        cache->dlfu_half_life = 0.0f;
+        cache->dlfu_decay = 0.0f;
+        return true;
+    }
+    if (!k3_dlfu_ensure_stride(cache, 1023u)) return false;
+    cache->dlfu_half_life = half_life;
+    cache->dlfu_decay = powf(0.5f, 1.0f / half_life);
+    cache->dlfu_pow[0] = 1.0f;
+    for (uint32_t i = 1u; i < K3_DLFU_POW_CAP; i++) {
+        cache->dlfu_pow[i] = cache->dlfu_pow[i - 1u] * cache->dlfu_decay;
+    }
+    return true;
+}
+
 void k3_expert_cache_destroy(k3_expert_cache *cache) {
     if (!cache) return;
+    free(cache->dlfu_layer_step);
+    free(cache->dlfu_last_step);
+    free(cache->dlfu_scores);
     free(cache->pending);
     free(cache->pending_entries);
     free(cache->entries);
@@ -154,6 +238,20 @@ bool k3_expert_cache_plan(k3_expert_cache *cache,
     uint16_t next_count = current_count;
     memcpy(next, current, (size_t)current_count * sizeof(*next));
 
+    const bool use_dlfu = (cache->dlfu_half_life > 0.0f);
+    uint32_t cur_step = 0u;
+    if (use_dlfu) {
+        uint32_t max_id = 0u;
+        for (uint16_t i = 0u; i < expert_count; i++) {
+            if (expert_ids[i] > max_id) max_id = expert_ids[i];
+        }
+        if (!k3_dlfu_ensure_stride(cache, max_id)) {
+            k3_cache_error(error, error_size, "DLFU table allocation failed");
+            return false;
+        }
+        cur_step = cache->dlfu_layer_step[layer];
+    }
+
     uint16_t hit_count = 0;
     for (uint16_t rank = 0; rank < expert_count; rank++) {
         accesses[rank].hit = false;
@@ -180,8 +278,26 @@ bool k3_expert_cache_plan(k3_expert_cache *cache,
                         sizeof(*next));
             next_count--;
         } else if (next_count == cache->capacity) {
-            memmove(&next[0], &next[1],
-                    (size_t)(next_count - 1u) * sizeof(*next));
+            uint16_t victim = 0u;
+            if (use_dlfu) {
+                int best_v = -1;
+                float best_sc = 0.0f;
+                for (uint16_t i = 0u; i < next_count; i++) {
+                    bool prot = false;
+                    for (uint16_t j = 0u; j < expert_count; j++) {
+                        if (next[i].expert == expert_ids[j]) { prot = true; break; }
+                    }
+                    if (prot) continue;
+                    const float sc = k3_dlfu_decayed_score(cache, layer, next[i].expert, cur_step);
+                    if (best_v < 0 || sc < best_sc) {
+                        best_v = (int)i;
+                        best_sc = sc;
+                    }
+                }
+                victim = (best_v >= 0) ? (uint16_t)best_v : 0u;
+            }
+            memmove(&next[victim], &next[victim + 1u],
+                    (size_t)(next_count - victim - 1u) * sizeof(*next));
             next_count--;
         }
         next[next_count++] = touched;
@@ -246,6 +362,11 @@ bool k3_expert_cache_plan(k3_expert_cache *cache,
     cache->pending[layer].hits = hit_count;
     cache->pending[layer].admissions = admission_count;
     cache->pending[layer].evictions = eviction_count;
+    cache->pending[layer].touched_count =
+        (use_dlfu && expert_count <= K3_DLFU_MAX_BATCH) ? expert_count : 0u;
+    for (uint16_t i = 0u; i < cache->pending[layer].touched_count; i++) {
+        cache->pending[layer].touched_ids[i] = expert_ids[i];
+    }
     return true;
 }
 
@@ -349,6 +470,20 @@ bool k3_expert_cache_commit(k3_expert_cache *cache,
         current[i].slot = i;
     }
     cache->counts[layer] = pending->count;
+    if (cache->dlfu_half_life > 0.0f && cache->dlfu_scores &&
+        cache->dlfu_last_step && cache->dlfu_layer_step) {
+        const uint32_t cur_step = cache->dlfu_layer_step[layer];
+        for (uint16_t i = 0u; i < pending->touched_count; i++) {
+            const uint16_t eid = pending->touched_ids[i];
+            if (eid < cache->dlfu_stride) {
+                const size_t idx = (size_t)layer * cache->dlfu_stride + eid;
+                const float decayed = k3_dlfu_decayed_score(cache, layer, eid, cur_step);
+                cache->dlfu_scores[idx] = decayed + 1.0f;
+                cache->dlfu_last_step[idx] = cur_step;
+            }
+        }
+        cache->dlfu_layer_step[layer] = cur_step + 1u;
+    }
     cache->stats.batches++;
     cache->stats.accesses += pending->accesses;
     cache->stats.hits += pending->hits;
@@ -434,6 +569,12 @@ bool k3_expert_cache_reset(k3_expert_cache *cache,
     memset(cache->pending, 0,
            (size_t)cache->layer_count * sizeof(*cache->pending));
     memset(&cache->stats, 0, sizeof(cache->stats));
+    if (cache->dlfu_scores && cache->dlfu_stride > 0u) {
+        const size_t total = (size_t)cache->layer_count * cache->dlfu_stride;
+        memset(cache->dlfu_scores, 0, total * sizeof(float));
+        memset(cache->dlfu_last_step, 0, total * sizeof(uint32_t));
+        memset(cache->dlfu_layer_step, 0, (size_t)cache->layer_count * sizeof(uint32_t));
+    }
     for (uint32_t i = 0; i < cache->slot_count; i++) {
         cache->entries[i].expert = K3_CACHE_EMPTY;
         cache->entries[i].slot =

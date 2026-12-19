@@ -16,7 +16,7 @@ entry point.
 | [deployment-profiles.md](deployment-profiles.md) | Serving profiles and agent clients |
 | [observability.md](observability.md) | Production lifecycle logging, and what it excludes |
 | [offline-decode-cache-analysis.md](offline-decode-cache-analysis.md) | Replaying a decode trace offline |
-| [rlens-prefetch.md](rlens-prefetch.md) | Opt-in bit-exact Residual R-Lens speculative NVMe expert prefetching for K3.1 |
+| [rlens-prefetch.md](rlens-prefetch.md) | Opt-in bit-exact Residual R-Lens NVMe prefetching (K3.1 & Ergo) and K3.1 Per-Layer DLFU cache |
 
 ## Kimi K3 qualification records
 

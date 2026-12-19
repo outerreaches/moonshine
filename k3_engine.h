@@ -536,6 +536,8 @@ typedef struct {
  * ("Software Shortcut-MoE"). May also be enabled via MOONSHINE_RLENS_PREFETCH
  * and MOONSHINE_RLENS_CALIB environment variables.
  */
+bool k3_engine_set_cache_dlfu(k3_engine *engine, float half_life);
+
 bool k3_engine_rlens_configure(k3_engine             *engine,
                                const k3_rlens_config *cfg,
                                char                  *error,

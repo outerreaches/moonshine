@@ -1247,6 +1247,23 @@ extern "C" bool k3_engine_create(
         k3_engine_destroy(engine);
         return false;
     }
+    {
+        const char *dlfu_env = getenv("MOONSHINE_K3_CACHE_DLFU_HL");
+        if (dlfu_env && dlfu_env[0]) {
+            char *end = NULL;
+            const float hl = strtof(dlfu_env, &end);
+            if (end == dlfu_env || *end != '\0' || !isfinite(hl) || hl < 0.0f) {
+                engine_error(error, error_size, "invalid MOONSHINE_K3_CACHE_DLFU_HL value");
+                k3_engine_destroy(engine);
+                return false;
+            }
+            if (hl > 0.0f && !k3_expert_cache_set_dlfu(engine->cache_policy, hl)) {
+                engine_error(error, error_size, "failed enabling K3 DLFU cache policy");
+                k3_engine_destroy(engine);
+                return false;
+            }
+        }
+    }
 
     if (!hip_allocate_zero(
             &engine->kda_state, K3_ENGINE_KDA_STATE_BYTES,
@@ -4023,6 +4040,11 @@ extern "C" bool k3_engine_forward_token(
         engine->decode_stats.steps++;
     }
     return ok;
+}
+
+extern "C" bool k3_engine_set_cache_dlfu(k3_engine *engine, float half_life) {
+    if (!engine || !engine->cache_policy) return false;
+    return k3_expert_cache_set_dlfu(engine->cache_policy, half_life);
 }
 
 extern "C" bool k3_engine_reset_state(

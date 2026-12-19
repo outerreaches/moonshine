@@ -534,15 +534,24 @@ MOONSHINE_RLENS_PREFETCH=r0_d1 MOONSHINE_RLENS_CALIB=./k3_rlens_r0.bin \
   ./moonshine-server "$MOONSHINE_BUNDLE" --host 127.0.0.1 --port 8080 --api-key "$MOONSHINE_API_KEY"
 ```
 
-On 192 GiB `gfx1151` (`1×` Gen4 NVMe, `VmSwap=0`), controlled counterbalanced
-live validations delivered **`+10.57%`** (`1.014×` reads, default `τ=0.02`) and
-**`+13.28%`** (`1.046×` reads, opt `τ=0.00`) across 4 unseen sessions on K3.1
-(`slots=54/L`, `21/21` 9-way exact; alongside `+9.98% / +12.95%` over `512t`
-and `+9.82% / +11.69%` at `4.9K` context), and **`+10.13%`** (`Pref-50%`,
-`1.018×` reads), **`+11.12%`** (`Pref-60%`, `1.021×`), and **`+14.58%`**
-(`Pref-60% τ=0.00`, `1.069×`) across 3 unseen sessions on Ergo 1.1T
-(`slots=58/L`, `12/12` 6-way exact, `maxL = 0.000000`). See
-[Residual R-Lens prefetching](docs/rlens-prefetch.md) and
+On 192 GiB `gfx1151` (`1×` Gen4 NVMe, `VmSwap=0`), controlled live validations
+delivered:
+- **Kimi K3.1 Pro (`slots=54/L`):** **`+10.57%`** (`1.014×` reads, default
+  `τ=0.02`) and **`+13.28%`** (`1.046×` reads, opt `τ=0.00`) across 4 unseen
+  sessions under pure LRU (`21/21` 9-way exact; alongside `+9.98% / +12.95%`
+  over `512t` and `+9.82% / +11.69%` at `4.9K` context). Stacking opt-in
+  Per-Layer Decayed-LFU (`MOONSHINE_K3_CACHE_DLFU_HL=6`) adds `+4.36%` alone
+  (`0.948×` reads) and reaches **`+14.88%`** (`0.963×` **net** SSD reads vs LRU
+  `OFF`) at `τ=0.02` and **`+18.48%`** (`1.006×` net reads, up to `0.668 t/s`)
+  at `τ=0.00` across unseen Code & Prose (`0/48` tok diffs, `state5/w/l=OK`).
+- **Amazon Ergo 1.1T (`slots=58/L`, opt-in `MOONSHINE_ERGO_RLENS_MODE=r32` in
+  `tools/ergo_server`):** **`+12.43%`** (`1.446 t/s`, `1.021×` reads, `τ=0.035`)
+  and **`+16.45%`** (`1.498 t/s`, `1.069×` reads, `τ=0.00`, up to `1.535 t/s`)
+  across 3 unseen sessions with zero-bubble `fire=1` tail backfill, pre-shared
+  hint scheduling, and zero-syscall `k3_io_uring_peek()` (`maxL = 0.000000`,
+  `kv/step3=OK`; strict `Pref-50%` delivers `+10.13%` at `1.018×` reads).
+
+See [Residual R-Lens prefetching](docs/rlens-prefetch.md) and
 [Provenance](docs/provenance.md).
 
 ### Diagnostic KDA prefill backend

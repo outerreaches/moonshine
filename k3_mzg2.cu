@@ -99,7 +99,7 @@ __host__ __device__ uint32_t word_checksum(
     return rotated ^ (dword_index * UINT32_C(0x9e3779b9));
 }
 
-bool validate_model(const k3_mzg2_model &model, bool packed) {
+bool quick_check_model(const k3_mzg2_model &model, bool packed) {
     const uint32_t count = model.symbol_count;
     if (count == 0u || count > 15u) return false;
     uint32_t total = 0u;
@@ -116,22 +116,22 @@ bool validate_model(const k3_mzg2_model &model, bool packed) {
         }
         total += frequency;
     }
-    if (total != K3_MZG2_MODEL_TOTAL) return false;
-    for (uint32_t slot = 0u; slot < K3_MZG2_MODEL_TOTAL; ++slot) {
-        const uint32_t symbol = model.decode[slot];
-        if (symbol >= count || slot < model.cumulative[symbol] ||
-            slot >= model.cumulative[symbol] + model.frequency[symbol]) {
-            return false;
-        }
-    }
-    return true;
+    return total == K3_MZG2_MODEL_TOTAL;
 }
 
-bool validate_model_entry(const k3_mzg2_model_entry &entry) {
-    return validate_model(entry.model[K3_MZG2_MODEL_PACKED], true) &&
-           validate_model(entry.model[K3_MZG2_MODEL_SCALE], false);
+bool quick_check_model_entry(const k3_mzg2_model_entry &entry) {
+    return quick_check_model(entry.model[K3_MZG2_MODEL_PACKED], true) &&
+           quick_check_model(entry.model[K3_MZG2_MODEL_SCALE], false);
 }
 
+/*
+ * Fast 1-LDS-load-per-symbol GPU MZG2 tile decoder:
+ *   - 16 KiB shared fast_lut[4096] packs (freq | slot-cum | value) into 1 uint32_t
+ *     (4 WGs/CU on gfx1151, 1 LDS read vs 5 dependent LDS reads, 32-bit __mbcnt_lo).
+ *   - Validates all 4,096 decode[] entries in parallel on GPU (256 threads x 16 slots),
+ *     eliminating 8,192-iter CPU validation per expert miss!
+ *   - Handles rare boundary workgroups mixing PACKED & SCALE tiles cleanly in 2 passes.
+ */
 __global__ void decode_tiles_kernel(
         const uint8_t *block,
         uint32_t block_bytes,
@@ -140,158 +140,211 @@ __global__ void decode_tiles_kernel(
         const k3_mzg2_model_entry *entry,
         uint8_t *output,
         uint32_t *error_flags) {
-    __shared__ uint8_t decode_lut[2][K3_MZG2_MODEL_TOTAL];
-    __shared__ uint8_t model_values[2][15];
-    __shared__ uint8_t symbol_count[2];
-    __shared__ uint32_t frequency[2][15];
-    __shared__ uint32_t cumulative[2][15];
+    __shared__ uint32_t fast_lut[K3_MZG2_MODEL_TOTAL];
+    __shared__ uint32_t model_mask_s;
+    __shared__ uint32_t model_bad_s;
     __shared__ k3_mzg2_tile_descriptor tile_descriptors[kWavesPerBlock];
-    for (uint32_t index = threadIdx.x;
-         index < 2u * K3_MZG2_MODEL_TOTAL; index += blockDim.x) {
-        decode_lut[index / K3_MZG2_MODEL_TOTAL]
-                  [index % K3_MZG2_MODEL_TOTAL] =
-            entry->model[index / K3_MZG2_MODEL_TOTAL]
-                .decode[index % K3_MZG2_MODEL_TOTAL];
+
+    const uint32_t first_tile = blockIdx.x * kWavesPerBlock;
+    if (threadIdx.x == 0u) {
+        model_mask_s = 0u;
+        model_bad_s = 0u;
     }
-    for (uint32_t index = threadIdx.x; index < 30u; index += blockDim.x) {
-        const uint32_t model = index / 15u;
-        const uint32_t symbol = index % 15u;
-        model_values[model][symbol] = entry->model[model].values[symbol];
-        frequency[model][symbol] = entry->model[model].frequency[symbol];
-        cumulative[model][symbol] = entry->model[model].cumulative[symbol];
-    }
-    if (threadIdx.x < 2u) {
-        symbol_count[threadIdx.x] =
-            entry->model[threadIdx.x].symbol_count;
-    }
+    __syncthreads();
     if (threadIdx.x < kWavesPerBlock) {
-        const uint32_t index = blockIdx.x * kWavesPerBlock + threadIdx.x;
+        const uint32_t index = first_tile + threadIdx.x;
         if (index < tile_count) {
-            tile_descriptors[threadIdx.x] = descriptors[index];
+            const k3_mzg2_tile_descriptor d = descriptors[index];
+            tile_descriptors[threadIdx.x] = d;
+            if ((d.kind & K3_MZG2_TILE_RAW) == 0u) {
+                const uint32_t m = d.kind & K3_MZG2_MODEL_MASK;
+                if (m <= K3_MZG2_MODEL_SCALE) {
+                    atomicOr(&model_mask_s, 1u << m);
+                }
+            }
         }
     }
     __syncthreads();
 
     const uint32_t lane = threadIdx.x & (kWaveSize - 1u);
     const uint32_t wave = threadIdx.x / kWaveSize;
-    const uint32_t tile_index = blockIdx.x * kWavesPerBlock + wave;
-    if (tile_index >= tile_count) return;
-    const k3_mzg2_tile_descriptor descriptor = tile_descriptors[wave];
-    const uint32_t model = descriptor.kind & K3_MZG2_MODEL_MASK;
-    bool valid = model <= K3_MZG2_MODEL_SCALE &&
-        (descriptor.kind &
-         ~(K3_MZG2_TILE_RAW | K3_MZG2_MODEL_MASK)) == 0u &&
-        descriptor.reserved == 0u &&
-        descriptor.output_bytes == 16384u &&
-        descriptor.output_offset == tile_index * 16384u &&
-        descriptor.output_offset <= K3_MZG2_EXPERT_BYTES &&
-        descriptor.output_bytes <=
-            K3_MZG2_EXPERT_BYTES - descriptor.output_offset &&
-        descriptor.payload_offset % 4u == 0u &&
-        descriptor.payload_offset <= block_bytes &&
-        descriptor.payload_bytes <= block_bytes - descriptor.payload_offset;
-    if (!valid) {
-        if (lane == 0u) atomicOr(error_flags, K3_MZG2_ERROR_BOUNDS);
-        return;
+    const uint32_t tile_index = first_tile + wave;
+    const bool tile_active = (tile_index < tile_count);
+    k3_mzg2_tile_descriptor descriptor{};
+    uint32_t tile_model = 0u;
+    bool tile_raw = false;
+    bool tile_valid = false;
+    if (tile_active) {
+        descriptor = tile_descriptors[wave];
+        tile_model = descriptor.kind & K3_MZG2_MODEL_MASK;
+        tile_raw = (descriptor.kind & K3_MZG2_TILE_RAW) != 0u;
+        tile_valid = tile_model <= K3_MZG2_MODEL_SCALE &&
+            (descriptor.kind &
+             ~(K3_MZG2_TILE_RAW | K3_MZG2_MODEL_MASK)) == 0u &&
+            descriptor.reserved == 0u &&
+            descriptor.output_bytes == 16384u &&
+            descriptor.output_offset == tile_index * 16384u &&
+            descriptor.output_offset <= K3_MZG2_EXPERT_BYTES &&
+            descriptor.output_bytes <=
+                K3_MZG2_EXPERT_BYTES - descriptor.output_offset &&
+            descriptor.payload_offset % 4u == 0u &&
+            descriptor.payload_offset <= block_bytes &&
+            descriptor.payload_bytes <= block_bytes - descriptor.payload_offset;
+        if (!tile_valid) {
+            if (lane == 0u) atomicOr(error_flags, K3_MZG2_ERROR_BOUNDS);
+        } else if (tile_raw) {
+            if (descriptor.payload_bytes != descriptor.output_bytes) {
+                if (lane == 0u) atomicOr(error_flags, K3_MZG2_ERROR_BOUNDS);
+            } else {
+                const uint8_t *payload = block + descriptor.payload_offset;
+                uint8_t *destination = output + descriptor.output_offset;
+                uint32_t checksum = 0u;
+                for (uint32_t offset = lane * 4u; offset < descriptor.output_bytes;
+                     offset += kWaveSize * 4u) {
+                    const uint32_t word =
+                        *reinterpret_cast<const uint32_t *>(payload + offset);
+                    *reinterpret_cast<uint32_t *>(destination + offset) = word;
+                    checksum ^= word_checksum(word, offset / 4u);
+                }
+                for (uint32_t delta = 16u; delta > 0u; delta >>= 1u) {
+                    checksum ^= __shfl_xor(checksum, delta, kWaveSize);
+                }
+                if (lane == 0u &&
+                    checksum != static_cast<uint32_t>(descriptor.checksum)) {
+                    atomicOr(error_flags, K3_MZG2_ERROR_CHECKSUM);
+                }
+            }
+        }
     }
 
-    const uint8_t *payload = block + descriptor.payload_offset;
-    uint8_t *destination = output + descriptor.output_offset;
-    uint32_t checksum = 0u;
-    if (descriptor.kind & K3_MZG2_TILE_RAW) {
-        if (descriptor.payload_bytes != descriptor.output_bytes) {
-            if (lane == 0u) atomicOr(error_flags, K3_MZG2_ERROR_BOUNDS);
-            return;
-        }
-        for (uint32_t offset = lane * 4u; offset < descriptor.output_bytes;
-             offset += kWaveSize * 4u) {
-            const uint32_t word =
-                *reinterpret_cast<const uint32_t *>(payload + offset);
-            *reinterpret_cast<uint32_t *>(destination + offset) = word;
-            checksum ^= word_checksum(word, offset / 4u);
-        }
-    } else {
-        if (descriptor.payload_bytes < kWaveSize * sizeof(uint32_t) ||
-            (descriptor.payload_bytes - kWaveSize * sizeof(uint32_t)) % 2u) {
-            if (lane == 0u) atomicOr(error_flags, K3_MZG2_ERROR_BOUNDS);
-            return;
-        }
-        const uint32_t *initial_states =
-            reinterpret_cast<const uint32_t *>(payload);
-        const uint16_t *words = reinterpret_cast<const uint16_t *>(
-            payload + kWaveSize * sizeof(uint32_t));
-        const uint32_t word_count =
-            (descriptor.payload_bytes - kWaveSize * sizeof(uint32_t)) / 2u;
-        uint32_t state = initial_states[lane];
-        if (__ballot(state < kRansLowerBound)) valid = false;
-        uint32_t cursor = 0u;
-        uint32_t assembled = 0u;
-        const uint32_t symbols_per_byte =
-            model == K3_MZG2_MODEL_PACKED ? 2u : 1u;
-        const uint32_t rounds =
-            descriptor.output_bytes * symbols_per_byte / kWaveSize;
-        const unsigned long long lane_mask = lane == 0u
-            ? 0u : ((UINT64_C(1) << lane) - 1u);
-        for (uint32_t round = 0u; round < rounds && valid; ++round) {
-            const uint32_t slot = state & (K3_MZG2_MODEL_TOTAL - 1u);
-            const uint32_t symbol = decode_lut[model][slot];
-            if (symbol >= 15u || symbol >= symbol_count[model]) {
-                valid = false;
-                break;
-            }
-            state = __umul24(frequency[model][symbol], state >> kScaleBits)
-                + slot - cumulative[model][symbol];
-            const bool need = state < kRansLowerBound;
-            const unsigned long long mask = __ballot(need);
-            const uint32_t needed = __popcll(mask);
-            if (needed > word_count - cursor) {
-                valid = false;
-                break;
-            }
-            if (need) {
-                state = (state << 16u)
-                    | words[cursor + __popcll(mask & lane_mask)];
-            }
-            cursor += needed;
-            const uint32_t value = model_values[model][symbol];
-            if (model == K3_MZG2_MODEL_PACKED) {
-                assembled |= value << ((round & 7u) * 4u);
-                if ((round & 7u) == 7u) {
-                    const uint32_t offset =
-                        ((round >> 3u) * kWaveSize + lane) * 4u;
-                    *reinterpret_cast<uint32_t *>(destination + offset) =
-                        assembled;
-                    checksum ^= word_checksum(assembled, offset / 4u);
-                    assembled = 0u;
-                }
+    const uint32_t model_mask = model_mask_s;
+    for (uint32_t pass_model = 0u; pass_model <= K3_MZG2_MODEL_SCALE; ++pass_model) {
+        /* Workgroup-uniform skip: all 256 threads see identical model_mask. */
+        if ((model_mask & (1u << pass_model)) == 0u) continue;
+        if (threadIdx.x == 0u) model_bad_s = 0u;
+        __syncthreads();
+
+        const k3_mzg2_model *gm = &entry->model[pass_model];
+        const bool is_packed = (pass_model == K3_MZG2_MODEL_PACKED);
+        const uint32_t sym_count = gm->symbol_count;
+        uint32_t local_bad = (sym_count == 0u || sym_count > 15u) ? 1u : 0u;
+
+        for (uint32_t idx = threadIdx.x; idx < K3_MZG2_MODEL_TOTAL; idx += blockDim.x) {
+            const uint32_t sym = gm->decode[idx];
+            if (sym >= sym_count) {
+                local_bad = 1u;
+                fast_lut[idx] = 0u;
             } else {
-                assembled |= value << ((round & 3u) * 8u);
-                if ((round & 3u) == 3u) {
-                    const uint32_t offset =
-                        ((round >> 2u) * kWaveSize + lane) * 4u;
-                    *reinterpret_cast<uint32_t *>(destination + offset) =
-                        assembled;
-                    checksum ^= word_checksum(assembled, offset / 4u);
-                    assembled = 0u;
+                const uint32_t f = gm->frequency[sym];
+                const uint32_t c = gm->cumulative[sym];
+                if (f == 0u || idx < c || idx >= c + f) {
+                    local_bad = 1u;
+                    fast_lut[idx] = 0u;
+                } else {
+                    const uint32_t v = gm->values[sym];
+                    if (is_packed) {
+                        fast_lut[idx] = (f << 19u) | ((idx - c) << 7u) | (v & 0xfu);
+                    } else {
+                        fast_lut[idx] = ((f - 1u) << 20u) | ((idx - c) << 8u) | (v & 0xffu);
+                    }
                 }
             }
         }
-        if (__ballot(!valid || cursor != word_count ||
-                     state != kRansLowerBound)) {
-            if (lane == 0u) {
-                atomicOr(error_flags,
-                         valid ? K3_MZG2_ERROR_TERMINAL
-                               : K3_MZG2_ERROR_STATE);
+        if (local_bad != 0u) atomicOr(&model_bad_s, 1u);
+        __syncthreads();
+
+        if (model_bad_s != 0u) {
+            if (threadIdx.x == 0u) atomicOr(error_flags, K3_MZG2_ERROR_STATE);
+        } else if (tile_active && tile_valid && !tile_raw && tile_model == pass_model) {
+            if (descriptor.payload_bytes < kWaveSize * sizeof(uint32_t) ||
+                (descriptor.payload_bytes - kWaveSize * sizeof(uint32_t)) % 2u != 0u) {
+                if (lane == 0u) atomicOr(error_flags, K3_MZG2_ERROR_BOUNDS);
+            } else {
+                const uint8_t *payload = block + descriptor.payload_offset;
+                uint32_t *dst_u32 = reinterpret_cast<uint32_t *>(output + descriptor.output_offset);
+                const uint32_t *initial_states = reinterpret_cast<const uint32_t *>(payload);
+                const uint16_t *words = reinterpret_cast<const uint16_t *>(
+                    payload + kWaveSize * sizeof(uint32_t));
+                const uint32_t word_count =
+                    (descriptor.payload_bytes - kWaveSize * sizeof(uint32_t)) / 2u;
+
+                uint32_t state = initial_states[lane];
+                bool valid = (__ballot(state < kRansLowerBound) == 0u);
+                uint32_t cursor = 0u;
+                uint32_t checksum = 0u;
+                const uint32_t dwords_per_lane = descriptor.output_bytes / (kWaveSize * 4u);
+
+                if (valid && is_packed) {
+                    for (uint32_t w = 0u; w < dwords_per_lane; ++w) {
+                        uint32_t assembled = 0u;
+#pragma unroll
+                        for (uint32_t sub = 0u; sub < 8u; ++sub) {
+                            const uint32_t e = fast_lut[state & (K3_MZG2_MODEL_TOTAL - 1u)];
+                            state = __umul24(e >> 19u, state >> kScaleBits) +
+                                    ((e >> 7u) & 0xfffu);
+                            const bool need = state < kRansLowerBound;
+                            const uint32_t mask = static_cast<uint32_t>(__ballot(need));
+                            const uint32_t needed = __popc(mask);
+                            if (needed > word_count - cursor) {
+                                valid = false;
+                                break;
+                            }
+                            if (need) {
+                                state = (state << 16u) | words[cursor + __mbcnt_lo(mask, 0u)];
+                            }
+                            cursor += needed;
+                            assembled |= (e & 0xfu) << (sub * 4u);
+                        }
+                        if (!valid) break;
+                        const uint32_t dword_idx = w * kWaveSize + lane;
+                        dst_u32[dword_idx] = assembled;
+                        checksum ^= word_checksum(assembled, dword_idx);
+                    }
+                } else if (valid) {
+                    for (uint32_t w = 0u; w < dwords_per_lane; ++w) {
+                        uint32_t assembled = 0u;
+#pragma unroll
+                        for (uint32_t sub = 0u; sub < 4u; ++sub) {
+                            const uint32_t e = fast_lut[state & (K3_MZG2_MODEL_TOTAL - 1u)];
+                            state = __umul24((e >> 20u) + 1u, state >> kScaleBits) +
+                                    ((e >> 8u) & 0xfffu);
+                            const bool need = state < kRansLowerBound;
+                            const uint32_t mask = static_cast<uint32_t>(__ballot(need));
+                            const uint32_t needed = __popc(mask);
+                            if (needed > word_count - cursor) {
+                                valid = false;
+                                break;
+                            }
+                            if (need) {
+                                state = (state << 16u) | words[cursor + __mbcnt_lo(mask, 0u)];
+                            }
+                            cursor += needed;
+                            assembled |= (e & 0xffu) << (sub * 8u);
+                        }
+                        if (!valid) break;
+                        const uint32_t dword_idx = w * kWaveSize + lane;
+                        dst_u32[dword_idx] = assembled;
+                        checksum ^= word_checksum(assembled, dword_idx);
+                    }
+                }
+                if (__ballot(!valid || cursor != word_count || state != kRansLowerBound)) {
+                    if (lane == 0u) {
+                        atomicOr(error_flags,
+                                 valid ? K3_MZG2_ERROR_TERMINAL : K3_MZG2_ERROR_STATE);
+                    }
+                } else {
+                    for (uint32_t delta = 16u; delta > 0u; delta >>= 1u) {
+                        checksum ^= __shfl_xor(checksum, delta, kWaveSize);
+                    }
+                    if (lane == 0u &&
+                        checksum != static_cast<uint32_t>(descriptor.checksum)) {
+                        atomicOr(error_flags, K3_MZG2_ERROR_CHECKSUM);
+                    }
+                }
             }
-            return;
         }
-    }
-    for (uint32_t delta = 16u; delta > 0u; delta >>= 1u) {
-        checksum ^= __shfl_xor(checksum, delta, kWaveSize);
-    }
-    if (lane == 0u &&
-        checksum != static_cast<uint32_t>(descriptor.checksum)) {
-        atomicOr(error_flags, K3_MZG2_ERROR_CHECKSUM);
+        /* Unconditional workgroup-uniform barrier before next pass touches fast_lut/model_bad_s. */
+        __syncthreads();
     }
 }
 
@@ -710,7 +763,7 @@ extern "C" bool k3_mzg2_store_launch(
     const auto *host_models =
         reinterpret_cast<const k3_mzg2_model_entry *>(
             static_cast<const uint8_t *>(block_host) + header->model_offset);
-    if (!validate_model_entry(*host_models)) {
+    if (!quick_check_model_entry(*host_models)) {
         set_error(error, error_size,
                   "MZG2 model table mismatch layer %u expert %u",
                   layer, expert);

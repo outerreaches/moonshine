@@ -63,14 +63,28 @@ Prefetching is **disabled by default** (`MOONSHINE_RLENS_PREFETCH=off`). Set the
 | `MOONSHINE_RLENS_FIRE_INFLIGHT` | `1` | Submit next-layer prefetches when `<= N` demand reads remain in flight (`1` = zero-bubble tail backfill; `0` = wait for last CQE) |
 | `MOONSHINE_RLENS_L1_D05` | `0` | Set `1` to enable `Δ=0.5` fallback on layer `L=1` |
 | `MOONSHINE_RLENS_BTAU` | `100.0` | Optional high-confidence `Δ=0.5` threshold for `AttnRes-12` boundaries (e.g. `0.05`) |
+| `MOONSHINE_K3_CACHE_DLFU_HL` | `0` (LRU) | Optional Per-Layer Decayed-LFU half-life in tokens (`6` recommended at `54/L` or `30/L`); strictly bit-exact, reduces demand misses by `~2.3–2.7 pp` (`-5.2%` SSD reads) and stacks multiplicatively with R-Lens |
 
-Example conservative launch (`~1.016×` physical SSD reads):
+Example conservative launch (`0.963×` **net** SSD reads vs plain LRU `OFF` — less total wear while running `+14.9%` faster):
 
 ```sh
-MOONSHINE_RLENS_PREFETCH=r0_d1 MOONSHINE_RLENS_CALIB=./k3_rlens_r0.bin ./moonshine-server /path/to/Kimi-K3.1-Pro-Moonshine-MZG2-v1   --host 127.0.0.1 --port 8080 --api-key "$MOONSHINE_API_KEY"
+MOONSHINE_K3_CACHE_DLFU_HL=6 \
+MOONSHINE_RLENS_PREFETCH=r0_d1 MOONSHINE_RLENS_CALIB=./k3_rlens_r0.bin \
+  ./moonshine-server /path/to/Kimi-K3.1-Pro-Moonshine-MZG2-v1 \
+  --host 127.0.0.1 --port 8080 --api-key "$MOONSHINE_API_KEY"
 ```
 
-Higher-throughput option (`~1.05–1.06×` physical SSD reads): add `MOONSHINE_RLENS_TAU=0.00`.
+Higher-throughput option (`1.006×` net SSD reads vs LRU `OFF`, `+18.5%` pooled gain): add `MOONSHINE_RLENS_TAU=0.00`.
+
+### Amazon Ergo 1.1T Server Environment Variables (`tools/ergo_server`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `MOONSHINE_ERGO_RLENS_MODE` | `off` | `off`, `r32` (recommended), or `b1b` (`0 KB` zero-calibration fallback) |
+| `MOONSHINE_ERGO_RLENS_R32` | *(unset)* | Path to `ERGO_RLENS_R32` calibration file (`tools/ergo_fit_r32.py`; required for `r32`) |
+| `MOONSHINE_ERGO_RLENS_TAU` | `0.035` | Margin threshold (`0.035` = `~1.021×` reads, `+12.4%`; `0.00` = `~1.069×` reads, `+16.5%`) |
+| `MOONSHINE_ERGO_RLENS_PREF_FRAC` | `0.60` | 4 KiB-aligned compressed prefix fraction (`0.60` optimal with `fire=1`) |
+| `MOONSHINE_ERGO_RLENS_FIRE` | `1` | Zero-bubble NVMe tail backfill threshold (`1` = submit `L+1` when `<= 1` read remains in flight) |
 
 ---
 
@@ -130,6 +144,28 @@ Using `ergo_worker_rlens.inc` + `tools/ergo_rlens_bench.cu` + `tools/ergo_fit_r3
 | **`R32_D1` (`34 MB`, `Pref-60%`, `tau=0.00`)** | **`1.4760 t/s`** | **`+14.58%`** | **`+98.8 ms/tok`** [`+96.0, +101.6`] | **`-109.7 ms`** | `1.0677–1.0699×` (`1.0692×`) |
 
 `Logit-Res r=32` beats raw `B1b` by **`+26.0 ms/tok`** [`+25.5, +26.5`] (`+3.73%` rel. throughput) at `Pref-60%` and **`+19.7 ms/tok`** [`+17.9, +21.6`] even at stricter `Pref-50%` (`1.0176×` vs `1.0233×`).
+
+### Pipeline Scheduling Pass (`fire=1` + Pre-Shared Hint + Zero-Syscall `k3_io_uring_peek`) & K3.1 DLFU Stacking
+
+1. **Ergo 1.1T (`slots=58/L`, `1× 990 PRO`, same 3 unseen sessions `192` tok, `9/9` 6-way `EXACT PASS`: `0/64` tok, `maxL = 0.000000`, `kv=OK`, `step3=OK`, `VmSwap=0`):**
+   Moving the hint GEMV ahead of the shared expert (`~0.4 ms → ~0.03 ms` readiness), reaping `pf_ring` non-blockingly via zero-syscall `k3_io_uring_peek()` inside the demand loop, and adding `fire_at_inflight=1` NVMe tail backfill (`lead` `2.55 → 5.08 ms`) pushed the exact same `Pref-60%` byte budget further with zero extra SSD reads:
+
+| Ergo Arm (`fire=1`, `Pref-60%`, `58/L`, `1× 990 PRO`) | Pooled Speed | Pooled Gain | Paired Saved [95% CI, df=2] | S1 / S2 / S3 Gain | Mean `dp95` | Phys Amp |
+|---|---:|---:|---:|---|---:|---:|
+| `OFF` (Control) | `1.2861 t/s` | — | — | — | — | `1.0000×` |
+| **`R32_D1` (`tau=0.035`, `Pref-60%`, `fire=1`)** | **`1.4460 t/s`** | **`+12.43%`** | **`+86.0 ms/tok`** [`+84.0, +88.0`] | `+12.59 / +12.32 / +12.39%` | **`-128.0 ms`** | **`1.0211×`** |
+| **`R32_D1` (`tau=0.00`, `Pref-60%`, `fire=1`)** | **`1.4977 t/s`** | **`+16.45%`** | **`+109.8 ms/tok`** [`+108.3, +111.3`] | `+16.96 / +16.02 / +16.41%` | **`-138.2 ms`** | `1.0692×` |
+
+2. **Kimi K3.1 Pro — Per-Layer Decayed-LFU (`MOONSHINE_K3_CACHE_DLFU_HL=6`) Stacked with Residual R-Lens (`slots=54/L`, `warmup=16`, `2` unseen sessions S1 Go WAL + S2 Apollo Prose, `48` tok each, `EXACT PASS`: `0/48` tok, `state5=OK`, `w=OK`, `l=OK` across all `163,840` BF16 logits, `VmSwap=0`):**
+
+| K3.1 Arm (`54/L`, `warmup=16`, `1× 990 PRO`) | Pooled Speed | Pooled Gain (S1 / S2) | Saved | Mean `dp95` | Hit Rate | Net SSD Reads vs LRU `OFF` |
+|---|---:|---:|---:|---:|---:|---:|
+| `OFF` (LRU Control) | `0.5418 t/s` | — | — | — | `52.43%` | `1.000×` |
+| **`OFF` + `dlfu=6`** | **`0.5655 t/s`** | **`+4.36%`** (`+4.99 / +3.79%`) | `+77.1 ms/tok` | `-140.9 ms` | **`54.92%`** (`+2.49 pp`) | **`0.948×`** (`-5.2%` wear) |
+| **`R0_D1 (tau=0.02, fire=1)` + `dlfu=6`** | **`0.6225 t/s`** | **`+14.88%`** (`+15.89 / +13.94%`) | **`+239.0 ms/tok`** | **`-371.1 ms`** | `54.92%` | **`0.963×`** (`-3.7%` net wear!) |
+| **`R0_D1 (tau=0.00, fire=1)` + `dlfu=6`** | **`0.6420 t/s`** | **`+18.48%`** (`+19.72 / +17.34%`) | **`+287.9 ms/tok`** | **`-401.6 ms`** | `54.92%` | **`1.006×`** (near-zero net wear!) |
+
+*(Note: The `k3_mzg2.cu` 16 KiB LDS fast-LUT decoder + O(1) host model check passes `test_k31_mzg2_identity`, eliminates the 8,192-iteration host validation loop per miss, and reduces LDS symbol lookups 5→1, but measures neutral on `1× 990 PRO` cold `OFF` decode (`1889.7 ms` vs `1888.4 ms`) because `~100 µs` GPU decode is already hidden behind `~2.08 ms` single-NVMe DMA latency.)*
 
 ### Scope & Open Controls
 - Validated on single-stream decode (`B=1`), `1×` Gen4 NVMe, through `5,119` tokens; multi-drive striped K3.1 and natural warm-prefill multi-session qualification remain open.

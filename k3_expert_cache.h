@@ -113,6 +113,12 @@ bool k3_expert_cache_invalidate_slots(
     char            *error,
     size_t           error_size);
 
+/*
+ * Opt-in Per-Layer Decayed-LFU eviction policy (half_life > 0.0f enables DLFU
+ * with exponential decay 0.5^(dt/half_life) and LRU tie-breaking; 0.0f = pure LRU).
+ */
+bool k3_expert_cache_set_dlfu(k3_expert_cache *cache, float half_life);
+
 void k3_expert_cache_destroy(k3_expert_cache *cache);
 
 #ifdef __cplusplus
