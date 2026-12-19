@@ -566,6 +566,7 @@ struct ergo_worker {
     uint32_t           tp_r1_total_slots;
     bool               tp_r1_has_mzg2;
     uint32_t           tp_r1_mzg2_drives;
+    struct ergo_rlens_state *rlens;
     ergo_tp_conn       tp_conn;
 
     /* Cached host + fast hipMalloc GPU wire buffers (only when tp_enabled). */
@@ -1369,6 +1370,8 @@ static bool finalize_pending_decode_layer(ergo_worker *w,
     return true;
 }
 
+#include "ergo_worker_rlens.inc"
+
 static bool run_moe_decode(ergo_worker          *w,
                            uint32_t              layer,
                            const struct timespec *layer_t0,
@@ -1415,6 +1418,36 @@ static bool run_moe_decode(ergo_worker          *w,
         return false;
     }
 
+    /* Optional Delta=1.0 R-Lens hint GEMV right behind shared expert on main_stream. */
+    bool rl_hint_launched = false;
+    ergo_rlens_state *const rl = (!w->tp_enabled) ? w->rlens : nullptr;
+    if (rl && layer + 1u < w->active_layers &&
+        (rl->cfg.mode == ERGO_RLENS_SHADOW_D1 || rl->cfg.mode == ERGO_RLENS_B1B_D1 ||
+         rl->cfg.mode == ERGO_RLENS_R32_D1 || rl->cfg.mode == ERGO_RLENS_DUMP_CALIB)) {
+        const LayerWeights *nlw = &w->layers[layer + 1u];
+        if (!ergo_rocm_ordered_bf16_gemv_f32(rl->zraw_dev, nlw->router_gate,
+                                             w->normed_bf16_dev,
+                                             ERGO_ROUTED_EXPERTS_PER_LAYER,
+                                             ERGO_HIDDEN_SIZE, w->main_stream)) {
+            set_error(error, error_size, "layer-%u R-Lens zraw GEMV failed", layer);
+            return false;
+        }
+        if (rl->cfg.mode == ERGO_RLENS_R32_D1 && rl->r32_loaded && rl->r32_V_dev[layer + 1u]) {
+            if (!ergo_rocm_ordered_bf16_gemv_f32(rl->vtmp_dev, rl->r32_V_dev[layer + 1u],
+                                                 w->normed_bf16_dev,
+                                                 rl->r32_rank,
+                                                 ERGO_HIDDEN_SIZE, w->main_stream)) {
+                set_error(error, error_size, "layer-%u R-Lens V GEMV failed", layer);
+                return false;
+            }
+        }
+        if (hipEventRecord(rl->ev_hint, w->main_stream) != hipSuccess) {
+            set_error(error, error_size, "layer-%u R-Lens ev_hint record failed", layer);
+            return false;
+        }
+        rl_hint_launched = true;
+    }
+
     /* Wait ONLY for router completion (NOT shared expert!) to start SSD reads. */
     if (hipEventSynchronize(w->route_ready_event) != hipSuccess) {
         set_error(error, error_size, "layer-%u wait route_ready failed", layer);
@@ -1435,6 +1468,43 @@ static bool run_moe_decode(ergo_worker          *w,
      * staging or mzg2_errors_dev for this layer. */
     if (!finalize_pending_decode_layer(w, error, error_size)) {
         return false;
+    }
+    const double rl_route_ready_s = rl ? ergo_rlens_now_s() : 0.0;
+    if (rl && rl->cfg.mode == ERGO_RLENS_SHADOW_D1 &&
+        rl->pending_active && rl->pending_layer == layer) {
+        const double lead_ms = (rl_route_ready_s - rl->pending_submit_s) * 1e3;
+        if (rl->pending_prev_had_misses) {
+            rl->stats.shadow_miss_sum_ms += lead_ms;
+            rl->stats.shadow_miss_n++;
+            ergo_rlens_push_sample(&rl->shadow_miss_ms, &rl->shadow_miss_n, &rl->shadow_miss_cap, lead_ms);
+        } else {
+            rl->stats.shadow_0miss_sum_ms += lead_ms;
+            rl->stats.shadow_0miss_n++;
+            ergo_rlens_push_sample(&rl->shadow_0miss_ms, &rl->shadow_0miss_n, &rl->shadow_0miss_cap, lead_ms);
+        }
+        rl->pending_active = false;
+        rl->pending_layer = 0u;
+    }
+    if (rl && rl->cfg.mode == ERGO_RLENS_DUMP_CALIB && rl->dump_fp) {
+        if (layer >= 2u && rl->dump_prev_valid) {
+            if (hipMemcpy(rl->dump_true_z, w->router_logits_dev,
+                          sizeof(rl->dump_true_z), hipMemcpyDeviceToHost) == hipSuccess) {
+                uint32_t ltag = layer;
+                (void)fwrite(&ltag, sizeof(uint32_t), 1u, rl->dump_fp);
+                (void)fwrite(rl->dump_prev_h, sizeof(uint16_t), ERGO_HIDDEN_SIZE, rl->dump_fp);
+                (void)fwrite(rl->dump_prev_zraw, sizeof(float), ERGO_ROUTED_EXPERTS_PER_LAYER, rl->dump_fp);
+                (void)fwrite(rl->dump_true_z, sizeof(float), ERGO_ROUTED_EXPERTS_PER_LAYER, rl->dump_fp);
+            }
+        }
+        if (layer + 1u < w->active_layers && rl_hint_launched && rl->dump_prev_h) {
+            (void)hipEventSynchronize(rl->ev_hint);
+            (void)hipMemcpy(rl->dump_prev_h, w->normed_bf16_dev,
+                            (size_t)ERGO_HIDDEN_SIZE * sizeof(uint16_t), hipMemcpyDeviceToHost);
+            memcpy(rl->dump_prev_zraw, rl->zraw_host, sizeof(rl->dump_prev_zraw));
+            rl->dump_prev_valid = true;
+        } else {
+            rl->dump_prev_valid = false;
+        }
     }
 
     if (hipStreamWaitEvent(w->expert_stream, w->route_ready_event, 0u) != hipSuccess) {
@@ -1503,6 +1573,7 @@ static bool run_moe_decode(ergo_worker          *w,
     auto abort_plan = [&]() {
         drain_ring_ignore(w->raw_ring);
         k3_striped_io_drain_ignore(w->mzg2_ring);
+        ergo_rlens_drain_all(w);
         (void)hipStreamSynchronize(w->expert_stream);
         if (w->expert_cache) {
             for (uint32_t i = 0u; i < r1_admit_count; ++i) {
@@ -1627,7 +1698,53 @@ static bool run_moe_decode(ergo_worker          *w,
     RawWorkItem raw_queue[ERGO_EXPERTS_PER_TOKEN * 4u];
     uint32_t raw_q_len = 0u;
 
+    int32_t rl_matched_mi = -1;
+    uint16_t rl_matched_bank = 0u;
+    uint32_t rl_matched_pbytes = 0u;
+    bool rl_layer_had_false_pf = false;
+    if (rl) {
+        rl->stats.layers_decoded++;
+        rl->stats.demand_misses += miss_count;
+        for (uint32_t mi = 0u; mi < miss_count; mi++) {
+            if (misses[mi].use_mzg2) rl->stats.demand_read_bytes += misses[mi].mzg2_span.bytes;
+        }
+        if (rl->cfg.parity_hash) {
+            rl->stats.route_fnv64 = ergo_fnv64_update(rl->stats.route_fnv64, ids16, sizeof(ids16));
+            rl->stats.route_fnv64 = ergo_fnv64_update(rl->stats.route_fnv64, &hit_mask, sizeof(hit_mask));
+            rl->stats.weight_fnv64 = ergo_fnv64_update(rl->stats.weight_fnv64, w->route_weights_host,
+                                                       ERGO_EXPERTS_PER_TOKEN * sizeof(float));
+            uint32_t crec[ERGO_EXPERTS_PER_TOKEN * 2u];
+            for (uint32_t rk = 0u; rk < ERGO_EXPERTS_PER_TOKEN; rk++) {
+                crec[rk * 2u + 0u] = ((uint32_t)accesses[rk].hit << 16u) | (uint32_t)accesses[rk].source_slot;
+                crec[rk * 2u + 1u] = ((uint32_t)accesses[rk].admit << 16u) | (uint32_t)accesses[rk].destination_slot;
+            }
+            rl->stats.cache_fnv64 = ergo_fnv64_update(rl->stats.cache_fnv64, crec, sizeof(crec));
+        }
+        if (rl->pending_active && rl->pending_layer == layer &&
+            (rl->cfg.mode == ERGO_RLENS_B1B_D1 || rl->cfg.mode == ERGO_RLENS_R32_D1)) {
+            rl->stats.pf_lead_s += (rl_route_ready_s - rl->pending_submit_s);
+            rl->stats.pf_lead_count++;
+            for (uint32_t mi = 0u; mi < miss_count; mi++) {
+                if (misses[mi].use_mzg2 && misses[mi].expert_id == rl->pending_eid) {
+                    rl_matched_mi = (int32_t)mi;
+                    rl_matched_bank = rl->pending_bank;
+                    rl_matched_pbytes = rl->pending_prefix_bytes;
+                    rl->stats.pf_matched++;
+                    break;
+                }
+            }
+            if (rl_matched_mi < 0) {
+                rl->stats.pf_false_count++;
+                rl->stats.pf_false_bytes += rl->pending_prefix_bytes;
+                rl_layer_had_false_pf = true;
+            }
+            rl->pending_active = false;
+            rl->pending_layer = 0u;
+        }
+    }
+
     for (uint32_t mi = 0u; mi < miss_count; mi++) {
+        if ((int32_t)mi == rl_matched_mi) continue;
         if (misses[mi].use_mzg2) {
             mzg2_queue[mzg2_q_len++] = mi;
         } else {
@@ -1737,8 +1854,100 @@ static bool run_moe_decode(ergo_worker          *w,
         }
     }
 
-    /* Drain MZG2 misses (keep QD in flight; supports per-expert dual-drive striping). */
+    /* Handle matched R-Lens prefix: join in-flight prefix, submit complementary suffix ONCE
+     * onto pf_ring in parallel with demand mzg2_ring, or launch MZG2 immediately if Full-100%. */
+    bool rl_suffix_inflight = false;
+    uint32_t rl_suffix_bytes = 0u;
     uint32_t misses_completed_this_layer = 0u;
+    auto launch_decode_mzg2_from_buf = [&](uint32_t mi, void *hbuf, void *dbuf) -> bool {
+        const DecodeMissPlan *m = &misses[mi];
+        w->stats.ssd_bytes_read += m->mzg2_span.bytes;
+        w->stats.mzg2_blocks_decoded++;
+        uint8_t *dest = accesses[m->rank].admit
+                            ? cache_slot_dev_ptr(w, accesses[m->rank].destination_slot)
+                            : w->mzg2_temp_dev[m->rank % kMzg2TempSlots];
+        if (has_demote_ev[m->rank]) {
+            (void)hipStreamWaitEvent(w->expert_stream, w->demote_done_events[m->rank], 0u);
+            has_demote_ev[m->rank] = false;
+        }
+        struct timespec ml_t0, ml_t1;
+        clock_gettime(CLOCK_MONOTONIC, &ml_t0);
+        const bool launched = ergo_mzg2_store_launch(
+            w->mzg2_store, layer, m->expert_id, hbuf, dbuf,
+            m->mzg2_span.bytes, dest, w->mzg2_errors_dev + m->rank,
+            w->expert_stream, error, error_size);
+        clock_gettime(CLOCK_MONOTONIC, &ml_t1);
+        w->decode_profile.mzg2_launch_cpu_ms += elapsed_sec(ml_t0, ml_t1) * 1e3;
+        if (!launched) return false;
+        if (!launch_decode_expert_from_canonical(w, m->rank, dest)) {
+            set_error(error, error_size, "layer-%u MZG2 expert-%u GEMV failed", layer, m->expert_id);
+            return false;
+        }
+        misses_completed_this_layer++;
+        return true;
+    };
+
+    if (rl && rl_matched_mi >= 0) {
+        const DecodeMissPlan *m = &misses[(uint32_t)rl_matched_mi];
+        const double pw0 = ergo_rlens_now_s();
+        int32_t pf_res = -1;
+        while (rl->slot_inflight[rl_matched_bank]) {
+            k3_io_completion comps[4];
+            uint16_t got = 0u;
+            if (!k3_io_uring_wait(rl->pf_ring, comps, 4u, &got, error, error_size)) {
+                abort_plan();
+                return false;
+            }
+            for (uint16_t i = 0u; i < got; i++) {
+                if (comps[i].buffer_index < 2u) {
+                    rl->slot_inflight[comps[i].buffer_index] = false;
+                }
+                if (comps[i].buffer_index == rl_matched_bank &&
+                    (uint32_t)(comps[i].user_data >> 16u) == layer) {
+                    pf_res = comps[i].result;
+                }
+            }
+        }
+        const double pw1 = ergo_rlens_now_s();
+        rl->stats.pf_prefix_wait_s += (pw1 - pw0);
+        if ((pw1 - pw0) < 0.00015) rl->stats.pf_done_before_demand++;
+        else rl->stats.pf_joined++;
+        if (pf_res != (int32_t)rl_matched_pbytes) {
+            set_error(error, error_size,
+                      "layer-%u R-Lens prefix short read expert-%u res=%d exp=%u",
+                      layer, m->expert_id, pf_res, rl_matched_pbytes);
+            abort_plan();
+            return false;
+        }
+        if (rl_matched_pbytes < m->mzg2_span.bytes) {
+            const double h0 = ergo_rlens_now_s();
+            rl_suffix_bytes = m->mzg2_span.bytes - rl_matched_pbytes;
+            k3_io_request sreq;
+            sreq.fd = m->mzg2_span.direct_fd;
+            sreq.offset = m->mzg2_span.offset + (uint64_t)rl_matched_pbytes;
+            sreq.bytes = rl_suffix_bytes;
+            sreq.buffer_index = rl_matched_bank;
+            sreq.user_data = ((uint64_t)layer << 16u) | 0x8000u | (uint64_t)rl_matched_bank;
+            if (!k3_io_uring_submit_at(rl->pf_ring, &sreq, (uint64_t)rl_matched_pbytes, error, error_size)) {
+                abort_plan();
+                return false;
+            }
+            rl->slot_inflight[rl_matched_bank] = true;
+            rl_suffix_inflight = true;
+            rl->stats.pf_suffix_bytes += rl_suffix_bytes;
+            rl->stats.pf_handoff_s += (ergo_rlens_now_s() - h0);
+        } else {
+            if (!launch_decode_mzg2_from_buf((uint32_t)rl_matched_mi,
+                                             rl->pf_host[rl_matched_bank],
+                                             rl->pf_dev[rl_matched_bank])) {
+                abort_plan();
+                return false;
+            }
+        }
+    }
+
+    /* Drain MZG2 misses (keep QD in flight; supports per-expert dual-drive striping). */
+    const double rl_dem_t0 = rl ? ergo_rlens_now_s() : 0.0;
     uint32_t mzg2_done = 0u;
     auto launch_decode_mzg2_ready = [&](uint32_t mi) -> bool {
         const DecodeMissPlan *m = &misses[mi];
@@ -1883,6 +2092,64 @@ static bool run_moe_decode(ergo_worker          *w,
                 misses_completed_this_layer++;
             }
         }
+    }
+
+    if (rl && mzg2_q_len > 0u) {
+        const double dem_s = ergo_rlens_now_s() - rl_dem_t0;
+        if (rl_layer_had_false_pf) {
+            rl->stats.demand_io_false_s += dem_s;
+            rl->stats.demand_io_false_n += mzg2_q_len;
+        } else {
+            rl->stats.demand_io_clean_s += dem_s;
+            rl->stats.demand_io_clean_n += mzg2_q_len;
+        }
+    }
+    if (rl && rl_suffix_inflight) {
+        const DecodeMissPlan *m = &misses[(uint32_t)rl_matched_mi];
+        const double sw0 = ergo_rlens_now_s();
+        int32_t suf_res = -1;
+        while (rl->slot_inflight[rl_matched_bank]) {
+            k3_io_completion comps[4];
+            uint16_t got = 0u;
+            if (!k3_io_uring_wait(rl->pf_ring, comps, 4u, &got, error, error_size)) {
+                abort_plan();
+                return false;
+            }
+            for (uint16_t i = 0u; i < got; i++) {
+                if (comps[i].buffer_index < 2u) {
+                    rl->slot_inflight[comps[i].buffer_index] = false;
+                }
+                if (comps[i].buffer_index == rl_matched_bank &&
+                    (comps[i].user_data & 0x8000u) != 0u) {
+                    suf_res = comps[i].result;
+                }
+            }
+        }
+        rl->stats.pf_suffix_wait_s += (ergo_rlens_now_s() - sw0);
+        if (suf_res != (int32_t)rl_suffix_bytes) {
+            set_error(error, error_size,
+                      "layer-%u R-Lens suffix short read expert-%u res=%d exp=%u",
+                      layer, m->expert_id, suf_res, rl_suffix_bytes);
+            abort_plan();
+            return false;
+        }
+        if (!launch_decode_mzg2_from_buf((uint32_t)rl_matched_mi,
+                                         rl->pf_host[rl_matched_bank],
+                                         rl->pf_dev[rl_matched_bank])) {
+            abort_plan();
+            return false;
+        }
+    }
+
+    /* Device is now idle! Submit layer L+1 Delta=1.0 prefix (or shadow timestamp) once hint is ready. */
+    if (rl && rl_hint_launched && layer + 1u < w->active_layers) {
+        if (!ergo_rlens_select_and_submit_next(w, layer, miss_count > 0u, error, error_size)) {
+            abort_plan();
+            return false;
+        }
+    }
+    if (rl && layer + 1u >= w->active_layers) {
+        ergo_rlens_drain_all(w);
     }
 
     struct timespec sync_t0, sync_t1, comb_t1;
@@ -3372,6 +3639,7 @@ extern "C" void ergo_worker_destroy(ergo_worker *w)
         ergo_mzg2_store_destroy(w->mzg2_store);
     }
     k3_io_uring_destroy(w->raw_ring);
+    ergo_rlens_destroy(w);
     k3_striped_io_destroy(w->mzg2_ring);
     ergo_expert_cache_destroy(w->expert_cache);
     ergo_kv_destroy(w->kv);
@@ -4136,6 +4404,7 @@ extern "C" bool ergo_worker_attach_mzg2(ergo_worker     *w,
 extern "C" void ergo_worker_reset_state(ergo_worker *w)
 {
     if (!w) return;
+    ergo_rlens_drain_all(w);
     ergo_kv_reset(w->kv);
     w->last_chunk_len = 0u;
     w->logits_valid = false;
@@ -4257,6 +4526,7 @@ extern "C" bool ergo_worker_truncate(ergo_worker *w,
         set_error(error, error_size, "NULL worker");
         return false;
     }
+    ergo_rlens_drain_all(w);
     if (!ergo_kv_truncate(w->kv, target_len)) {
         set_error(error, error_size,
                   "cannot truncate KV from %llu to %llu (SWA-512 ring overwritten)",

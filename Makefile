@@ -764,7 +764,7 @@ tests/test_ergo_bundle.o: tests/test_ergo_bundle.c ergo_bundle.h
 tests/test_ergo_bundle: tests/test_ergo_bundle.o ergo_bundle.o \
 		ergo_architecture.o k3_safetensors.o k3_json.o k3_sha256.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-ergo_worker.o: ergo_worker.cu ergo_worker.h ergo_bundle.h ergo_mzg2.h \
+ergo_worker.o: ergo_worker.cu ergo_worker_rlens.inc ergo_worker.h ergo_bundle.h ergo_mzg2.h \
 	ergo_rocm_ops.h ergo_ops.h ergo_kv.h ergo_config.h ergo_manifest.h \
 	ergo_architecture.h ergo_expert_cache.h ergo_speculate.h ergo_tp.h \
 	k3_rocm_ops.h k3_io_uring.h k3_striped_io.h k3_safetensors.h k3_sha256.h
@@ -816,6 +816,14 @@ tools/ergo_chat_cli: tools/ergo_chat_cli.o ergo_worker.o ergo_bundle.o \
 		ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_tp.o k3_io_uring.o k3_striped_io.o \
 		k3_safetensors.o k3_json.o k3_sha256.o
 	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS)
+tools/ergo_rlens_bench.o: tools/ergo_rlens_bench.cu ergo_worker.h ergo_tokenizer.h
+tools/ergo_rlens_bench.o: HIPFLAGS += -fno-fast-math
+tools/ergo_rlens_bench: tools/ergo_rlens_bench.o ergo_worker.o ergo_bundle.o \
+		ergo_mzg2.o ergo_rocm_ops.o k3_rocm_ops.o ergo_tokenizer.o \
+		ergo_ops.o ergo_kv.o ergo_config.o ergo_manifest.o ergo_attention.o \
+		ergo_architecture.o ergo_expert_cache.o ergo_speculate.o ergo_tp.o k3_tp.o k3_io_uring.o k3_striped_io.o \
+		k3_safetensors.o k3_json.o k3_sha256.o k3_q8_codec.o
+	$(HIPCC) $(HIPFLAGS) -fno-fast-math -o $@ $^ $(ROCM_LDLIBS) $(ICU_LDLIBS)
 ergo_openai.o: ergo_openai.c ergo_openai.h ergo_tokenizer.h k3_json.h
 ergo_openai.o: CFLAGS += -fno-fast-math
 tests/test_ergo_openai.o: tests/test_ergo_openai.c ergo_openai.h k3_json.h

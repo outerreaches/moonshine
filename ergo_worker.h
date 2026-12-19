@@ -243,6 +243,67 @@ void ergo_worker_set_fault_injection(ergo_worker *worker,
                                      uint32_t     layer,
                                      uint32_t     after_reads);
 
+typedef enum {
+    ERGO_RLENS_OFF        = 0,
+    ERGO_RLENS_SHADOW_D1  = 1,
+    ERGO_RLENS_B1B_D1     = 2,
+    ERGO_RLENS_R32_D1     = 3,
+    ERGO_RLENS_DUMP_CALIB = 4,
+} ergo_rlens_mode;
+
+typedef struct {
+    ergo_rlens_mode mode;
+    float           tau;
+    float           prefix_frac; /* 0.40, 0.50, 0.60, or 1.00 */
+    bool            parity_hash;
+    const char     *dump_path;   /* for ERGO_RLENS_DUMP_CALIB */
+} ergo_rlens_config;
+
+typedef struct {
+    uint64_t layers_decoded;
+    uint64_t demand_misses;
+    uint64_t demand_read_bytes;
+    uint64_t pf_submitted;
+    uint64_t pf_submitted_0miss_prev;
+    uint64_t pf_matched;
+    uint64_t pf_done_before_demand;
+    uint64_t pf_joined;
+    uint64_t pf_false_count;
+    uint64_t pf_prefix_bytes;
+    uint64_t pf_suffix_bytes;
+    uint64_t pf_false_bytes;
+    double   hint_wait_s;
+    double   pf_submit_s;
+    double   pf_lead_s;
+    uint64_t pf_lead_count;
+    double   pf_prefix_wait_s;
+    double   pf_handoff_s;
+    double   pf_suffix_wait_s;
+    double   pf_unmatched_drain_s;
+    double   demand_io_clean_s;
+    uint64_t demand_io_clean_n;
+    double   demand_io_false_s;
+    uint64_t demand_io_false_n;
+    double   shadow_miss_sum_ms;
+    uint64_t shadow_miss_n;
+    double   shadow_miss_p10_ms;
+    double   shadow_miss_p50_ms;
+    double   shadow_miss_p90_ms;
+    double   shadow_0miss_sum_ms;
+    uint64_t shadow_0miss_n;
+    double   shadow_0miss_p10_ms;
+    double   shadow_0miss_p50_ms;
+    double   shadow_0miss_p90_ms;
+    uint64_t route_fnv64;
+    uint64_t weight_fnv64;
+    uint64_t cache_fnv64;
+} ergo_rlens_stats;
+
+bool ergo_worker_rlens_load_r32(ergo_worker *w, const char *path, char *error, size_t error_size);
+bool ergo_worker_rlens_configure(ergo_worker *w, const ergo_rlens_config *cfg, char *error, size_t error_size);
+void ergo_worker_rlens_reset_stats(ergo_worker *w);
+void ergo_worker_rlens_get_stats(const ergo_worker *w, ergo_rlens_stats *out);
+
 #ifdef __cplusplus
 }
 #endif
