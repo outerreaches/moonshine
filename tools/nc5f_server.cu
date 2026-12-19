@@ -1,5 +1,6 @@
 #include "ergo_openai.h"
 #include "nc5f_tokenizer.h"
+#include "nc5f_vision.h"
 #include "nc5f_worker.h"
 extern "C" {
 #include "k3_json.h"
@@ -36,7 +37,7 @@ constexpr uint16_t kDefaultPort      = 8080u;
 constexpr uint32_t kDefaultMaxOutput = 8192u;
 constexpr uint32_t kMaxOutputCap     = 65536u;
 constexpr size_t   kMaxHeaders       = 64u * 1024u;
-constexpr size_t   kMaxBody          = 16u * 1024u * 1024u;
+constexpr size_t   kMaxBody          = 48u * 1024u * 1024u;
 constexpr int      kSocketTimeoutSec = 30;
 
 volatile sig_atomic_t g_stop      = 0;
@@ -58,6 +59,7 @@ double elapsed_s(struct timespec a, struct timespec b)
 
 struct ServerConfig {
     nc5f_worker_config worker;
+    const char        *mmproj_path;
     const char        *host;
     const char        *api_key;
     const char        *model_id;
@@ -66,6 +68,7 @@ struct ServerConfig {
     uint32_t           max_output_tokens;
     uint32_t           mtp_k;
     bool               mtp_k_set;
+    bool               prefix_reuse;
 };
 
 struct HttpRequest {
@@ -88,8 +91,8 @@ struct ServerState {
     ServerConfig         cfg;
     nc5f_tokenizer      *tok;
     nc5f_worker         *worker;
+    nc5f_vision         *vision;
     char                 system_fingerprint[128];
-    float               *host_logits; /* [NC5F_VOCAB_SIZE] for temperature > 0 */
 
     pthread_mutex_t      mu;
     pthread_cond_t       cv;
@@ -99,7 +102,10 @@ struct ServerState {
     uint64_t             completion_seq;
     uint64_t             requests_served;
     uint64_t             total_prompt_tokens;
+    uint64_t             total_cached_tokens;
+    uint64_t             prefix_reuse_hits;
     uint64_t             total_completion_tokens;
+    uint64_t             vision_images_encoded;
 
     int                  pending_fd;
     HttpRequest          pending_req;
@@ -298,97 +304,195 @@ bool check_auth(const ServerConfig *cfg, const HttpRequest *req)
     return strcmp(req->authorization + 7u, cfg->api_key) == 0;
 }
 
-/* ---------------- Fast host sampler (temperature / top_k / top_p) ---------------- */
+/* ---------------- Base64 + Fail-Closed Multimodal Extractor ---------------- */
 
-uint64_t xorshift64star(uint64_t *state)
+bool decode_base64(const char *src, size_t src_len, std::vector<uint8_t> &out, size_t max_bytes)
 {
-    uint64_t x = *state;
-    if (x == 0u) x = UINT64_C(0x9e3779b97f4a7c15);
-    x ^= x >> 12u;
-    x ^= x << 25u;
-    x ^= x >> 27u;
-    *state = x;
-    return x * UINT64_C(2685821657736338717);
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    out.clear();
+    out.reserve((src_len * 3u) / 4u + 4u);
+    uint32_t acc = 0u;
+    int bits = 0;
+    for (size_t i = 0u; i < src_len; ++i) {
+        const uint8_t c = static_cast<uint8_t>(src[i]);
+        if (c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
+        const int8_t v = kDec[c];
+        if (v == -2) break; /* padding '=' */
+        if (v < 0) return false;
+        acc = (acc << 6u) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out.size() >= max_bytes) return false;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    }
+    return !out.empty();
 }
 
-struct LogitCand {
-    float    val;
-    uint32_t id;
+struct JsonSpanReplace {
+    size_t      start;
+    size_t      end;
+    std::string replacement;
 };
 
-uint32_t sample_logits_f32(const float *logits,
-                           uint32_t     vocab,
-                           float        temperature,
-                           uint32_t     top_k,
-                           float        top_p,
-                           uint64_t    *rng_state)
+/*
+ * Scans OpenAI messages[*].content arrays for {"type":"image_url",...} parts.
+ * Validates fail-closed data:image/...;base64,... URLs (no network/file access),
+ * decodes image bytes, and rewrites each image part to a unique private marker text
+ * part so ergo_openai_parse_request can parse the full request cleanly.
+ */
+bool extract_multimodal_images(const char                         *body,
+                               size_t                              body_len,
+                               bool                                vision_enabled,
+                               uint64_t                            nonce,
+                               std::string                        &out_body,
+                               std::string                        &out_marker_prefix,
+                               std::vector<std::vector<uint8_t>>  &out_images,
+                               char                               *error,
+                               size_t                              error_size)
 {
-    if (temperature <= 1e-6f) {
-        uint32_t best_id = 0u;
-        float best_val = logits[0];
-        for (uint32_t i = 1u; i < vocab; ++i) {
-            if (logits[i] > best_val) { best_val = logits[i]; best_id = i; }
-        }
-        return best_id;
+    out_body.clear();
+    out_marker_prefix.clear();
+    out_images.clear();
+
+    /* Fast path for text-only requests. */
+    if (!body || body_len == 0u || (!strstr(body, "image_url") && !strstr(body, "\"image\""))) {
+        return true;
     }
 
-    float max_v = logits[0];
-    uint32_t max_id = 0u;
-    for (uint32_t i = 1u; i < vocab; ++i) {
-        if (logits[i] > max_v) { max_v = logits[i]; max_id = i; }
+    k3_json_document doc;
+    memset(&doc, 0, sizeof doc);
+    if (!k3_json_parse(&doc, body, body_len, error, error_size)) {
+        k3_json_document_free(&doc);
+        return false;
+    }
+    if (doc.root < 0 || doc.tokens[doc.root].type != K3_JSON_OBJECT) {
+        k3_json_document_free(&doc);
+        return true;
     }
 
-    /* Filter logits within exp(-20) (~2e-9) of peak to avoid sorting 262,144 negligible items. */
-    const float inv_t = 1.0f / temperature;
-    const float thresh = max_v - 20.0f * temperature;
-    std::vector<LogitCand> cands;
-    cands.reserve(1024u);
-    for (uint32_t i = 0u; i < vocab; ++i) {
-        if (logits[i] >= thresh) {
-            cands.push_back({ logits[i], i });
-        }
+    const int32_t msgs_tok = k3_json_object_get(&doc, doc.root, "messages");
+    if (msgs_tok < 0 || doc.tokens[msgs_tok].type != K3_JSON_ARRAY) {
+        k3_json_document_free(&doc);
+        return true;
     }
-    if (cands.empty()) return max_id;
 
-    if (top_k > 0u && top_k < cands.size()) {
-        std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(),
-                         [](const LogitCand &a, const LogitCand &b) { return a.val > b.val; });
-        cands.resize(top_k);
+    /* Generate a per-request private marker prefix guaranteed absent from raw body. */
+    char pfx[64];
+    uint64_t salt = nonce ^ UINT64_C(0x9e3779b97f4a7c15);
+    for (;;) {
+        snprintf(pfx, sizeof pfx, "@@NC5FIMG_%016llx_", (unsigned long long)salt);
+        if (strstr(body, pfx) == NULL) break;
+        salt = salt * UINT64_C(6364136223846793005) + 1u;
     }
-    std::sort(cands.begin(), cands.end(),
-              [](const LogitCand &a, const LogitCand &b) { return a.val > b.val; });
 
-    double sum_p = 0.0;
-    std::vector<double> probs(cands.size());
-    for (size_t i = 0u; i < cands.size(); ++i) {
-        const double p = exp((double)(cands[i].val - max_v) * (double)inv_t);
-        probs[i] = p;
-        sum_p += p;
-    }
-    if (sum_p <= 0.0) return max_id;
+    constexpr size_t kMaxImagesPerReq = 16u;
+    constexpr size_t kMaxImageBytes   = 24u * 1024u * 1024u;
+    std::vector<JsonSpanReplace> reps;
 
-    size_t keep = cands.size();
-    if (top_p > 0.0f && top_p < 1.0f) {
-        double cum = 0.0;
-        const double cutoff = (double)top_p * sum_p;
-        for (size_t i = 0u; i < cands.size(); ++i) {
-            cum += probs[i];
-            if (cum >= cutoff) {
-                keep = i + 1u;
-                sum_p = cum;
-                break;
+    const size_t n_msgs = doc.tokens[msgs_tok].size;
+    for (size_t mi = 0u; mi < n_msgs; ++mi) {
+        const int32_t m_tok = k3_json_array_get(&doc, msgs_tok, mi);
+        if (m_tok < 0 || doc.tokens[m_tok].type != K3_JSON_OBJECT) continue;
+        const int32_t c_tok = k3_json_object_get(&doc, m_tok, "content");
+        if (c_tok < 0 || doc.tokens[c_tok].type != K3_JSON_ARRAY) continue;
+
+        const size_t n_parts = doc.tokens[c_tok].size;
+        for (size_t pi = 0u; pi < n_parts; ++pi) {
+            const int32_t part = k3_json_array_get(&doc, c_tok, pi);
+            if (part < 0 || doc.tokens[part].type != K3_JSON_OBJECT) continue;
+            const int32_t type_tok = k3_json_object_get(&doc, part, "type");
+            if (type_tok < 0) continue;
+            const bool is_img = k3_json_string_equal(&doc, type_tok, "image_url") ||
+                                k3_json_string_equal(&doc, type_tok, "image");
+            if (!is_img) continue;
+
+            if (!vision_enabled) {
+                snprintf(error, error_size, "vision not enabled on this server (start with --mmproj <path>)");
+                k3_json_document_free(&doc);
+                return false;
             }
+            if (out_images.size() >= kMaxImagesPerReq) {
+                snprintf(error, error_size, "too many images in request (max %zu)", kMaxImagesPerReq);
+                k3_json_document_free(&doc);
+                return false;
+            }
+
+            const int32_t iu_tok = k3_json_object_get(&doc, part, "image_url");
+            int32_t url_tok = -1;
+            if (iu_tok >= 0 && doc.tokens[iu_tok].type == K3_JSON_OBJECT) {
+                url_tok = k3_json_object_get(&doc, iu_tok, "url");
+            } else if (iu_tok >= 0 && doc.tokens[iu_tok].type == K3_JSON_STRING) {
+                url_tok = iu_tok;
+            } else {
+                url_tok = k3_json_object_get(&doc, part, "url");
+            }
+            if (url_tok < 0 || doc.tokens[url_tok].type != K3_JSON_STRING) {
+                snprintf(error, error_size, "image_url part missing string url");
+                k3_json_document_free(&doc);
+                return false;
+            }
+
+            char *url = NULL;
+            if (!k3_json_string_dup(&doc, url_tok, &url, error, error_size) || !url) {
+                k3_json_document_free(&doc);
+                return false;
+            }
+            const bool is_data_img = (strncmp(url, "data:image/", 11u) == 0);
+            const char *b64_tag = is_data_img ? strstr(url, ";base64,") : NULL;
+            if (!is_data_img || !b64_tag) {
+                free(url);
+                snprintf(error, error_size, "only data:image/...;base64,... image_url payloads are supported");
+                k3_json_document_free(&doc);
+                return false;
+            }
+            const char *b64 = b64_tag + 8u;
+            std::vector<uint8_t> raw_img;
+            const bool dec_ok = decode_base64(b64, strlen(b64), raw_img, kMaxImageBytes);
+            free(url);
+            if (!dec_ok) {
+                snprintf(error, error_size, "invalid or oversized base64 image payload");
+                k3_json_document_free(&doc);
+                return false;
+            }
+
+            const size_t img_idx = out_images.size();
+            out_images.push_back(std::move(raw_img));
+            char repl[160];
+            snprintf(repl, sizeof repl, "{\"type\":\"text\",\"text\":\"%s%zu@\"}", pfx, img_idx);
+            reps.push_back({ doc.tokens[part].start, doc.tokens[part].end, std::string(repl) });
         }
     }
+    k3_json_document_free(&doc);
 
-    const double u = (double)(xorshift64star(rng_state) >> 11u) * (1.0 / 9007199254740992.0);
-    const double target = u * sum_p;
-    double acc = 0.0;
-    for (size_t i = 0u; i < keep; ++i) {
-        acc += probs[i];
-        if (acc >= target) return cands[i].id;
+    if (reps.empty()) return true;
+
+    std::sort(reps.begin(), reps.end(),
+              [](const JsonSpanReplace &a, const JsonSpanReplace &b) { return a.start > b.start; });
+    out_body.assign(body, body_len);
+    for (const auto &r : reps) {
+        out_body.replace(r.start, r.end - r.start, r.replacement);
     }
-    return cands[keep - 1u].id;
+    out_marker_prefix = pfx;
+    return true;
 }
 
 /* ---------------- UTF-8 safe split helper for SSE streaming ---------------- */
@@ -736,10 +840,13 @@ void handle_health(int fd, ServerState *st)
     const bool inflight = k3_server_slot_busy(&st->slot);
     const uint64_t reqs = st->requests_served;
     const uint64_t ptoks = st->total_prompt_tokens;
+    const uint64_t cached_toks = st->total_cached_tokens;
+    const uint64_t phits = st->prefix_reuse_hits;
     const uint64_t ctoks = st->total_completion_tokens;
+    const uint64_t vimgs = st->vision_images_encoded;
     pthread_mutex_unlock(&st->mu);
 
-    char body[2048];
+    char body[2560];
     const int n = snprintf(
         body, sizeof body,
         "{"
@@ -755,10 +862,15 @@ void handle_health(int fd, ServerState *st)
         "\"mzg2\":%s,"
         "\"mtp\":%s,"
         "\"mtp_k\":%u,"
+        "\"vision\":%s,"
+        "\"prefix_reuse\":%s,"
         "\"shortcut_prefetch\":%s,"
         "\"requests_served\":%llu,"
         "\"total_prompt_tokens\":%llu,"
+        "\"total_cached_tokens\":%llu,"
+        "\"prefix_reuse_hits\":%llu,"
         "\"total_completion_tokens\":%llu,"
+        "\"vision_images_encoded\":%llu,"
         "\"cache_hits\":%llu,"
         "\"cache_misses\":%llu,"
         "\"cache_hit_pct\":%.2f,"
@@ -777,10 +889,15 @@ void handle_health(int fd, ServerState *st)
         nc5f_worker_using_mzg2(st->worker) ? "true" : "false",
         nc5f_worker_has_mtp(st->worker) ? "true" : "false",
         st->cfg.mtp_k,
+        st->vision ? "true" : "false",
+        st->cfg.prefix_reuse ? "true" : "false",
         st->cfg.worker.shortcut_prefetch ? "true" : "false",
         (unsigned long long)reqs,
         (unsigned long long)ptoks,
+        (unsigned long long)cached_toks,
+        (unsigned long long)phits,
         (unsigned long long)ctoks,
+        (unsigned long long)vimgs,
         (unsigned long long)cs.hits,
         (unsigned long long)cs.misses,
         hit_rate,
@@ -804,29 +921,77 @@ void handle_models(int fd, const ServerState *st)
 void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
 {
     char err[512];
+    const uint64_t req_seq = ++st->completion_seq;
+
+    /* 0. Extract any multimodal data:image/...;base64,... content parts (fail-closed). */
+    std::string rewritten_body;
+    std::string img_marker_prefix;
+    std::vector<std::vector<uint8_t>> raw_images;
+    if (!extract_multimodal_images(hreq->body ? hreq->body : "", hreq->body_size,
+                                   st->vision != NULL, req_seq ^ (uint64_t)time(NULL),
+                                   rewritten_body, img_marker_prefix, raw_images,
+                                   err, sizeof err)) {
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "vision_error", err);
+        return;
+    }
+    const char  *parse_body = rewritten_body.empty() ? (hreq->body ? hreq->body : "") : rewritten_body.c_str();
+    const size_t parse_len  = rewritten_body.empty() ? hreq->body_size : rewritten_body.size();
+
     ergo_openai_request req;
     memset(&req, 0, sizeof req);
-    if (!ergo_openai_parse_request(hreq->body, hreq->body_size,
+    if (!ergo_openai_parse_request(parse_body, parse_len,
                                    st->cfg.max_output_tokens, kMaxOutputCap,
                                    &req, err, sizeof err)) {
-        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "bad_request", err);
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "invalid_request", err);
         return;
     }
 
     std::string effort, json_schema;
-    extract_mistral_extras(hreq->body, hreq->body_size,
+    extract_mistral_extras(parse_body, parse_len,
                            st->cfg.reasoning_effort, req.enable_thinking,
                            effort, json_schema);
+
+    /* Encode images through Pixtral ViT + 2x2 merger + GELU projector if present. */
+    std::vector<nc5f_vision_output> vis_outs(raw_images.size());
+    std::vector<const uint16_t *>   vis_ptrs(raw_images.size(), NULL);
+    std::vector<uint32_t>           vis_tok_counts(raw_images.size(), 0u);
+    double vis_ms = 0.0;
+    auto free_vis_outs = [&]() {
+        for (auto &vo : vis_outs) nc5f_vision_output_free(&vo);
+    };
+    for (size_t i = 0u; i < raw_images.size(); ++i) {
+        if (!nc5f_vision_encode_memory(st->vision, raw_images[i].data(), raw_images[i].size(),
+                                       &vis_outs[i], err, sizeof err)) {
+            free_vis_outs();
+            ergo_openai_request_free(&req);
+            send_http_error(fd, 400, "Bad Request", "invalid_request_error", "vision_decode_error", err);
+            return;
+        }
+        vis_ptrs[i] = vis_outs[i].embd_bf16;
+        vis_tok_counts[i] = vis_outs[i].n_tokens;
+        vis_ms += vis_outs[i].preproc_ms + vis_outs[i].encode_ms;
+    }
 
     nc5f_chat_options copts;
     memset(&copts, 0, sizeof copts);
     copts.tools_json = req.tools_json;
     copts.reasoning_effort = effort.c_str();
     copts.json_schema = json_schema.empty() ? NULL : json_schema.c_str();
+    if (!raw_images.empty()) {
+        copts.image_marker_prefix = img_marker_prefix.c_str();
+        copts.image_embds = vis_ptrs.data();
+        copts.image_token_counts = vis_tok_counts.data();
+        copts.image_count = raw_images.size();
+    }
 
     ergo_token_buffer prompt = { NULL, 0u, 0u };
-    if (!nc5f_chat_render(st->tok, req.messages, req.message_count,
-                          &copts, &prompt, err, sizeof err)) {
+    const uint16_t **embd_overrides = NULL;
+    const bool render_ok = nc5f_chat_render_mm(
+        st->tok, req.messages, req.message_count, &copts, &prompt,
+        raw_images.empty() ? NULL : &embd_overrides, err, sizeof err);
+    if (!render_ok) {
+        free(embd_overrides);
+        free_vis_outs();
         ergo_openai_request_free(&req);
         send_http_error(fd, 400, "Bad Request", "invalid_request_error", "template_error", err);
         return;
@@ -834,6 +999,8 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
 
     const uint32_t max_ctx = nc5f_worker_max_context(st->worker);
     if (prompt.count == 0u || prompt.count >= max_ctx) {
+        free(embd_overrides);
+        free_vis_outs();
         ergo_token_buffer_free(&prompt);
         ergo_openai_request_free(&req);
         send_http_error(fd, 400, "Bad Request", "invalid_request_error",
@@ -849,8 +1016,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
 
     const time_t created = time(NULL);
     char comp_id[64];
-    snprintf(comp_id, sizeof comp_id, "chatcmpl-nc5f-%llu",
-             (unsigned long long)(++st->completion_seq));
+    snprintf(comp_id, sizeof comp_id, "chatcmpl-nc5f-%llu", (unsigned long long)req_seq);
     const char *model_name = (req.model && strcmp(req.model, ERGO_OPENAI_MODEL_ID) != 0)
                                  ? req.model
                                  : st->cfg.model_id;
@@ -858,6 +1024,8 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
     bool sse_started = false;
     if (req.stream) {
         if (!send_sse_headers(fd)) {
+            free(embd_overrides);
+            free_vis_outs();
             ergo_token_buffer_free(&prompt);
             ergo_openai_request_free(&req);
             return;
@@ -873,17 +1041,27 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         }
     }
 
-    /* Reset KV/GDP/MTP while keeping the Global-DLFU expert cache warm! */
-    if (!nc5f_worker_reset_state(st->worker, false, err, sizeof err)) {
+    /* Prepare prefix reuse (text-only) OR reset KV/GDP/MTP while keeping expert cache warm. */
+    uint32_t reused_len = 0u;
+    bool prep_ok = false;
+    if (raw_images.empty() && st->cfg.prefix_reuse) {
+        prep_ok = nc5f_worker_prepare_prefix(st->worker, prompt.ids, prompt.count,
+                                             &reused_len, err, sizeof err);
+    } else {
+        prep_ok = nc5f_worker_reset_state(st->worker, false, err, sizeof err);
+    }
+    if (!prep_ok) {
         if (!sse_started) {
             send_http_error(fd, 500, "Internal Server Error", "server_error", "reset_failed", err);
         }
+        free(embd_overrides);
+        free_vis_outs();
         ergo_token_buffer_free(&prompt);
         ergo_openai_request_free(&req);
         return;
     }
 
-    /* 1. Chunked WMMA Prefill */
+    /* 1. Chunked WMMA Prefill (suffix only when prefix-reused; with vision overrides when multimodal) */
     struct timespec t_req0, t_pf1, t_gen1;
     clock_gettime(CLOCK_MONOTONIC, &t_req0);
     PrefillCbCtx cb_ctx = { fd, sse_started, t_req0 };
@@ -893,11 +1071,20 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
     nc5f_step_stats pf_stats;
     memset(&pf_stats, 0, sizeof pf_stats);
 
-    const bool pf_ok = nc5f_worker_prefill_ex(
-        st->worker, prompt.ids, prompt.count, true,
-        prefill_chunk_cb, &cb_ctx, &cancelled,
-        &first_tok, &first_logit, &pf_stats, err, sizeof err);
+    const size_t pf_len = prompt.count - reused_len;
+    const bool pf_ok = raw_images.empty()
+        ? nc5f_worker_prefill_ex(st->worker, prompt.ids + reused_len, pf_len, true,
+                                 prefill_chunk_cb, &cb_ctx, &cancelled,
+                                 &first_tok, &first_logit, &pf_stats, err, sizeof err)
+        : nc5f_worker_prefill_embd_ex(st->worker, prompt.ids, embd_overrides, prompt.count, true,
+                                      prefill_chunk_cb, &cb_ctx, &cancelled,
+                                      &first_tok, &first_logit, &pf_stats, err, sizeof err);
     clock_gettime(CLOCK_MONOTONIC, &t_pf1);
+
+    /* Vision embeddings are no longer needed after prefill. */
+    free(embd_overrides);
+    embd_overrides = NULL;
+    free_vis_outs();
 
     if (cancelled) {
         ergo_token_buffer_free(&prompt);
@@ -916,24 +1103,36 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         return;
     }
 
-    /* 2. Autoregressive Decode (MTP speculative greedy OR host temperature/top_p/top_k) */
-    uint64_t rng = req.has_seed
-                       ? req.seed
-                       : ((uint64_t)created ^ (st->completion_seq * UINT64_C(0x9e3779b97f4a7c15)));
+    /* Save prompt-boundary GDP+MTP checkpoint (~62.9 MiB VRAM) for multi-turn reuse even if client strips reasoning. */
+    if (raw_images.empty() && st->cfg.prefix_reuse) {
+        char ck_err[256];
+        if (!nc5f_worker_save_prefix_checkpoint(st->worker, ck_err, sizeof ck_err)) {
+            fprintf(stderr, "[WARN] prefix checkpoint save skipped: %s\n", ck_err);
+        }
+    }
+
+    /* 2. Autoregressive Decode: greedy MTP OR lossless speculative rejection sampling (T > 0)! */
+    const uint64_t rng = req.has_seed
+                             ? req.seed
+                             : ((uint64_t)created ^ (req_seq * UINT64_C(0x9e3779b97f4a7c15)));
+    nc5f_sample_params sparams;
+    sparams.temperature = req.temperature;
+    sparams.top_p = req.top_p;
+    sparams.top_k = req.top_k;
+    sparams.rng_state = rng ? rng : UINT64_C(0x123456789abcdef1);
+
     const bool greedy = (req.temperature <= 1e-6f);
-    const bool use_mtp = greedy && nc5f_worker_has_mtp(st->worker) && (st->cfg.mtp_k > 0u);
+    const bool use_mtp = nc5f_worker_has_mtp(st->worker) && (st->cfg.mtp_k > 0u);
 
     if (!greedy) {
-        if (!nc5f_worker_copy_last_logits_f32(st->worker, st->host_logits, err, sizeof err)) {
+        if (!nc5f_worker_sample_last_logits(st->worker, &sparams, &first_tok, err, sizeof err)) {
             if (!sse_started) {
-                send_http_error(fd, 500, "Internal Server Error", "server_error", "logits_failed", err);
+                send_http_error(fd, 500, "Internal Server Error", "server_error", "sample_failed", err);
             }
             ergo_token_buffer_free(&prompt);
             ergo_openai_request_free(&req);
             return;
         }
-        first_tok = sample_logits_f32(st->host_logits, NC5F_VOCAB_SIZE,
-                                      req.temperature, req.top_k, req.top_p, &rng);
     }
 
     StreamEmitter em;
@@ -966,7 +1165,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
             if (k > 0u) {
                 nc5f_spec_stats sp;
                 memset(&sp, 0, sizeof sp);
-                if (!nc5f_worker_speculate_step(st->worker, last_tok, k, &sp, err, sizeof err)) {
+                if (!nc5f_worker_speculate_sample_step(st->worker, last_tok, k, &sparams, &sp, err, sizeof err)) {
                     decode_ok = false;
                     break;
                 }
@@ -982,21 +1181,22 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
             }
         }
 
-        /* Single-token path (temperature > 0, no MTP, or final token) */
+        /* Single-token path (no MTP, or final token before limit) */
         nc5f_step_stats ss;
         memset(&ss, 0, sizeof ss);
-        if (!nc5f_worker_step_token(st->worker, last_tok, true,
-                                    greedy ? NULL : st->host_logits,
-                                    &ss, err, sizeof err)) {
+        if (!nc5f_worker_step_token(st->worker, last_tok, true, NULL, &ss, err, sizeof err)) {
             decode_ok = false;
             break;
         }
         dec_hits += ss.cache_hits;
         dec_misses += ss.cache_misses;
-        uint32_t next_id = greedy
-                               ? ss.next_token_id
-                               : sample_logits_f32(st->host_logits, NC5F_VOCAB_SIZE,
-                                                   req.temperature, req.top_k, req.top_p, &rng);
+        uint32_t next_id = ss.next_token_id;
+        if (!greedy) {
+            if (!nc5f_worker_sample_last_logits(st->worker, &sparams, &next_id, err, sizeof err)) {
+                decode_ok = false;
+                break;
+            }
+        }
         em.push_token(next_id);
         last_tok = next_id;
     }
@@ -1029,7 +1229,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         if (ergo_openai_build_sse_chunk(comp_id, created, model_name,
                                         st->system_fingerprint, false,
                                         NULL, 0u, NULL, 0u, em.finish_reason,
-                                        true, prompt_toks, 0u, comp_toks,
+                                        true, prompt_toks, reused_len, comp_toks,
                                         &f, &fl, err, sizeof err)) {
             (void)write_all_fd(fd, f, fl);
             free(f);
@@ -1064,7 +1264,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
             comp.tool_call_jsons = (const char *const *)parsed.tool_call_jsons;
             comp.tool_call_count = parsed.tool_call_count;
             comp.prompt_tokens = prompt_toks;
-            comp.cached_tokens = 0u;
+            comp.cached_tokens = reused_len;
             comp.completion_tokens = comp_toks;
 
             char *resp_json = NULL;
@@ -1082,22 +1282,26 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
     pthread_mutex_lock(&st->mu);
     st->requests_served++;
     st->total_prompt_tokens += prompt_toks;
+    st->total_cached_tokens += reused_len;
+    if (reused_len > 0u) st->prefix_reuse_hits++;
     st->total_completion_tokens += comp_toks;
+    st->vision_images_encoded += raw_images.size();
     pthread_mutex_unlock(&st->mu);
 
     const double pf_s  = elapsed_s(t_req0, t_pf1);
     const double gen_s = elapsed_s(t_pf1, t_gen1);
-    const double pf_tps  = (pf_s > 0.0) ? ((double)prompt_toks / pf_s) : 0.0;
+    const double pf_tps  = (pf_s > 0.0) ? ((double)pf_len / pf_s) : 0.0;
     const double gen_tps = (gen_s > 0.0 && comp_toks > 1u) ? ((double)(comp_toks - 1u) / gen_s) : 0.0;
     const double hit_pct = (dec_hits + dec_misses)
                                ? (100.0 * (double)dec_hits / (double)(dec_hits + dec_misses))
                                : 100.0;
     const double acc_pct = mtp_drafted ? (100.0 * (double)mtp_accepted / (double)mtp_drafted) : 0.0;
     fprintf(stderr,
-            "[REQ %s] stream=%d temp=%.2f effort=%s prompt=%u (%.2fs, %.1f t/s) "
+            "[REQ %s] stream=%d temp=%.2f effort=%s imgs=%zu(%.0fms) prompt=%u(cached=%u,new=%zu %.2fs %.1f t/s) "
             "gen=%u (%.2fs, %.2f t/s) mtp=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s VmSwap=%llu KiB\n",
             comp_id, req.stream ? 1 : 0, req.temperature, effort.c_str(),
-            prompt_toks, pf_s, pf_tps, comp_toks, gen_s, gen_tps,
+            raw_images.size(), vis_ms, prompt_toks, reused_len, pf_len, pf_s, pf_tps,
+            comp_toks, gen_s, gen_tps,
             (unsigned long long)mtp_accepted, (unsigned long long)mtp_drafted, acc_pct,
             hit_pct, em.finish_reason, (unsigned long long)nc5f_worker_vm_swap_kib());
 
@@ -1172,7 +1376,9 @@ void print_usage(const char *prog)
             "  --mirror                   Treat --mzg2-dir2 as a mirrored drive\n"
             "  --drive0-pct <10..90>      Mirror split percentage for drive 0 (default 50)\n"
             "  --mtp <path>               blk.52 MTP GGUF path\n"
-            "  --mtp-k <0..3>             MTP draft length for greedy decode (default 2 with --mtp)\n"
+            "  --mtp-k <0..3>             MTP draft length for greedy & lossless sampling (default 2 with --mtp)\n"
+            "  --mmproj <path>            Optional Pixtral mmproj BF16 GGUF for native image_url vision\n"
+            "  --no-prefix-reuse          Disable multi-turn GDP + DSA KV prefix reuse\n"
             "  --slots <N>                Expert cache slots per layer (default 360)\n"
             "  --ctx <N>                  DSA context window (default 16384)\n"
             "  --static-q8                Quantize BF16 static weights to Q8_128 (recommended)\n"
@@ -1199,6 +1405,7 @@ int main(int argc, char **argv)
     cfg.worker.cache_policy = ERGO_CACHE_POLICY_GLOBAL_DLFU;
     cfg.worker.dlfu_half_life = 32.0;
     cfg.worker.shortcut_prefetch = true;
+    cfg.prefix_reuse = true;
     cfg.worker.drive0_pct = 50u;
     cfg.worker.prefill_chunk_size = 64u;
     cfg.host = "127.0.0.1";
@@ -1214,6 +1421,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--mirror") == 0) cfg.worker.mzg2_dir2_is_mirror = true;
         else if (strcmp(argv[i], "--drive0-pct") == 0 && i + 1 < argc) cfg.worker.drive0_pct = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) cfg.worker.mtp_gguf_path = argv[++i];
+        else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) cfg.mmproj_path = argv[++i];
+        else if (strcmp(argv[i], "--no-prefix-reuse") == 0) cfg.prefix_reuse = false;
         else if (strcmp(argv[i], "--mtp-k") == 0 && i + 1 < argc) { cfg.mtp_k = (uint32_t)strtoul(argv[++i], NULL, 10); cfg.mtp_k_set = true; }
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) cfg.worker.slots_per_layer = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) cfg.worker.max_context = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -1262,17 +1471,10 @@ int main(int argc, char **argv)
     pthread_cond_init(&st.cv, NULL);
     k3_server_slot_init(&st.slot);
 
-    st.host_logits = (float *)malloc((size_t)NC5F_VOCAB_SIZE * sizeof(float));
-    if (!st.host_logits) {
-        fprintf(stderr, "[ERROR] OOM allocating host logits buffer\n");
-        return 1;
-    }
-
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     if (!nc5f_tokenizer_create(&st.tok, cfg.worker.model_dir, err, sizeof err)) {
         fprintf(stderr, "[ERROR] tokenizer load failed: %s\n", err);
-        free(st.host_logits);
         return 1;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -1283,16 +1485,29 @@ int main(int argc, char **argv)
     if (!nc5f_worker_create(&st.worker, &cfg.worker, err, sizeof err)) {
         fprintf(stderr, "[ERROR] worker create failed: %s\n", err);
         nc5f_tokenizer_destroy(st.tok);
-        free(st.host_logits);
         return 1;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
 
+    if (cfg.mmproj_path && cfg.mmproj_path[0]) {
+        struct timespec vt0, vt1;
+        clock_gettime(CLOCK_MONOTONIC, &vt0);
+        if (!nc5f_vision_create(&st.vision, cfg.mmproj_path, err, sizeof err)) {
+            fprintf(stderr, "[ERROR] vision encoder load failed: %s\n", err);
+            nc5f_worker_destroy(st.worker);
+            nc5f_tokenizer_destroy(st.tok);
+            return 1;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &vt1);
+        fprintf(stderr, "[INIT] loaded Pixtral vision encoder in %.2fs\n", elapsed_s(vt0, vt1));
+    }
+
     snprintf(st.system_fingerprint, sizeof st.system_fingerprint,
-             "moonshine-nc5f-%s-%s%s",
+             "moonshine-nc5f-%s-%s%s%s",
              nc5f_worker_is_static_q8(st.worker) ? "q8" : "bf16",
              nc5f_worker_using_mzg2(st.worker) ? "mzg2" : "raw",
-             nc5f_worker_has_mtp(st.worker) ? "-mtp" : "");
+             nc5f_worker_has_mtp(st.worker) ? "-mtp" : "",
+             st.vision ? "-vis" : "");
 
     const int lfd = create_listen_socket(cfg.host, cfg.port);
     if (lfd < 0) {
@@ -1300,7 +1515,6 @@ int main(int argc, char **argv)
                 cfg.host, (unsigned)cfg.port, strerror(errno));
         nc5f_worker_destroy(st.worker);
         nc5f_tokenizer_destroy(st.tok);
-        free(st.host_logits);
         return 1;
     }
     g_listen_fd = lfd;
@@ -1315,20 +1529,21 @@ int main(int argc, char **argv)
         close(lfd);
         nc5f_worker_destroy(st.worker);
         nc5f_tokenizer_destroy(st.tok);
-        free(st.host_logits);
         return 1;
     }
 
     fprintf(stderr,
             "[READY] moonshine nc5f_server on http://%s:%u (model=%s, %.2fs load, "
             "static=%s, slots=%u/L, ctx=%u, chunk=%u, mzg2=%s, mtp=%s(K=%u), "
-            "shortcut=%s, VmRSS=%.2f GiB, VmSwap=%llu KiB)\n",
+            "vision=%s, prefix_reuse=%s, shortcut=%s, VmRSS=%.2f GiB, VmSwap=%llu KiB)\n",
             cfg.host, (unsigned)cfg.port, cfg.model_id, elapsed_s(t0, t1),
             nc5f_worker_is_static_q8(st.worker) ? "Q8_128" : "BF16",
             cfg.worker.slots_per_layer, cfg.worker.max_context,
             cfg.worker.prefill_chunk_size,
             nc5f_worker_using_mzg2(st.worker) ? "ON" : "OFF",
             nc5f_worker_has_mtp(st.worker) ? "ON" : "OFF", cfg.mtp_k,
+            st.vision ? "ON" : "OFF",
+            cfg.prefix_reuse ? "ON" : "OFF",
             cfg.worker.shortcut_prefetch ? "ON" : "OFF",
             (double)nc5f_worker_vm_rss_kib() / (1024.0 * 1024.0),
             (unsigned long long)nc5f_worker_vm_swap_kib());
@@ -1444,9 +1659,9 @@ int main(int argc, char **argv)
 
     pthread_join(worker_tid, NULL);
     close(lfd);
+    nc5f_vision_destroy(st.vision);
     nc5f_worker_destroy(st.worker);
     nc5f_tokenizer_destroy(st.tok);
-    free(st.host_logits);
     pthread_mutex_destroy(&st.mu);
     pthread_cond_destroy(&st.cv);
     fprintf(stderr, "[SHUTDOWN] clean exit.\n");

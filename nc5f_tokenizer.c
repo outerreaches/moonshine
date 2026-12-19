@@ -927,38 +927,137 @@ static bool format_mistral_tools(const char *tools_json,
     return true;
 }
 
-static bool encode_content_with_sep(const nc5f_tokenizer *tok,
-                                    const char           *content,
-                                    bool                 *in_text,
-                                    ergo_token_buffer    *out,
-                                    char                 *error,
-                                    size_t                error_size)
+typedef struct {
+    const uint16_t **ptrs;
+    size_t           count;
+    size_t           cap;
+} embd_ovr_buf_t;
+
+static bool embd_ovr_pad_null(embd_ovr_buf_t *ob, size_t target_count)
 {
-    if (!content || !content[0]) return true;
+    if (!ob) return true;
+    if (target_count <= ob->count) return true;
+    if (target_count > ob->cap) {
+        size_t nc = ob->cap ? ob->cap * 2u : 256u;
+        while (nc < target_count) nc *= 2u;
+        const uint16_t **np = (const uint16_t **)realloc(ob->ptrs, nc * sizeof(*np));
+        if (!np) return false;
+        ob->ptrs = np;
+        ob->cap = nc;
+    }
+    memset(ob->ptrs + ob->count, 0, (target_count - ob->count) * sizeof(*ob->ptrs));
+    ob->count = target_count;
+    return true;
+}
+
+static bool embd_ovr_push(embd_ovr_buf_t *ob, const uint16_t *row_ptr)
+{
+    if (!ob) return true;
+    if (ob->count == ob->cap) {
+        size_t nc = ob->cap ? ob->cap * 2u : 256u;
+        const uint16_t **np = (const uint16_t **)realloc(ob->ptrs, nc * sizeof(*np));
+        if (!np) return false;
+        ob->ptrs = np;
+        ob->cap = nc;
+    }
+    ob->ptrs[ob->count++] = row_ptr;
+    return true;
+}
+
+static bool encode_text_slice_with_sep(const nc5f_tokenizer *tok,
+                                       const char           *text,
+                                       size_t                len,
+                                       bool                 *in_text,
+                                       ergo_token_buffer    *out,
+                                       embd_ovr_buf_t       *ob,
+                                       char                 *error,
+                                       size_t                error_size)
+{
+    if (!text || len == 0u) return true;
+    bool ok = false;
     if (*in_text) {
-        const size_t clen = strlen(content);
-        char *buf = (char *)malloc(clen + 3u);
+        char *buf = (char *)malloc(len + 3u);
         if (!buf) return fail(error, error_size, "OOM concatenating content");
         buf[0] = '\n';
         buf[1] = '\n';
-        memcpy(buf + 2u, content, clen + 1u);
-        const bool ok = nc5f_tokenizer_encode(tok, buf, clen + 2u, out, error, error_size);
+        memcpy(buf + 2u, text, len);
+        buf[len + 2u] = '\0';
+        ok = nc5f_tokenizer_encode(tok, buf, len + 2u, out, error, error_size);
         free(buf);
-        *in_text = true;
-        return ok;
+    } else {
+        ok = nc5f_tokenizer_encode(tok, text, len, out, error, error_size);
     }
-    *in_text = true;
-    return nc5f_tokenizer_encode(tok, content, strlen(content), out, error, error_size);
+    if (ok) {
+        *in_text = true;
+        ok = embd_ovr_pad_null(ob, out->count);
+    }
+    return ok;
 }
 
-bool nc5f_chat_render(const nc5f_tokenizer    *tok,
-                      const ergo_chat_message *messages,
-                      size_t                   message_count,
-                      const nc5f_chat_options *options,
-                      ergo_token_buffer       *out,
-                      char                    *error,
-                      size_t                   error_size)
+static bool encode_content_with_sep(const nc5f_tokenizer    *tok,
+                                    const char              *content,
+                                    bool                    *in_text,
+                                    const nc5f_chat_options *options,
+                                    ergo_token_buffer       *out,
+                                    embd_ovr_buf_t          *ob,
+                                    char                    *error,
+                                    size_t                   error_size)
 {
+    if (!content || !content[0]) return true;
+    if (!embd_ovr_pad_null(ob, out->count)) return fail(error, error_size, "OOM padding overrides");
+    if (!options || !options->image_marker_prefix || !options->image_marker_prefix[0] ||
+        options->image_count == 0u || !options->image_token_counts) {
+        return encode_text_slice_with_sep(tok, content, strlen(content), in_text, out, ob, error, error_size);
+    }
+
+    const char *pfx = options->image_marker_prefix;
+    const size_t pfx_len = strlen(pfx);
+    const char *p = content;
+    while (*p) {
+        const char *hit = strstr(p, pfx);
+        if (!hit) {
+            return encode_text_slice_with_sep(tok, p, strlen(p), in_text, out, ob, error, error_size);
+        }
+        if (hit > p) {
+            if (!encode_text_slice_with_sep(tok, p, (size_t)(hit - p), in_text, out, ob, error, error_size)) {
+                return false;
+            }
+        }
+        const char *num = hit + pfx_len;
+        char *endp = NULL;
+        unsigned long idx = strtoul(num, &endp, 10);
+        if (endp == num || (*endp != 0x1e && *endp != '@') || idx >= options->image_count) {
+            return fail(error, error_size, "malformed internal image marker");
+        }
+        const uint32_t n_vis = options->image_token_counts[idx];
+        const uint16_t *base = options->image_embds ? options->image_embds[idx] : NULL;
+        for (uint32_t j = 0u; j < n_vis; ++j) {
+            if (!ergo_token_buffer_push(out, NC5F_TOKEN_IMG) ||
+                !embd_ovr_push(ob, base ? (base + (size_t)j * 5632u) : NULL)) {
+                return fail(error, error_size, "OOM pushing vision tokens");
+            }
+        }
+        if (!ergo_token_buffer_push(out, NC5F_TOKEN_IMG_END) || !embd_ovr_push(ob, NULL)) {
+            return fail(error, error_size, "OOM pushing [IMG_END]");
+        }
+        *in_text = false;
+        p = endp + 1;
+    }
+    return true;
+}
+
+bool nc5f_chat_render_mm(const nc5f_tokenizer     *tok,
+                         const ergo_chat_message  *messages,
+                         size_t                    message_count,
+                         const nc5f_chat_options  *options,
+                         ergo_token_buffer        *out,
+                         const uint16_t         ***out_embd_overrides_opt,
+                         char                     *error,
+                         size_t                    error_size)
+{
+    embd_ovr_buf_t ob_store = { NULL, 0u, 0u };
+    embd_ovr_buf_t *ob = out_embd_overrides_opt ? &ob_store : NULL;
+    if (out_embd_overrides_opt) *out_embd_overrides_opt = NULL;
     if (!tok || !out) return fail(error, error_size, "invalid nc5f_chat_render args");
     if (message_count == 0u || !messages) {
         return fail(error, error_size, "messages array cannot be empty");
@@ -998,7 +1097,7 @@ bool nc5f_chat_render(const nc5f_tokenizer    *tok,
 
         if (role == ERGO_ROLE_SYSTEM) {
             ok = ergo_token_buffer_push(out, NC5F_TOKEN_SYS) &&
-                 encode_content_with_sep(tok, m->content, &in_text, out, error, error_size) &&
+                 encode_content_with_sep(tok, m->content, &in_text, options, out, ob, error, error_size) &&
                  ergo_token_buffer_push(out, NC5F_TOKEN_SYS_END);
         } else if (role == ERGO_ROLE_USER) {
             if (first_user) {
@@ -1041,7 +1140,7 @@ bool nc5f_chat_render(const nc5f_tokenizer    *tok,
                 ok = ergo_token_buffer_push(out, NC5F_TOKEN_INST);
             }
             if (ok) {
-                ok = encode_content_with_sep(tok, m->content, &in_text, out, error, error_size);
+                ok = encode_content_with_sep(tok, m->content, &in_text, options, out, ob, error, error_size);
             }
             if (ok && last) {
                 ok = ergo_token_buffer_push(out, NC5F_TOKEN_INST_END);
@@ -1055,7 +1154,7 @@ bool nc5f_chat_render(const nc5f_tokenizer    *tok,
                 in_text = false;
                 if (!ok) break;
             }
-            ok = encode_content_with_sep(tok, m->content, &in_text, out, error, error_size);
+            ok = encode_content_with_sep(tok, m->content, &in_text, options, out, ob, error, error_size);
             if (!ok) break;
 
             if (first) pending_call_count = 0u;
@@ -1108,7 +1207,7 @@ bool nc5f_chat_render(const nc5f_tokenizer    *tok,
                             bool rtxt = false;
                             ok = ergo_token_buffer_push(out, NC5F_TOKEN_TOOL_RES) &&
                                  encode_content_with_sep(tok, pending_results[r]->content,
-                                                         &rtxt, out, error, error_size) &&
+                                                         &rtxt, options, out, ob, error, error_size) &&
                                  ergo_token_buffer_push(out, NC5F_TOKEN_TOOL_RES_END);
                         }
                     }
@@ -1118,7 +1217,7 @@ bool nc5f_chat_render(const nc5f_tokenizer    *tok,
                     bool rtxt = false;
                     ok = ergo_token_buffer_push(out, NC5F_TOKEN_TOOL_RES) &&
                          encode_content_with_sep(tok, pending_results[r]->content,
-                                                 &rtxt, out, error, error_size) &&
+                                                 &rtxt, options, out, ob, error, error_size) &&
                          ergo_token_buffer_push(out, NC5F_TOKEN_TOOL_RES_END);
                 }
                 free(emitted);
@@ -1130,7 +1229,27 @@ bool nc5f_chat_render(const nc5f_tokenizer    *tok,
 
     free(pending_calls);
     free(pending_results);
+    if (ok && ob) {
+        if (!embd_ovr_pad_null(ob, out->count)) {
+            free(ob->ptrs);
+            return fail(error, error_size, "OOM finalizing override array");
+        }
+        *out_embd_overrides_opt = ob->ptrs;
+    } else if (ob) {
+        free(ob->ptrs);
+    }
     return ok;
+}
+
+bool nc5f_chat_render(const nc5f_tokenizer    *tok,
+                      const ergo_chat_message *messages,
+                      size_t                   message_count,
+                      const nc5f_chat_options *options,
+                      ergo_token_buffer       *out,
+                      char                    *error,
+                      size_t                   error_size)
+{
+    return nc5f_chat_render_mm(tok, messages, message_count, options, out, NULL, error, error_size);
 }
 
 /* ---------------- NemoChonk Response Parser ---------------- */

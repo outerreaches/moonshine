@@ -249,6 +249,13 @@ extern "C" {
 #endif
 bool nc5f_rocm_fast_mxfp4_gemv_write_f32(float *dst_f32, const uint8_t *packed, const uint8_t *scales, const uint16_t *input_bf16, uint32_t rows, uint32_t cols, float weight, void *stream);
 bool nc5f_rocm_sum10_rmsnorm_f32_to_bf16(uint16_t *out_bf16, const float *slots_10xD_f32, const float *weight_f32, uint32_t dim, uint32_t n_slots, float eps, void *stream);
+bool nc5f_rocm_compact_top_logits(void        *out_cands_dev,
+                                  uint32_t    *out_count_dev,
+                                  const float *logits_f32,
+                                  uint32_t     vocab_size,
+                                  float        threshold,
+                                  uint32_t     max_out,
+                                  void        *stream);
 #ifdef __cplusplus
 }
 #endif

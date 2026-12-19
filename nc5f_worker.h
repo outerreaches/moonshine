@@ -5,6 +5,7 @@
 #include "nc5f_architecture.h"
 #include "nc5f_batch_ops.h"
 #include "nc5f_prefill_ops.h"
+#include "nc5f_spec_sample.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -175,6 +176,67 @@ bool nc5f_worker_speculate_step(nc5f_worker     *w,
 
 /* Copy the most recent single-token/last-token F32 logits [262144] to host (for sampling). */
 bool nc5f_worker_copy_last_logits_f32(const nc5f_worker *w, float *out_logits_f32, char *error, size_t error_size);
+
+/* Fast GPU-threshold-compacted sampling from the most recent logits row. */
+bool nc5f_worker_sample_last_logits(nc5f_worker        *w,
+                                    nc5f_sample_params *params,
+                                    uint32_t           *out_token_id,
+                                    char               *error,
+                                    size_t              error_size);
+
+/*
+ * Lossless speculative rejection sampling (Leviathan/Chen) for temperature > 0.
+ * Delegates directly to nc5f_worker_speculate_step() when temperature <= 1e-6f.
+ * Preserves the exact target distribution (temperature, top_k, top_p) while
+ * verifying K drafts in a single weight-reuse B=K+1 trunk pass.
+ */
+bool nc5f_worker_speculate_sample_step(nc5f_worker        *w,
+                                       uint32_t            last_token,
+                                       uint32_t            K,
+                                       nc5f_sample_params *params,
+                                       nc5f_spec_stats    *stats,
+                                       char               *error,
+                                       size_t              error_size);
+
+/*
+ * Multi-turn turn-boundary GDP + DSA KV prefix reuse (~62.9 MiB VRAM checkpoint).
+ * Compares prompt_ids[0..n_prompt-1] against live end-of-turn state (0 copy) and
+ * the saved prompt-boundary snapshot (~0.3 ms D2D GDP restore + O(1) KV truncate).
+ * Restores the longest strict prefix (< n_prompt) into live state (or resets to 0)
+ * and returns the reused prefix token count in *out_reused_len.
+ */
+bool nc5f_worker_prepare_prefix(nc5f_worker    *w,
+                                const uint32_t *prompt_ids,
+                                size_t          n_prompt,
+                                uint32_t       *out_reused_len,
+                                char           *error,
+                                size_t          error_size);
+
+/* Save current post-prefill state as the prompt-boundary prefix checkpoint. */
+bool nc5f_worker_save_prefix_checkpoint(nc5f_worker *w,
+                                        char        *error,
+                                        size_t       error_size);
+
+void nc5f_worker_invalidate_prefix(nc5f_worker *w);
+
+/*
+ * Prefill with optional per-position BF16 [NC5F_HIDDEN_SIZE] embedding overrides
+ * (NULL entries use trunk token_embd[prompt_ids[i]]; non-NULL entries inject
+ * multimodal embeddings such as Pixtral vision patches + [IMG_BREAK]).
+ */
+bool nc5f_worker_prefill_embd_ex(nc5f_worker              *w,
+                                 const uint32_t           *prompt_ids,
+                                 const uint16_t *const    *embd_overrides_opt,
+                                 size_t                    n_prompt,
+                                 bool                      use_batch,
+                                 nc5f_prefill_progress_fn  on_chunk,
+                                 void                     *on_chunk_ud,
+                                 bool                     *cancelled_out,
+                                 uint32_t                 *out_first_token,
+                                 float                    *out_first_logit,
+                                 nc5f_step_stats          *stats,
+                                 char                     *error,
+                                 size_t                    error_size);
 
 uint64_t nc5f_worker_vm_swap_kib(void);
 uint64_t nc5f_worker_vm_rss_kib(void);

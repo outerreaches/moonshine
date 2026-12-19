@@ -4,8 +4,9 @@
 # and reload systemd (`systemctl daemon-reload`). Keep disabled at boot until qualified.
 #
 # Target profile: single-node 192 GiB unified-memory APU (gfx1151, 1x Gen4 NVMe, VmSwap=0 KiB)
-#   - Prefill (WMMA chunk=64/128): 65-75 t/s
-#   - Decode  (Q8 + MTP K=2):      12.9-16.6 t/s (95-99% Global-DLFU hit, 0 KiB swap)
+#   - Prefill (WMMA chunk=64/128): 65-75 t/s (multi-turn GDP+DSA prefix reuse enabled by default)
+#   - Decode  (Q8 + MTP K=2):      12.9-16.8 t/s greedy / 12.4-13.5 t/s lossless T>0 sampling (0 KiB swap)
+#   - Optional Pixtral vision:     add --mmproj /path/to/mmproj-...-BF16.gguf and set --slots 352
 
 [Unit]
 Description=Moonshine Mistral 5 Flash OpenAI Server (Single-Node MZG2 + MTP)

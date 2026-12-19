@@ -146,6 +146,141 @@ static bool run_batch_exact_test(nc5f_worker *w, const uint32_t *prompt, size_t 
     return ids_match && rb_ok;
 }
 
+static float max_abs_diff_f32(const float *a, const float *b, uint32_t n)
+{
+    float m = 0.0f;
+    for (uint32_t i = 0u; i < n; ++i) {
+        float d = fabsf(a[i] - b[i]);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+static bool run_prefix_reuse_exact_test(nc5f_worker *w, const uint32_t *prompt, size_t n_prompt)
+{
+    if (n_prompt < 80u) return true;
+    char err[512];
+    const uint32_t n_check = 40u;
+    float *l_ref = static_cast<float *>(malloc(NC5F_VOCAB_SIZE * sizeof(float)));
+    float *l_got = static_cast<float *>(malloc(NC5F_VOCAB_SIZE * sizeof(float)));
+    if (!l_ref || !l_got) return false;
+
+    auto gen_tail = [&](uint32_t first_tok, uint32_t *ids) -> bool {
+        ids[0] = first_tok;
+        for (uint32_t i = 1u; i < n_check; ++i) {
+            nc5f_step_stats st{};
+            if (!nc5f_worker_step_token(w, ids[i - 1u], true, nullptr, &st, err, sizeof err)) return false;
+            ids[i] = st.next_token_id;
+        }
+        return true;
+    };
+
+    printf("\n=== PREFIX REUSE BIT-EXACT DIAGNOSTIC GATE (n_prompt=%zu) ===\n", n_prompt);
+
+    /* Case 1: Pure B=1 LIVE end-of-turn reuse (0-copy): 48 + 6 gen + 48 vs cold 102 */
+    const size_t p1 = 48u, extra = 6u, tail = n_prompt - p1;
+    uint32_t t1_tok = 0u, g0 = 0u;
+    float fl = 0.0f;
+    if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+        !nc5f_worker_prefill(w, prompt, p1, false, &t1_tok, &fl, nullptr, err, sizeof err)) return false;
+    uint32_t t1_gen[16]{};
+    uint32_t cur = t1_tok;
+    for (size_t i = 0u; i < extra; ++i) {
+        t1_gen[i] = cur;
+        nc5f_step_stats st{};
+        if (!nc5f_worker_step_token(w, cur, true, nullptr, &st, err, sizeof err)) return false;
+        cur = st.next_token_id;
+    }
+    const size_t n_full = p1 + extra + tail;
+    uint32_t *p_full = static_cast<uint32_t *>(malloc(n_full * sizeof(uint32_t)));
+    memcpy(p_full, prompt, p1 * sizeof(uint32_t));
+    memcpy(p_full + p1, t1_gen, extra * sizeof(uint32_t));
+    memcpy(p_full + p1 + extra, prompt + p1, tail * sizeof(uint32_t));
+
+    uint32_t reused = 0u, got_ids[64]{}, ref_ids[64]{};
+    if (!nc5f_worker_prepare_prefix(w, p_full, n_full, &reused, err, sizeof err) ||
+        reused != (uint32_t)(p1 + extra) ||
+        !nc5f_worker_prefill(w, p_full + reused, n_full - reused, false, &g0, &fl, nullptr, err, sizeof err) ||
+        !nc5f_worker_copy_last_logits_f32(w, l_got, err, sizeof err) ||
+        !gen_tail(g0, got_ids)) return false;
+    if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+        !nc5f_worker_prefill(w, p_full, n_full, false, &g0, &fl, nullptr, err, sizeof err) ||
+        !nc5f_worker_copy_last_logits_f32(w, l_ref, err, sizeof err) ||
+        !gen_tail(g0, ref_ids)) return false;
+    const float d_live_b1 = max_abs_diff_f32(l_got, l_ref, NC5F_VOCAB_SIZE);
+    uint32_t m_live_b1 = 0u;
+    for (uint32_t i = 0u; i < n_check; ++i) if (got_ids[i] == ref_ids[i]) m_live_b1++;
+    printf("  [1] B=1 LIVE REUSE (cached=%u/%zu):        max_abs=%.6f tokens=%u/%u\n",
+           reused, n_full, d_live_b1, m_live_b1, n_check);
+
+    /* Case 2: Pure B=1 GDP CHECKPOINT RESTORE (48 -> save -> 6 junk -> restore -> 48) vs cold B=1 96 */
+    if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+        !nc5f_worker_prefill(w, prompt, p1, false, &t1_tok, &fl, nullptr, err, sizeof err) ||
+        !nc5f_worker_save_prefix_checkpoint(w, err, sizeof err)) return false;
+    cur = t1_tok;
+    for (size_t i = 0u; i < extra; ++i) {
+        nc5f_step_stats st{};
+        if (!nc5f_worker_step_token(w, cur, true, nullptr, &st, err, sizeof err)) return false;
+        cur = st.next_token_id;
+    }
+    if (!nc5f_worker_prepare_prefix(w, prompt, n_prompt, &reused, err, sizeof err) ||
+        reused != (uint32_t)p1 ||
+        !nc5f_worker_prefill(w, prompt + reused, n_prompt - reused, false, &g0, &fl, nullptr, err, sizeof err) ||
+        !nc5f_worker_copy_last_logits_f32(w, l_got, err, sizeof err) ||
+        !gen_tail(g0, got_ids)) return false;
+    if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+        !nc5f_worker_prefill(w, prompt, n_prompt, false, &g0, &fl, nullptr, err, sizeof err) ||
+        !nc5f_worker_copy_last_logits_f32(w, l_ref, err, sizeof err) ||
+        !gen_tail(g0, ref_ids)) return false;
+    const float d_ckpt_b1 = max_abs_diff_f32(l_got, l_ref, NC5F_VOCAB_SIZE);
+    uint32_t m_ckpt_b1 = 0u;
+    for (uint32_t i = 0u; i < n_check; ++i) if (got_ids[i] == ref_ids[i]) m_ckpt_b1++;
+    printf("  [2] B=1 CKPT RESTORE (cached=%u/%zu):      max_abs=%.6f tokens=%u/%u\n",
+           reused, n_prompt, d_ckpt_b1, m_ckpt_b1, n_check);
+
+    /* Case 3: CHUNKED SAME BOUNDARY (64 -> save -> 6 junk -> restore -> 32) vs cold CHUNKED (64+32) */
+    const size_t p64 = 64u;
+    if (!nc5f_worker_reset_state(w, false, err, sizeof err)) { fprintf(stderr, "C3 reset: %s\n", err); return false; }
+    if (!nc5f_worker_prefill(w, prompt, p64, true, &t1_tok, &fl, nullptr, err, sizeof err)) { fprintf(stderr, "C3 pf64: %s\n", err); return false; }
+    if (!nc5f_worker_save_prefix_checkpoint(w, err, sizeof err)) { fprintf(stderr, "C3 save: %s\n", err); return false; }
+    for (size_t i = 0u; i < extra; ++i) {
+        const uint32_t junk_tok = (prompt[p64 + i] == 1050u) ? 1051u : 1050u;
+        nc5f_step_stats st{};
+        if (!nc5f_worker_step_token(w, junk_tok, false, nullptr, &st, err, sizeof err)) { fprintf(stderr, "C3 step %zu: %s\n", i, err); return false; }
+    }
+    if (!nc5f_worker_prepare_prefix(w, prompt, n_prompt, &reused, err, sizeof err)) { fprintf(stderr, "C3 prep: %s\n", err); return false; }
+    if (reused != (uint32_t)p64) { fprintf(stderr, "C3 reused=%u expected=%zu (seq_pos=%u)\n", reused, p64, nc5f_worker_seq_pos(w)); return false; }
+    if (!nc5f_worker_prefill(w, prompt + reused, n_prompt - reused, true, &g0, &fl, nullptr, err, sizeof err)) { fprintf(stderr, "C3 pf32: %s\n", err); return false; }
+    if (!nc5f_worker_copy_last_logits_f32(w, l_got, err, sizeof err)) { fprintf(stderr, "C3 logits: %s\n", err); return false; }
+    if (!gen_tail(g0, got_ids)) { fprintf(stderr, "C3 tail: %s\n", err); return false; }
+    if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+        !nc5f_worker_prefill(w, prompt, n_prompt, true, &g0, &fl, nullptr, err, sizeof err) ||
+        !nc5f_worker_copy_last_logits_f32(w, l_ref, err, sizeof err) ||
+        !gen_tail(g0, ref_ids)) return false;
+    const float d_ckpt_c64 = max_abs_diff_f32(l_got, l_ref, NC5F_VOCAB_SIZE);
+    uint32_t m_ckpt_c64 = 0u;
+    for (uint32_t i = 0u; i < n_check; ++i) if (got_ids[i] == ref_ids[i]) m_ckpt_c64++;
+    printf("  [3] CHUNK64 CKPT RESTORE (cached=%u/%zu):  max_abs=%.6f tokens=%u/%u\n",
+           reused, n_prompt, d_ckpt_c64, m_ckpt_c64, n_check);
+
+    /* Case 4: CHUNKED (64+32) vs PURE B=1 (96) with NO prefix reuse */
+    if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+        !nc5f_worker_prefill(w, prompt, n_prompt, false, &g0, &fl, nullptr, err, sizeof err) ||
+        !nc5f_worker_copy_last_logits_f32(w, l_got, err, sizeof err) ||
+        !gen_tail(g0, got_ids)) return false;
+    const float d_c64_vs_b1 = max_abs_diff_f32(l_got, l_ref, NC5F_VOCAB_SIZE);
+    uint32_t m_c64_vs_b1 = 0u;
+    for (uint32_t i = 0u; i < n_check; ++i) if (got_ids[i] == ref_ids[i]) m_c64_vs_b1++;
+    printf("  [4] CHUNK(64+32) vs B=1 (no reuse):        max_abs=%.6f tokens=%u/%u\n",
+           d_c64_vs_b1, m_c64_vs_b1, n_check);
+
+    free(p_full);
+    free(l_ref);
+    free(l_got);
+    return (d_live_b1 == 0.0f && d_ckpt_b1 == 0.0f && d_ckpt_c64 == 0.0f &&
+            m_live_b1 == n_check && m_ckpt_b1 == n_check && m_ckpt_c64 == n_check);
+}
+
 static bool run_trial(nc5f_worker    *w,
                       const char     *label,
                       const uint32_t *prompt,
@@ -155,8 +290,12 @@ static bool run_trial(nc5f_worker    *w,
                       size_t          n_ref,
                       bool            reset_cache,
                       bool            batch_prefill,
-                      uint32_t        mtp_k)
+                      uint32_t        mtp_k,
+                      const nc5f_sample_params *sample_opt = nullptr)
 {
+    const bool sampling = (sample_opt && sample_opt->temperature > 1e-6f);
+    nc5f_sample_params sparams{};
+    if (sample_opt) sparams = *sample_opt;
     char err[512];
     if (!nc5f_worker_reset_state(w, reset_cache, err, sizeof err)) {
         fprintf(stderr, "[%s] reset failed: %s\n", label, err);
@@ -183,6 +322,12 @@ static bool run_trial(nc5f_worker    *w,
            pf_st.io_wait_ms, cur_tok, cur_logit);
     fflush(stdout);
 
+    if (sampling) {
+        if (!nc5f_worker_sample_last_logits(w, &sparams, &cur_tok, err, sizeof err)) {
+            fprintf(stderr, "[%s] first sample failed: %s\n", label, err);
+            return false;
+        }
+    }
     uint32_t *gen = static_cast<uint32_t *>(calloc(n_gen + 8u, sizeof(uint32_t)));
     gen[0] = cur_tok;
 
@@ -201,7 +346,15 @@ static bool run_trial(nc5f_worker    *w,
                 free(gen);
                 return false;
             }
-            cur_tok = st.next_token_id;
+            if (sampling) {
+                if (!nc5f_worker_sample_last_logits(w, &sparams, &cur_tok, err, sizeof err)) {
+                    fprintf(stderr, "[%s] sample step %u failed: %s\n", label, g, err);
+                    free(gen);
+                    return false;
+                }
+            } else {
+                cur_tok = st.next_token_id;
+            }
             gen[g] = cur_tok;
             generated++;
             dec_ms += st.total_ms;
@@ -251,7 +404,10 @@ static bool run_trial(nc5f_worker    *w,
 
         while (generated < n_gen) {
             nc5f_spec_stats sp{};
-            if (!nc5f_worker_speculate_step(w, cur_tok, mtp_k, &sp, err, sizeof err)) {
+            const bool sp_ok = sampling
+                ? nc5f_worker_speculate_sample_step(w, cur_tok, mtp_k, &sparams, &sp, err, sizeof err)
+                : nc5f_worker_speculate_step(w, cur_tok, mtp_k, &sp, err, sizeof err);
+            if (!sp_ok) {
                 fprintf(stderr, "[%s] speculate step %llu failed: %s\n", label, (unsigned long long)tot_steps, err);
                 free(gen);
                 return false;
@@ -358,6 +514,8 @@ int main(int argc, char **argv)
     const char *ref_csv = nullptr, *ref_file = nullptr;
     const char *warm_file = nullptr, *warm_ref_file = nullptr;
     uint32_t n_gen = 40u, warm_gen = 64u, mtp_k = 0u;
+    nc5f_sample_params sparams{ 0.0f, 1.0f, 0u, UINT64_C(42) };
+    bool test_prefix_reuse = false;
     bool ab_shortcut = false, batch_prefill = false, mtp_sweep = false, test_batch_exact = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -377,6 +535,11 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-shortcut") == 0) cfg.shortcut_prefetch = false;
         else if (strcmp(argv[i], "--force-raw") == 0) cfg.force_raw_gguf = true;
         else if (strcmp(argv[i], "--ab-shortcut") == 0) ab_shortcut = true;
+        else if (strcmp(argv[i], "--test-prefix-reuse") == 0) test_prefix_reuse = true;
+        else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) sparams.temperature = strtof(argv[++i], nullptr);
+        else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) sparams.top_p = strtof(argv[++i], nullptr);
+        else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) sparams.top_k = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) sparams.rng_state = strtoull(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--gen") == 0 && i + 1 < argc) n_gen = (uint32_t)strtoul(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--warm-gen") == 0 && i + 1 < argc) warm_gen = (uint32_t)strtoul(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--prompt-ids") == 0 && i + 1 < argc) prompt_csv = argv[++i];
@@ -413,6 +576,14 @@ int main(int argc, char **argv)
     if (test_batch_exact) {
         ok = run_batch_exact_test(w, n_warm > 0u ? warm_p : prompt, n_warm > 0u ? n_warm : n_prompt);
     }
+    if (ok && test_prefix_reuse) {
+        ok = run_prefix_reuse_exact_test(w, prompt, n_prompt);
+        nc5f_worker_destroy(w);
+        free(prompt);
+        free(warm_p);
+        return ok ? 0 : 1;
+    }
+    const nc5f_sample_params *sp_arg = (sparams.temperature > 1e-6f) ? &sparams : nullptr;
 
     if (ok && mtp_sweep && nc5f_worker_has_mtp(w)) {
         bool all_par = true;
@@ -426,7 +597,7 @@ int main(int argc, char **argv)
         for (int ki = 0; ki < 4; ++ki) {
             char lbl[64];
             snprintf(lbl, sizeof lbl, "PROSE_WARM_K%u", ks[ki]);
-            all_par &= run_trial(w, lbl, prompt, n_prompt, n_gen, ref_ids, n_ref, false, true, ks[ki]);
+            all_par &= run_trial(w, lbl, prompt, n_prompt, n_gen, sp_arg ? nullptr : ref_ids, sp_arg ? 0u : n_ref, false, true, ks[ki], sp_arg);
         }
         /* Code warm ceiling at K=3 */
         if (n_warm > 0u) {
@@ -442,7 +613,7 @@ int main(int argc, char **argv)
         } else if (ok) {
             nc5f_worker_set_shortcut_prefetch(w, cfg.shortcut_prefetch);
             ok = run_trial(w, cfg.shortcut_prefetch ? "UNSEEN_SHORTCUT_ON" : "UNSEEN_SHORTCUT_OFF",
-                           prompt, n_prompt, n_gen, ref_ids, n_ref, false, batch_prefill, mtp_k);
+                           prompt, n_prompt, n_gen, sp_arg ? nullptr : ref_ids, sp_arg ? 0u : n_ref, false, batch_prefill, mtp_k, sp_arg);
         }
     } else if (ok && ab_shortcut) {
         nc5f_worker_set_shortcut_prefetch(w, true);
@@ -457,7 +628,7 @@ int main(int argc, char **argv)
         }
     } else if (ok) {
         ok = run_trial(w, cfg.shortcut_prefetch ? "SHORTCUT_ON" : "SHORTCUT_OFF",
-                       prompt, n_prompt, n_gen, ref_ids, n_ref, false, batch_prefill, mtp_k);
+                       prompt, n_prompt, n_gen, sp_arg ? nullptr : ref_ids, sp_arg ? 0u : n_ref, false, batch_prefill, mtp_k, sp_arg);
     }
 
     nc5f_worker_destroy(w);

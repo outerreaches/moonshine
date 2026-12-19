@@ -656,3 +656,96 @@ extern "C" bool nc5f_rocm_rmsnorm_bf16_chunk(uint16_t *out, const uint16_t *x, c
                        static_cast<hipStream_t>(stream), out, x, w, dim, eps);
     return hipGetLastError() == hipSuccess;
 }
+
+__global__ void embed_init_hc_from_embd_kernel(float          *streams_T3H,
+                                               const uint16_t *embd_TH,
+                                               uint32_t        hidden)
+{
+    const uint32_t t = blockIdx.y;
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden) return;
+    const float v = bf16_to_f32(embd_TH[static_cast<uint64_t>(t) * hidden + i]);
+    float *dst = streams_T3H + static_cast<uint64_t>(t) * 3u * hidden;
+    dst[i] = v;
+    dst[hidden + i] = v;
+    dst[2u * hidden + i] = v;
+}
+
+extern "C" bool nc5f_rocm_embed_init_hc_from_embd(float          *streams_T3H_f32,
+                                                   const uint16_t *embd_TH_bf16,
+                                                   uint32_t        T,
+                                                   uint32_t        hidden_size,
+                                                   void           *stream)
+{
+    dim3 grid((hidden_size + 255u) / 256u, T);
+    embed_init_hc_from_embd_kernel<<<grid, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        streams_T3H_f32, embd_TH_bf16, hidden_size);
+    return hipGetLastError() == hipSuccess;
+}
+
+__global__ void mtp_concat_enorm_hnorm_from_embd_kernel(uint16_t       *out_Tx2H,
+                                                        const uint16_t *embd_TH,
+                                                        const float    *h_prev0,
+                                                        const float    *h_chunk,
+                                                        const float    *enorm_w,
+                                                        const float    *hnorm_w,
+                                                        uint32_t        H,
+                                                        float           eps)
+{
+    const uint32_t t = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint16_t *e_row = embd_TH + static_cast<uint64_t>(t) * H;
+    const float *h_row = (t == 0u) ? h_prev0 : (h_chunk + static_cast<uint64_t>(t - 1u) * H);
+
+    float se = 0.0f, sh = 0.0f;
+    for (uint32_t i = tid; i < H; i += blockDim.x) {
+        const float ev = bf16_to_f32(e_row[i]);
+        se += ev * ev;
+        if (h_row) {
+            const float hv = h_row[i];
+            sh += hv * hv;
+        }
+    }
+    se = warp_sum32(se);
+    sh = warp_sum32(sh);
+    __shared__ float sm_e[8], sm_h[8];
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    if (lane == 0u) { sm_e[warp] = se; sm_h[warp] = sh; }
+    __syncthreads();
+    float tot_e = 0.0f, tot_h = 0.0f;
+    if (warp == 0u) {
+        tot_e = warp_sum32(lane < 8u ? sm_e[lane] : 0.0f);
+        tot_h = warp_sum32(lane < 8u ? sm_h[lane] : 0.0f);
+    }
+    __shared__ float s_re, s_rh;
+    if (tid == 0u) {
+        s_re = rsqrtf(tot_e / static_cast<float>(H) + eps);
+        s_rh = h_row ? rsqrtf(tot_h / static_cast<float>(H) + eps) : 0.0f;
+    }
+    __syncthreads();
+    const float re = s_re;
+    const float rh = s_rh;
+
+    uint16_t *dst = out_Tx2H + static_cast<uint64_t>(t) * (2u * H);
+    for (uint32_t i = tid; i < H; i += blockDim.x) {
+        dst[i]     = f32_to_bf16_rne(bf16_to_f32(e_row[i]) * re * enorm_w[i]);
+        dst[H + i] = h_row ? f32_to_bf16_rne(h_row[i] * rh * hnorm_w[i]) : static_cast<uint16_t>(0u);
+    }
+}
+
+extern "C" bool nc5f_rocm_mtp_concat_enorm_hnorm_from_embd(uint16_t       *out_Tx2H,
+                                                           const uint16_t *embd_TH_bf16,
+                                                           const float    *h_prev0_or_null,
+                                                           const float    *h_chunk_f32,
+                                                           const float    *enorm_w_f32,
+                                                           const float    *hnorm_w_f32,
+                                                           uint32_t        T,
+                                                           uint32_t        hidden_size,
+                                                           float           eps,
+                                                           void           *stream)
+{
+    mtp_concat_enorm_hnorm_from_embd_kernel<<<T, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        out_Tx2H, embd_TH_bf16, h_prev0_or_null, h_chunk_f32, enorm_w_f32, hnorm_w_f32, hidden_size, eps);
+    return hipGetLastError() == hipSuccess;
+}

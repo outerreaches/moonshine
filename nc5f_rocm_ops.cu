@@ -1161,3 +1161,45 @@ extern "C" bool nc5f_rocm_argmax_f32(uint32_t    *out_index,
                        out_index, out_value, logits_f32, count);
     return hipGetLastError() == hipSuccess;
 }
+
+struct Nc5fLogitCandDev {
+    float    val;
+    uint32_t id;
+};
+
+__global__ void compact_top_logits_kernel(Nc5fLogitCandDev *out_cands,
+                                          uint32_t         *out_count,
+                                          const float      *logits,
+                                          uint32_t          vocab,
+                                          float             threshold,
+                                          uint32_t          max_out)
+{
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = idx; i < vocab; i += stride) {
+        const float v = logits[i];
+        if (v >= threshold) {
+            const uint32_t slot = atomicAdd(out_count, 1u);
+            if (slot < max_out) {
+                out_cands[slot].val = v;
+                out_cands[slot].id  = i;
+            }
+        }
+    }
+}
+
+extern "C" bool nc5f_rocm_compact_top_logits(void        *out_cands_dev,
+                                             uint32_t    *out_count_dev,
+                                             const float *logits_f32,
+                                             uint32_t     vocab_size,
+                                             float        threshold,
+                                             uint32_t     max_out,
+                                             void        *stream)
+{
+    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    if (hipMemsetAsync(out_count_dev, 0, sizeof(uint32_t), s) != hipSuccess) return false;
+    compact_top_logits_kernel<<<256, 256, 0, s>>>(
+        reinterpret_cast<Nc5fLogitCandDev *>(out_cands_dev),
+        out_count_dev, logits_f32, vocab_size, threshold, max_out);
+    return hipGetLastError() == hipSuccess;
+}

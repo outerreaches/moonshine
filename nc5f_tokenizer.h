@@ -41,6 +41,8 @@ enum {
     NC5F_TOKEN_TOOL_CALLS    = 9u,   /* [TOOL_CALLS] */
     NC5F_TOKEN_IMG           = 10u,  /* [IMG] */
     NC5F_TOKEN_PAD           = 11u,  /* <pad> */
+    NC5F_TOKEN_IMG_BREAK     = 12u,  /* [IMG_BREAK] */
+    NC5F_TOKEN_IMG_END       = 13u,  /* [IMG_END] */
     NC5F_TOKEN_SYS           = 17u,  /* [SYSTEM_PROMPT] */
     NC5F_TOKEN_SYS_END       = 18u,  /* [/SYSTEM_PROMPT] */
     NC5F_TOKEN_ARGS          = 32u,  /* [ARGS] */
@@ -92,9 +94,14 @@ bool nc5f_tokenizer_decode(const nc5f_tokenizer *tok,
                            size_t               *text_size);
 
 typedef struct {
-    const char *tools_json;       /* OpenAI "tools" JSON array, or NULL */
-    const char *reasoning_effort; /* "low", "high" (default), or "max" */
-    const char *json_schema;      /* optional raw JSON schema string, or NULL */
+    const char             *tools_json;          /* OpenAI "tools" JSON array, or NULL */
+    const char             *reasoning_effort;    /* "low", "high" (default), or "max" */
+    const char             *json_schema;         /* optional raw JSON schema string, or NULL */
+    /* Optional multimodal image splice table (NULL/0 for text-only conversations). */
+    const char             *image_marker_prefix; /* Private per-request marker prefix, or NULL */
+    const uint16_t *const  *image_embds;         /* [image_count] BF16 [n_tokens, 5632] arrays */
+    const uint32_t         *image_token_counts;  /* [image_count] vision token counts (excl. IMG_END) */
+    size_t                  image_count;
 } nc5f_chat_options;
 
 /*
@@ -109,6 +116,21 @@ bool nc5f_chat_render(const nc5f_tokenizer    *tok,
                       ergo_token_buffer       *out,
                       char                    *error,
                       size_t                   error_size);
+
+/*
+ * Multimodal chat renderer: identical to nc5f_chat_render, and when
+ * out_embd_overrides_opt != NULL, allocates an array of out->count BF16 row
+ * pointers (caller frees the outer pointer array) aligned 1:1 with out->ids:
+ * NULL for text/control tokens and &image_embds[k][j * 5632] for vision rows.
+ */
+bool nc5f_chat_render_mm(const nc5f_tokenizer     *tok,
+                         const ergo_chat_message  *messages,
+                         size_t                    message_count,
+                         const nc5f_chat_options  *options,
+                         ergo_token_buffer        *out,
+                         const uint16_t         ***out_embd_overrides_opt,
+                         char                     *error,
+                         size_t                    error_size);
 
 /*
  * Parse generated token IDs produced after [/INST] (or [/TOOL_RESULTS]):

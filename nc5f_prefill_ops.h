@@ -127,6 +127,25 @@ bool nc5f_rocm_mtp_concat_enorm_hnorm_chunk_bf16(uint16_t       *out_Tx2H,
                                                  void           *stream);
 
 /* T-token RMSNorm BF16 -> BF16 (for MTP eh_proj BF16 output -> attn_norm). */
+/* Initialize [T, 3, H] F32 HC streams directly from pre-assembled BF16 [T, H] embeddings. */
+bool nc5f_rocm_embed_init_hc_from_embd(float          *streams_T3H_f32,
+                                       const uint16_t *embd_TH_bf16,
+                                       uint32_t        T,
+                                       uint32_t        hidden_size,
+                                       void           *stream);
+
+/* Batched MTP KV-only concat(enorm(embd_TH[t]), hnorm(h_prev[t])) -> BF16 [T, 2*H]. */
+bool nc5f_rocm_mtp_concat_enorm_hnorm_from_embd(uint16_t       *out_Tx2H,
+                                                const uint16_t *embd_TH_bf16,
+                                                const float    *h_prev0_or_null,
+                                                const float    *h_chunk_f32,
+                                                const float    *enorm_w_f32,
+                                                const float    *hnorm_w_f32,
+                                                uint32_t        T,
+                                                uint32_t        hidden_size,
+                                                float           eps,
+                                                void           *stream);
+
 bool nc5f_rocm_rmsnorm_bf16_chunk(uint16_t       *out_TxD,
                                   const uint16_t *x_TxD,
                                   const float    *weight_f32,

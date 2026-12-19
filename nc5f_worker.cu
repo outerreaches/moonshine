@@ -625,6 +625,27 @@ struct nc5f_worker {
     uint32_t *argmax_idx_d = nullptr;
     float    *argmax_val_h = nullptr;
     float    *argmax_val_d = nullptr;
+    float    last_logits_max = 0.0f;
+
+    /* GPU top-logit compaction staging for fast lossless speculative sampling (T > 0). */
+    nc5f_logit_cand *compact_cands_h = nullptr;
+    nc5f_logit_cand *compact_cands_d = nullptr;
+    uint32_t        *compact_count_h = nullptr;
+    uint32_t        *compact_count_d = nullptr;
+    float           *host_logits_fallback = nullptr;
+
+    /* Optional BF16 [kMaxChunk, H] scratch for multimodal vision embedding overrides. */
+    uint16_t *vision_chunk_embd_bf16 = nullptr;
+
+    /* Multi-turn turn-boundary GDP + DSA KV prefix reuse state. */
+    std::vector<uint32_t> live_tokens;
+    bool     live_has_vision = false;
+    bool     prefix_snap_alloc = false;
+    bool     prefix_snap_valid = false;
+    float   *prefix_conv_snap[NC5F_GDP_LAYER_COUNT]{};
+    float   *prefix_ssm_snap[NC5F_GDP_LAYER_COUNT]{};
+    float   *prefix_mtp_pending_h = nullptr;
+    std::vector<uint32_t> prefix_snap_tokens;
     uint32_t *prefill_tids_h = nullptr;
     uint32_t *prefill_tids_d = nullptr;
     uint32_t *prefill_tok_idx_h = nullptr;
@@ -706,6 +727,15 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
     if (w->top10_w_h) (void)hipHostFree(w->top10_w_h);
     if (w->argmax_idx_h) (void)hipHostFree(w->argmax_idx_h);
     if (w->argmax_val_h) (void)hipHostFree(w->argmax_val_h);
+    if (w->compact_cands_h) (void)hipHostFree(w->compact_cands_h);
+    if (w->compact_count_h) (void)hipHostFree(w->compact_count_h);
+    free(w->host_logits_fallback);
+    if (w->vision_chunk_embd_bf16) (void)hipFree(w->vision_chunk_embd_bf16);
+    for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
+        if (w->prefix_conv_snap[i]) (void)hipFree(w->prefix_conv_snap[i]);
+        if (w->prefix_ssm_snap[i]) (void)hipFree(w->prefix_ssm_snap[i]);
+    }
+    if (w->prefix_mtp_pending_h) (void)hipFree(w->prefix_mtp_pending_h);
     if (w->prefill_tids_h) (void)hipHostFree(w->prefill_tids_h);
     if (w->prefill_tok_idx_h) (void)hipHostFree(w->prefill_tok_idx_h);
     if (w->prefill_dst_slot_h) (void)hipHostFree(w->prefill_dst_slot_h);
@@ -1071,6 +1101,10 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         hipHostGetDevicePointer((void **)&w->argmax_idx_d, w->argmax_idx_h, 0) != hipSuccess ||
         hipHostMalloc(&w->argmax_val_h, kMaxBatch * sizeof(float), hipHostMallocMapped) != hipSuccess ||
         hipHostGetDevicePointer((void **)&w->argmax_val_d, w->argmax_val_h, 0) != hipSuccess ||
+        hipHostMalloc(&w->compact_cands_h, NC5F_SPEC_MAX_COMPACT * sizeof(nc5f_logit_cand), hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&w->compact_cands_d, w->compact_cands_h, 0) != hipSuccess ||
+        hipHostMalloc(&w->compact_count_h, sizeof(uint32_t), hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&w->compact_count_d, w->compact_count_h, 0) != hipSuccess ||
         hipHostMalloc(&w->prefill_tids_h, kMaxChunk * sizeof(uint32_t), hipHostMallocMapped) != hipSuccess ||
         hipHostGetDevicePointer((void **)&w->prefill_tids_d, w->prefill_tids_h, 0) != hipSuccess ||
         hipHostMalloc(&w->prefill_tok_idx_h, kMaxChunkAssign * sizeof(uint32_t), hipHostMallocMapped) != hipSuccess ||
@@ -1210,6 +1244,10 @@ extern "C" bool nc5f_worker_reset_state(nc5f_worker *w, bool reset_cache, char *
     w->seq_pos = 0u;
     w->last_batch_B = 0u;
     w->mtp.kv_pos = 0u;
+    w->live_tokens.clear();
+    w->live_has_vision = false;
+    w->prefix_snap_valid = false;
+    w->prefix_snap_tokens.clear();
     if (reset_cache) {
         if (!ergo_expert_cache_reset(w->cache, error, error_size)) return false;
     }
@@ -1850,6 +1888,7 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
             if (out_next_logits) out_next_logits[b] = w->argmax_val_h[b];
         }
         w->last_logits_row = B - 1u;
+        w->last_logits_max = w->argmax_val_h[B - 1u];
         st.next_token_id = w->argmax_idx_h[B - 1u];
         st.next_token_logit = w->argmax_val_h[B - 1u];
         if (out_last_logits_f32_opt) {
@@ -1878,11 +1917,19 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
 
     w->seq_pos += B;
     w->last_batch_B = B;
+    if (!w->live_has_vision) {
+        for (uint32_t b = 0u; b < B; ++b) w->live_tokens.push_back(token_ids[b]);
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     st.total_ms = elapsed_ms(t0, t1);
     if (stats_out) *stats_out = st;
     return true;
 }
+
+static bool run_mtp_step_internal(nc5f_worker *w, uint32_t token_id, const float *h_in_f32_or_null,
+                                  uint32_t pos, bool kv_only, float *out_h_f32,
+                                  uint32_t *out_next_id, float *out_next_logit,
+                                  char *error, size_t error_size);
 
 extern "C" bool nc5f_worker_step_token(nc5f_worker     *w,
                                        uint32_t         token_id,
@@ -1892,10 +1939,28 @@ extern "C" bool nc5f_worker_step_token(nc5f_worker     *w,
                                        char            *error,
                                        size_t           error_size)
 {
+    const uint32_t pre_pos = w ? w->seq_pos : 0u;
     uint32_t nid = 0u;
     float nlog = 0.0f;
-    return nc5f_worker_step_batch(w, &token_id, 1u, compute_logits, false,
-                                  &nid, &nlog, out_logits_f32_opt, stats_out, error, error_size);
+    if (!nc5f_worker_step_batch(w, &token_id, 1u, compute_logits, false,
+                                &nid, &nlog, out_logits_f32_opt, stats_out, error, error_size)) {
+        return false;
+    }
+    if (w->mtp.loaded && w->mtp.kv_pos == pre_pos) {
+        const float *h_prev = (pre_pos == 0u) ? nullptr : w->mtp.pending_h_f32;
+        if (!run_mtp_step_internal(w, token_id, h_prev, pre_pos, true,
+                                   nullptr, nullptr, nullptr, error, error_size)) {
+            return false;
+        }
+        if (hipMemcpyAsync(w->mtp.pending_h_f32, w->h_final_f32,
+                           NC5F_HIDDEN_SIZE * sizeof(float), hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+            hipStreamSynchronize(w->stream) != hipSuccess) {
+            set_err(error, error_size, "step_token MTP pending_h sync failed");
+            return false;
+        }
+        w->mtp.kv_pos = pre_pos + 1u;
+    }
+    return true;
 }
 
 extern "C" bool nc5f_worker_rollback(nc5f_worker *w,
@@ -1923,6 +1988,9 @@ extern "C" bool nc5f_worker_rollback(nc5f_worker *w,
     const uint32_t discard = w->last_batch_B - keep_count;
     w->seq_pos -= discard;
     w->last_batch_B = keep_count;
+    if (!w->live_has_vision && w->live_tokens.size() >= discard) {
+        w->live_tokens.resize(w->live_tokens.size() - discard);
+    }
     return true;
 }
 
@@ -2399,14 +2467,20 @@ static bool drain_chunk_miss_wave(nc5f_worker       *w,
     return true;
 }
 
-static bool run_mtp_kv_only_chunk(nc5f_worker *w, uint32_t T, uint32_t pos0, char *error, size_t error_size)
+static bool run_mtp_kv_only_chunk(nc5f_worker *w, uint32_t T, uint32_t pos0,
+                                  const uint16_t *embd_dev_opt, char *error, size_t error_size)
 {
     MtpLayer &m = w->mtp;
     hipStream_t s = w->stream;
     const float *h_prev0 = (pos0 == 0u) ? nullptr : m.pending_h_f32;
-    if (!nc5f_rocm_mtp_concat_enorm_hnorm_chunk_bf16(m.eh_bf16, w->token_embd_bf16, w->prefill_tids_d,
+    const bool concat_ok = embd_dev_opt
+        ? nc5f_rocm_mtp_concat_enorm_hnorm_from_embd(m.eh_bf16, embd_dev_opt,
                                                      h_prev0, w->h_final_f32, m.enorm, m.hnorm,
-                                                     T, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
+                                                     T, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s)
+        : nc5f_rocm_mtp_concat_enorm_hnorm_chunk_bf16(m.eh_bf16, w->token_embd_bf16, w->prefill_tids_d,
+                                                      h_prev0, w->h_final_f32, m.enorm, m.hnorm,
+                                                      T, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
+    if (!concat_ok ||
         !static_gemm_chunk_bf16(w, m.eh_proj, w->x_bf16, m.eh_bf16, T, s) ||
         !nc5f_rocm_rmsnorm_bf16_chunk(w->ffn_out_bf16, w->x_bf16, m.attn_norm,
                                       T, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
@@ -2427,15 +2501,16 @@ static bool run_mtp_kv_only_chunk(nc5f_worker *w, uint32_t T, uint32_t pos0, cha
     return true;
 }
 
-static bool run_prefill_chunk_internal(nc5f_worker     *w,
-                                       const uint32_t  *token_ids,
-                                       uint32_t         T,
-                                       bool             compute_last_logits,
-                                       uint32_t        *out_last_id,
-                                       float           *out_last_logit,
-                                       nc5f_step_stats *stats_out,
-                                       char            *error,
-                                       size_t           error_size)
+static bool run_prefill_chunk_internal(nc5f_worker           *w,
+                                       const uint32_t        *token_ids,
+                                       const uint16_t *const *embd_overrides_opt,
+                                       uint32_t               T,
+                                       bool                   compute_last_logits,
+                                       uint32_t              *out_last_id,
+                                       float                 *out_last_logit,
+                                       nc5f_step_stats       *stats_out,
+                                       char                  *error,
+                                       size_t                 error_size)
 {
     if (w->seq_pos + T > w->max_context) {
         set_err(error, error_size, "prefill chunk exceeds max_context=%u", w->max_context);
@@ -2457,8 +2532,47 @@ static bool run_prefill_chunk_internal(nc5f_worker     *w,
 
     memset(w->mzg2_err_h, 0, NC5F_MOE_LAYER_COUNT * NC5F_ROUTED_EXPERTS_PER_LAYER * sizeof(uint32_t));
 
-    if (!nc5f_rocm_embed_init_hc_chunk(w->streams_f32, w->token_embd_bf16, w->prefill_tids_d,
-                                       T, NC5F_HIDDEN_SIZE, s)) {
+    bool has_override = false;
+    if (embd_overrides_opt) {
+        for (uint32_t t = 0u; t < T; ++t) {
+            if (embd_overrides_opt[t] != nullptr) { has_override = true; break; }
+        }
+    }
+    const uint16_t *chunk_embd_dev = nullptr;
+    if (has_override) {
+        if (!w->vision_chunk_embd_bf16) {
+            if (hipMalloc(&w->vision_chunk_embd_bf16,
+                          kMaxChunk * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) != hipSuccess) {
+                set_err(error, error_size, "OOM allocating vision_chunk_embd_bf16");
+                return false;
+            }
+        }
+        const size_t row_bytes = NC5F_HIDDEN_SIZE * sizeof(uint16_t);
+        for (uint32_t t = 0u; t < T; ++t) {
+            uint16_t *dst_row = w->vision_chunk_embd_bf16 + static_cast<uint64_t>(t) * NC5F_HIDDEN_SIZE;
+            if (embd_overrides_opt[t] != nullptr) {
+                if (hipMemcpyAsync(dst_row, embd_overrides_opt[t], row_bytes,
+                                   hipMemcpyHostToDevice, s) != hipSuccess) {
+                    set_err(error, error_size, "vision embd override H2D failed");
+                    return false;
+                }
+            } else {
+                const uint16_t *src_row = w->token_embd_bf16 + static_cast<uint64_t>(token_ids[t]) * NC5F_HIDDEN_SIZE;
+                if (hipMemcpyAsync(dst_row, src_row, row_bytes,
+                                   hipMemcpyDeviceToDevice, s) != hipSuccess) {
+                    set_err(error, error_size, "text embd D2D failed");
+                    return false;
+                }
+            }
+        }
+        chunk_embd_dev = w->vision_chunk_embd_bf16;
+        if (!nc5f_rocm_embed_init_hc_from_embd(w->streams_f32, chunk_embd_dev,
+                                               T, NC5F_HIDDEN_SIZE, s)) {
+            set_err(error, error_size, "prefill embed_init_hc_from_embd failed");
+            return false;
+        }
+    } else if (!nc5f_rocm_embed_init_hc_chunk(w->streams_f32, w->token_embd_bf16, w->prefill_tids_d,
+                                              T, NC5F_HIDDEN_SIZE, s)) {
         set_err(error, error_size, "prefill embed_init_hc_chunk failed");
         return false;
     }
@@ -2606,7 +2720,7 @@ static bool run_prefill_chunk_internal(nc5f_worker     *w,
     }
 
     if (w->mtp.loaded) {
-        if (!run_mtp_kv_only_chunk(w, T, pos0, error, error_size)) return false;
+        if (!run_mtp_kv_only_chunk(w, T, pos0, chunk_embd_dev, error, error_size)) return false;
     }
 
     if (hipStreamSynchronize(s) != hipSuccess) {
@@ -2628,28 +2742,36 @@ static bool run_prefill_chunk_internal(nc5f_worker     *w,
         if (out_last_logit) *out_last_logit = w->argmax_val_h[0];
         st.next_token_id = w->argmax_idx_h[0];
         st.next_token_logit = w->argmax_val_h[0];
+        w->last_logits_max = w->argmax_val_h[0];
     }
 
     w->seq_pos += T;
     w->last_batch_B = 0u;
+    if (has_override) {
+        w->live_has_vision = true;
+        w->live_tokens.clear();
+    } else if (!w->live_has_vision) {
+        for (uint32_t t = 0u; t < T; ++t) w->live_tokens.push_back(token_ids[t]);
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     st.total_ms = elapsed_ms(t0, t1);
     if (stats_out) *stats_out = st;
     return true;
 }
 
-extern "C" bool nc5f_worker_prefill_ex(nc5f_worker             *w,
-                                       const uint32_t          *prompt_ids,
-                                       size_t                   n_prompt,
-                                       bool                     use_batch,
-                                       nc5f_prefill_progress_fn on_chunk,
-                                       void                    *on_chunk_ud,
-                                       bool                    *cancelled_out,
-                                       uint32_t                *out_first_token,
-                                       float                   *out_first_logit,
-                                       nc5f_step_stats         *stats_out,
-                                       char                    *error,
-                                       size_t                   error_size)
+extern "C" bool nc5f_worker_prefill_embd_ex(nc5f_worker              *w,
+                                            const uint32_t           *prompt_ids,
+                                            const uint16_t *const    *embd_overrides_opt,
+                                            size_t                    n_prompt,
+                                            bool                      use_batch,
+                                            nc5f_prefill_progress_fn  on_chunk,
+                                            void                     *on_chunk_ud,
+                                            bool                     *cancelled_out,
+                                            uint32_t                 *out_first_token,
+                                            float                    *out_first_logit,
+                                            nc5f_step_stats          *stats_out,
+                                            char                     *error,
+                                            size_t                    error_size)
 {
     if (cancelled_out) *cancelled_out = false;
     if (!w || !prompt_ids || n_prompt == 0u) {
@@ -2660,6 +2782,7 @@ extern "C" bool nc5f_worker_prefill_ex(nc5f_worker             *w,
     clock_gettime(CLOCK_MONOTONIC, &t0);
     nc5f_step_stats tot{};
 
+    const uint32_t base_pos = w->seq_pos;
     const uint32_t max_chunk = use_batch ? w->prefill_chunk_size : 1u;
     size_t pos = 0u;
     uint32_t last_tok = 0u;
@@ -2670,9 +2793,18 @@ extern "C" bool nc5f_worker_prefill_ex(nc5f_worker             *w,
         if (chunk > max_chunk) chunk = max_chunk;
         const bool is_last = (pos + chunk == n_prompt);
 
+        bool chunk_has_override = false;
+        if (embd_overrides_opt) {
+            for (uint32_t j = 0u; j < chunk; ++j) {
+                if (embd_overrides_opt[pos + j] != nullptr) { chunk_has_override = true; break; }
+            }
+        }
+
         nc5f_step_stats cst{};
-        if (chunk > kMaxBatch) {
-            if (!run_prefill_chunk_internal(w, prompt_ids + pos, chunk, is_last,
+        if (chunk > kMaxBatch || chunk_has_override) {
+            if (!run_prefill_chunk_internal(w, prompt_ids + pos,
+                                            embd_overrides_opt ? (embd_overrides_opt + pos) : nullptr,
+                                            chunk, is_last,
                                             &last_tok, &last_logit, &cst, error, error_size)) {
                 return false;
             }
@@ -2689,12 +2821,12 @@ extern "C" bool nc5f_worker_prefill_ex(nc5f_worker             *w,
             }
             if (w->mtp.loaded) {
                 for (uint32_t j = 0u; j < chunk; ++j) {
-                    const uint32_t abs_pos = static_cast<uint32_t>(pos + j);
+                    const uint32_t abs_pos = base_pos + static_cast<uint32_t>(pos + j);
                     const float *h_prev = nullptr;
                     if (abs_pos == 0u) h_prev = nullptr;
                     else if (j == 0u)  h_prev = w->mtp.pending_h_f32;
                     else               h_prev = w->h_final_f32 + static_cast<uint64_t>(j - 1u) * NC5F_HIDDEN_SIZE;
-                    if (!run_mtp_step_internal(w, prompt_ids[abs_pos], h_prev, abs_pos, true,
+                    if (!run_mtp_step_internal(w, prompt_ids[pos + j], h_prev, abs_pos, true,
                                                nullptr, nullptr, nullptr, error, error_size)) {
                         return false;
                     }
@@ -2706,7 +2838,7 @@ extern "C" bool nc5f_worker_prefill_ex(nc5f_worker             *w,
                     set_err(error, error_size, "MTP prefill pending_h copy failed");
                     return false;
                 }
-                w->mtp.kv_pos = static_cast<uint32_t>(pos + chunk);
+                w->mtp.kv_pos = base_pos + static_cast<uint32_t>(pos + chunk);
             }
         }
         tot.router_sync_ms += cst.router_sync_ms;
@@ -2731,6 +2863,25 @@ extern "C" bool nc5f_worker_prefill_ex(nc5f_worker             *w,
     tot.total_ms = elapsed_ms(t0, t1);
     if (stats_out) *stats_out = tot;
     return true;
+}
+
+extern "C" bool nc5f_worker_prefill_ex(nc5f_worker             *w,
+                                       const uint32_t          *prompt_ids,
+                                       size_t                   n_prompt,
+                                       bool                     use_batch,
+                                       nc5f_prefill_progress_fn on_chunk,
+                                       void                    *on_chunk_ud,
+                                       bool                    *cancelled_out,
+                                       uint32_t                *out_first_token,
+                                       float                   *out_first_logit,
+                                       nc5f_step_stats         *stats_out,
+                                       char                    *error,
+                                       size_t                   error_size)
+{
+    return nc5f_worker_prefill_embd_ex(w, prompt_ids, nullptr, n_prompt, use_batch,
+                                       on_chunk, on_chunk_ud, cancelled_out,
+                                       out_first_token, out_first_logit,
+                                       stats_out, error, error_size);
 }
 
 extern "C" bool nc5f_worker_prefill(nc5f_worker     *w,
@@ -2880,4 +3031,371 @@ extern "C" bool nc5f_worker_speculate_step(nc5f_worker     *w,
     sp.total_ms = elapsed_ms(t0, t1);
     if (stats_out) *stats_out = sp;
     return true;
+}
+
+static bool extract_sparse_dist_row(nc5f_worker      *w,
+                                    uint32_t          row_idx,
+                                    float             max_val,
+                                    float             temperature,
+                                    uint32_t          top_k,
+                                    float             top_p,
+                                    nc5f_sparse_dist *out_dist,
+                                    char             *error,
+                                    size_t            error_size)
+{
+    const float *row_d = w->logits_f32 + static_cast<uint64_t>(row_idx) * NC5F_VOCAB_SIZE;
+    const float temp = (temperature > 1e-6f) ? temperature : 1e-6f;
+    const float thresh = max_val - 16.0f * temp;
+    if (!nc5f_rocm_compact_top_logits(w->compact_cands_d, w->compact_count_d,
+                                      row_d, NC5F_VOCAB_SIZE, thresh,
+                                      NC5F_SPEC_MAX_COMPACT, w->stream) ||
+        hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "GPU top-logit compaction failed");
+        return false;
+    }
+    const uint32_t cnt = *w->compact_count_h;
+    if (cnt > 0u && cnt <= NC5F_SPEC_MAX_COMPACT) {
+        if (!nc5f_sparse_dist_from_cands(w->compact_cands_h, cnt, max_val,
+                                         temperature, top_k, top_p, out_dist)) {
+            set_err(error, error_size, "sparse dist build failed");
+            return false;
+        }
+        return true;
+    }
+    if (!w->host_logits_fallback) {
+        w->host_logits_fallback = static_cast<float *>(malloc(NC5F_VOCAB_SIZE * sizeof(float)));
+        if (!w->host_logits_fallback) {
+            set_err(error, error_size, "OOM allocating host_logits_fallback");
+            return false;
+        }
+    }
+    if (hipMemcpy(w->host_logits_fallback, row_d, NC5F_VOCAB_SIZE * sizeof(float),
+                  hipMemcpyDeviceToHost) != hipSuccess ||
+        !nc5f_sparse_dist_from_dense(w->host_logits_fallback, NC5F_VOCAB_SIZE,
+                                     temperature, top_k, top_p, out_dist)) {
+        set_err(error, error_size, "dense logits fallback sample failed");
+        return false;
+    }
+    return true;
+}
+
+extern "C" bool nc5f_worker_sample_last_logits(nc5f_worker        *w,
+                                               nc5f_sample_params *params,
+                                               uint32_t           *out_token_id,
+                                               char               *error,
+                                               size_t              error_size)
+{
+    if (!w || !params || !out_token_id) {
+        set_err(error, error_size, "invalid nc5f_worker_sample_last_logits args");
+        return false;
+    }
+    if (params->temperature <= 1e-6f) {
+        *out_token_id = w->argmax_idx_h[w->last_logits_row];
+        return true;
+    }
+    nc5f_sparse_dist dist{};
+    if (!extract_sparse_dist_row(w, w->last_logits_row, w->last_logits_max,
+                                 params->temperature, params->top_k, params->top_p,
+                                 &dist, error, error_size)) {
+        nc5f_sparse_dist_free(&dist);
+        return false;
+    }
+    *out_token_id = nc5f_sparse_dist_sample(&dist, &params->rng_state, nullptr);
+    nc5f_sparse_dist_free(&dist);
+    return true;
+}
+
+extern "C" bool nc5f_worker_speculate_sample_step(nc5f_worker        *w,
+                                                  uint32_t            last_token,
+                                                  uint32_t            K,
+                                                  nc5f_sample_params *params,
+                                                  nc5f_spec_stats    *stats_out,
+                                                  char               *error,
+                                                  size_t              error_size)
+{
+    if (!params || params->temperature <= 1e-6f) {
+        return nc5f_worker_speculate_step(w, last_token, K, stats_out, error, error_size);
+    }
+    if (!w || !w->mtp.loaded || K == 0u || K >= kMaxBatch) {
+        set_err(error, error_size, "invalid nc5f_worker_speculate_sample_step args");
+        return false;
+    }
+    if (w->seq_pos + K + 1u > w->max_context) {
+        set_err(error, error_size, "speculate_sample exceeds max_context");
+        return false;
+    }
+
+    struct timespec t0, td0, td1, tv0, tv1, tr0, tr1, tc0, tc1, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    nc5f_spec_stats sp{};
+    sp.k_drafted = K;
+    const uint32_t pos0 = w->seq_pos;
+
+    /* 1. Draft K tokens sequentially from blk.52, sampling each from exact truncated q_d. */
+    clock_gettime(CLOCK_MONOTONIC, &td0);
+    uint32_t draft_ids[kMaxBatch]{};
+    nc5f_sparse_dist q_dists[kMaxBatch]{};
+    bool ok = true;
+    for (uint32_t d = 0u; d < K; ++d) {
+        const uint32_t tok_in = (d == 0u) ? last_token : draft_ids[d - 1u];
+        const float *h_in = (d == 0u) ? w->mtp.pending_h_f32
+                                      : ((d & 1u) ? w->mtp.draft_h_a_f32 : w->mtp.draft_h_b_f32);
+        float *h_out = ((d & 1u) == 0u) ? w->mtp.draft_h_a_f32 : w->mtp.draft_h_b_f32;
+        uint32_t greedy_id = 0u;
+        float max_v = 0.0f;
+        if (!run_mtp_step_internal(w, tok_in, h_in, pos0 + d, false,
+                                   h_out, &greedy_id, &max_v, error, error_size) ||
+            !extract_sparse_dist_row(w, 0u, max_v,
+                                     params->temperature, params->top_k, params->top_p,
+                                     &q_dists[d], error, error_size)) {
+            ok = false;
+            break;
+        }
+        draft_ids[d] = nc5f_sparse_dist_sample(&q_dists[d], &params->rng_state, nullptr);
+        sp.draft_ids[d] = draft_ids[d];
+    }
+    clock_gettime(CLOCK_MONOTONIC, &td1);
+    sp.draft_ms = elapsed_ms(td0, td1);
+    if (!ok) {
+        for (uint32_t d = 0u; d < K; ++d) nc5f_sparse_dist_free(&q_dists[d]);
+        return false;
+    }
+
+    /* 2. Verify [last_token, draft_0 .. draft_{K-1}] in ONE B=K+1 batched trunk pass. */
+    clock_gettime(CLOCK_MONOTONIC, &tv0);
+    uint32_t verify_toks[kMaxBatch];
+    verify_toks[0] = last_token;
+    for (uint32_t d = 0u; d < K; ++d) verify_toks[d + 1u] = draft_ids[d];
+
+    uint32_t next_ids[kMaxBatch]{};
+    float next_max[kMaxBatch]{};
+    nc5f_step_stats vst{};
+    if (!nc5f_worker_step_batch(w, verify_toks, K + 1u, true, true,
+                                next_ids, next_max, nullptr, &vst, error, error_size)) {
+        for (uint32_t d = 0u; d < K; ++d) nc5f_sparse_dist_free(&q_dists[d]);
+        return false;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &tv1);
+    sp.verify_ms = elapsed_ms(tv0, tv1);
+    sp.verify_io_wait_ms = vst.io_wait_ms;
+    sp.verify_router_ms = vst.router_sync_ms;
+    sp.cache_hits = vst.cache_hits;
+    sp.cache_misses = vst.cache_misses;
+    sp.mzg2_misses = vst.mzg2_misses;
+    sp.raw_misses = vst.raw_misses;
+    sp.unique_experts = vst.unique_experts;
+
+    /* 3. Exact lossless speculative rejection sampling across rows 0..K. */
+    uint32_t a = 0u;
+    nc5f_sparse_dist p_dist{};
+    bool rejected = false;
+    for (uint32_t j = 0u; j < K; ++j) {
+        if (!extract_sparse_dist_row(w, j, next_max[j],
+                                     params->temperature, params->top_k, params->top_p,
+                                     &p_dist, error, error_size)) {
+            nc5f_sparse_dist_free(&p_dist);
+            for (uint32_t d = 0u; d < K; ++d) nc5f_sparse_dist_free(&q_dists[d]);
+            return false;
+        }
+        uint32_t chosen = 0u;
+        if (nc5f_spec_accept_or_resample(&p_dist, &q_dists[j], draft_ids[j],
+                                         &params->rng_state, &chosen)) {
+            sp.emitted_ids[j] = draft_ids[j];
+            sp.emitted_logits[j] = next_max[j];
+            a++;
+        } else {
+            sp.emitted_ids[j] = chosen;
+            sp.emitted_logits[j] = next_max[j];
+            rejected = true;
+            break;
+        }
+    }
+    if (!rejected) {
+        if (!extract_sparse_dist_row(w, K, next_max[K],
+                                     params->temperature, params->top_k, params->top_p,
+                                     &p_dist, error, error_size)) {
+            nc5f_sparse_dist_free(&p_dist);
+            for (uint32_t d = 0u; d < K; ++d) nc5f_sparse_dist_free(&q_dists[d]);
+            return false;
+        }
+        sp.emitted_ids[K] = nc5f_sparse_dist_sample(&p_dist, &params->rng_state, nullptr);
+        sp.emitted_logits[K] = next_max[K];
+    }
+    nc5f_sparse_dist_free(&p_dist);
+    for (uint32_t d = 0u; d < K; ++d) nc5f_sparse_dist_free(&q_dists[d]);
+
+    sp.accepted_drafts = a;
+    sp.emitted_tokens = a + 1u;
+
+    /* 4. Rollback trunk GDP/DSA state if a < K. */
+    clock_gettime(CLOCK_MONOTONIC, &tr0);
+    if (a < K) {
+        if (!nc5f_worker_rollback(w, a + 1u, error, error_size)) {
+            return false;
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &tr1);
+    sp.rollback_ms = elapsed_ms(tr0, tr1);
+
+    /* 5. Exact MTP KV catch-up for pos0 + 1 .. pos0 + a + save pending_h. */
+    clock_gettime(CLOCK_MONOTONIC, &tc0);
+    for (uint32_t j = 1u; j <= a; ++j) {
+        if (!run_mtp_step_internal(w, draft_ids[j - 1u],
+                                   w->h_final_f32 + static_cast<uint64_t>(j - 1u) * NC5F_HIDDEN_SIZE,
+                                   pos0 + j, true, nullptr, nullptr, nullptr, error, error_size)) {
+            return false;
+        }
+    }
+    if (hipMemcpyAsync(w->mtp.pending_h_f32,
+                       w->h_final_f32 + static_cast<uint64_t>(a) * NC5F_HIDDEN_SIZE,
+                       NC5F_HIDDEN_SIZE * sizeof(float), hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+        hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "MTP sample catch-up sync failed");
+        return false;
+    }
+    w->mtp.kv_pos = pos0 + a + 1u;
+    clock_gettime(CLOCK_MONOTONIC, &tc1);
+    sp.mtp_catchup_ms = elapsed_ms(tc0, tc1);
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    sp.total_ms = elapsed_ms(t0, t1);
+    if (stats_out) *stats_out = sp;
+    return true;
+}
+
+extern "C" void nc5f_worker_invalidate_prefix(nc5f_worker *w)
+{
+    if (!w) return;
+    w->prefix_snap_valid = false;
+    w->prefix_snap_tokens.clear();
+    w->live_tokens.clear();
+    w->live_has_vision = false;
+}
+
+extern "C" bool nc5f_worker_save_prefix_checkpoint(nc5f_worker *w,
+                                                   char        *error,
+                                                   size_t       error_size)
+{
+    if (!w) { set_err(error, error_size, "null worker"); return false; }
+    if (w->live_has_vision || w->seq_pos == 0u || w->live_tokens.size() != w->seq_pos) {
+        w->prefix_snap_valid = false;
+        w->prefix_snap_tokens.clear();
+        return true;
+    }
+    if (w->mtp.loaded && w->mtp.kv_pos != w->seq_pos) {
+        w->prefix_snap_valid = false;
+        w->prefix_snap_tokens.clear();
+        return true;
+    }
+    const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
+    const size_t ssm_bytes  = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
+    if (!w->prefix_snap_alloc) {
+        for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
+            if (hipMalloc(&w->prefix_conv_snap[i], conv_bytes) != hipSuccess ||
+                hipMalloc(&w->prefix_ssm_snap[i], ssm_bytes) != hipSuccess) {
+                set_err(error, error_size, "prefix GDP checkpoint alloc failed");
+                return false;
+            }
+        }
+        if (hipMalloc(&w->prefix_mtp_pending_h, NC5F_HIDDEN_SIZE * sizeof(float)) != hipSuccess) {
+            set_err(error, error_size, "prefix MTP pending_h alloc failed");
+            return false;
+        }
+        w->prefix_snap_alloc = true;
+    }
+    for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
+        if (hipMemcpyAsync(w->prefix_conv_snap[i], w->gdp_conv_state[i], conv_bytes,
+                           hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+            hipMemcpyAsync(w->prefix_ssm_snap[i], w->gdp_ssm_state[i], ssm_bytes,
+                           hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "prefix GDP checkpoint save copy failed");
+            return false;
+        }
+    }
+    if (w->mtp.loaded) {
+        if (hipMemcpyAsync(w->prefix_mtp_pending_h, w->mtp.pending_h_f32,
+                           NC5F_HIDDEN_SIZE * sizeof(float), hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "prefix MTP pending_h save copy failed");
+            return false;
+        }
+    }
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "prefix checkpoint save sync failed");
+        return false;
+    }
+    w->prefix_snap_tokens = w->live_tokens;
+    w->prefix_snap_valid = true;
+    return true;
+}
+
+extern "C" bool nc5f_worker_prepare_prefix(nc5f_worker    *w,
+                                           const uint32_t *prompt_ids,
+                                           size_t          n_prompt,
+                                           uint32_t       *out_reused_len,
+                                           char           *error,
+                                           size_t          error_size)
+{
+    if (!w || !prompt_ids || n_prompt == 0u || !out_reused_len) {
+        set_err(error, error_size, "invalid nc5f_worker_prepare_prefix args");
+        return false;
+    }
+    *out_reused_len = 0u;
+
+    bool live_match = false;
+    uint32_t live_len = 0u;
+    if (!w->live_has_vision && w->seq_pos > 0u && w->live_tokens.size() == w->seq_pos &&
+        (!w->mtp.loaded || w->mtp.kv_pos == w->seq_pos) &&
+        w->seq_pos < n_prompt &&
+        memcmp(w->live_tokens.data(), prompt_ids, static_cast<size_t>(w->seq_pos) * sizeof(uint32_t)) == 0) {
+        live_match = true;
+        live_len = w->seq_pos;
+    }
+
+    bool snap_match = false;
+    uint32_t snap_len = 0u;
+    if (w->prefix_snap_valid && !w->prefix_snap_tokens.empty() &&
+        w->prefix_snap_tokens.size() < n_prompt &&
+        memcmp(w->prefix_snap_tokens.data(), prompt_ids,
+               w->prefix_snap_tokens.size() * sizeof(uint32_t)) == 0) {
+        snap_match = true;
+        snap_len = static_cast<uint32_t>(w->prefix_snap_tokens.size());
+    }
+
+    if (live_match && live_len >= snap_len) {
+        *out_reused_len = live_len;
+        return true;
+    }
+    if (snap_match) {
+        const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
+        const size_t ssm_bytes  = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
+        for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
+            if (hipMemcpyAsync(w->gdp_conv_state[i], w->prefix_conv_snap[i], conv_bytes,
+                               hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+                hipMemcpyAsync(w->gdp_ssm_state[i], w->prefix_ssm_snap[i], ssm_bytes,
+                               hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+                set_err(error, error_size, "prefix GDP restore copy failed");
+                return false;
+            }
+        }
+        if (w->mtp.loaded) {
+            if (hipMemcpyAsync(w->mtp.pending_h_f32, w->prefix_mtp_pending_h,
+                               NC5F_HIDDEN_SIZE * sizeof(float), hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+                set_err(error, error_size, "prefix MTP pending_h restore failed");
+                return false;
+            }
+        }
+        if (hipStreamSynchronize(w->stream) != hipSuccess) {
+            set_err(error, error_size, "prefix restore sync failed");
+            return false;
+        }
+        w->seq_pos = snap_len;
+        w->mtp.kv_pos = snap_len;
+        w->last_batch_B = 0u;
+        w->live_has_vision = false;
+        w->live_tokens = w->prefix_snap_tokens;
+        *out_reused_len = snap_len;
+        return true;
+    }
+
+    return nc5f_worker_reset_state(w, false, error, error_size);
 }
