@@ -504,18 +504,26 @@ from recorded common-prefix/anchor positions; it cannot infer semantic reuse.
 See [Operational logging](docs/observability.md) and
 [Offline decode-cache analysis](docs/offline-decode-cache-analysis.md).
 
-### Residual R-Lens speculative expert prefetching (K3.1)
+### Residual R-Lens speculative expert prefetching (K3.1 & Ergo)
 
-Moonshine includes an opt-in, strictly bit-exact (`0.000000` output drift)
-Residual R-Lens speculative NVMe prefetcher for Kimi K3.1 Pro
+Moonshine includes opt-in, strictly bit-exact (`0.000000` output drift)
+Residual R-Lens speculative NVMe prefetchers for Kimi K3.1 Pro
 (`k3_rlens_math.{h,c}`, `k3_engine_rlens.inc`, `tests/test_k3_rlens.c`,
-`tools/k3_rlens_bench.c`), inspired by
-[`stdlogits/neuron-lens`](https://github.com/stdlogits/neuron-lens). It uses a
-`330 KB` closed-form logit-space calibration over the model's frozen routers,
-a double-buffered non-evicting `io_uring` staging ring (`70.2 MiB` at `QD=2`),
-and zero-bubble NVMe tail backfill (`fire_at_inflight=1`) to overlap next-layer
-expert reads with attention and GPU tails while leaving LRU residency, MZG2
-integrity checks, and outputs bit-identical.
+`tools/k3_rlens_bench.c`) and Amazon Ergo 1.1T (`ergo_worker_rlens.inc`,
+`tools/ergo_rlens_bench.cu`, `tools/ergo_fit_r32.py`), inspired by the
+linear-lens interpretability lineage —
+[R-Lens](https://www.lesswrong.com/posts/nv8oedrnLXKRzNEL9/r-lens-making-j-lens-more-faithful-on-early-layers)
+(Blank, Bhatia & Nanda, 2026), Anthropic's
+[J-Lens](https://transformer-circuits.pub/2026/workspace/index.html)
+(Gurnee et al., 2026), [RelP](https://arxiv.org/abs/2508.21258) (Rezaei Jafari
+et al., 2025), Standard Logits'
+[`stdlogits/neuron-lens`](https://github.com/stdlogits/neuron-lens), Logit
+Lens, and Tuned Lens. On K3.1, it uses a `330 KB` closed-form logit-space
+calibration over the model's frozen routers, a double-buffered non-evicting
+`io_uring` staging ring (`70.2 MiB` at `QD=2`), and zero-bubble NVMe tail
+backfill (`fire_at_inflight=1`) to overlap next-layer expert reads with
+attention and GPU tails while leaving LRU residency, MZG2 integrity checks,
+and outputs bit-identical.
 
 ```sh
 make tests/test_k3_rlens && ./tests/test_k3_rlens
@@ -526,13 +534,14 @@ MOONSHINE_RLENS_PREFETCH=r0_d1 MOONSHINE_RLENS_CALIB=./k3_rlens_r0.bin \
   ./moonshine-server "$MOONSHINE_BUNDLE" --host 127.0.0.1 --port 8080 --api-key "$MOONSHINE_API_KEY"
 ```
 
-On 192 GiB `gfx1151` (`slots=54/L`, `1×` Gen4 NVMe, `VmSwap=0`), the default
-conservative operating point (`MOONSHINE_RLENS_TAU=0.02`, `1.016×` physical
-reads) delivered `+10.32%` (`64t` promoted audit with `fire=1`) and
-`+9.98% / +9.82%` (`512t` / `4.9K` decode prototype runs), while the optional
-throughput setting (`MOONSHINE_RLENS_TAU=0.00`, `1.05–1.06×` reads) reached
-`+13.42%` (`+13.69%` with split DSA/`L=1` fallback) with `0` token diffs and
-`5/5` identical causal-state digests. See
+On 192 GiB `gfx1151` (`1×` Gen4 NVMe, `VmSwap=0`), controlled counterbalanced
+live validations delivered **`+10.57%`** (`1.014×` reads, default `τ=0.02`) and
+**`+13.28%`** (`1.046×` reads, opt `τ=0.00`) across 4 unseen sessions on K3.1
+(`slots=54/L`, `21/21` 9-way exact; alongside `+9.98% / +12.95%` over `512t`
+and `+9.82% / +11.69%` at `4.9K` context), and **`+10.13%`** (`Pref-50%`,
+`1.018×` reads), **`+11.12%`** (`Pref-60%`, `1.021×`), and **`+14.58%`**
+(`Pref-60% τ=0.00`, `1.069×`) across 3 unseen sessions on Ergo 1.1T
+(`slots=58/L`, `12/12` 6-way exact, `maxL = 0.000000`). See
 [Residual R-Lens prefetching](docs/rlens-prefetch.md) and
 [Provenance](docs/provenance.md).
 

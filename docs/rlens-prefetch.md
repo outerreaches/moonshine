@@ -139,4 +139,12 @@ Using `ergo_worker_rlens.inc` + `tools/ergo_rlens_bench.cu` + `tools/ergo_fit_r3
 
 ## 5. Attributions
 
-The Residual R-Lens prefetcher adapts the Residual-Lens (**R-Lens**) / **S-Lens** cross-layer linear transport concept introduced by [**`stdlogits/neuron-lens`**](https://github.com/stdlogits/neuron-lens) ([neuron-lens.com](https://neuron-lens.com), Hugging Face [`stdlogits/rs-lenses`](https://huggingface.co/stdlogits/rs-lenses)), building on the interpretability probing lineage of the **Logit Lens** (nostalgebraist, 2020) and **Tuned Lens** (Belrose et al., 2023). No external lens code or pretrained lens weights are vendored or imported. See [provenance.md](provenance.md) for full details.
+Moonshine's **Residual R-Lens** prefetcher is a zero-backprop, forward-only skip-prior adaptation onto frozen MoE routers (`W_gate`) inspired by the linear-lens interpretability lineage:
+
+- **R-Lens (RelP-modified J-Lens):** Camila Blank (`camilablank`), Agam Bhatia (`agam_bhatia`), and Neel Nanda, [*R-lens: making J-lens more faithful on early layers*](https://www.lesswrong.com/posts/nv8oedrnLXKRzNEL9/r-lens-making-j-lens-more-faithful-on-early-layers) (LessWrong / Alignment Forum, Aug 2026).
+- **J-Lens (Jacobian Lens & Global Workspace):** Wes Gurnee et al. (Anthropic), [*Verbalizable Representations Form a Global Workspace in Language Models*](https://transformer-circuits.pub/2026/workspace/index.html) ([arXiv:2607.15495](https://arxiv.org/abs/2607.15495), [`anthropics/jacobian-lens`](https://github.com/anthropics/jacobian-lens), Jul 2026).
+- **RelP (Relevance Patching / LRP rules):** Farnoush Rezaei Jafari, Oliver Eberle, Ashkan Khakzar, and Neel Nanda, [*RelP: Faithful and Efficient Circuit Discovery in Language Models via Relevance Patching*](https://arxiv.org/abs/2508.21258) ([`FarnoushRJ/RelP`](https://github.com/FarnoushRJ/RelP), Aug 2025).
+- **Neuron Lens & Open R/S-Lens Catalog:** Standard Logits, [`stdlogits/neuron-lens`](https://github.com/stdlogits/neuron-lens) ([neuron-lens.com](https://neuron-lens.com), Hugging Face [`stdlogits/rs-lenses`](https://huggingface.co/stdlogits/rs-lenses), 2026) — open-weights catalog pairing R-Lens with the backward-reading S-Lens (input/embedding lens).
+- **Foundational Probing Lineage:** nostalgebraist, [*interpreting GPT: the logit lens*](https://www.lesswrong.com/posts/AcKRB8wDpdaN6v6ru/interpreting-gpt-the-logit-lens) (LessWrong, 2020); Nora Belrose et al., [*Eliciting Latent Predictions from Transformers with the Tuned Lens*](https://arxiv.org/abs/2303.08112) (arXiv:2303.08112, 2023).
+
+No external lens code or pretrained lens weights are vendored or imported. See [provenance.md](provenance.md) for full details.

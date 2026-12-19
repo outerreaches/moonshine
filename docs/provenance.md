@@ -212,23 +212,46 @@ Contexts above 64K and production deployment remain open.
 
 ## Residual R-Lens speculative prefetching influence
 
-The K3.1 Residual R-Lens speculative expert prefetcher (`k3_rlens_math.{h,c}`,
-`k3_engine_rlens.inc`, `tools/k3_rlens_bench.c`) adapts the Residual-Lens
-(R-Lens) / S-Lens cross-layer linear transport concept introduced by
-[stdlogits/neuron-lens](https://github.com/stdlogits/neuron-lens)
-([neuron-lens.com](https://neuron-lens.com),
-[stdlogits/rs-lenses](https://huggingface.co/stdlogits/rs-lenses)), building on
-the interpretability lineage of the
-[Logit Lens](https://www.lesswrong.com/posts/AcKRB8wDpdaN6v6ru/interpreting-gpt-the-logit-lens)
-(nostalgebraist, 2020) and the
-[Tuned Lens](https://arxiv.org/abs/2303.08112) (Belrose et al., 2023).
+Moonshine's Residual R-Lens speculative expert prefetchers (`k3_rlens_math.{h,c}`,
+`k3_engine_rlens.inc`, `tools/k3_rlens_bench.c`, `ergo_worker_rlens.inc`,
+`tools/ergo_rlens_bench.cu`, `tools/ergo_fit_r32.py`) are inspired by the
+linear-lens mechanistic interpretability lineage:
 
-Moonshine's implementation specializes this insight to a collapsed rank-0
-closed-form logit-space transport (`z_hat = c_L * z_raw + b_L`) for speculative
-NVMe I/O lookahead with strict bit-exact execution: prefetched bytes only enter
-a speculative ring and are validated against the exact downstream router before
-use. No external lens code or pretrained lens weights are vendored or imported;
-`stdlogits/neuron-lens` is conceptual prior art, not a runtime dependency.
+- **R-Lens (RelP-modified J-Lens):** Camila Blank (`camilablank`), Agam Bhatia
+  (`agam_bhatia`), and Neel Nanda,
+  [R-lens: making J-lens more faithful on early layers](https://www.lesswrong.com/posts/nv8oedrnLXKRzNEL9/r-lens-making-j-lens-more-faithful-on-early-layers)
+  (LessWrong / Alignment Forum, Aug 2026), which introduced R-Lens by applying
+  RelP/LRP backward propagation rules to improve J-Lens faithfulness on early
+  layers.
+- **J-Lens (Jacobian Lens & Global Workspace):** Wes Gurnee et al. (Anthropic),
+  [Verbalizable Representations Form a Global Workspace in Language Models](https://transformer-circuits.pub/2026/workspace/index.html)
+  ([arXiv:2607.15495](https://arxiv.org/abs/2607.15495),
+  [anthropics/jacobian-lens](https://github.com/anthropics/jacobian-lens),
+  Jul 2026), which introduced the averaged Jacobian lens (J-Lens).
+- **RelP (Relevance Patching / LRP):** Farnoush Rezaei Jafari, Oliver Eberle,
+  Ashkan Khakzar, and Neel Nanda,
+  [RelP: Faithful and Efficient Circuit Discovery in Language Models via Relevance Patching](https://arxiv.org/abs/2508.21258)
+  ([FarnoushRJ/RelP](https://github.com/FarnoushRJ/RelP), Aug 2025).
+- **Neuron Lens & Open R/S-Lens Catalog:** Standard Logits,
+  [stdlogits/neuron-lens](https://github.com/stdlogits/neuron-lens)
+  ([neuron-lens.com](https://neuron-lens.com),
+  [stdlogits/rs-lenses](https://huggingface.co/stdlogits/rs-lenses), 2026),
+  which pairs R-Lens with the backward-reading S-Lens across open-weights
+  models.
+- **Foundational Probing Lineage:**
+  [Logit Lens](https://www.lesswrong.com/posts/AcKRB8wDpdaN6v6ru/interpreting-gpt-the-logit-lens)
+  (nostalgebraist, 2020) and
+  [Tuned Lens](https://arxiv.org/abs/2303.08112) (Belrose et al., 2023).
+
+Moonshine's implementation adapts this concept into a zero-backprop,
+forward-only skip-prior residual transport over frozen MoE routers (`W_gate`
+rather than `W_U`, collapsed to rank-0 logit-space `z_hat = c_L * z_raw + b_L`
+on K3.1 and rank-32 `Logit-Res` on Ergo) for speculative NVMe I/O lookahead
+with strict `0.000000` bit-exact execution: prefetched bytes only enter a
+non-evicting speculative ring and are validated against the exact downstream
+router before use. No external lens code or pretrained lens weights are
+vendored or imported; the references above are conceptual prior art, not
+runtime dependencies.
 
 ## Vendored third-party code
 
