@@ -210,6 +210,10 @@ verification passed for all 92 routed layers and 82,432 experts; the verified
 bundle passed the real 8K canary and natural-context gates through 63,971 tokens.
 Contexts above 64K and production deployment remain open.
 
+## Vendored third-party code
+
+- `vendor/wuffs/` — Google **Wuffs** v0.4 single-file C image decoders (BMP, GIF, JPEG, PNG, TGA) used by the Mistral 5 Flash Pixtral vision encoder (`nc5f_vision.cu`) to decode OpenAI `data:image/...;base64,...` inputs with zero external image-library dependencies. Dual-licensed under the Apache License 2.0 and the MIT License; see `vendor/wuffs/LICENSE`.
+
 ## Platform dependencies
 
 The runtime directly uses:
