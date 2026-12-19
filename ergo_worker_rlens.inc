@@ -19,6 +19,8 @@ struct ergo_rlens_state {
     void        *pf_host[2];
     void        *pf_dev[2];
     bool         slot_inflight[2];
+    int32_t      slot_result[2];
+    uint64_t     slot_udata[2];
 
     float       *zraw_host;      /* [256] HIP-mapped */
     float       *zraw_dev;
@@ -123,6 +125,14 @@ static void ergo_rlens_drain_all(ergo_worker *w) {
     rl->dump_prev_valid = false;
 }
 
+static inline void ergo_rlens_record_cqe(ergo_rlens_state *rl, const k3_io_completion *c) {
+    if (c->buffer_index < 2u) {
+        rl->slot_inflight[c->buffer_index] = false;
+        rl->slot_result[c->buffer_index] = c->result;
+        rl->slot_udata[c->buffer_index] = c->user_data;
+    }
+}
+
 static bool ergo_rlens_drain_bank(ergo_rlens_state *rl, uint16_t bank, char *error, size_t error_size) {
     if (!rl->pf_ring || !rl->slot_inflight[bank]) return true;
     const double t0 = ergo_rlens_now_s();
@@ -138,9 +148,7 @@ static bool ergo_rlens_drain_bank(ergo_rlens_state *rl, uint16_t bank, char *err
             return false;
         }
         for (uint16_t i = 0u; i < got; i++) {
-            if (comps[i].buffer_index < 2u) {
-                rl->slot_inflight[comps[i].buffer_index] = false;
-            }
+            ergo_rlens_record_cqe(rl, &comps[i]);
         }
     }
     rl->stats.pf_unmatched_drain_s += (ergo_rlens_now_s() - t0);
@@ -367,6 +375,7 @@ extern "C" void ergo_worker_rlens_get_stats(const ergo_worker *w, ergo_rlens_sta
 static bool ergo_rlens_select_and_submit_next(ergo_worker *w,
                                               uint32_t     cur_layer,
                                               bool         cur_had_misses,
+                                              bool         hint_already_synced,
                                               char        *error,
                                               size_t       error_size) {
     ergo_rlens_state *rl = w->rlens;
@@ -378,9 +387,11 @@ static bool ergo_rlens_select_and_submit_next(ergo_worker *w,
     }
 
     const double tw0 = ergo_rlens_now_s();
-    if (hipEventSynchronize(rl->ev_hint) != hipSuccess) {
-        set_error(error, error_size, "Ergo R-Lens hint sync failed at L=%u", cur_layer);
-        return false;
+    if (!hint_already_synced) {
+        if (hipEventSynchronize(rl->ev_hint) != hipSuccess) {
+            set_error(error, error_size, "Ergo R-Lens hint sync failed at L=%u", cur_layer);
+            return false;
+        }
     }
     const double t_opp = ergo_rlens_now_s();
     rl->stats.hint_wait_s += (t_opp - tw0);
@@ -466,7 +477,12 @@ static bool ergo_rlens_select_and_submit_next(ergo_worker *w,
     }
 
     uint32_t pbytes = span.bytes;
-    if (rl->cfg.prefix_frac > 0.0f && rl->cfg.prefix_frac < 0.999f) {
+    const uint32_t cap_bytes = cur_had_misses ? rl->cfg.prefix_bytes_miss : rl->cfg.prefix_bytes_0miss;
+    if (cap_bytes > 0u) {
+        uint32_t cb = (cap_bytes / 4096u) * 4096u;
+        if (cb < 4096u) cb = 4096u;
+        pbytes = (cb < span.bytes) ? cb : span.bytes;
+    } else if (rl->cfg.prefix_frac > 0.0f && rl->cfg.prefix_frac < 0.999f) {
         pbytes = ((uint32_t)((double)span.bytes * (double)rl->cfg.prefix_frac) / 4096u) * 4096u;
         if (pbytes < 4096u) pbytes = 4096u;
         if (pbytes > span.bytes) pbytes = span.bytes;
@@ -482,6 +498,8 @@ static bool ergo_rlens_select_and_submit_next(ergo_worker *w,
         return false;
     }
     rl->slot_inflight[bank] = true;
+    rl->slot_result[bank] = -1;
+    rl->slot_udata[bank] = req.user_data;
     rl->pending_layer = target_layer;
     rl->pending_active = true;
     rl->pending_prev_had_misses = cur_had_misses;

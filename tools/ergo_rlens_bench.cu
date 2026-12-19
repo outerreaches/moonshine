@@ -121,6 +121,9 @@ static bool parse_arm(const char *spec, bench_arm *out) {
     while ((tok = strtok_r(nullptr, ":", &save)) != nullptr) {
         if (strncmp(tok, "tau=", 4) == 0) out->cfg.tau = strtof(tok + 4, nullptr);
         else if (strncmp(tok, "pref=", 5) == 0) out->cfg.prefix_frac = strtof(tok + 5, nullptr);
+        else if (strncmp(tok, "fire=", 5) == 0) out->cfg.fire_at_inflight = (uint8_t)atoi(tok + 5);
+        else if (strncmp(tok, "mbm=", 4) == 0) out->cfg.prefix_bytes_miss = (uint32_t)(strtod(tok + 4, nullptr) * 1024.0 * 1024.0);
+        else if (strncmp(tok, "mb0=", 4) == 0) out->cfg.prefix_bytes_0miss = (uint32_t)(strtod(tok + 4, nullptr) * 1024.0 * 1024.0);
         else return false;
     }
     return true;
@@ -156,7 +159,7 @@ static bool run_arm(ergo_worker *w, const uint32_t *prompt_ids, uint32_t prompt_
         return false;
     }
 
-    ergo_rlens_config off = { ERGO_RLENS_OFF, 0.0f, 1.0f, false, nullptr };
+    ergo_rlens_config off = { ERGO_RLENS_OFF, 0.0f, 1.0f, false, nullptr, 0u, 0u, 0u };
     if (!ergo_worker_rlens_configure(w, &off, err, err_sz)) return false;
     ergo_worker_reset_state(w);
     if (!ergo_worker_reset_expert_cache(w, err, err_sz)) return false;
@@ -337,7 +340,7 @@ int main(int argc, char **argv) {
             "Explain the unified-memory roofline tradeoffs of running 400B-to-1.5T Mixture-of-Experts models from local NVMe SSDs on a 192 GB APU versus discrete GPUs, covering PCIe bandwidth, LPDDR5X saturation, and expert cache hit rates.",
             "Prove rigorously that there are infinitely many prime numbers congruent to 3 modulo 4, explain why the naive Euclidean product fails for 1 modulo 4, and show how quadratic reciprocity resolves the 1 modulo 4 case."
         };
-        ergo_rlens_config dcfg = { ERGO_RLENS_DUMP_CALIB, 0.0f, 1.0f, false, dump_calib };
+        ergo_rlens_config dcfg = { ERGO_RLENS_DUMP_CALIB, 0.0f, 1.0f, false, dump_calib, 0u, 0u, 0u };
         if (!ergo_worker_rlens_configure(w, &dcfg, err, sizeof(err))) {
             fprintf(stderr, "dump configure failed: %s\n", err);
             return 1;
@@ -359,7 +362,7 @@ int main(int argc, char **argv) {
             }
             ergo_token_buffer_free(&tb);
         }
-        ergo_rlens_config off = { ERGO_RLENS_OFF, 0.0f, 1.0f, false, nullptr };
+        ergo_rlens_config off = { ERGO_RLENS_OFF, 0.0f, 1.0f, false, nullptr, 0u, 0u, 0u };
         (void)ergo_worker_rlens_configure(w, &off, err, sizeof(err));
         printf("[DUMP DONE] %.2fs | wrote %s | swap=%ldkB\n", now_s() - td0, dump_calib, read_proc_kb("VmSwap:"));
         if (!arms_arg) {

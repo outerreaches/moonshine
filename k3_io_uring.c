@@ -416,6 +416,48 @@ bool k3_io_uring_wait(k3_io_uring *ring,
     return true;
 }
 
+bool k3_io_uring_peek(k3_io_uring *ring,
+                      k3_io_completion *completions,
+                      uint16_t capacity,
+                      uint16_t *completion_count,
+                      char *error,
+                      size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (completion_count) *completion_count = 0;
+    if (!ring || !completions || capacity == 0 || !completion_count) {
+        k3_io_error(error, error_size, "invalid io_uring peek arguments");
+        return false;
+    }
+    if (ring->outstanding == 0) return true;
+
+    unsigned head = __atomic_load_n(ring->cq_head, __ATOMIC_RELAXED);
+    unsigned tail = __atomic_load_n(ring->cq_tail, __ATOMIC_ACQUIRE);
+    if (head == tail) return true;
+
+    uint16_t count = 0;
+    while (head != tail && count < capacity) {
+        struct io_uring_cqe *cqe = &ring->cqes[head & *ring->cq_mask];
+        uint16_t buffer_index = (uint16_t)cqe->user_data;
+        if (buffer_index >= ring->buffer_count ||
+            !ring->buffer_state[buffer_index].busy) {
+            k3_io_error(error, error_size,
+                        "io_uring completion has invalid buffer");
+            return false;
+        }
+        completions[count].result = cqe->res;
+        completions[count].buffer_index = buffer_index;
+        completions[count].user_data =
+            ring->buffer_state[buffer_index].user_data;
+        ring->buffer_state[buffer_index].busy = false;
+        ring->outstanding--;
+        count++;
+        head++;
+    }
+    __atomic_store_n(ring->cq_head, head, __ATOMIC_RELEASE);
+    *completion_count = count;
+    return true;
+}
+
 uint16_t k3_io_uring_outstanding(const k3_io_uring *ring) {
     return ring ? ring->outstanding : 0;
 }

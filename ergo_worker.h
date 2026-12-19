@@ -254,9 +254,12 @@ typedef enum {
 typedef struct {
     ergo_rlens_mode mode;
     float           tau;
-    float           prefix_frac; /* 0.40, 0.50, 0.60, or 1.00 */
+    float           prefix_frac; /* 0.40, 0.50, 0.60, or 1.00 (used when prefix_bytes_* == 0) */
     bool            parity_hash;
     const char     *dump_path;   /* for ERGO_RLENS_DUMP_CALIB */
+    uint32_t        prefix_bytes_miss;  /* optional byte cap when prev_miss>=1 (0=use prefix_frac) */
+    uint32_t        prefix_bytes_0miss; /* optional byte cap when prev_0miss (0=use prefix_frac) */
+    uint8_t         fire_at_inflight;   /* 0=at idle, 1=backfill when last demand miss in flight */
 } ergo_rlens_config;
 
 typedef struct {

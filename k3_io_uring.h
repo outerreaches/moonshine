@@ -72,6 +72,17 @@ bool k3_io_uring_wait(k3_io_uring *ring,
                       char *error,
                       size_t error_size);
 
+/*
+ * Non-blocking userspace peek of already-completed CQEs (zero syscall).
+ * Returns true with *completion_count == 0 when no completion is ready.
+ */
+bool k3_io_uring_peek(k3_io_uring *ring,
+                      k3_io_completion *completions,
+                      uint16_t capacity,
+                      uint16_t *completion_count,
+                      char *error,
+                      size_t error_size);
+
 uint16_t k3_io_uring_outstanding(const k3_io_uring *ring);
 void k3_io_uring_destroy(k3_io_uring *ring);
 

@@ -1401,24 +1401,9 @@ static bool run_moe_decode(ergo_worker          *w,
         return false;
     }
 
-    /* Enqueue shared expert right behind router on main_stream. */
-    if (!static_proj_dispatch(w, w->shared_inter_dev, lw->shared_up,
-                              lw->shared_up_q8, lw->shared_up_s,
-                              w->normed_bf16_dev, 1u,
-                              w->shared_inter,
-                              ERGO_HIDDEN_SIZE, w->main_stream) ||
-        !ergo_rocm_relu2_bf16(w->shared_inter_dev, w->shared_inter_dev,
-                              w->shared_inter, w->main_stream) ||
-        !static_proj_dispatch(w, w->shared_out_dev, lw->shared_down,
-                              lw->shared_down_q8, lw->shared_down_s,
-                              w->shared_inter_dev, 1u,
-                              ERGO_HIDDEN_SIZE,
-                              w->shared_inter, w->main_stream)) {
-        set_error(error, error_size, "layer-%u shared expert launch failed", layer);
-        return false;
-    }
-
-    /* Optional Delta=1.0 R-Lens hint GEMV right behind shared expert on main_stream. */
+    /* Optional Delta=1.0 R-Lens hint GEMV IMMEDIATELY after route_ready_event
+     * (before shared expert!) so ev_hint completes in ~0.03 ms instead of waiting
+     * behind shared_up/down (~0.4 ms) — eliminates hint_wait stall on 0-miss layers! */
     bool rl_hint_launched = false;
     ergo_rlens_state *const rl = (!w->tp_enabled) ? w->rlens : nullptr;
     if (rl && layer + 1u < w->active_layers &&
@@ -1446,6 +1431,23 @@ static bool run_moe_decode(ergo_worker          *w,
             return false;
         }
         rl_hint_launched = true;
+    }
+
+    /* Enqueue shared expert right behind router + hint on main_stream. */
+    if (!static_proj_dispatch(w, w->shared_inter_dev, lw->shared_up,
+                              lw->shared_up_q8, lw->shared_up_s,
+                              w->normed_bf16_dev, 1u,
+                              w->shared_inter,
+                              ERGO_HIDDEN_SIZE, w->main_stream) ||
+        !ergo_rocm_relu2_bf16(w->shared_inter_dev, w->shared_inter_dev,
+                              w->shared_inter, w->main_stream) ||
+        !static_proj_dispatch(w, w->shared_out_dev, lw->shared_down,
+                              lw->shared_down_q8, lw->shared_down_s,
+                              w->shared_inter_dev, 1u,
+                              ERGO_HIDDEN_SIZE,
+                              w->shared_inter, w->main_stream)) {
+        set_error(error, error_size, "layer-%u shared expert launch failed", layer);
+        return false;
     }
 
     /* Wait ONLY for router completion (NOT shared expert!) to start SSD reads. */
@@ -1854,9 +1856,12 @@ static bool run_moe_decode(ergo_worker          *w,
         }
     }
 
-    /* Handle matched R-Lens prefix: join in-flight prefix, submit complementary suffix ONCE
-     * onto pf_ring in parallel with demand mzg2_ring, or launch MZG2 immediately if Full-100%. */
+    /* Handle matched R-Lens prefix:
+     *   - Zero-syscall peek first: if already done, launch MZG2 (Full-100%) or submit suffix.
+     *   - If Full-100% is still in flight, DO NOT block before demand loop: set rl_full_inflight
+     *     and poll via k3_io_uring_peek() inside the demand loop so demand QD stays full! */
     bool rl_suffix_inflight = false;
+    bool rl_full_inflight = false;
     uint32_t rl_suffix_bytes = 0u;
     uint32_t misses_completed_this_layer = 0u;
     auto launch_decode_mzg2_from_buf = [&](uint32_t mi, void *hbuf, void *dbuf) -> bool {
@@ -1889,59 +1894,70 @@ static bool run_moe_decode(ergo_worker          *w,
 
     if (rl && rl_matched_mi >= 0) {
         const DecodeMissPlan *m = &misses[(uint32_t)rl_matched_mi];
-        const double pw0 = ergo_rlens_now_s();
-        int32_t pf_res = -1;
-        while (rl->slot_inflight[rl_matched_bank]) {
-            k3_io_completion comps[4];
-            uint16_t got = 0u;
-            if (!k3_io_uring_wait(rl->pf_ring, comps, 4u, &got, error, error_size)) {
+        if (rl->slot_inflight[rl_matched_bank]) {
+            k3_io_completion pcomps[4];
+            uint16_t pgot = 0u;
+            if (!k3_io_uring_peek(rl->pf_ring, pcomps, 4u, &pgot, error, error_size)) {
                 abort_plan();
                 return false;
             }
-            for (uint16_t i = 0u; i < got; i++) {
-                if (comps[i].buffer_index < 2u) {
-                    rl->slot_inflight[comps[i].buffer_index] = false;
-                }
-                if (comps[i].buffer_index == rl_matched_bank &&
-                    (uint32_t)(comps[i].user_data >> 16u) == layer) {
-                    pf_res = comps[i].result;
-                }
-            }
+            for (uint16_t i = 0u; i < pgot; i++) ergo_rlens_record_cqe(rl, &pcomps[i]);
         }
-        const double pw1 = ergo_rlens_now_s();
-        rl->stats.pf_prefix_wait_s += (pw1 - pw0);
-        if ((pw1 - pw0) < 0.00015) rl->stats.pf_done_before_demand++;
-        else rl->stats.pf_joined++;
-        if (pf_res != (int32_t)rl_matched_pbytes) {
-            set_error(error, error_size,
-                      "layer-%u R-Lens prefix short read expert-%u res=%d exp=%u",
-                      layer, m->expert_id, pf_res, rl_matched_pbytes);
-            abort_plan();
-            return false;
-        }
-        if (rl_matched_pbytes < m->mzg2_span.bytes) {
-            const double h0 = ergo_rlens_now_s();
-            rl_suffix_bytes = m->mzg2_span.bytes - rl_matched_pbytes;
-            k3_io_request sreq;
-            sreq.fd = m->mzg2_span.direct_fd;
-            sreq.offset = m->mzg2_span.offset + (uint64_t)rl_matched_pbytes;
-            sreq.bytes = rl_suffix_bytes;
-            sreq.buffer_index = rl_matched_bank;
-            sreq.user_data = ((uint64_t)layer << 16u) | 0x8000u | (uint64_t)rl_matched_bank;
-            if (!k3_io_uring_submit_at(rl->pf_ring, &sreq, (uint64_t)rl_matched_pbytes, error, error_size)) {
-                abort_plan();
-                return false;
-            }
-            rl->slot_inflight[rl_matched_bank] = true;
-            rl_suffix_inflight = true;
-            rl->stats.pf_suffix_bytes += rl_suffix_bytes;
-            rl->stats.pf_handoff_s += (ergo_rlens_now_s() - h0);
+
+        if (rl_matched_pbytes == m->mzg2_span.bytes && rl->slot_inflight[rl_matched_bank]) {
+            /* Full-100% prefix still in flight: defer reaping into demand loop (zero stall!). */
+            rl_full_inflight = true;
+            rl->stats.pf_joined++;
         } else {
-            if (!launch_decode_mzg2_from_buf((uint32_t)rl_matched_mi,
-                                             rl->pf_host[rl_matched_bank],
-                                             rl->pf_dev[rl_matched_bank])) {
+            const double pw0 = ergo_rlens_now_s();
+            while (rl->slot_inflight[rl_matched_bank]) {
+                k3_io_completion comps[4];
+                uint16_t got = 0u;
+                if (!k3_io_uring_wait(rl->pf_ring, comps, 4u, &got, error, error_size)) {
+                    abort_plan();
+                    return false;
+                }
+                for (uint16_t i = 0u; i < got; i++) ergo_rlens_record_cqe(rl, &comps[i]);
+            }
+            const double pw1 = ergo_rlens_now_s();
+            rl->stats.pf_prefix_wait_s += (pw1 - pw0);
+            if ((pw1 - pw0) < 0.00015) rl->stats.pf_done_before_demand++;
+            else rl->stats.pf_joined++;
+
+            const int32_t pf_res = rl->slot_result[rl_matched_bank];
+            if (pf_res != (int32_t)rl_matched_pbytes) {
+                set_error(error, error_size,
+                          "layer-%u R-Lens prefix short read expert-%u res=%d exp=%u",
+                          layer, m->expert_id, pf_res, rl_matched_pbytes);
                 abort_plan();
                 return false;
+            }
+            if (rl_matched_pbytes < m->mzg2_span.bytes) {
+                const double h0 = ergo_rlens_now_s();
+                rl_suffix_bytes = m->mzg2_span.bytes - rl_matched_pbytes;
+                k3_io_request sreq;
+                sreq.fd = m->mzg2_span.direct_fd;
+                sreq.offset = m->mzg2_span.offset + (uint64_t)rl_matched_pbytes;
+                sreq.bytes = rl_suffix_bytes;
+                sreq.buffer_index = rl_matched_bank;
+                sreq.user_data = ((uint64_t)layer << 16u) | 0x8000u | (uint64_t)rl_matched_bank;
+                if (!k3_io_uring_submit_at(rl->pf_ring, &sreq, (uint64_t)rl_matched_pbytes, error, error_size)) {
+                    abort_plan();
+                    return false;
+                }
+                rl->slot_inflight[rl_matched_bank] = true;
+                rl->slot_result[rl_matched_bank] = -1;
+                rl->slot_udata[rl_matched_bank] = sreq.user_data;
+                rl_suffix_inflight = true;
+                rl->stats.pf_suffix_bytes += rl_suffix_bytes;
+                rl->stats.pf_handoff_s += (ergo_rlens_now_s() - h0);
+            } else {
+                if (!launch_decode_mzg2_from_buf((uint32_t)rl_matched_mi,
+                                                 rl->pf_host[rl_matched_bank],
+                                                 rl->pf_dev[rl_matched_bank])) {
+                    abort_plan();
+                    return false;
+                }
             }
         }
     }
@@ -1996,6 +2012,67 @@ static bool run_moe_decode(ergo_worker          *w,
         return true;
     };
 
+    /* Non-blocking pf_ring reaper (handles BOTH Full-100% AND suffix!) + zero-bubble backfill:
+     *   1) Reap matched Full-100% or suffix via zero-syscall k3_io_uring_peek() the instant it
+     *      lands, overlapping its MZG2+GEMV inside demand I/O instead of on the exposed tail!
+     *   2) When fire_at_inflight>=1 and total in-flight NVMe reads drops <= fire_at_inflight,
+     *      submit L+1's prefix immediately onto the opposite bank (L+1)&1 so NVMe never idles! */
+    bool rl_next_submitted = false;
+    auto poll_rlens_pf = [&]() -> bool {
+        if (!rl || (!rl_suffix_inflight && !rl_full_inflight)) return true;
+        if (rl->slot_inflight[rl_matched_bank]) {
+            k3_io_completion pcomps[4];
+            uint16_t pgot = 0u;
+            if (!k3_io_uring_peek(rl->pf_ring, pcomps, 4u, &pgot, error, error_size)) {
+                return false;
+            }
+            for (uint16_t pi = 0u; pi < pgot; pi++) ergo_rlens_record_cqe(rl, &pcomps[pi]);
+        }
+        if (!rl->slot_inflight[rl_matched_bank]) {
+            const DecodeMissPlan *m = &misses[(uint32_t)rl_matched_mi];
+            const uint32_t exp_bytes = rl_full_inflight ? rl_matched_pbytes : rl_suffix_bytes;
+            const int32_t res = rl->slot_result[rl_matched_bank];
+            rl_full_inflight = false;
+            rl_suffix_inflight = false;
+            if (res != (int32_t)exp_bytes) {
+                set_error(error, error_size,
+                          "layer-%u R-Lens pf read short expert-%u res=%d exp=%u",
+                          layer, m->expert_id, res, exp_bytes);
+                return false;
+            }
+            if (!launch_decode_mzg2_from_buf((uint32_t)rl_matched_mi,
+                                             rl->pf_host[rl_matched_bank],
+                                             rl->pf_dev[rl_matched_bank])) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto maybe_backfill_rlens_next = [&]() -> bool {
+        if (!rl || !rl_hint_launched || rl_next_submitted ||
+            rl->cfg.fire_at_inflight == 0u ||
+            layer + 1u >= w->active_layers ||
+            raw_q_len > 0u) {
+            return true;
+        }
+        const uint32_t total_inflight =
+            mzg2_inflight + (rl_full_inflight ? 1u : 0u) + (rl_suffix_inflight ? 1u : 0u);
+        if (mzg2_next == mzg2_q_len && total_inflight <= (uint32_t)rl->cfg.fire_at_inflight) {
+            if (hipEventQuery(rl->ev_hint) == hipSuccess) {
+                if (!ergo_rlens_select_and_submit_next(w, layer, miss_count > 0u, true, error, error_size)) {
+                    return false;
+                }
+                rl_next_submitted = true;
+            }
+        }
+        return true;
+    };
+
+    if (!poll_rlens_pf() || !maybe_backfill_rlens_next()) {
+        abort_plan();
+        return false;
+    }
+
     while (mzg2_done < mzg2_q_len) {
         k3_striped_io_done comps[kStagingSlots];
         uint16_t got = 0u;
@@ -2017,6 +2094,10 @@ static bool run_moe_decode(ergo_worker          *w,
                 abort_plan();
                 return false;
             }
+        }
+        if (!poll_rlens_pf() || !maybe_backfill_rlens_next()) {
+            abort_plan();
+            return false;
         }
     }
 
@@ -2104,10 +2185,16 @@ static bool run_moe_decode(ergo_worker          *w,
             rl->stats.demand_io_clean_n += mzg2_q_len;
         }
     }
-    if (rl && rl_suffix_inflight) {
+    if (rl && (rl_suffix_inflight || rl_full_inflight)) {
+        /* Backfill L+1 onto opposite bank before blocking on bank L&1 (keeps QD=2 on 1-miss layers!). */
+        if (!maybe_backfill_rlens_next()) {
+            abort_plan();
+            return false;
+        }
         const DecodeMissPlan *m = &misses[(uint32_t)rl_matched_mi];
+        const bool was_full = rl_full_inflight;
+        const uint32_t exp_bytes = was_full ? rl_matched_pbytes : rl_suffix_bytes;
         const double sw0 = ergo_rlens_now_s();
-        int32_t suf_res = -1;
         while (rl->slot_inflight[rl_matched_bank]) {
             k3_io_completion comps[4];
             uint16_t got = 0u;
@@ -2115,21 +2202,19 @@ static bool run_moe_decode(ergo_worker          *w,
                 abort_plan();
                 return false;
             }
-            for (uint16_t i = 0u; i < got; i++) {
-                if (comps[i].buffer_index < 2u) {
-                    rl->slot_inflight[comps[i].buffer_index] = false;
-                }
-                if (comps[i].buffer_index == rl_matched_bank &&
-                    (comps[i].user_data & 0x8000u) != 0u) {
-                    suf_res = comps[i].result;
-                }
-            }
+            for (uint16_t i = 0u; i < got; i++) ergo_rlens_record_cqe(rl, &comps[i]);
         }
-        rl->stats.pf_suffix_wait_s += (ergo_rlens_now_s() - sw0);
-        if (suf_res != (int32_t)rl_suffix_bytes) {
+        const double wdt = ergo_rlens_now_s() - sw0;
+        if (was_full) rl->stats.pf_prefix_wait_s += wdt;
+        else rl->stats.pf_suffix_wait_s += wdt;
+        rl_full_inflight = false;
+        rl_suffix_inflight = false;
+
+        const int32_t res = rl->slot_result[rl_matched_bank];
+        if (res != (int32_t)exp_bytes) {
             set_error(error, error_size,
-                      "layer-%u R-Lens suffix short read expert-%u res=%d exp=%u",
-                      layer, m->expert_id, suf_res, rl_suffix_bytes);
+                      "layer-%u R-Lens final pf short read expert-%u res=%d exp=%u",
+                      layer, m->expert_id, res, exp_bytes);
             abort_plan();
             return false;
         }
@@ -2141,9 +2226,9 @@ static bool run_moe_decode(ergo_worker          *w,
         }
     }
 
-    /* Device is now idle! Submit layer L+1 Delta=1.0 prefix (or shadow timestamp) once hint is ready. */
-    if (rl && rl_hint_launched && layer + 1u < w->active_layers) {
-        if (!ergo_rlens_select_and_submit_next(w, layer, miss_count > 0u, error, error_size)) {
+    /* Device is now idle! Submit layer L+1 Delta=1.0 prefix (or shadow timestamp) if not already backfilled. */
+    if (rl && rl_hint_launched && !rl_next_submitted && layer + 1u < w->active_layers) {
+        if (!ergo_rlens_select_and_submit_next(w, layer, miss_count > 0u, false, error, error_size)) {
             abort_plan();
             return false;
         }

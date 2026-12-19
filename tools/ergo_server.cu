@@ -1147,6 +1147,61 @@ int main(int argc, char **argv)
         ergo_tokenizer_destroy(st.tok);
         return 1;
     }
+    /* Optional strictly bit-exact Residual R-Lens Delta=1.0 prefix prefetcher (opt-in via env). */
+    const char *rl_mode = getenv("MOONSHINE_ERGO_RLENS_MODE");
+    if (rl_mode && rl_mode[0] && strcmp(rl_mode, "off") != 0 && strcmp(rl_mode, "0") != 0) {
+        ergo_rlens_config rcfg;
+        memset(&rcfg, 0, sizeof(rcfg));
+        rcfg.tau = 0.035f;
+        rcfg.prefix_frac = 0.60f;
+        rcfg.fire_at_inflight = 1u;
+        if (strcmp(rl_mode, "r32") == 0) {
+            rcfg.mode = ERGO_RLENS_R32_D1;
+            const char *r32_path = getenv("MOONSHINE_ERGO_RLENS_R32");
+            if (!r32_path || !r32_path[0]) {
+                fprintf(stderr, "[ERROR] MOONSHINE_ERGO_RLENS_MODE=r32 requires MOONSHINE_ERGO_RLENS_R32\n");
+                ergo_worker_destroy(st.worker);
+                ergo_tokenizer_destroy(st.tok);
+                return 1;
+            }
+            if (!ergo_worker_rlens_load_r32(st.worker, r32_path, err, sizeof err)) {
+                fprintf(stderr, "[ERROR] R-Lens load r32 failed: %s\n", err);
+                ergo_worker_destroy(st.worker);
+                ergo_tokenizer_destroy(st.tok);
+                return 1;
+            }
+        } else if (strcmp(rl_mode, "b1b") == 0) {
+            rcfg.mode = ERGO_RLENS_B1B_D1;
+        } else {
+            fprintf(stderr, "[ERROR] unknown MOONSHINE_ERGO_RLENS_MODE=%s (expected r32|b1b|off)\n", rl_mode);
+            ergo_worker_destroy(st.worker);
+            ergo_tokenizer_destroy(st.tok);
+            return 1;
+        }
+        const char *env_v = nullptr;
+        if ((env_v = getenv("MOONSHINE_ERGO_RLENS_TAU")) != nullptr && env_v[0])
+            rcfg.tau = strtof(env_v, nullptr);
+        if ((env_v = getenv("MOONSHINE_ERGO_RLENS_PREF_FRAC")) != nullptr && env_v[0])
+            rcfg.prefix_frac = strtof(env_v, nullptr);
+        if ((env_v = getenv("MOONSHINE_ERGO_RLENS_PREF_MB_MISS")) != nullptr && env_v[0])
+            rcfg.prefix_bytes_miss = (uint32_t)(strtod(env_v, nullptr) * 1024.0 * 1024.0);
+        if ((env_v = getenv("MOONSHINE_ERGO_RLENS_PREF_MB_0MISS")) != nullptr && env_v[0])
+            rcfg.prefix_bytes_0miss = (uint32_t)(strtod(env_v, nullptr) * 1024.0 * 1024.0);
+        if ((env_v = getenv("MOONSHINE_ERGO_RLENS_FIRE")) != nullptr && env_v[0])
+            rcfg.fire_at_inflight = (uint8_t)atoi(env_v);
+        if (!ergo_worker_rlens_configure(st.worker, &rcfg, err, sizeof err)) {
+            fprintf(stderr, "[ERROR] R-Lens configure failed: %s\n", err);
+            ergo_worker_destroy(st.worker);
+            ergo_tokenizer_destroy(st.tok);
+            return 1;
+        }
+        fprintf(stderr,
+                "[INFO] Ergo R-Lens enabled: mode=%s tau=%.3f pref_frac=%.2f mb_miss=%.1f mb_0miss=%.1f fire=%u\n",
+                rl_mode, rcfg.tau, rcfg.prefix_frac,
+                (double)rcfg.prefix_bytes_miss / (1024.0 * 1024.0),
+                (double)rcfg.prefix_bytes_0miss / (1024.0 * 1024.0),
+                (unsigned)rcfg.fire_at_inflight);
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
 
     snprintf(st.system_fingerprint, sizeof st.system_fingerprint,
