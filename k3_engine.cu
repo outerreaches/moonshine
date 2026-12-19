@@ -2317,8 +2317,9 @@ static bool decode_routed_layer(
         if (rl->cfg.mode == K3_RLENS_CALIB_R0) {
             want_d05 = true;
         } else if (rl->cfg.mode == K3_RLENS_B1A_D05 || rl->cfg.mode == K3_RLENS_R0_D05) {
-            want_d05 = !(rl->cfg.skip_attnres_boundary && block_boundary);
-        } else if (rl->cfg.mode == K3_RLENS_R0_D1) {
+            want_d05 = !(rl->cfg.skip_attnres_boundary && block_boundary) &&
+                       !(rl->cfg.skip_layer1 && layer == 1u);
+        } else if (rl->cfg.mode == K3_RLENS_R0_D1 || rl->cfg.mode == K3_RLENS_B1B_D1) {
             if (layer == 1u && rl->cfg.d05_layer1_fallback) {
                 want_d05 = true;
                 rl_d05_qd_override = 1u;
@@ -2571,7 +2572,11 @@ static bool decode_routed_layer(
         clock_gettime(CLOCK_MONOTONIC, &pipeline_start);
     }
     int32_t pf_slot_rank[2u * K3_RLENS_MAX_QD];
-    for (uint32_t s = 0u; s < 2u * K3_RLENS_MAX_QD; s++) pf_slot_rank[s] = -1;
+    uint8_t pf_slot_issuer[2u * K3_RLENS_MAX_QD];
+    for (uint32_t s = 0u; s < 2u * K3_RLENS_MAX_QD; s++) {
+        pf_slot_rank[s] = -1;
+        pf_slot_issuer[s] = 0u;
+    }
     uint32_t pf_matched_remaining = 0u;
     uint32_t unmatched_miss_ranks[K3_ENGINE_TOP_K];
     uint32_t unmatched_count = 0u;
@@ -2582,6 +2587,24 @@ static bool decode_routed_layer(
         rl->stats.demand_hits += (K3_ENGINE_TOP_K - miss_count);
         rl->stats.demand_misses += miss_count;
         rl->stats.demand_read_bytes += physical_read_bytes;
+        if (rl->cfg.parity_hash) {
+            rl->stats.route_fnv64 = rlens_fnv64_update(
+                rl->stats.route_fnv64, expert_ids, sizeof(expert_ids));
+            rl->stats.route_fnv64 = rlens_fnv64_update(
+                rl->stats.route_fnv64, &hit_mask, sizeof(hit_mask));
+            rl->stats.weight_fnv64 = rlens_fnv64_update(
+                rl->stats.weight_fnv64, engine->route_weights_host,
+                K3_ENGINE_TOP_K * sizeof(float));
+            uint32_t cache_rec[K3_ENGINE_TOP_K * 2u];
+            for (uint32_t rk = 0u; rk < K3_ENGINE_TOP_K; rk++) {
+                cache_rec[rk * 2u + 0u] = ((uint32_t)accesses[rk].hit << 16) |
+                                          (uint32_t)accesses[rk].source_slot;
+                cache_rec[rk * 2u + 1u] = ((uint32_t)accesses[rk].admit << 16) |
+                                          (uint32_t)accesses[rk].destination_slot;
+            }
+            rl->stats.cache_fnv64 = rlens_fnv64_update(
+                rl->stats.cache_fnv64, cache_rec, sizeof(cache_rec));
+        }
     }
 
     if (rl && rl->pending_layer == layer && rl->pending_count > 0u) {
@@ -2598,8 +2621,12 @@ static bool decode_routed_layer(
                 if (!rank_covered[rank] && expert_ids[rank] == eid) {
                     rank_covered[rank] = true;
                     pf_slot_rank[slot] = (int32_t)rank;
+                    pf_slot_issuer[slot] = rl->pending_issuer_rank[j];
                     pf_matched_remaining++;
                     rl->stats.pf_matched++;
+                    if (rl->pending_issuer_rank[j] < 3u) {
+                        rl->stats.pf_rank_matched[rl->pending_issuer_rank[j]]++;
+                    }
                     if (rl->pending_is_dsa) rl->stats.pf_dsa_matched++;
                     else rl->stats.pf_kda_matched++;
                     found = true;
@@ -2674,7 +2701,7 @@ static bool decode_routed_layer(
         abort_layer_moe(engine, cache_layer);
         return false;
     }
-    if (rl && rl->cfg.mode == K3_RLENS_R0_D1 &&
+    if (rl && (rl->cfg.mode == K3_RLENS_R0_D1 || rl->cfg.mode == K3_RLENS_B1B_D1) &&
         layer + 1u < K3_ENGINE_LAYERS &&
         !(rl->cfg.skip_attnres_boundary && ((layer + 1u) % 12u == 0u))) {
         if (!k3_rocm_bf16_gemv_f32(
@@ -2738,8 +2765,14 @@ static bool decode_routed_layer(
                     abort_layer_moe(engine, cache_layer);
                     return false;
                 }
-                if ((tw1 - t_match_start) < 0.00015) rl->stats.pf_done_before_demand++;
-                else rl->stats.pf_joined++;
+                const uint8_t ir = pf_slot_issuer[slot];
+                if ((tw1 - t_match_start) < 0.00015) {
+                    rl->stats.pf_done_before_demand++;
+                    if (ir < 3u) rl->stats.pf_rank_done[ir]++;
+                } else {
+                    rl->stats.pf_joined++;
+                    if (ir < 3u) rl->stats.pf_rank_joined[ir]++;
+                }
 
                 void *cache_destination = accesses[rank].admit ?
                     k3_engine_cache_slot(engine, accesses[rank].destination_slot) : NULL;
@@ -3311,6 +3344,17 @@ extern "C" bool k3_engine_decode_greedy(
         return false;
     }
     hipError_t status = hipStreamSynchronize(NULL);
+    if (status == hipSuccess && engine->rlens && engine->rlens->cfg.parity_hash &&
+        engine->rlens->parity_logits_host) {
+        if (hipMemcpy(engine->rlens->parity_logits_host, engine->logits,
+                      (size_t)K3_ENGINE_VOCAB * sizeof(uint16_t),
+                      hipMemcpyDeviceToHost) == hipSuccess) {
+            engine->rlens->stats.logit_fnv64 = rlens_fnv64_update(
+                engine->rlens->stats.logit_fnv64,
+                engine->rlens->parity_logits_host,
+                (size_t)K3_ENGINE_VOCAB * sizeof(uint16_t));
+        }
+    }
     if (status != hipSuccess) {
         engine_error(error, error_size,
                      "K3 output-head decode failed: %s",

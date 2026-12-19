@@ -478,6 +478,7 @@ typedef enum {
     K3_RLENS_B1A_D05  = 2,
     K3_RLENS_R0_D05   = 3,
     K3_RLENS_R0_D1    = 4,
+    K3_RLENS_B1B_D1   = 5,
 } k3_rlens_mode;
 
 typedef struct {
@@ -489,6 +490,8 @@ typedef struct {
     bool          d05_layer1_fallback;   /* Delta=0.5 QD=1 on layer 1 when mode == R0_D1 */
     float         d05_boundary_tau;      /* >=10.0 disables Delta=0.5 on l % 12 == 0 */
     uint32_t      fire_at_inflight;      /* submit L+1 prefetch when <= N demand misses remain (0..3) */
+    bool          skip_layer1;           /* abstain on layer 1 (common L2..L92 mask for D05 vs D1 comparisons) */
+    bool          parity_hash;           /* step-level ordered route/weight/cache/logit FNV64 hashing (bench only) */
 } k3_rlens_config;
 
 typedef struct {
@@ -517,6 +520,15 @@ typedef struct {
     double   pf_submit_s;
     double   pf_lead_s;
     uint64_t pf_lead_count;
+    uint64_t pf_rank_submitted[3];
+    uint64_t pf_rank_matched[3];
+    uint64_t pf_rank_done[3];
+    uint64_t pf_rank_joined[3];
+    double   pf_unmatched_drain_s;
+    uint64_t route_fnv64;
+    uint64_t weight_fnv64;
+    uint64_t cache_fnv64;
+    uint64_t logit_fnv64;
 } k3_rlens_stats;
 
 /*

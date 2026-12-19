@@ -857,6 +857,7 @@ extern "C" bool k3_engine_import_state(
         char *error,
         size_t error_size) {
     if (error && error_size) error[0] = '\0';
+    rlens_drain_all(engine);
     if (info) memset(info, 0, sizeof(*info));
     if (!engine || !path || path[0] == '\0' ||
         engine->decoded_layers != 0u ||

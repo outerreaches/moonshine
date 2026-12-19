@@ -56,10 +56,22 @@ struct k3_rlens_state {
     uint16_t pending_slots[K3_RLENS_MAX_QD];
     uint16_t pending_experts[K3_RLENS_MAX_QD];
     uint32_t pending_bytes[K3_RLENS_MAX_QD];
+    uint8_t  pending_issuer_rank[K3_RLENS_MAX_QD];
     double   pending_submit_s;
+    uint16_t *parity_logits_host;
 
     k3_rlens_stats stats;
 };
+
+static uint64_t rlens_fnv64_update(uint64_t h, const void *data, size_t nbytes) {
+    if (h == 0u) h = UINT64_C(14695981039346656037);
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0u; i < nbytes; i++) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
 
 static double rlens_now_s(void) {
     struct timespec ts;
@@ -107,6 +119,7 @@ static void rlens_destroy(k3_engine *engine) {
     if (rl->logits_host) (void)hipHostFree(rl->logits_host);
     if (rl->ev_hint) (void)hipEventDestroy(rl->ev_hint);
     if (rl->ev_d1) (void)hipEventDestroy(rl->ev_d1);
+    free(rl->parity_logits_host);
     free(rl->accum);
     free(rl);
     engine->rlens = NULL;
@@ -209,16 +222,23 @@ static bool rlens_ensure_ring(k3_engine *engine, uint32_t needed_qd, char *error
 static bool rlens_drain_bank(k3_rlens_state *rl, uint32_t bank, char *error, size_t error_size) {
     const uint32_t base = bank * rl->alloc_qd;
     const uint32_t total_slots = 2u * rl->alloc_qd;
+    const double t0 = rlens_now_s();
+    bool waited = false;
     for (;;) {
         bool any = false;
         for (uint32_t j = 0u; j < rl->alloc_qd; j++) {
             if (rl->slot_inflight[base + j]) { any = true; break; }
         }
-        if (!any) return true;
-        if (k3_striped_io_inflight(rl->ring) == 0u) {
-            for (uint32_t j = 0u; j < rl->alloc_qd; j++) rl->slot_inflight[base + j] = false;
+        if (!any) {
+            if (waited) rl->stats.pf_unmatched_drain_s += (rlens_now_s() - t0);
             return true;
         }
+        if (k3_striped_io_inflight(rl->ring) == 0u) {
+            for (uint32_t j = 0u; j < rl->alloc_qd; j++) rl->slot_inflight[base + j] = false;
+            if (waited) rl->stats.pf_unmatched_drain_s += (rlens_now_s() - t0);
+            return true;
+        }
+        waited = true;
         k3_striped_io_done comps[2u * K3_RLENS_MAX_QD];
         uint16_t got = 0u;
         if (!k3_striped_io_wait(rl->ring, comps, (uint16_t)total_slots, &got, error, error_size)) {
@@ -264,14 +284,15 @@ static bool rlens_prepare_target(k3_engine *engine,
 
     const bool target_is_dsa =
         (engine->model_profile.attention_by_layer[target_layer] == K31_ATTENTION_DSA);
-    const float c = is_d1 ? rl->calib.c_d1[target_cache_layer]
-                          : ((rl->cfg.mode == K3_RLENS_R0_D05 || rl->cfg.mode == K3_RLENS_R0_D1)
-                                 ? rl->calib.c_d05[target_cache_layer]
-                                 : 1.0f);
-    const float *beff = is_d1 ? rl->calib.b_d1[target_cache_layer]
-                              : ((rl->cfg.mode == K3_RLENS_R0_D05 || rl->cfg.mode == K3_RLENS_R0_D1)
-                                     ? rl->calib.b_d05[target_cache_layer]
-                                     : NULL);
+    const bool use_calib = (rl->cfg.mode == K3_RLENS_R0_D05 || rl->cfg.mode == K3_RLENS_R0_D1);
+    const float c = use_calib
+                        ? (is_d1 ? rl->calib.c_d1[target_cache_layer]
+                                 : rl->calib.c_d05[target_cache_layer])
+                        : 1.0f;
+    const float *beff = use_calib
+                            ? (is_d1 ? rl->calib.b_d1[target_cache_layer]
+                                     : rl->calib.b_d05[target_cache_layer])
+                            : NULL;
     const float tau = use_tau_override ? tau_override
                                        : (target_is_dsa ? rl->cfg.tau_dsa : rl->cfg.tau_kda);
     uint32_t qd = qd_override ? qd_override : rl->cfg.qd;
@@ -335,7 +356,9 @@ static bool rlens_submit_prepared(k3_engine *engine, char *error, size_t error_s
         rl->pending_slots[j] = slot;
         rl->pending_experts[j] = rl->prep_experts[j];
         rl->pending_bytes[j] = rl->prep_bytes[j];
+        rl->pending_issuer_rank[j] = (uint8_t)j;
         rl->stats.pf_submitted++;
+        if (j < 3u) rl->stats.pf_rank_submitted[j]++;
         rl->stats.pf_total_bytes += rl->prep_bytes[j];
         if (rl->prep_is_dsa) rl->stats.pf_dsa_submitted++;
         else rl->stats.pf_kda_submitted++;
@@ -374,8 +397,15 @@ extern "C" bool k3_engine_rlens_configure(k3_engine             *engine,
         }
     }
     if (norm.mode == K3_RLENS_B1A_D05 || norm.mode == K3_RLENS_R0_D05 ||
-        norm.mode == K3_RLENS_R0_D1) {
+        norm.mode == K3_RLENS_R0_D1 || norm.mode == K3_RLENS_B1B_D1) {
         if (!rlens_ensure_ring(engine, norm.qd, error, error_size)) {
+            return false;
+        }
+    }
+    if (norm.parity_hash && !rl->parity_logits_host) {
+        rl->parity_logits_host = (uint16_t *)malloc((size_t)K3_ENGINE_VOCAB * sizeof(uint16_t));
+        if (!rl->parity_logits_host) {
+            engine_error(error, error_size, "OOM allocating parity logits buffer");
             return false;
         }
     }
@@ -484,12 +514,15 @@ static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_siz
     } else if (strcmp(mode_env, "r0_d05") == 0) {
         cfg.mode = K3_RLENS_R0_D05;
         cfg.qd = 1u;
+    } else if (strcmp(mode_env, "b1b") == 0 || strcmp(mode_env, "b1b_d1") == 0) {
+        cfg.mode = K3_RLENS_B1B_D1;
+        cfg.qd = 2u;
     } else if (strcmp(mode_env, "r0_d1") == 0 || strcmp(mode_env, "1") == 0 || strcmp(mode_env, "on") == 0) {
         cfg.mode = K3_RLENS_R0_D1;
         cfg.qd = 2u;
     } else {
         engine_error(error, error_size,
-                     "unknown MOONSHINE_RLENS_PREFETCH='%s' (expected off|b1a|r0_d05|r0_d1)",
+                     "unknown MOONSHINE_RLENS_PREFETCH='%s' (expected off|b1a|b1b|r0_d05|r0_d1)",
                      mode_env);
         return false;
     }

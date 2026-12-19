@@ -99,9 +99,41 @@ Every arm below matched `OFF` with **`0/64` token diffs**, **all 5 `k3_engine_st
 | **512-tok continuous decode** (`pos 190→702`, `hit=55.35%`) | `0.5663 t/s` | **`0.6228 t/s` (`+9.98%`)** | **`0.6397 t/s` (`+12.95%`)** | Peak window `0.704 t/s`; `0/512` diffs |
 | **4,863-tok prompt + 256-tok decode** (`pos 4,863→5,119`, `hit=50.29%`) | `0.5255 t/s` | **`0.5771 t/s` (`+9.82%`)** | **`0.5869 t/s` (`+11.69%`)** | Cold-cache decode (`+5.78% / +6.84%` illustrative E2E w/ `309.84 s` prefill); `0/256` diffs |
 
+
+### Controlled 4-Session Counterbalanced Confirmation (`192` paired tok, `slots=54/L`, `1× 990 PRO`, `VmSwap = 0 kB`)
+
+Thresholds were frozen on a disjoint development prompt (`dev_rust_btree`, where `B1b` at `tau=0.07` matched `R0_D1 tau=0.02`'s `~1.013×` byte budget), then confirmed across 4 unseen counterbalanced sessions (cold Go code, cold Apollo prose reversed, matched warm-24 Tools/JSON rotated, and `2,448`-tok prompt crossing `>2048` DSA rotated). All **21/21 confirmation arms** passed full **9-way bit-exact parity** (`0/48` token diffs, `5/5` state digests, ordered routes, ordered router weights, slot-by-slot committed LRU cache state, and all `163,840` BF16 logits on every token, `dr = 0.0 ms/tok`):
+
+| Arm (`fire=1` for `Δ=1.0`, `skip=1`) | Pooled Speed | Pooled Gain | Paired Saved [95% CI, df=3] | Mean `dp95` | Phys Amp (4-sess) |
+|---|---:|---:|---:|---:|---:|
+| **A:** `OFF` (Control) | `0.5221 t/s` | — | — | — | `1.0000×` |
+| **B:** Raw `B1b` `Δ=1.0` `QD=2` (`tau=0.07`, `0 KB`) | `0.5547 t/s` | `+6.25%` | `+112.7 ms/tok` [`+100.3, +125.0`] | `-158.7 ms` | `1.0120–1.0134×` (`1.0125×`) |
+| **C:** **`r=0` `Δ=1.0` `QD=2` (`tau=0.02`, default)** | **`0.5773 t/s`** | **`+10.57%`** | **`+183.1 ms/tok`** [`+169.6, +196.6`] | **`-230.1 ms`** | **`1.0132–1.0153×`** (`1.0143×`) |
+| **D:** `r=0` `Δ=0.5` `QD=2` (`tau=0.02`, common 84L) | `0.5555 t/s` | `+6.40%` | `+115.2 ms/tok` [`+108.8, +121.7`] | `-146.0 ms` | `1.0129–1.0150×` (`1.0138×`) |
+| **E:** `r=0` `Δ=1.0` `QD=1` (`tau=0.02`) | `0.5587 t/s` | `+7.00%` | `+125.4 ms/tok` [`+115.7, +135.0`] | `-148.1 ms` | `1.0065–1.0074×` (`1.0072×`) |
+| **C0:** **`r=0` `Δ=1.0` `QD=2` (`tau=0.00`, opt)** | **`0.5914 t/s`** | **`+13.28%`** | **`+224.5 ms/tok`** [`+217.0, +232.1`] | **`-256.5 ms`** | `1.0407–1.0513×` (`1.0458×`) |
+
+Pairwise component isolation (4/4 sessions unanimous): `330 KB` calibration (`C vs B`) buys **`+70.4 ms/tok`** [`+65.3, +75.6`] (`+4.07%` rel. throughput) at matched `~1.013×` bytes; earlier `Δ=1.0` firing (`C vs D`) buys **`+67.9 ms/tok`** [`+60.5, +75.2`]; the 2nd speculative slot (`C vs E`) buys **`+57.7 ms/tok`** [`+52.9, +62.5`].
+
+### Live Amazon Ergo 1.1T `Δ=1.0` Aligned Compressed Prefix Validation (`tools/ergo_rlens_bench`, `slots=58/L`, `1× 990 PRO`)
+
+Using `ergo_worker_rlens.inc` + `tools/ergo_rlens_bench.cu` + `tools/ergo_fit_r32.py` (2-bank × 1-slot `k3_io_uring`, 4 KiB-aligned compressed prefix read + exactly-once `k3_io_uring_submit_at` suffix assembly into contiguous staging feeding unmodified `ergo_mzg2_store_launch`):
+- **Live `SHADOW_D1` readiness (`-0.02%` overhead, zero speculative I/O):** `prev_miss >= 1` (`n=3,460`) = `2.759 ms` (`p10=2.514, p50=2.724, p90=3.045`); `prev_0miss` (`n=508`) = `2.243 ms` (`p10=2.227, p50=2.244, p90=2.260`).
+- **3-Session Counterbalanced Confirmation (`192` paired tok across unseen Code, Prose reversed, Tools/JSON rotated; 12/12 arms `EXACT PASS`: `0/64` diffs, `maxL = 0.000000` across all `262,144` logits, `kv=OK`, `step3=OK`, `VmSwap=0`, `dr=0.0 ms/tok`):**
+
+| Ergo Arm (`slots=58/L`, `1× 990 PRO`) | Pooled Speed | Pooled Gain | Paired Saved [95% CI, df=2] | Mean `dp95` | Phys Amp (3-sess) |
+|---|---:|---:|---:|---:|---:|
+| `OFF` (Control) | `1.2882 t/s` | — | — | — | `1.0000×` |
+| `B1B_D1` (`0 KB`, `Pref-60%`, `tau=0.085`) | `1.3800 t/s` | `+7.13%` | `+51.6 ms/tok` [`+50.1, +53.2`] | `-72.3 ms` | `1.0221–1.0249×` (`1.0233×`) |
+| **`R32_D1` (`34 MB`, `Pref-50%`, `tau=0.035`)** | **`1.4186 t/s`** | **`+10.13%`** | **`+71.4 ms/tok`** [`+68.3, +74.5`] | **`-88.1 ms`** | **`1.0156–1.0196×`** (`1.0176×`, `≤1.02×`!) |
+| **`R32_D1` (`34 MB`, `Pref-60%`, `tau=0.035`)** | **`1.4314 t/s`** | **`+11.12%`** | **`+77.7 ms/tok`** [`+75.8, +79.5`] | **`-99.9 ms`** | `1.0187–1.0236×` (`1.0211×`) |
+| **`R32_D1` (`34 MB`, `Pref-60%`, `tau=0.00`)** | **`1.4760 t/s`** | **`+14.58%`** | **`+98.8 ms/tok`** [`+96.0, +101.6`] | **`-109.7 ms`** | `1.0677–1.0699×` (`1.0692×`) |
+
+`Logit-Res r=32` beats raw `B1b` by **`+26.0 ms/tok`** [`+25.5, +26.5`] (`+3.73%` rel. throughput) at `Pref-60%` and **`+19.7 ms/tok`** [`+17.9, +21.6`] even at stricter `Pref-50%` (`1.0176×` vs `1.0233×`).
+
 ### Scope & Open Controls
 - Validated on single-stream decode (`B=1`), `1×` Gen4 NVMe, through `5,119` tokens; multi-drive striped K3.1 and natural warm-prefill multi-session qualification remain open.
-- A controlled live comparison against zero-calibration `B1b Δ=1.0 QD=2` at equal physical bytes (to isolate calibration's live share beyond the offline `9.4% → 35.1%` `R@P80` lift) remains a planned follow-up experiment.
+- Multi-drive striped `2×` NVMe K3.1 and Ergo live validation, plus `B > 1` continuous batching, remain future qualification.
 
 ---
 
