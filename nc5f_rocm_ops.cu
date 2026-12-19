@@ -223,25 +223,80 @@ void f32_gemv_bf16_in_kernel(float          *out,
     }
 }
 
-/* 8. Exact Flash top-K router (selection = logits + bias; weight = sigmoid(logits) norm * scale). */
-__global__ void router_top10_f32_kernel(uint16_t    *out_ids,
-                                        float       *out_weights,
-                                        const float *logits,
-                                        const float *bias,
-                                        uint32_t     n_experts,
-                                        uint32_t     top_k,
-                                        float        scale)
+/* 8. Exact Flash top-K router (parallel 256-thread register-resident argmax, bit-exact tiebreak). */
+__global__ __launch_bounds__(256)
+void router_top10_f32_kernel(uint16_t    *out_ids,
+                             float       *out_weights,
+                             const float *logits,
+                             const float *bias,
+                             uint32_t     n_experts,
+                             uint32_t     top_k,
+                             float        scale)
 {
-    /* Single 256-thread block over 512 experts (2 experts/thread) -> <5 us. */
-    __shared__ float s_sel[512];
-    __shared__ float s_log[512];
+    __shared__ float    s_val[8];
+    __shared__ uint32_t s_idx[8];
+    __shared__ uint32_t s_pick;
+    __shared__ float    s_log[512];
     const uint32_t tid = threadIdx.x;
-    for (uint32_t i = tid; i < n_experts; i += blockDim.x) {
-        const float lg = logits[i];
-        s_log[i] = lg;
-        s_sel[i] = bias ? (lg + bias[i]) : lg;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    if (n_experts <= 512u) {
+        const uint32_t i0 = tid;
+        const uint32_t i1 = tid + 256u;
+        float v0 = -FLT_MAX;
+        float v1 = -FLT_MAX;
+        if (i0 < n_experts) {
+            const float lg = logits[i0];
+            s_log[i0] = lg;
+            v0 = bias ? (lg + bias[i0]) : lg;
+        }
+        if (i1 < n_experts) {
+            const float lg = logits[i1];
+            s_log[i1] = lg;
+            v1 = bias ? (lg + bias[i1]) : lg;
+        }
+        __syncthreads();
+
+        float wsum = 0.0f;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            float bv = v0;
+            uint32_t bi = i0;
+            if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; }
+            for (int d = 16; d > 0; d >>= 1) {
+                const float ov = __shfl_xor(bv, d, 32);
+                const uint32_t oi_l = __shfl_xor(bi, d, 32);
+                if (ov > bv || (ov == bv && oi_l < bi)) { bv = ov; bi = oi_l; }
+            }
+            if (lane == 0u) { s_val[wid] = bv; s_idx[wid] = bi; }
+            __syncthreads();
+            if (wid == 0u) {
+                float wv = (lane < 8u) ? s_val[lane] : -FLT_MAX;
+                uint32_t wi = (lane < 8u) ? s_idx[lane] : 0xffffffffu;
+                for (int d = 4; d > 0; d >>= 1) {
+                    const float ov = __shfl_xor(wv, d, 32);
+                    const uint32_t oi_l = __shfl_xor(wi, d, 32);
+                    if (ov > wv || (ov == wv && oi_l < wi)) { wv = ov; wi = oi_l; }
+                }
+                if (lane == 0u) {
+                    s_pick = wi;
+                    out_ids[k] = static_cast<uint16_t>(wi);
+                    const float prob = 1.0f / (1.0f + expf(-s_log[wi]));
+                    out_weights[k] = prob;
+                    wsum += prob;
+                }
+            }
+            __syncthreads();
+            const uint32_t picked = s_pick;
+            if (i0 == picked) v0 = -FLT_MAX;
+            if (i1 == picked) v1 = -FLT_MAX;
+        }
+        if (tid == 0u) {
+            const float norm = (wsum > 0.0f) ? (scale / wsum) : 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) out_weights[k] *= norm;
+        }
+        return;
     }
-    __syncthreads();
 
     if (tid == 0u) {
         float wsum = 0.0f;
@@ -249,22 +304,19 @@ __global__ void router_top10_f32_kernel(uint16_t    *out_ids,
             uint32_t best_i = 0u;
             float best_v = -FLT_MAX;
             for (uint32_t e = 0u; e < n_experts; ++e) {
-                const float v = s_sel[e];
-                if (v > best_v) {
-                    best_v = v;
-                    best_i = e;
-                }
+                bool used = false;
+                for (uint32_t p = 0u; p < k; ++p) if (out_ids[p] == e) { used = true; break; }
+                if (used) continue;
+                const float v = bias ? (logits[e] + bias[e]) : logits[e];
+                if (v > best_v) { best_v = v; best_i = e; }
             }
-            s_sel[best_i] = -FLT_MAX;
             out_ids[k] = static_cast<uint16_t>(best_i);
-            const float prob = 1.0f / (1.0f + expf(-s_log[best_i]));
+            const float prob = 1.0f / (1.0f + expf(-logits[best_i]));
             out_weights[k] = prob;
             wsum += prob;
         }
         const float norm = (wsum > 0.0f) ? (scale / wsum) : 0.0f;
-        for (uint32_t k = 0u; k < top_k; ++k) {
-            out_weights[k] *= norm;
-        }
+        for (uint32_t k = 0u; k < top_k; ++k) out_weights[k] *= norm;
     }
 }
 
@@ -1101,36 +1153,53 @@ void nc5f_q8_128_gemv_f32_kernel(float          *out,
     }
 }
 
-__global__ void nc5f_argmax_f32_kernel(uint32_t    *out_idx,
-                                       float       *out_val,
-                                       const float *logits,
-                                       uint32_t     count)
+__global__ __launch_bounds__(1024)
+void nc5f_argmax_f32_kernel(uint32_t    *out_idx,
+                            float       *out_val,
+                            const float *logits,
+                            uint32_t     count)
 {
-    __shared__ float    s_val[256];
-    __shared__ uint32_t s_idx[256];
+    __shared__ float    s_val[32];
+    __shared__ uint32_t s_idx[32];
     const uint32_t tid = threadIdx.x;
+    const uint32_t quads = count >> 2;
+    const float4 *lb4 = reinterpret_cast<const float4 *>(logits);
     float best_v = -FLT_MAX;
     uint32_t best_i = 0u;
-    for (uint32_t i = tid; i < count; i += blockDim.x) {
+    for (uint32_t q = tid; q < quads; q += 1024u) {
+        const float4 v4 = lb4[q];
+        const uint32_t base = q << 2;
+        if (v4.x > best_v || (v4.x == best_v && base      < best_i)) { best_v = v4.x; best_i = base; }
+        if (v4.y > best_v || (v4.y == best_v && base + 1u < best_i)) { best_v = v4.y; best_i = base + 1u; }
+        if (v4.z > best_v || (v4.z == best_v && base + 2u < best_i)) { best_v = v4.z; best_i = base + 2u; }
+        if (v4.w > best_v || (v4.w == best_v && base + 3u < best_i)) { best_v = v4.w; best_i = base + 3u; }
+    }
+    for (uint32_t i = (quads << 2) + tid; i < count; i += 1024u) {
         const float v = logits[i];
-        if (v > best_v) { best_v = v; best_i = i; }
+        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
     }
-    s_val[tid] = best_v;
-    s_idx[tid] = best_i;
+    for (int d = 16; d > 0; d >>= 1) {
+        const float ov = __shfl_xor(best_v, d, 32);
+        const uint32_t oi = __shfl_xor(best_i, d, 32);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if ((tid & 31u) == 0u) {
+        s_val[tid >> 5] = best_v;
+        s_idx[tid >> 5] = best_i;
+    }
     __syncthreads();
-    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            if (s_val[tid + s] > s_val[tid] ||
-                (s_val[tid + s] == s_val[tid] && s_idx[tid + s] < s_idx[tid])) {
-                s_val[tid] = s_val[tid + s];
-                s_idx[tid] = s_idx[tid + s];
-            }
+    if (tid < 32u) {
+        best_v = s_val[tid];
+        best_i = s_idx[tid];
+        for (int d = 16; d > 0; d >>= 1) {
+            const float ov = __shfl_xor(best_v, d, 32);
+            const uint32_t oi = __shfl_xor(best_i, d, 32);
+            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
         }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        *out_idx = s_idx[0];
-        if (out_val) *out_val = s_val[0];
+        if (tid == 0u) {
+            *out_idx = best_i;
+            if (out_val) *out_val = best_v;
+        }
     }
 }
 
@@ -1156,7 +1225,7 @@ extern "C" bool nc5f_rocm_argmax_f32(uint32_t    *out_index,
                                      uint32_t     count,
                                      void        *stream)
 {
-    hipLaunchKernelGGL(nc5f_argmax_f32_kernel, dim3(1u), dim3(256u), 0,
+    hipLaunchKernelGGL(nc5f_argmax_f32_kernel, dim3(1u), dim3(1024u), 0,
                        static_cast<hipStream_t>(stream),
                        out_index, out_value, logits_f32, count);
     return hipGetLastError() == hipSuccess;

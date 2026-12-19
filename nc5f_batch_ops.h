@@ -127,6 +127,36 @@ bool nc5f_rocm_argmax_f32_batch(uint32_t    *out_ids_B,
                                 uint32_t     vocab_size,
                                 void        *stream);
 
+/* Fused register-resident GDP batch (B = 1..4) with optional direct-from-VGPR rollback snapshots! */
+bool nc5f_rocm_gdp_conv1d_silu_batch_snap(float          *conv_out_BxC,
+                                          float          *conv_state_3xC,
+                                          float          *snap0_or_null,
+                                          float          *snap1_or_null,
+                                          float          *snap2_or_null,
+                                          const uint16_t *q_BxQ,
+                                          const uint16_t *k_BxK,
+                                          const uint16_t *v_BxV,
+                                          const float    *conv_w_Cx4,
+                                          uint32_t        B,
+                                          void           *stream);
+
+bool nc5f_rocm_gdp_delta_batch_snap(uint16_t       *out_BxInner,
+                                    float          *state_Hx64x128,
+                                    float          *snap0_or_null,
+                                    float          *snap1_or_null,
+                                    float          *snap2_or_null,
+                                    const float    *conv_out_BxC,
+                                    const uint16_t *alpha_BxH,
+                                    const uint16_t *beta_Bx3H,
+                                    const uint16_t *gate_BxInner,
+                                    const float    *ssm_a_H,
+                                    const float    *ssm_dt_bias_H,
+                                    const float    *ssm_norm_Inner,
+                                    uint32_t        B,
+                                    float           decay_min,
+                                    float           rms_eps,
+                                    void           *stream);
+
 /* MTP blk.52 helpers */
 bool nc5f_rocm_mtp_concat_enorm_hnorm_bf16(uint16_t       *out_2H_bf16,
                                            const uint16_t *token_embd_bf16,

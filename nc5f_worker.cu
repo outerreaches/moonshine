@@ -1117,6 +1117,7 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         nc5f_worker_destroy(w);
         return false;
     }
+    memset(w->mzg2_err_h, 0, NC5F_MOE_LAYER_COUNT * NC5F_ROUTED_EXPERTS_PER_LAYER * sizeof(uint32_t));
 
     const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
     const size_t ssm_bytes = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
@@ -1258,10 +1259,6 @@ static bool hc_read_norm_dispatch(uint16_t *out_bf16, float *out_f32_opt,
                                   const float *streams, const float *hc_read, const float *norm_w,
                                   uint32_t B, hipStream_t s)
 {
-    if (B == 1u) {
-        return nc5f_rocm_hc_read_rmsnorm(out_bf16, out_f32_opt, streams, hc_read, norm_w,
-                                         NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
-    }
     return nc5f_rocm_hc_read_rmsnorm_batch(out_bf16, out_f32_opt, streams, hc_read, norm_w,
                                            B, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
 }
@@ -1301,33 +1298,34 @@ static bool run_attention_block_batch(nc5f_worker *w,
             set_err(error, error_size, "GDP projections failed L%u", layer);
             return false;
         }
-        const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
-        const size_t ssm_bytes = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
-        for (uint32_t b = 0u; b < B; ++b) {
+        if (B == 1u) {
             if (!nc5f_rocm_gdp_conv1d_silu_f32(w->gdp_conv_out, w->gdp_conv_state[gi],
-                                               w->gdp_q + static_cast<uint64_t>(b) * NC5F_GDP_Q_DIM,
-                                               w->gdp_k + static_cast<uint64_t>(b) * NC5F_GDP_K_DIM,
-                                               w->gdp_v + static_cast<uint64_t>(b) * NC5F_GDP_V_DIM,
-                                               lw.ssm_conv1d, s) ||
-                !nc5f_rocm_gdp_delta_step_bf16(w->gdp_out + static_cast<uint64_t>(b) * NC5F_GDP_INNER_SIZE,
-                                               w->gdp_ssm_state[gi],
-                                               w->gdp_conv_out,
-                                               w->gdp_alpha + static_cast<uint64_t>(b) * NC5F_GDP_HEAD_COUNT,
-                                               w->gdp_beta + static_cast<uint64_t>(b) * NC5F_GDP_HEAD_COUNT * NC5F_GDP_HOUSEHOLDER_R,
-                                               w->gdp_gate + static_cast<uint64_t>(b) * NC5F_GDP_INNER_SIZE,
+                                               w->gdp_q, w->gdp_k, w->gdp_v, lw.ssm_conv1d, s) ||
+                !nc5f_rocm_gdp_delta_step_bf16(w->gdp_out, w->gdp_ssm_state[gi], w->gdp_conv_out,
+                                               w->gdp_alpha, w->gdp_beta, w->gdp_gate,
                                                lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
                                                NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s)) {
-                set_err(error, error_size, "GDP recurrence failed L%u b=%u", layer, b);
+                set_err(error, error_size, "GDP recurrence failed L%u", layer);
                 return false;
             }
-            if (save_snapshots && b + 1u < B) {
-                if (hipMemcpyAsync(w->gdp_conv_snap[b][gi], w->gdp_conv_state[gi], conv_bytes,
-                                   hipMemcpyDeviceToDevice, s) != hipSuccess ||
-                    hipMemcpyAsync(w->gdp_ssm_snap[b][gi], w->gdp_ssm_state[gi], ssm_bytes,
-                                   hipMemcpyDeviceToDevice, s) != hipSuccess) {
-                    set_err(error, error_size, "GDP snapshot copy failed L%u b=%u", layer, b);
-                    return false;
-                }
+        } else {
+            float *cs0 = (save_snapshots && B > 1u) ? w->gdp_conv_snap[0][gi] : nullptr;
+            float *cs1 = (save_snapshots && B > 2u) ? w->gdp_conv_snap[1][gi] : nullptr;
+            float *cs2 = (save_snapshots && B > 3u) ? w->gdp_conv_snap[2][gi] : nullptr;
+            float *ss0 = (save_snapshots && B > 1u) ? w->gdp_ssm_snap[0][gi] : nullptr;
+            float *ss1 = (save_snapshots && B > 2u) ? w->gdp_ssm_snap[1][gi] : nullptr;
+            float *ss2 = (save_snapshots && B > 3u) ? w->gdp_ssm_snap[2][gi] : nullptr;
+            if (!nc5f_rocm_gdp_conv1d_silu_batch_snap(w->gdp_conv_out, w->gdp_conv_state[gi],
+                                                      cs0, cs1, cs2,
+                                                      w->gdp_q, w->gdp_k, w->gdp_v,
+                                                      lw.ssm_conv1d, B, s) ||
+                !nc5f_rocm_gdp_delta_batch_snap(w->gdp_out, w->gdp_ssm_state[gi],
+                                                ss0, ss1, ss2,
+                                                w->gdp_conv_out, w->gdp_alpha, w->gdp_beta, w->gdp_gate,
+                                                lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                                                B, NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s)) {
+                set_err(error, error_size, "GDP fused batch recurrence failed L%u B=%u", layer, B);
+                return false;
             }
         }
         if (!static_gemm_bf16(lw.attn_output, w->attn_out_bf16, w->gdp_out, B, s)) {
@@ -1655,7 +1653,7 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
     nc5f_step_stats st{};
     hipStream_t s = w->stream;
 
-    memset(w->mzg2_err_h, 0, NC5F_MOE_LAYER_COUNT * NC5F_ROUTED_EXPERTS_PER_LAYER * sizeof(uint32_t));
+    /* Only zero MZG2 error slots for layers that actually have misses (skip 100 KB memset on all-hit steps). */
 
     if (B == 1u) {
         if (!nc5f_rocm_embed_init_hc(w->streams_f32, w->token_embd_bf16, token_ids[0], NC5F_HIDDEN_SIZE, s)) {
@@ -1711,13 +1709,10 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
                 set_err(error, error_size, "router gemm failed L%u", l);
                 return false;
             }
-            const bool rt_ok = (B == 1u)
-                ? nc5f_rocm_router_top10_f32(w->top10_ids_d, w->top10_w_d, w->router_logits_f32,
-                                             lw.exp_probs_b, NC5F_ROUTED_EXPERTS_PER_LAYER,
-                                             NC5F_EXPERTS_PER_TOKEN, NC5F_EXPERT_WEIGHTS_SCALE, s)
-                : nc5f_rocm_router_top10_batch(w->top10_ids_d, w->top10_w_d, w->router_logits_f32,
-                                               lw.exp_probs_b, B, NC5F_ROUTED_EXPERTS_PER_LAYER,
-                                               NC5F_EXPERTS_PER_TOKEN, NC5F_EXPERT_WEIGHTS_SCALE, s);
+            const bool rt_ok = nc5f_rocm_router_top10_batch(
+                w->top10_ids_d, w->top10_w_d, w->router_logits_f32,
+                lw.exp_probs_b, B, NC5F_ROUTED_EXPERTS_PER_LAYER,
+                NC5F_EXPERTS_PER_TOKEN, NC5F_EXPERT_WEIGHTS_SCALE, s);
             if (!rt_ok || hipEventRecord(w->router_ev, s) != hipSuccess) {
                 set_err(error, error_size, "router top10/event failed L%u", l);
                 return false;
@@ -1759,6 +1754,10 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
                 return false;
             }
             wave0_count = (n_miss > kStagingSlots) ? kStagingSlots : n_miss;
+            if (n_miss > 0u) {
+                memset(w->mzg2_err_h + static_cast<size_t>(moe_idx) * kMaxUnique, 0,
+                       static_cast<size_t>(n_miss) * sizeof(uint32_t));
+            }
             if (wave0_count > 0u) {
                 if (!submit_miss_wave(w, l, uniq, acc, miss_uniq, 0u, wave0_count,
                                       misses, &wave0_sqes, &st, error, error_size)) {
@@ -1835,6 +1834,10 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
                 }
             }
             for (uint32_t off = 0u; off < n_miss; off += kStagingSlots) {
+                if (off == 0u && n_miss > 0u) {
+                    memset(w->mzg2_err_h + static_cast<size_t>(moe_idx) * kMaxUnique, 0,
+                           static_cast<size_t>(n_miss) * sizeof(uint32_t));
+                }
                 if (off > 0u && hipStreamSynchronize(s) != hipSuccess) {
                     ergo_expert_cache_abort(w->cache);
                     return false;
@@ -1850,13 +1853,10 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
             if (!ergo_expert_cache_commit(w->cache, error, error_size)) return false;
         }
 
-        const bool sum_ok = (B == 1u)
-            ? nc5f_rocm_sum10_rmsnorm_f32_to_bf16(w->latent_norm_bf16, w->latent_accum_f32,
-                                                  lw.ffn_routed_norm, NC5F_MOE_LATENT_SIZE,
-                                                  NC5F_EXPERTS_PER_TOKEN, NC5F_RMS_NORM_EPS, s)
-            : nc5f_rocm_sum10_rmsnorm_batch(w->latent_norm_bf16, w->latent_accum_f32,
-                                            lw.ffn_routed_norm, B, NC5F_MOE_LATENT_SIZE,
-                                            NC5F_EXPERTS_PER_TOKEN, NC5F_RMS_NORM_EPS, s);
+        const bool sum_ok = nc5f_rocm_sum10_rmsnorm_batch(
+            w->latent_norm_bf16, w->latent_accum_f32,
+            lw.ffn_routed_norm, B, NC5F_MOE_LATENT_SIZE,
+            NC5F_EXPERTS_PER_TOKEN, NC5F_RMS_NORM_EPS, s);
         if (!sum_ok ||
             !static_gemm_bf16(lw.ffn_latent_up, w->ffn_out_bf16, w->latent_norm_bf16, B, s) ||
             !nc5f_rocm_add_bf16(w->ffn_out_bf16, w->ffn_out_bf16, w->shared_out_bf16, B * NC5F_HIDDEN_SIZE, s) ||
@@ -1907,9 +1907,11 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
     }
 
     if (st.mzg2_misses > 0u) {
-        for (uint32_t ei = 0u; ei < NC5F_MOE_LAYER_COUNT * NC5F_ROUTED_EXPERTS_PER_LAYER; ++ei) {
+        for (uint32_t ei = 0u; ei < NC5F_MOE_LAYER_COUNT * kMaxUnique; ++ei) {
             if (w->mzg2_err_h[ei] != 0u) {
-                set_err(error, error_size, "MZG2 GPU decode error_flags=0x%x slot=%u", w->mzg2_err_h[ei], ei);
+                const uint32_t flags = w->mzg2_err_h[ei];
+                w->mzg2_err_h[ei] = 0u;
+                set_err(error, error_size, "MZG2 GPU decode error_flags=0x%x slot=%u", flags, ei);
                 return false;
             }
         }
@@ -2530,7 +2532,7 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
     hipStream_t s = w->stream;
     const uint32_t pos0 = w->seq_pos;
 
-    memset(w->mzg2_err_h, 0, NC5F_MOE_LAYER_COUNT * NC5F_ROUTED_EXPERTS_PER_LAYER * sizeof(uint32_t));
+    /* Only zero MZG2 error slots for layers that actually have misses (skip 100 KB memset on all-hit steps). */
 
     bool has_override = false;
     if (embd_overrides_opt) {
@@ -2640,6 +2642,8 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
         const uint32_t wave0_count = (n_miss > kStagingSlots) ? kStagingSlots : n_miss;
         uint32_t wave0_sqes = 0u;
         if (wave0_count > 0u) {
+            memset(w->mzg2_err_h + static_cast<size_t>(moe_idx) * NC5F_ROUTED_EXPERTS_PER_LAYER, 0,
+                   static_cast<size_t>(n_miss) * sizeof(uint32_t));
             if (!submit_chunk_miss_wave(w, l, uniq, acc, miss_uniq, 0u, wave0_count,
                                         misses, &wave0_sqes, &st, error, error_size)) {
                 ergo_expert_cache_abort(w->cache);
@@ -2731,7 +2735,9 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
     if (st.mzg2_misses > 0u) {
         for (uint32_t ei = 0u; ei < NC5F_MOE_LAYER_COUNT * NC5F_ROUTED_EXPERTS_PER_LAYER; ++ei) {
             if (w->mzg2_err_h[ei] != 0u) {
-                set_err(error, error_size, "prefill MZG2 decode error_flags=0x%x slot=%u", w->mzg2_err_h[ei], ei);
+                const uint32_t flags = w->mzg2_err_h[ei];
+                w->mzg2_err_h[ei] = 0u;
+                set_err(error, error_size, "prefill MZG2 decode error_flags=0x%x slot=%u", flags, ei);
                 return false;
             }
         }

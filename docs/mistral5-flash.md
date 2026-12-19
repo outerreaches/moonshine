@@ -129,6 +129,15 @@ python3 tools/nc5f_extract_static.py \
 | **128 GiB** (`Q8`, `slots=218/L`, raw GGUF) | Unseen `prose` (`512t`, `K=2`) | `10.12 t/s` (`B=4`) | **`10.08 t/s`** *(recommend `212/L` for `0` swap)* | `95.79%` | `40/40` exact (`VmSwap=1.7M`) |
 | **128 GiB** (`Q8`, `slots=218/L`, raw GGUF) | `4,107`-tok prompt + `128t` (`K=2`) | **`37.22 t/s`** (`B=64`) | **`6.60` / `6.84 t/s`** steady | `85.19%` | `VmSwap = 0 KiB` |
 
+### Kernel & MTP Fast-Path Pass (`nc5f_batch_ops` / `nc5f_fast_gemv` / `nc5f_rocm_ops`)
+
+Shape-dispatched 128-bit `uint4` Q8_128 & BF16 GEMM/GEMV (`cols > 2048` → `242–266 GB/s`; `cols <= 2048` → `504–733 GB/s`), hoisted LDS-LUT MXFP4 grouped UP/DOWN (`float2 s_lut2[256]` + `s_lut[16]`), parallel 256-thread register-resident top-10 router, single-pass `float4` wave32-shuffle RMSNorm (`hc_read` & `sum10`), and fused register-resident `gdp_conv1d_silu_batch_snap` / `gdp_delta_batch_snap` (eliminating 240 rollback `hipMemcpyAsync` launches/step) yield the following verified bit-exact gains (`--test-batch-exact`: `B=4 vs B=1 max_abs_logit_diff = 0.000000`, `Rollback max_abs_leak = 0.000000`, `40/40` exact vs `llama.cpp`, `VmSwap = 0 KiB`):
+
+| Host / Profile (`--static-q8`, `--mtp-sweep --batch-prefill`) | `K=0` (`B=1` warm) | `K=1` warm | `K=2` warm (ALL / STEADY) | `K=3` STEADY | `K=2` unseen STEADY | Warm Prefill (`46t`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **192 GiB** (`352/L`, full MZG2) | `9.99 →` **`10.97 t/s`** (`+9.8%`, `97.8%` BW roofline) | `13.69 →` **`15.37 t/s`** (`+12.3%`) | `15.11/15.65 →` **`17.18 / 17.78 t/s`** (`+13.7%`) | `14.93 →` **`16.80 t/s`** (`+12.5%`) | `10.31 →` **`10.89 t/s`** (`+5.6%`) | `72.4 →` **`77.2 t/s`** (`+6.7%`) |
+| **128 GiB** (`204/L`, partial MZG2) | `9.69 →` **`10.62 t/s`** (`+9.6%`) | — | `14.74/15.25 →` **`16.65 / 17.23 t/s`** (`+13.0%`) | `14.17 →` **`15.58 t/s`** (`+10.0%`) | `8.04 →` **`8.32 t/s`** (`+3.5%`) | — |
+
 Key exactness gates:
 - **GDP 3-snapshot rollback zero-leakage:** `max_abs_leak = 0.000000` across all `262,144` logits.
 - **Multi-turn GDP + DSA KV prefix reuse:** `max_abs_logit_diff = 0.000000` across all `262,144` logits and `40/40` exact tokens for live 0-copy reuse, B=1 GDP checkpoint restore, and chunk-64 GDP checkpoint restore.
