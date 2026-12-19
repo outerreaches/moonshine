@@ -129,6 +129,7 @@ K3_OBJS := \
 	k3_static_store.o \
 	k3_static_layout.o \
 	k3_expert_cache.o \
+	k3_rlens_math.o \
 	ergo_expert_cache.o \
 	k3_io_uring.o \
 	k3_striped_io.o \
@@ -152,6 +153,7 @@ K3_OBJS := \
 
 PORTABLE_CPU_TESTS := \
 	tests/test_k3_expert_cache \
+	tests/test_k3_rlens \
 	tests/test_k3_bundle \
 	tests/test_k3_prefix_reuse \
 	tests/test_k3_prefix_bundle \
@@ -342,7 +344,7 @@ tests: $(ALL_TESTS)
 	$(HIPCC) $(HIPFLAGS) -I. -c -o $@ $<
 
 k3_engine.o: k3_engine.cu k3_engine_state.inc k3_engine_prefill.inc \
-	k3_engine_ep.inc k3_engine.h \
+	k3_engine_ep.inc k3_engine_rlens.inc k3_engine.h k3_rlens_math.h \
 	k3_bundle.h k3_prefill.h k3_static_store.h k3_expert_cache.h \
 	ergo_expert_cache.h k3_io_uring.h k3_striped_io.h k3_tp.h \
 	k3_mzg.h k3_mzg2.h k3_rocm_ops.h k3_safetensors.h
@@ -977,6 +979,13 @@ tests/test_k31_dsa_memory: tests/test_k31_dsa_memory.o k31_dsa_memory.o
 tests/test_k31_model: tests/test_k31_model.o k31_model.o k3_json.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+k3_rlens_math.o: CFLAGS += -fno-fast-math
+k3_rlens_math.o: k3_rlens_math.c k3_rlens_math.h
+tests/test_k3_rlens.o: CFLAGS += -fno-fast-math
+tests/test_k3_rlens.o: tests/test_k3_rlens.c k3_rlens_math.h
+tests/test_k3_rlens: tests/test_k3_rlens.o k3_rlens_math.o
+	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ -lm
+
 tests/test_k3_expert_cache: tests/test_k3_expert_cache.o k3_expert_cache.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -1112,6 +1121,10 @@ tools/k3_tp_follower.o: tools/k3_tp_follower.cu k3_tp.h k3_striped_io.h \
 	k3_mzg2.h k3_bundle.h k3_rocm_ops.h
 tools/k3_tp_follower: tools/k3_tp_follower.o libmoonshine.a
 	$(HIPCC) $(HIPFLAGS) -o $@ tools/k3_tp_follower.o libmoonshine.a $(ROCM_LDLIBS)
+
+tools/k3_rlens_bench.o: tools/k3_rlens_bench.c k3_engine.h k3_rlens_math.h k3_tokenizer.h
+tools/k3_rlens_bench: tools/k3_rlens_bench.o libmoonshine.a
+	$(HIPCC) $(HIPFLAGS) -o $@ tools/k3_rlens_bench.o libmoonshine.a $(ROCM_LDLIBS) $(ICU_LDLIBS)
 
 $(ROCM_TESTS): %: %.o libmoonshine.a
 	$(HIPCC) $(HIPFLAGS) -o $@ $< libmoonshine.a $(ROCM_LDLIBS)
@@ -1565,6 +1578,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 	./tests/test_ergo_attention
 	./tests/test_ergo_expert_cache
 	./tests/test_k3_expert_cache
+	./tests/test_k3_rlens
 	./tests/test_k3_bundle
 	./tests/test_k3_safetensors_file
 	./tests/test_k3_sha256
@@ -1778,6 +1792,7 @@ clean:
 		k3_chat_cli.o k3_server.o k3_server_slot.o k3_q8_codec.o \
 		tools/transcode_mzg2_layer tools/transcode_mzg2_layer.o \
 		tools/bench_k31_dsa tools/bench_k31_dsa.o \
+		tools/k3_rlens_bench tools/k3_rlens_bench.o \
 		tools/screen_static_q8 tools/screen_static_q8.o \
 		tools/ergo_m3_parity tools/ergo_m3_parity.o \
 		tools/transcode_ergo_mzg2_layer tools/transcode_ergo_mzg2_layer.o \

@@ -124,6 +124,10 @@ python3 tools/nc5f_extract_static.py \
 | **192 GiB** (`nc5f_server`, `Q8`, `slots=352/L`) | Lossless sampling SSE (`temp=0.6`, `top_p=0.95`, `top_k=40`) | `44.1 t/s` | **`13.29–13.45 t/s`** (`12.40` vs `9.57` bench, `+29.6–39%`) | `98.8%` | `200K`-trial `TV=0.00104`, `VmSwap=0` |
 | **192 GiB** (`nc5f_server`, `Q8`, `slots=360/L`) | Live 7/7 HTTP+SSE+Tools E2E | **`69.7 t/s`** (`2,664` tok) | **`15.72–16.57 t/s`** | `97.9–99.1%` | 7/7 PASS, `VmSwap=0` |
 | **128 GiB** (`Q8`, `slots=204/L`, 12 MZG2) | Unseen `prose` (`128t`) | `8.83 t/s` (`B=4`) | **`9.78 t/s`** (`+11.9%` Shortcut-MoE) | `96.25%` | **`40/40` exact** |
+| **128 GiB** (`BF16`, `slots=184/L`, raw GGUF) | `prose` warm / unseen (`128t`) | `7.12 t/s` (`B=4`) | `8.33` / `6.90 t/s` (`K=2`) | `95.4` / `91.3%` | **`40/40` exact** |
+| **128 GiB** (`Q8`, `slots=218/L`, raw GGUF) | `prose` warm / unseen (`128t`) | `10.12 t/s` (`B=4`) | **`10.86`** / **`9.24 t/s`** (`+30–34%` vs BF16) | `96.3` / `93.9%` | **`40/40` exact** |
+| **128 GiB** (`Q8`, `slots=218/L`, raw GGUF) | Unseen `prose` (`512t`, `K=2`) | `10.12 t/s` (`B=4`) | **`10.08 t/s`** *(recommend `212/L` for `0` swap)* | `95.79%` | `40/40` exact (`VmSwap=1.7M`) |
+| **128 GiB** (`Q8`, `slots=218/L`, raw GGUF) | `4,107`-tok prompt + `128t` (`K=2`) | **`37.22 t/s`** (`B=64`) | **`6.60` / `6.84 t/s`** steady | `85.19%` | `VmSwap = 0 KiB` |
 
 Key exactness gates:
 - **GDP 3-snapshot rollback zero-leakage:** `max_abs_leak = 0.000000` across all `262,144` logits.

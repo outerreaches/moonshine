@@ -504,6 +504,38 @@ from recorded common-prefix/anchor positions; it cannot infer semantic reuse.
 See [Operational logging](docs/observability.md) and
 [Offline decode-cache analysis](docs/offline-decode-cache-analysis.md).
 
+### Residual R-Lens speculative expert prefetching (K3.1)
+
+Moonshine includes an opt-in, strictly bit-exact (`0.000000` output drift)
+Residual R-Lens speculative NVMe prefetcher for Kimi K3.1 Pro
+(`k3_rlens_math.{h,c}`, `k3_engine_rlens.inc`, `tests/test_k3_rlens.c`,
+`tools/k3_rlens_bench.c`), inspired by
+[`stdlogits/neuron-lens`](https://github.com/stdlogits/neuron-lens). It uses a
+`330 KB` closed-form logit-space calibration over the model's frozen routers,
+a double-buffered non-evicting `io_uring` staging ring (`70.2 MiB` at `QD=2`),
+and zero-bubble NVMe tail backfill (`fire_at_inflight=1`) to overlap next-layer
+expert reads with attention and GPU tails while leaving LRU residency, MZG2
+integrity checks, and outputs bit-identical.
+
+```sh
+make tests/test_k3_rlens && ./tests/test_k3_rlens
+make tools/k3_rlens_bench
+./tools/k3_rlens_bench --model "$MOONSHINE_BUNDLE" --calibrate ./k3_rlens_r0.bin --slots 54 --tokens 64
+
+MOONSHINE_RLENS_PREFETCH=r0_d1 MOONSHINE_RLENS_CALIB=./k3_rlens_r0.bin \
+  ./moonshine-server "$MOONSHINE_BUNDLE" --host 127.0.0.1 --port 8080 --api-key "$MOONSHINE_API_KEY"
+```
+
+On 192 GiB `gfx1151` (`slots=54/L`, `1×` Gen4 NVMe, `VmSwap=0`), the default
+conservative operating point (`MOONSHINE_RLENS_TAU=0.02`, `1.016×` physical
+reads) delivered `+10.32%` (`64t` promoted audit with `fire=1`) and
+`+9.98% / +9.82%` (`512t` / `4.9K` decode prototype runs), while the optional
+throughput setting (`MOONSHINE_RLENS_TAU=0.00`, `1.05–1.06×` reads) reached
+`+13.42%` (`+13.69%` with split DSA/`L=1` fallback) with `0` token diffs and
+`5/5` identical causal-state digests. See
+[Residual R-Lens prefetching](docs/rlens-prefetch.md) and
+[Provenance](docs/provenance.md).
+
 ### Diagnostic KDA prefill backend
 
 `--range-backend kda-blas` selects the bounded KDA dequantize-plus-hipBLAS range

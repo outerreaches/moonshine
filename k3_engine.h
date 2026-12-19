@@ -471,6 +471,77 @@ bool k3_engine_import_state(
         char                     *error,
         size_t                    error_size);
 
+
+typedef enum {
+    K3_RLENS_OFF      = 0,
+    K3_RLENS_CALIB_R0 = 1,
+    K3_RLENS_B1A_D05  = 2,
+    K3_RLENS_R0_D05   = 3,
+    K3_RLENS_R0_D1    = 4,
+} k3_rlens_mode;
+
+typedef struct {
+    k3_rlens_mode mode;
+    uint32_t      qd;                    /* 1..3 speculative slots per layer */
+    float         tau_kda;               /* logit margin threshold on KDA layers */
+    float         tau_dsa;               /* logit margin threshold on DSA layers */
+    bool          skip_attnres_boundary; /* abstain on l % 12 == 0 (recommended true) */
+    bool          d05_layer1_fallback;   /* Delta=0.5 QD=1 on layer 1 when mode == R0_D1 */
+    float         d05_boundary_tau;      /* >=10.0 disables Delta=0.5 on l % 12 == 0 */
+    uint32_t      fire_at_inflight;      /* submit L+1 prefetch when <= N demand misses remain (0..3) */
+} k3_rlens_config;
+
+typedef struct {
+    uint64_t layers_decoded;
+    uint64_t demand_accesses;
+    uint64_t demand_hits;
+    uint64_t demand_misses;
+    uint64_t demand_read_bytes;
+    uint64_t pf_submitted;
+    uint64_t pf_matched;
+    uint64_t pf_done_before_demand;
+    uint64_t pf_joined;
+    uint64_t pf_false_bytes;
+    uint64_t pf_total_bytes;
+    uint64_t pf_kda_submitted;
+    uint64_t pf_kda_matched;
+    uint64_t pf_dsa_submitted;
+    uint64_t pf_dsa_matched;
+    double   kda_pre_moe_s;
+    uint64_t kda_layers;
+    double   dsa_pre_moe_s;
+    uint64_t dsa_layers;
+    double   expert_sync_s;
+    double   io_wait_demand_s;
+    double   pf_wait_s;
+    double   pf_submit_s;
+    double   pf_lead_s;
+    uint64_t pf_lead_count;
+} k3_rlens_stats;
+
+/*
+ * Opt-in strictly bit-exact Residual R-Lens speculative NVMe prefetcher
+ * ("Software Shortcut-MoE"). May also be enabled via MOONSHINE_RLENS_PREFETCH
+ * and MOONSHINE_RLENS_CALIB environment variables.
+ */
+bool k3_engine_rlens_configure(k3_engine             *engine,
+                               const k3_rlens_config *cfg,
+                               char                  *error,
+                               size_t                 error_size);
+
+bool k3_engine_rlens_load_calib(k3_engine  *engine,
+                                const char *path,
+                                char       *error,
+                                size_t      error_size);
+
+bool k3_engine_rlens_save_calib(k3_engine  *engine,
+                                const char *path,
+                                char       *error,
+                                size_t      error_size);
+
+void k3_engine_rlens_reset_stats(k3_engine *engine);
+void k3_engine_rlens_get_stats(const k3_engine *engine, k3_rlens_stats *stats);
+
 void k3_engine_destroy(k3_engine *engine);
 
 #ifdef __cplusplus

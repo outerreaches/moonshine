@@ -1,4 +1,10 @@
 #include "k3_engine.h"
+#include "k3_rlens_math.h"
+#include <math.h>
+typedef struct k3_rlens_state k3_rlens_state;
+static void rlens_destroy(k3_engine *engine);
+static void rlens_drain_all(k3_engine *engine);
+static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_size);
 #include "k3_bundle.h"
 
 #include "k3_expert_cache.h"
@@ -247,6 +253,11 @@ struct k3_engine {
     float *token_value_device;
     hipStream_t expert_stream;
     hipStream_t shared_stream;
+    hipEvent_t expert_done_event;
+    hipEvent_t shared_done_event;
+    bool zero_bubble_tail;
+    uint32_t demand_stream_qd;
+    k3_rlens_state *rlens;
     k3_rocm_blas_context *blas;
     uint32_t decoded_layers;
     uint32_t token_position;
@@ -612,6 +623,13 @@ extern "C" void k3_engine_destroy(k3_engine *engine) {
     }
     if (engine->decode_router_logits) {
         (void)fclose(engine->decode_router_logits);
+    }
+    rlens_destroy(engine);
+    if (engine->expert_done_event) {
+        (void)hipEventDestroy(engine->expert_done_event);
+    }
+    if (engine->shared_done_event) {
+        (void)hipEventDestroy(engine->shared_done_event);
     }
     if (engine->expert_stream) {
         (void)hipStreamDestroy(engine->expert_stream);
@@ -1370,7 +1388,28 @@ extern "C" bool k3_engine_create(
         k3_engine_destroy(engine);
         return false;
     }
+    engine->zero_bubble_tail = true;
+    {
+        const char *sync_env = getenv("MOONSHINE_K3_SYNC_TAIL");
+        if (sync_env && strcmp(sync_env, "1") == 0) engine->zero_bubble_tail = false;
+        engine->demand_stream_qd = K3_ENGINE_STREAM_QD;
+        const char *qd_env = getenv("MOONSHINE_K3_STREAM_QD");
+        if (qd_env && qd_env[0]) {
+            unsigned long q = strtoul(qd_env, NULL, 10);
+            if (q >= 1ul && q <= K3_ENGINE_TOP_K) engine->demand_stream_qd = (uint32_t)q;
+        }
+    }
+    if (hipEventCreateWithFlags(&engine->expert_done_event, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&engine->shared_done_event, hipEventDisableTiming) != hipSuccess) {
+        engine_error(error, error_size, "K3 decode tail event creation failed");
+        k3_engine_destroy(engine);
+        return false;
+    }
     if (!ep_init_optional(engine, engine->experts_per_layer, error, error_size)) {
+        k3_engine_destroy(engine);
+        return false;
+    }
+    if (!rlens_init_from_env(engine, error, error_size)) {
         k3_engine_destroy(engine);
         return false;
     }
@@ -1726,8 +1765,11 @@ static bool decode_mzg_expert(
         error, error_size);
 }
 
+#include "k3_engine_rlens.inc"
+
 static void abort_layer_moe(k3_engine *engine, uint16_t cache_layer) {
     k3_striped_io_drain_ignore(engine->staging_ring);
+    rlens_drain_all(engine);
     (void)hipStreamSynchronize(engine->expert_stream);
     (void)hipStreamSynchronize(engine->shared_stream);
     k3_expert_cache_abort(engine->cache_policy, cache_layer);
@@ -2232,6 +2274,15 @@ static bool decode_routed_layer(
         "block_sparse_moe.shared_experts.up_proj.weight");
 #undef LAYER_WEIGHT
 
+    k3_rlens_state *const rl = engine->rlens;
+    const double rl_layer_t0 = rl ? rlens_now_s() : 0.0;
+    bool rl_d05_launched = false;
+    uint32_t rl_d05_qd_override = 0u;
+    float rl_d05_tau_override = 0.0f;
+    bool rl_d05_use_tau_override = false;
+    bool rl_d1_gemv_launched = false;
+    bool rl_d1_prepared = false;
+    bool rl_d1_submitted = false;
     const double t_prof_layer0 = engine->k3_profile ? ep_now_s() : 0.0;
     const uint32_t pre_attention_blocks =
         (layer + 11u) / 12u;
@@ -2261,6 +2312,37 @@ static bool decode_routed_layer(
     }
     const bool is_dsa =
         engine->model_profile.attention_by_layer[layer] == K31_ATTENTION_DSA;
+    if (rl && !engine->ep_enabled) {
+        bool want_d05 = false;
+        if (rl->cfg.mode == K3_RLENS_CALIB_R0) {
+            want_d05 = true;
+        } else if (rl->cfg.mode == K3_RLENS_B1A_D05 || rl->cfg.mode == K3_RLENS_R0_D05) {
+            want_d05 = !(rl->cfg.skip_attnres_boundary && block_boundary);
+        } else if (rl->cfg.mode == K3_RLENS_R0_D1) {
+            if (layer == 1u && rl->cfg.d05_layer1_fallback) {
+                want_d05 = true;
+                rl_d05_qd_override = 1u;
+            } else if (block_boundary && rl->cfg.d05_boundary_tau < 10.0f) {
+                want_d05 = true;
+                rl_d05_qd_override = 1u;
+                rl_d05_tau_override = rl->cfg.d05_boundary_tau;
+                rl_d05_use_tau_override = true;
+            }
+        }
+        if (want_d05) {
+            if (!k3_rocm_rms_norm_bf16(
+                    rl->norm_dev, engine->scratch[S_MLP_INPUT], post_norm->data,
+                    1u, K3_ENGINE_HIDDEN, 1e-5f, NULL) ||
+                !k3_rocm_bf16_gemv_f32(
+                    rl->logits_dev, router_weight->data, rl->norm_dev,
+                    K3_ENGINE_EXPERTS, K3_ENGINE_HIDDEN, NULL) ||
+                hipEventRecord(rl->ev_hint, NULL) != hipSuccess) {
+                engine_error(error, error_size, "layer-%u R-Lens d05 hint launch failed", layer);
+                return false;
+            }
+            rl_d05_launched = true;
+        }
+    }
     if (!(is_dsa ?
           launch_mla_attention(
               engine, layer, engine->scratch[S_NORM],
@@ -2330,6 +2412,22 @@ static bool decode_routed_layer(
             return false;
         }
     }
+    if (rl_d05_launched) {
+        if (hipEventSynchronize(rl->ev_hint) != hipSuccess) {
+            engine_error(error, error_size, "layer-%u R-Lens d05 hint sync failed", layer);
+            return false;
+        }
+        if (rl->cfg.mode == K3_RLENS_CALIB_R0) {
+            memcpy(rl->cal_d05_tmp, rl->logits_host, (size_t)K3_ENGINE_EXPERTS * sizeof(float));
+        } else {
+            if (!rlens_prepare_target(engine, layer, false,
+                                      rl_d05_qd_override, rl_d05_tau_override, rl_d05_use_tau_override,
+                                      error, error_size) ||
+                !rlens_submit_prepared(engine, error, error_size)) {
+                return false;
+            }
+        }
+    }
     hipError_t status = hipStreamSynchronize(NULL);
     if (status != hipSuccess) {
         engine_error(error, error_size,
@@ -2346,6 +2444,37 @@ static bool decode_routed_layer(
     }
 
     const uint16_t cache_layer = (uint16_t)(layer - 1u);
+    if (rl && !engine->ep_enabled) {
+        const double pre_s = rlens_now_s() - rl_layer_t0;
+        if (is_dsa) { rl->stats.dsa_pre_moe_s += pre_s; rl->stats.dsa_layers++; }
+        else        { rl->stats.kda_pre_moe_s += pre_s; rl->stats.kda_layers++; }
+        if (rl->cfg.mode == K3_RLENS_CALIB_R0 && rl->accum) {
+            float true_logits[K3_ENGINE_EXPERTS];
+            if (hipMemcpy(true_logits, engine->moe_scratch[M_LOGITS],
+                          sizeof(true_logits), hipMemcpyDeviceToHost) != hipSuccess) {
+                engine_error(error, error_size, "layer-%u R-Lens calib logits copy failed", layer);
+                return false;
+            }
+            k3_rlens_calib_accum_add(rl->accum, 0u, cache_layer, rl->cal_d05_tmp, true_logits);
+            if (layer >= 2u && rl->cal_d1_valid) {
+                k3_rlens_calib_accum_add(rl->accum, 1u, cache_layer, rl->cal_d1_tmp, true_logits);
+            }
+            if (layer + 1u < K3_ENGINE_LAYERS) {
+                if (!k3_rocm_bf16_gemv_f32(
+                        rl->logits_dev, rl->router_weight_dev[layer],
+                        engine->scratch[S_POST_NORM],
+                        K3_ENGINE_EXPERTS, K3_ENGINE_HIDDEN, NULL) ||
+                    hipStreamSynchronize(NULL) != hipSuccess) {
+                    engine_error(error, error_size, "layer-%u R-Lens calib d1 gemv failed", layer);
+                    return false;
+                }
+                memcpy(rl->cal_d1_tmp, rl->logits_host, sizeof(rl->cal_d1_tmp));
+                rl->cal_d1_valid = true;
+            } else {
+                rl->cal_d1_valid = false;
+            }
+        }
+    }
     uint16_t expert_ids[K3_ENGINE_TOP_K];
     k3_engine_expert_layout layouts[K3_ENGINE_TOP_K];
     for (uint32_t rank = 0; rank < K3_ENGINE_TOP_K; rank++) {
@@ -2441,12 +2570,67 @@ static bool decode_routed_layer(
         engine->decode_stats.trace_rows++;
         clock_gettime(CLOCK_MONOTONIC, &pipeline_start);
     }
+    int32_t pf_slot_rank[2u * K3_RLENS_MAX_QD];
+    for (uint32_t s = 0u; s < 2u * K3_RLENS_MAX_QD; s++) pf_slot_rank[s] = -1;
+    uint32_t pf_matched_remaining = 0u;
+    uint32_t unmatched_miss_ranks[K3_ENGINE_TOP_K];
+    uint32_t unmatched_count = 0u;
+
+    if (rl) {
+        rl->stats.layers_decoded++;
+        rl->stats.demand_accesses += K3_ENGINE_TOP_K;
+        rl->stats.demand_hits += (K3_ENGINE_TOP_K - miss_count);
+        rl->stats.demand_misses += miss_count;
+        rl->stats.demand_read_bytes += physical_read_bytes;
+    }
+
+    if (rl && rl->pending_layer == layer && rl->pending_count > 0u) {
+        rl->stats.pf_lead_s += (rlens_now_s() - rl->pending_submit_s);
+        rl->stats.pf_lead_count++;
+        bool rank_covered[K3_ENGINE_TOP_K];
+        memset(rank_covered, 0, sizeof(rank_covered));
+        for (uint32_t j = 0u; j < rl->pending_count; j++) {
+            const uint16_t slot = rl->pending_slots[j];
+            const uint16_t eid = rl->pending_experts[j];
+            bool found = false;
+            for (uint32_t mi = 0u; mi < miss_count; mi++) {
+                const uint32_t rank = miss_ranks[mi];
+                if (!rank_covered[rank] && expert_ids[rank] == eid) {
+                    rank_covered[rank] = true;
+                    pf_slot_rank[slot] = (int32_t)rank;
+                    pf_matched_remaining++;
+                    rl->stats.pf_matched++;
+                    if (rl->pending_is_dsa) rl->stats.pf_dsa_matched++;
+                    else rl->stats.pf_kda_matched++;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                rl->stats.pf_false_bytes += rl->pending_bytes[j];
+            }
+        }
+        for (uint32_t mi = 0u; mi < miss_count; mi++) {
+            const uint32_t rank = miss_ranks[mi];
+            if (!rank_covered[rank]) {
+                unmatched_miss_ranks[unmatched_count++] = rank;
+            }
+        }
+        rl->pending_layer = 0u;
+        rl->pending_count = 0u;
+    } else {
+        for (uint32_t mi = 0u; mi < miss_count; mi++) {
+            unmatched_miss_ranks[unmatched_count++] = miss_ranks[mi];
+        }
+    }
+
+    const uint32_t stream_qd = engine->demand_stream_qd;
     uint32_t next_miss = 0u;
-    k3_striped_io_req requests[K3_ENGINE_STREAM_QD];
+    k3_striped_io_req requests[K3_ENGINE_TOP_K];
     uint16_t initial_count = 0u;
-    while (next_miss < miss_count &&
-           initial_count < K3_ENGINE_STREAM_QD) {
-        const uint32_t rank = miss_ranks[next_miss++];
+    while (next_miss < unmatched_count &&
+           initial_count < stream_qd) {
+        const uint32_t rank = unmatched_miss_ranks[next_miss++];
         requests[initial_count++] =
             make_expert_request(engine, rank, &layouts[rank]);
     }
@@ -2490,6 +2674,22 @@ static bool decode_routed_layer(
         abort_layer_moe(engine, cache_layer);
         return false;
     }
+    if (rl && rl->cfg.mode == K3_RLENS_R0_D1 &&
+        layer + 1u < K3_ENGINE_LAYERS &&
+        !(rl->cfg.skip_attnres_boundary && ((layer + 1u) % 12u == 0u))) {
+        if (!k3_rocm_bf16_gemv_f32(
+                rl->logits_dev, rl->router_weight_dev[layer],
+                engine->scratch[S_POST_NORM],
+                K3_ENGINE_EXPERTS, K3_ENGINE_HIDDEN, engine->shared_stream) ||
+            hipEventRecord(rl->ev_d1, engine->shared_stream) != hipSuccess) {
+            engine_error(error, error_size, "layer-%u R-Lens d1 gemv launch failed", layer);
+            abort_layer_moe(engine, cache_layer);
+            return false;
+        }
+        rl_d1_gemv_launched = true;
+    }
+
+    /* Enqueue all cache-hit experts BEFORE any miss decompress (preserves 2-phase LRU contract) */
     for (uint32_t rank = 0; rank < K3_ENGINE_TOP_K; rank++) {
         if (!accesses[rank].hit) continue;
         uint8_t *base = (uint8_t *)k3_engine_cache_slot(
@@ -2506,18 +2706,122 @@ static bool decode_routed_layer(
     }
 
     uint32_t completed_misses = 0u;
+    if (pf_matched_remaining > 0u) {
+        const double t_match_start = rlens_now_s();
+        const uint32_t pf_total_slots = 2u * rl->alloc_qd;
+        while (pf_matched_remaining > 0u) {
+            k3_striped_io_done pf_comps[2u * K3_RLENS_MAX_QD];
+            uint16_t pf_got = 0u;
+            const double tw0 = rlens_now_s();
+            if (!k3_striped_io_wait(rl->ring, pf_comps, (uint16_t)pf_total_slots,
+                                    &pf_got, error, error_size)) {
+                abort_layer_moe(engine, cache_layer);
+                return false;
+            }
+            const double tw1 = rlens_now_s();
+            rl->stats.pf_wait_s += (tw1 - tw0);
+            for (uint16_t i = 0u; i < pf_got; i++) {
+                const uint16_t slot = pf_comps[i].slot;
+                const uint32_t comp_layer = (uint32_t)(pf_comps[i].user_data >> 8);
+                if (slot < pf_total_slots) rl->slot_inflight[slot] = false;
+                if (comp_layer != layer || slot >= pf_total_slots || pf_slot_rank[slot] < 0) {
+                    continue;
+                }
+                const uint32_t rank = (uint32_t)pf_slot_rank[slot];
+                pf_slot_rank[slot] = -1;
+                const uint64_t required_bytes = expert_required_read_bytes(&layouts[rank]);
+                if (pf_comps[i].result < 0 || (uint64_t)pf_comps[i].result < required_bytes) {
+                    engine_error(error, error_size,
+                                 "layer-%u R-Lens completion slot=%u rank=%u result=%d required=%llu",
+                                 layer, slot, rank, pf_comps[i].result,
+                                 (unsigned long long)required_bytes);
+                    abort_layer_moe(engine, cache_layer);
+                    return false;
+                }
+                if ((tw1 - t_match_start) < 0.00015) rl->stats.pf_done_before_demand++;
+                else rl->stats.pf_joined++;
+
+                void *cache_destination = accesses[rank].admit ?
+                    k3_engine_cache_slot(engine, accesses[rank].destination_slot) : NULL;
+                uint8_t *base = NULL;
+                if (layouts[rank].codec == K3_ENGINE_EXPERT_MZG2) {
+                    if (!accesses[rank].admit || !cache_destination ||
+                        !engine->mzg2_errors_device ||
+                        !k3_mzg2_store_launch(
+                            engine->mzg2_store, layer, expert_ids[rank],
+                            rl->host[slot], rl->dev[slot],
+                            layouts[rank].read_bytes,
+                            cache_destination,
+                            engine->mzg2_errors_device + rank,
+                            engine->expert_stream, error, error_size)) {
+                        abort_layer_moe(engine, cache_layer);
+                        return false;
+                    }
+                    base = (uint8_t *)cache_destination;
+                } else {
+                    base = (uint8_t *)rl->dev[slot] +
+                        (layouts[rank].physical_start - layouts[rank].aligned_start);
+                }
+                if (!launch_expert(engine, rank, base, &layouts[rank])) {
+                    engine_error(error, error_size,
+                                 "layer-%u R-Lens expert %u launch failed",
+                                 layer, expert_ids[rank]);
+                    abort_layer_moe(engine, cache_layer);
+                    return false;
+                }
+                if (accesses[rank].admit &&
+                    layouts[rank].codec != K3_ENGINE_EXPERT_MZG2) {
+                    status = cache_destination ?
+                        hipMemcpyAsync(cache_destination, base, K3_ENGINE_EXPERT_BYTES,
+                                       hipMemcpyDeviceToDevice, engine->expert_stream) :
+                        hipErrorInvalidValue;
+                    if (status != hipSuccess) {
+                        abort_layer_moe(engine, cache_layer);
+                        return false;
+                    }
+                }
+                completed_misses++;
+                pf_matched_remaining--;
+            }
+        }
+    }
+
     while (completed_misses < miss_count) {
-        k3_striped_io_done completions[K3_ENGINE_STREAM_QD];
+        /* If all demand misses are already submitted and inflight <= fire_at_inflight, backfill L+1 now! */
+        if (rl_d1_gemv_launched && !rl_d1_submitted &&
+            next_miss == unmatched_count &&
+            rl->cfg.fire_at_inflight > 0u &&
+            k3_striped_io_inflight(engine->staging_ring) <= rl->cfg.fire_at_inflight) {
+            if (!rl_d1_prepared) {
+                if (hipEventSynchronize(rl->ev_d1) != hipSuccess ||
+                    !rlens_prepare_target(engine, layer + 1u, true, 0u, 0.0f, false, error, error_size)) {
+                    abort_layer_moe(engine, cache_layer);
+                    return false;
+                }
+                rl_d1_prepared = true;
+            }
+            if (!rlens_submit_prepared(engine, error, error_size)) {
+                abort_layer_moe(engine, cache_layer);
+                return false;
+            }
+            rl_d1_submitted = true;
+        }
+
+        k3_striped_io_done completions[K3_ENGINE_TOP_K];
         uint16_t completion_count = 0u;
         struct timespec wait_start;
         struct timespec wait_end;
+        const double rl_dw0 = rl ? rlens_now_s() : 0.0;
         if (diagnostics) {
             clock_gettime(CLOCK_MONOTONIC, &wait_start);
         }
         bool wait_ok = k3_striped_io_wait(
             engine->staging_ring, completions,
-            K3_ENGINE_STREAM_QD, &completion_count,
+            (uint16_t)stream_qd, &completion_count,
             error, error_size);
+        if (rl) {
+            rl->stats.io_wait_demand_s += (rlens_now_s() - rl_dw0);
+        }
         if (diagnostics) {
             clock_gettime(CLOCK_MONOTONIC, &wait_end);
             io_wait_seconds += elapsed_seconds(wait_start, wait_end);
@@ -2531,9 +2835,9 @@ static bool decode_routed_layer(
             completion_total += completion_count;
         }
         uint16_t refill_count = 0u;
-        while (next_miss < miss_count &&
+        while (next_miss < unmatched_count &&
                refill_count < completion_count) {
-            const uint32_t rank = miss_ranks[next_miss++];
+            const uint32_t rank = unmatched_miss_ranks[next_miss++];
             requests[refill_count++] =
                 make_expert_request(engine, rank, &layouts[rank]);
         }
@@ -2556,6 +2860,16 @@ static bool decode_routed_layer(
             inflight += refill_count;
             if (inflight > max_inflight) max_inflight = inflight;
         }
+        /* Pre-compute layer L+1 requests for FREE while demand I/O is still running! */
+        if (rl_d1_gemv_launched && !rl_d1_prepared &&
+            hipEventQuery(rl->ev_d1) == hipSuccess) {
+            if (!rlens_prepare_target(engine, layer + 1u, true, 0u, 0.0f, false, error, error_size)) {
+                abort_layer_moe(engine, cache_layer);
+                return false;
+            }
+            rl_d1_prepared = true;
+        }
+
         for (uint16_t i = 0; i < completion_count; i++) {
             const uint32_t rank =
                 (uint32_t)completions[i].user_data;
@@ -2661,44 +2975,75 @@ static bool decode_routed_layer(
         abort_layer_moe(engine, cache_layer);
         return false;
     }
-    struct timespec expert_sync_start;
-    struct timespec expert_sync_end;
-    if (diagnostics) {
-        clock_gettime(CLOCK_MONOTONIC, &expert_sync_start);
-    }
-    status = hipStreamSynchronize(engine->expert_stream);
-    if (diagnostics) {
-        clock_gettime(CLOCK_MONOTONIC, &expert_sync_end);
-        expert_sync_seconds =
-            elapsed_seconds(expert_sync_start, expert_sync_end);
-        pipeline_end = expert_sync_end;
-    }
-    if (status != hipSuccess) {
-        engine_error(error, error_size,
-                     "layer-%u expert stream failed: %s",
-                     layer,
-                     hipGetErrorString(status));
-        abort_layer_moe(engine, cache_layer);
-        return false;
-    }
-    if (engine->mzg2_store) {
-        for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; rank++) {
-            if (layouts[rank].codec == K3_ENGINE_EXPERT_MZG2 &&
-                engine->mzg2_errors_host[rank] != 0u) {
-                engine_error(
-                    error, error_size,
-                    "layer-%u MZG2 expert %u integrity failure 0x%x",
-                    layer, expert_ids[rank],
-                    engine->mzg2_errors_host[rank]);
+
+    if (rl_d1_gemv_launched && !rl_d1_submitted) {
+        if (!rl_d1_prepared) {
+            if (hipEventSynchronize(rl->ev_d1) != hipSuccess ||
+                !rlens_prepare_target(engine, layer + 1u, true, 0u, 0.0f, false, error, error_size)) {
                 abort_layer_moe(engine, cache_layer);
                 return false;
             }
+            rl_d1_prepared = true;
+        }
+        if (!rlens_submit_prepared(engine, error, error_size)) {
+            abort_layer_moe(engine, cache_layer);
+            return false;
+        }
+        rl_d1_submitted = true;
+    }
+
+    const bool use_zb_tail = engine->zero_bubble_tail && !diagnostics && !engine->k3_profile;
+    if (!use_zb_tail) {
+        struct timespec expert_sync_start;
+        struct timespec expert_sync_end;
+        const double rl_es0 = rl ? rlens_now_s() : 0.0;
+        if (diagnostics) {
+            clock_gettime(CLOCK_MONOTONIC, &expert_sync_start);
+        }
+        status = hipStreamSynchronize(engine->expert_stream);
+        if (rl) rl->stats.expert_sync_s += (rlens_now_s() - rl_es0);
+        if (diagnostics) {
+            clock_gettime(CLOCK_MONOTONIC, &expert_sync_end);
+            expert_sync_seconds =
+                elapsed_seconds(expert_sync_start, expert_sync_end);
+            pipeline_end = expert_sync_end;
+        }
+        if (status != hipSuccess) {
+            engine_error(error, error_size,
+                         "layer-%u expert stream failed: %s",
+                         layer,
+                         hipGetErrorString(status));
+            abort_layer_moe(engine, cache_layer);
+            return false;
+        }
+        if (engine->mzg2_store) {
+            for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; rank++) {
+                if (layouts[rank].codec == K3_ENGINE_EXPERT_MZG2 &&
+                    engine->mzg2_errors_host[rank] != 0u) {
+                    engine_error(
+                        error, error_size,
+                        "layer-%u MZG2 expert %u integrity failure 0x%x",
+                        layer, expert_ids[rank],
+                        engine->mzg2_errors_host[rank]);
+                    abort_layer_moe(engine, cache_layer);
+                    return false;
+                }
+            }
+        }
+    } else {
+        if (hipEventRecord(engine->expert_done_event, engine->expert_stream) != hipSuccess ||
+            hipEventRecord(engine->shared_done_event, engine->shared_stream) != hipSuccess ||
+            hipStreamWaitEvent(NULL, engine->expert_done_event, 0u) != hipSuccess) {
+            engine_error(error, error_size, "layer-%u tail event enqueue failed", layer);
+            abort_layer_moe(engine, cache_layer);
+            return false;
         }
     }
 
     }
 
     const double t_prof_tail0 = engine->k3_profile ? ep_now_s() : 0.0;
+    const bool zb_active = engine->zero_bubble_tail && !diagnostics && !engine->ep_enabled && !engine->k3_profile;
     if (!k3_rocm_weighted_sum_bf16(
             engine->moe_scratch[M_ROUTED],
             engine->moe_scratch[M_EXPERT_OUTPUTS],
@@ -2718,24 +3063,32 @@ static bool decode_routed_layer(
         abort_layer_moe(engine, cache_layer);
         return false;
     }
-    struct timespec shared_sync_start;
-    struct timespec shared_sync_end;
-    if (diagnostics) {
-        clock_gettime(CLOCK_MONOTONIC, &shared_sync_start);
-    }
-    status = hipStreamSynchronize(engine->shared_stream);
-    if (diagnostics) {
-        clock_gettime(CLOCK_MONOTONIC, &shared_sync_end);
-        shared_sync_seconds =
-            elapsed_seconds(shared_sync_start, shared_sync_end);
-    }
-    if (status != hipSuccess) {
-        engine_error(error, error_size,
-                     "layer-%u shared MoE stream failed: %s",
-                     layer,
-                     hipGetErrorString(status));
-        abort_layer_moe(engine, cache_layer);
-        return false;
+    if (!zb_active) {
+        struct timespec shared_sync_start;
+        struct timespec shared_sync_end;
+        if (diagnostics) {
+            clock_gettime(CLOCK_MONOTONIC, &shared_sync_start);
+        }
+        status = hipStreamSynchronize(engine->shared_stream);
+        if (diagnostics) {
+            clock_gettime(CLOCK_MONOTONIC, &shared_sync_end);
+            shared_sync_seconds =
+                elapsed_seconds(shared_sync_start, shared_sync_end);
+        }
+        if (status != hipSuccess) {
+            engine_error(error, error_size,
+                         "layer-%u shared MoE stream failed: %s",
+                         layer,
+                         hipGetErrorString(status));
+            abort_layer_moe(engine, cache_layer);
+            return false;
+        }
+    } else {
+        if (hipStreamWaitEvent(NULL, engine->shared_done_event, 0u) != hipSuccess) {
+            engine_error(error, error_size, "layer-%u shared event wait failed", layer);
+            abort_layer_moe(engine, cache_layer);
+            return false;
+        }
     }
     if (!k3_rocm_add_bf16(
             engine->scratch[S_ATTENTION],
@@ -2752,12 +3105,41 @@ static bool decode_routed_layer(
         abort_layer_moe(engine, cache_layer);
         return false;
     }
+    if (zb_active) {
+        const double rl_es0 = rl ? rlens_now_s() : 0.0;
+        status = hipEventSynchronize(engine->expert_done_event);
+        if (rl) rl->stats.expert_sync_s += (rlens_now_s() - rl_es0);
+        if (status != hipSuccess) {
+            engine_error(error, error_size,
+                         "layer-%u expert stream failed: %s",
+                         layer, hipGetErrorString(status));
+            abort_layer_moe(engine, cache_layer);
+            return false;
+        }
+        if (engine->mzg2_store) {
+            for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; rank++) {
+                if (layouts[rank].codec == K3_ENGINE_EXPERT_MZG2 &&
+                    engine->mzg2_errors_host[rank] != 0u) {
+                    engine_error(
+                        error, error_size,
+                        "layer-%u MZG2 expert %u integrity failure 0x%x",
+                        layer, expert_ids[rank],
+                        engine->mzg2_errors_host[rank]);
+                    abort_layer_moe(engine, cache_layer);
+                    return false;
+                }
+            }
+        }
+    }
     if (!engine->ep_enabled &&
         !k3_expert_cache_commit(
             engine->cache_policy, cache_layer,
             error, error_size)) {
         abort_layer_moe(engine, cache_layer);
         return false;
+    }
+    if (rl && layer == K3_ENGINE_LAYERS - 1u) {
+        rlens_drain_all(engine);
     }
     if (diagnostics) {
         struct timespec layer_end;
@@ -3610,6 +3992,7 @@ extern "C" bool k3_engine_reset_state(
                      "invalid K3 state-reset request");
         return false;
     }
+    rlens_drain_all(engine);
     engine->causal_state_valid = false;
     hipError_t status = hipDeviceSynchronize();
     if (status == hipSuccess) {

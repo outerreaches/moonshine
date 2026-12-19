@@ -1,0 +1,526 @@
+/*
+ * Opt-in strictly bit-exact Residual R-Lens speculative NVMe prefetcher
+ * ("Software Shortcut-MoE") for K3 / K3.1 Pro.
+ *
+ * Guarantees 0.000000 bit-identical outputs, exact LRU cache residency, and
+ * unmodified MZG2 integrity checks:
+ *   - Dedicated double-buffered 2-bank io_uring staging ring (`pf_ring`),
+ *     completely disjoint from demand `staging_ring` and never mutating
+ *     `k3_expert_cache` residency on false prefetches.
+ *   - Overlapped Delta=1.0 `W_gate[L+1] @ S_POST_NORM` GEMV on `shared_stream`,
+ *     with CPU candidate scoring + layout lookup pre-computed during layer L's
+ *     demand I/O and zero-bubble NVMe tail backfill (`fire_at_inflight`).
+ *   - Deterministic abstention on AttnRes-12 block boundaries (`l % 12 == 0`).
+ */
+
+struct k3_rlens_state {
+    k3_rlens_config      cfg;
+    bool                 calib_loaded;
+    k3_rlens_calib_table calib;
+    k3_rlens_calib_accum *accum; /* allocated only in CALIB_R0 mode */
+
+    k3_striped_io *ring;
+    uint32_t       alloc_qd;     /* 1..K3_RLENS_MAX_QD; ring has 2 * alloc_qd slots */
+    void          *host[2u * K3_RLENS_MAX_QD];
+    void          *dev[2u * K3_RLENS_MAX_QD];
+    struct iovec   iov[2u * K3_RLENS_MAX_QD];
+    bool           slot_inflight[2u * K3_RLENS_MAX_QD];
+
+    void       *norm_dev;
+    float      *logits_host;
+    void       *logits_dev;
+    hipEvent_t  ev_hint;
+    hipEvent_t  ev_d1;
+
+    const void *router_weight_dev[K3_ENGINE_MOE_LAYERS];
+    float       router_bias_host[K3_ENGINE_MOE_LAYERS][K3_ENGINE_EXPERTS];
+
+    float cal_d05_tmp[K3_ENGINE_EXPERTS];
+    float cal_d1_tmp[K3_ENGINE_EXPERTS];
+    bool  cal_d1_valid;
+
+    /* Pre-computed requests for layer L+1 prepared during layer L demand I/O */
+    bool              prep_valid;
+    uint32_t          prep_target_layer;
+    uint32_t          prep_count;
+    bool              prep_is_dsa;
+    uint16_t          prep_slots[K3_RLENS_MAX_QD];
+    uint16_t          prep_experts[K3_RLENS_MAX_QD];
+    uint32_t          prep_bytes[K3_RLENS_MAX_QD];
+    k3_striped_io_req prep_reqs[K3_RLENS_MAX_QD];
+
+    /* In-flight prefetch metadata awaiting consumption by target_layer */
+    uint32_t pending_layer;
+    uint32_t pending_count;
+    bool     pending_is_dsa;
+    uint16_t pending_slots[K3_RLENS_MAX_QD];
+    uint16_t pending_experts[K3_RLENS_MAX_QD];
+    uint32_t pending_bytes[K3_RLENS_MAX_QD];
+    double   pending_submit_s;
+
+    k3_rlens_stats stats;
+};
+
+static double rlens_now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void rlens_drain_all(k3_engine *engine) {
+    if (!engine || !engine->rlens) return;
+    k3_rlens_state *rl = engine->rlens;
+    if (rl->ring) {
+        k3_striped_io_drain_ignore(rl->ring);
+    }
+    for (uint32_t s = 0u; s < 2u * K3_RLENS_MAX_QD; s++) {
+        rl->slot_inflight[s] = false;
+    }
+    rl->pending_layer = 0u;
+    rl->pending_count = 0u;
+    rl->prep_valid = false;
+    rl->prep_count = 0u;
+    rl->cal_d1_valid = false;
+}
+
+static void rlens_release_ring(k3_rlens_state *rl) {
+    if (!rl) return;
+    if (rl->ring) {
+        k3_striped_io_drain_ignore(rl->ring);
+        k3_striped_io_destroy(rl->ring);
+        rl->ring = NULL;
+    }
+    for (uint32_t s = 0u; s < 2u * K3_RLENS_MAX_QD; s++) {
+        if (rl->host[s]) (void)hipHostFree(rl->host[s]);
+        rl->host[s] = NULL;
+        rl->dev[s] = NULL;
+        rl->slot_inflight[s] = false;
+    }
+    rl->alloc_qd = 0u;
+}
+
+static void rlens_destroy(k3_engine *engine) {
+    if (!engine || !engine->rlens) return;
+    k3_rlens_state *rl = engine->rlens;
+    rlens_release_ring(rl);
+    if (rl->norm_dev) (void)hipFree(rl->norm_dev);
+    if (rl->logits_host) (void)hipHostFree(rl->logits_host);
+    if (rl->ev_hint) (void)hipEventDestroy(rl->ev_hint);
+    if (rl->ev_d1) (void)hipEventDestroy(rl->ev_d1);
+    free(rl->accum);
+    free(rl);
+    engine->rlens = NULL;
+}
+
+static bool rlens_ensure_base(k3_engine *engine, char *error, size_t error_size) {
+    if (engine->rlens) return true;
+    k3_rlens_state *rl = (k3_rlens_state *)calloc(1u, sizeof(*rl));
+    if (!rl) {
+        engine_error(error, error_size, "OOM allocating K3 R-Lens state");
+        return false;
+    }
+    k3_rlens_calib_table_init_identity(&rl->calib);
+    rl->cfg.mode = K3_RLENS_OFF;
+    rl->cfg.qd = 2u;
+    rl->cfg.tau_kda = 0.0f;
+    rl->cfg.tau_dsa = 0.0f;
+    rl->cfg.skip_attnres_boundary = true;
+    rl->cfg.d05_layer1_fallback = false;
+    rl->cfg.d05_boundary_tau = 100.0f;
+    rl->cfg.fire_at_inflight = 0u;
+
+    for (uint32_t m = 0u; m < K3_ENGINE_MOE_LAYERS; m++) {
+        const uint32_t layer = m + 1u;
+        const k3_static_weight *rw = required_layer_weight(
+            engine, layer, "block_sparse_moe.gate.weight", error, error_size);
+        const k3_static_weight *rb = required_layer_weight(
+            engine, layer, "block_sparse_moe.gate.e_score_correction_bias", error, error_size);
+        if (!rw || !rb) {
+            free(rl);
+            return false;
+        }
+        rl->router_weight_dev[m] = rw->data;
+        if (hipMemcpy(rl->router_bias_host[m], rb->data,
+                      (size_t)K3_ENGINE_EXPERTS * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess) {
+            engine_error(error, error_size, "K3 R-Lens: copying router bias failed at layer %u", layer);
+            free(rl);
+            return false;
+        }
+    }
+
+    hipError_t st = hipMalloc(&rl->norm_dev, (size_t)K3_ENGINE_HIDDEN * sizeof(uint16_t));
+    if (st == hipSuccess) {
+        st = hipHostMalloc((void **)&rl->logits_host,
+                           (size_t)K3_ENGINE_EXPERTS * sizeof(float),
+                           hipHostMallocMapped);
+    }
+    if (st == hipSuccess) {
+        st = hipHostGetDevicePointer(&rl->logits_dev, rl->logits_host, 0);
+    }
+    if (st == hipSuccess) {
+        st = hipEventCreateWithFlags(&rl->ev_hint, hipEventDisableTiming);
+    }
+    if (st == hipSuccess) {
+        st = hipEventCreateWithFlags(&rl->ev_d1, hipEventDisableTiming);
+    }
+    if (st != hipSuccess) {
+        engine_error(error, error_size, "K3 R-Lens: HIP aux alloc failed: %s", hipGetErrorString(st));
+        engine->rlens = rl;
+        rlens_destroy(engine);
+        return false;
+    }
+
+    engine->rlens = rl;
+    return true;
+}
+
+static bool rlens_ensure_ring(k3_engine *engine, uint32_t needed_qd, char *error, size_t error_size) {
+    k3_rlens_state *rl = engine->rlens;
+    if (needed_qd < 1u) needed_qd = 1u;
+    if (needed_qd > K3_RLENS_MAX_QD) needed_qd = K3_RLENS_MAX_QD;
+    if (rl->ring && rl->alloc_qd >= needed_qd) return true;
+
+    rlens_release_ring(rl);
+    const uint32_t total_slots = 2u * needed_qd;
+    for (uint32_t s = 0u; s < total_slots; s++) {
+        hipError_t st = hipHostMalloc(&rl->host[s], K3_ENGINE_STAGING_BYTES, hipHostMallocMapped);
+        if (st == hipSuccess) {
+            st = hipHostGetDevicePointer(&rl->dev[s], rl->host[s], 0);
+        }
+        if (st != hipSuccess || ((uintptr_t)rl->host[s] % 4096u) != 0u) {
+            engine_error(error, error_size, "K3 R-Lens: staging slot %u failed: %s",
+                         s, hipGetErrorString(st));
+            rlens_release_ring(rl);
+            return false;
+        }
+        rl->iov[s].iov_base = rl->host[s];
+        rl->iov[s].iov_len = K3_ENGINE_STAGING_BYTES;
+    }
+    const bool dual_drive = k3_striped_io_is_dual(engine->staging_ring);
+    if (!k3_striped_io_create(&rl->ring, rl->iov, (uint16_t)total_slots, dual_drive, error, error_size)) {
+        rlens_release_ring(rl);
+        return false;
+    }
+    rl->alloc_qd = needed_qd;
+    return true;
+}
+
+static bool rlens_drain_bank(k3_rlens_state *rl, uint32_t bank, char *error, size_t error_size) {
+    const uint32_t base = bank * rl->alloc_qd;
+    const uint32_t total_slots = 2u * rl->alloc_qd;
+    for (;;) {
+        bool any = false;
+        for (uint32_t j = 0u; j < rl->alloc_qd; j++) {
+            if (rl->slot_inflight[base + j]) { any = true; break; }
+        }
+        if (!any) return true;
+        if (k3_striped_io_inflight(rl->ring) == 0u) {
+            for (uint32_t j = 0u; j < rl->alloc_qd; j++) rl->slot_inflight[base + j] = false;
+            return true;
+        }
+        k3_striped_io_done comps[2u * K3_RLENS_MAX_QD];
+        uint16_t got = 0u;
+        if (!k3_striped_io_wait(rl->ring, comps, (uint16_t)total_slots, &got, error, error_size)) {
+            return false;
+        }
+        for (uint16_t i = 0u; i < got; i++) {
+            if (comps[i].slot < total_slots) rl->slot_inflight[comps[i].slot] = false;
+        }
+    }
+}
+
+static bool rlens_prepare_target(k3_engine *engine,
+                                 uint32_t   target_layer,
+                                 bool       is_d1,
+                                 uint32_t   qd_override,
+                                 float      tau_override,
+                                 bool       use_tau_override,
+                                 char      *error,
+                                 size_t     error_size) {
+    k3_rlens_state *rl = engine->rlens;
+    const double t0 = rlens_now_s();
+    const uint16_t target_cache_layer = (uint16_t)(target_layer - 1u);
+    const uint32_t bank = target_layer & 1u;
+
+    rl->prep_valid = false;
+    rl->prep_count = 0u;
+    if (!rlens_drain_bank(rl, bank, error, error_size)) {
+        return false;
+    }
+
+    uint16_t res_ids[K3_ENGINE_EXPERTS];
+    uint16_t res_cnt = 0u;
+    if (!k3_expert_cache_snapshot_layer(engine->cache_policy, target_cache_layer,
+                                        res_ids, K3_ENGINE_EXPERTS, &res_cnt,
+                                        error, error_size)) {
+        return false;
+    }
+    uint8_t resident[K3_ENGINE_EXPERTS];
+    memset(resident, 0, sizeof(resident));
+    for (uint16_t i = 0u; i < res_cnt; i++) {
+        if (res_ids[i] < K3_ENGINE_EXPERTS) resident[res_ids[i]] = 1u;
+    }
+
+    const bool target_is_dsa =
+        (engine->model_profile.attention_by_layer[target_layer] == K31_ATTENTION_DSA);
+    const float c = is_d1 ? rl->calib.c_d1[target_cache_layer]
+                          : ((rl->cfg.mode == K3_RLENS_R0_D05 || rl->cfg.mode == K3_RLENS_R0_D1)
+                                 ? rl->calib.c_d05[target_cache_layer]
+                                 : 1.0f);
+    const float *beff = is_d1 ? rl->calib.b_d1[target_cache_layer]
+                              : ((rl->cfg.mode == K3_RLENS_R0_D05 || rl->cfg.mode == K3_RLENS_R0_D1)
+                                     ? rl->calib.b_d05[target_cache_layer]
+                                     : NULL);
+    const float tau = use_tau_override ? tau_override
+                                       : (target_is_dsa ? rl->cfg.tau_dsa : rl->cfg.tau_kda);
+    uint32_t qd = qd_override ? qd_override : rl->cfg.qd;
+    if (qd > rl->alloc_qd) qd = rl->alloc_qd;
+
+    uint16_t best_id[K3_RLENS_MAX_QD];
+    const uint32_t n_cand = k3_rlens_select_candidates(
+        rl->logits_host, c, beff, rl->router_bias_host[target_cache_layer],
+        resident, qd, tau, best_id);
+
+    uint32_t n_sub = 0u;
+    for (uint32_t j = 0u; j < n_cand; j++) {
+        k3_engine_expert_layout lay;
+        if (!find_expert_layout(engine, target_layer, best_id[j], &lay, error, error_size)) {
+            return false;
+        }
+        const uint16_t slot = (uint16_t)(bank * rl->alloc_qd + j);
+        rl->prep_reqs[n_sub].fd0 = lay.read_fd;
+        rl->prep_reqs[n_sub].fd1 = lay.mirror_fd;
+        rl->prep_reqs[n_sub].offset = lay.read_offset;
+        rl->prep_reqs[n_sub].bytes = lay.read_bytes;
+        rl->prep_reqs[n_sub].min_bytes = (uint32_t)expert_required_read_bytes(&lay);
+        rl->prep_reqs[n_sub].split_bytes = lay.split_bytes;
+        rl->prep_reqs[n_sub].slot = slot;
+        rl->prep_reqs[n_sub].user_data = ((uint64_t)target_layer << 8) | (uint64_t)slot;
+
+        rl->prep_slots[n_sub] = slot;
+        rl->prep_experts[n_sub] = best_id[j];
+        rl->prep_bytes[n_sub] = lay.read_bytes;
+        n_sub++;
+    }
+
+    rl->prep_valid = true;
+    rl->prep_target_layer = target_layer;
+    rl->prep_count = n_sub;
+    rl->prep_is_dsa = target_is_dsa;
+    rl->stats.pf_submit_s += (rlens_now_s() - t0);
+    return true;
+}
+
+static bool rlens_submit_prepared(k3_engine *engine, char *error, size_t error_size) {
+    k3_rlens_state *rl = engine->rlens;
+    if (!rl || !rl->prep_valid) return true;
+    const double t0 = rlens_now_s();
+    const uint32_t n_sub = rl->prep_count;
+    rl->prep_valid = false;
+    rl->prep_count = 0u;
+
+    if (n_sub == 0u) {
+        rl->pending_layer = 0u;
+        rl->pending_count = 0u;
+        return true;
+    }
+
+    if (!k3_striped_io_submit_batch(rl->ring, rl->prep_reqs, (uint16_t)n_sub, error, error_size)) {
+        return false;
+    }
+    for (uint32_t j = 0u; j < n_sub; j++) {
+        const uint16_t slot = rl->prep_slots[j];
+        rl->slot_inflight[slot] = true;
+        rl->pending_slots[j] = slot;
+        rl->pending_experts[j] = rl->prep_experts[j];
+        rl->pending_bytes[j] = rl->prep_bytes[j];
+        rl->stats.pf_submitted++;
+        rl->stats.pf_total_bytes += rl->prep_bytes[j];
+        if (rl->prep_is_dsa) rl->stats.pf_dsa_submitted++;
+        else rl->stats.pf_kda_submitted++;
+    }
+    rl->pending_layer = rl->prep_target_layer;
+    rl->pending_count = n_sub;
+    rl->pending_is_dsa = rl->prep_is_dsa;
+    rl->pending_submit_s = rlens_now_s();
+    rl->stats.pf_submit_s += (rl->pending_submit_s - t0);
+    return true;
+}
+
+extern "C" bool k3_engine_rlens_configure(k3_engine             *engine,
+                                          const k3_rlens_config *cfg,
+                                          char                  *error,
+                                          size_t                 error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!engine || !cfg) {
+        engine_error(error, error_size, "invalid k3_engine_rlens_configure arguments");
+        return false;
+    }
+    if (!rlens_ensure_base(engine, error, error_size)) return false;
+    rlens_drain_all(engine);
+    k3_rlens_state *rl = engine->rlens;
+
+    k3_rlens_config norm = *cfg;
+    if (norm.qd < 1u) norm.qd = 1u;
+    if (norm.qd > K3_RLENS_MAX_QD) norm.qd = K3_RLENS_MAX_QD;
+    if (norm.fire_at_inflight > 3u) norm.fire_at_inflight = 3u;
+
+    if (norm.mode == K3_RLENS_R0_D05 || norm.mode == K3_RLENS_R0_D1) {
+        if (!rl->calib_loaded) {
+            engine_error(error, error_size,
+                         "K3 R-Lens r=0 mode requires k3_engine_rlens_load_calib() first");
+            return false;
+        }
+    }
+    if (norm.mode == K3_RLENS_B1A_D05 || norm.mode == K3_RLENS_R0_D05 ||
+        norm.mode == K3_RLENS_R0_D1) {
+        if (!rlens_ensure_ring(engine, norm.qd, error, error_size)) {
+            return false;
+        }
+    }
+    if (norm.mode == K3_RLENS_CALIB_R0) {
+        if (!rl->accum) {
+            rl->accum = (k3_rlens_calib_accum *)calloc(1u, sizeof(*rl->accum));
+            if (!rl->accum) {
+                engine_error(error, error_size, "OOM allocating K3 R-Lens calib accumulator");
+                return false;
+            }
+        }
+        k3_rlens_calib_accum_reset(rl->accum);
+        rl->cal_d1_valid = false;
+    }
+
+    rl->cfg = norm;
+    return true;
+}
+
+extern "C" bool k3_engine_rlens_load_calib(k3_engine  *engine,
+                                           const char *path,
+                                           char       *error,
+                                           size_t      error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!engine || !path) {
+        engine_error(error, error_size, "invalid k3_engine_rlens_load_calib arguments");
+        return false;
+    }
+    if (!rlens_ensure_base(engine, error, error_size)) return false;
+    if (!k3_rlens_calib_load(&engine->rlens->calib, path, error, error_size)) {
+        return false;
+    }
+    engine->rlens->calib_loaded = true;
+    return true;
+}
+
+extern "C" bool k3_engine_rlens_save_calib(k3_engine  *engine,
+                                           const char *path,
+                                           char       *error,
+                                           size_t      error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!engine || !engine->rlens || !engine->rlens->accum || !path) {
+        engine_error(error, error_size, "K3 R-Lens calibration has not been collected");
+        return false;
+    }
+    k3_rlens_state *rl = engine->rlens;
+    k3_rlens_calib_finalize(rl->accum, &rl->calib);
+    rl->calib_loaded = true;
+    if (!k3_rlens_calib_save(&rl->calib, path, error, error_size)) {
+        return false;
+    }
+    double sk05 = 0.0, sd05 = 0.0, sb05 = 0.0, sk1 = 0.0, sd1 = 0.0, sb1 = 0.0;
+    int nk05 = 0, nd05 = 0, nb05 = 0, nk1 = 0, nd1 = 0, nb1 = 0;
+    for (uint32_t m = 0u; m < K3_ENGINE_MOE_LAYERS; m++) {
+        const uint32_t layer = m + 1u;
+        const bool bnd = (layer % 12u == 0u);
+        const bool dsa = (engine->model_profile.attention_by_layer[layer] == K31_ATTENTION_DSA);
+        if (bnd) { sb05 += rl->calib.c_d05[m]; nb05++; }
+        else if (dsa) { sd05 += rl->calib.c_d05[m]; nd05++; }
+        else { sk05 += rl->calib.c_d05[m]; nk05++; }
+        if (m >= 1u) {
+            if (bnd) { sb1 += rl->calib.c_d1[m]; nb1++; }
+            else if (dsa) { sd1 += rl->calib.c_d1[m]; nd1++; }
+            else { sk1 += rl->calib.c_d1[m]; nk1++; }
+        }
+    }
+    fprintf(stderr,
+            "[RLENS-CALIB] Saved %s (N_d05=%llu, N_d1=%llu) | mean c_d05: KDA=%.3f DSA=%.3f AR-bnd=%.3f | mean c_d1: KDA=%.3f DSA=%.3f AR-bnd=%.3f\n",
+            path, (unsigned long long)rl->accum->n[0][0], (unsigned long long)rl->accum->n[1][1],
+            sk05 / (nk05 ? nk05 : 1), sd05 / (nd05 ? nd05 : 1), sb05 / (nb05 ? nb05 : 1),
+            sk1 / (nk1 ? nk1 : 1), sd1 / (nd1 ? nd1 : 1), sb1 / (nb1 ? nb1 : 1));
+    return true;
+}
+
+extern "C" void k3_engine_rlens_reset_stats(k3_engine *engine) {
+    if (!engine || !engine->rlens) return;
+    memset(&engine->rlens->stats, 0, sizeof(engine->rlens->stats));
+}
+
+extern "C" void k3_engine_rlens_get_stats(const k3_engine *engine, k3_rlens_stats *stats) {
+    if (!stats) return;
+    memset(stats, 0, sizeof(*stats));
+    if (!engine || !engine->rlens) return;
+    *stats = engine->rlens->stats;
+}
+
+/* Optional opt-in activation via MOONSHINE_RLENS_PREFETCH environment variable. */
+static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_size) {
+    const char *mode_env = getenv("MOONSHINE_RLENS_PREFETCH");
+    if (!mode_env || !mode_env[0] || strcmp(mode_env, "off") == 0 || strcmp(mode_env, "0") == 0) {
+        return true;
+    }
+    k3_rlens_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.qd = 2u;
+    cfg.tau_kda = 0.02f;
+    cfg.tau_dsa = 0.02f;
+    cfg.skip_attnres_boundary = true;
+    cfg.d05_layer1_fallback = false;
+    cfg.d05_boundary_tau = 100.0f;
+    cfg.fire_at_inflight = 1u;
+
+    if (strcmp(mode_env, "b1a") == 0 || strcmp(mode_env, "b1a_d05") == 0) {
+        cfg.mode = K3_RLENS_B1A_D05;
+        cfg.qd = 1u;
+    } else if (strcmp(mode_env, "r0_d05") == 0) {
+        cfg.mode = K3_RLENS_R0_D05;
+        cfg.qd = 1u;
+    } else if (strcmp(mode_env, "r0_d1") == 0 || strcmp(mode_env, "1") == 0 || strcmp(mode_env, "on") == 0) {
+        cfg.mode = K3_RLENS_R0_D1;
+        cfg.qd = 2u;
+    } else {
+        engine_error(error, error_size,
+                     "unknown MOONSHINE_RLENS_PREFETCH='%s' (expected off|b1a|r0_d05|r0_d1)",
+                     mode_env);
+        return false;
+    }
+
+    const char *calib_env = getenv("MOONSHINE_RLENS_CALIB");
+    if (cfg.mode == K3_RLENS_R0_D05 || cfg.mode == K3_RLENS_R0_D1) {
+        if (!calib_env || !calib_env[0]) {
+            engine_error(error, error_size,
+                         "MOONSHINE_RLENS_PREFETCH=%s requires MOONSHINE_RLENS_CALIB=<path>",
+                         mode_env);
+            return false;
+        }
+        if (!k3_engine_rlens_load_calib(engine, calib_env, error, error_size)) {
+            return false;
+        }
+    }
+    const char *qd_env = getenv("MOONSHINE_RLENS_QD");
+    if (qd_env && qd_env[0]) cfg.qd = (uint32_t)strtoul(qd_env, NULL, 10);
+    const char *tau_env = getenv("MOONSHINE_RLENS_TAU");
+    if (tau_env && tau_env[0]) {
+        cfg.tau_kda = strtof(tau_env, NULL);
+        cfg.tau_dsa = cfg.tau_kda;
+    }
+    const char *tau_dsa_env = getenv("MOONSHINE_RLENS_TAU_DSA");
+    if (tau_dsa_env && tau_dsa_env[0]) cfg.tau_dsa = strtof(tau_dsa_env, NULL);
+    const char *fire_env = getenv("MOONSHINE_RLENS_FIRE_INFLIGHT");
+    if (fire_env && fire_env[0]) cfg.fire_at_inflight = (uint32_t)strtoul(fire_env, NULL, 10);
+    const char *l1_env = getenv("MOONSHINE_RLENS_L1_D05");
+    if (l1_env && strcmp(l1_env, "1") == 0) cfg.d05_layer1_fallback = true;
+    const char *btau_env = getenv("MOONSHINE_RLENS_BTAU");
+    if (btau_env && btau_env[0]) cfg.d05_boundary_tau = strtof(btau_env, NULL);
+
+    return k3_engine_rlens_configure(engine, &cfg, error, error_size);
+}

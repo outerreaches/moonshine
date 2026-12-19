@@ -210,6 +210,26 @@ verification passed for all 92 routed layers and 82,432 experts; the verified
 bundle passed the real 8K canary and natural-context gates through 63,971 tokens.
 Contexts above 64K and production deployment remain open.
 
+## Residual R-Lens speculative prefetching influence
+
+The K3.1 Residual R-Lens speculative expert prefetcher (`k3_rlens_math.{h,c}`,
+`k3_engine_rlens.inc`, `tools/k3_rlens_bench.c`) adapts the Residual-Lens
+(R-Lens) / S-Lens cross-layer linear transport concept introduced by
+[stdlogits/neuron-lens](https://github.com/stdlogits/neuron-lens)
+([neuron-lens.com](https://neuron-lens.com),
+[stdlogits/rs-lenses](https://huggingface.co/stdlogits/rs-lenses)), building on
+the interpretability lineage of the
+[Logit Lens](https://www.lesswrong.com/posts/AcKRB8wDpdaN6v6ru/interpreting-gpt-the-logit-lens)
+(nostalgebraist, 2020) and the
+[Tuned Lens](https://arxiv.org/abs/2303.08112) (Belrose et al., 2023).
+
+Moonshine's implementation specializes this insight to a collapsed rank-0
+closed-form logit-space transport (`z_hat = c_L * z_raw + b_L`) for speculative
+NVMe I/O lookahead with strict bit-exact execution: prefetched bytes only enter
+a speculative ring and are validated against the exact downstream router before
+use. No external lens code or pretrained lens weights are vendored or imported;
+`stdlogits/neuron-lens` is conceptual prior art, not a runtime dependency.
+
 ## Vendored third-party code
 
 - `vendor/wuffs/` — Google **Wuffs** v0.4 single-file C image decoders (BMP, GIF, JPEG, PNG, TGA) used by the Mistral 5 Flash Pixtral vision encoder (`nc5f_vision.cu`) to decode OpenAI `data:image/...;base64,...` inputs with zero external image-library dependencies. Dual-licensed under the Apache License 2.0 and the MIT License; see `vendor/wuffs/LICENSE`.
