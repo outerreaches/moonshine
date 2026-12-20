@@ -229,9 +229,11 @@ static bool check_ledger(const char *tag, const k3_engine_prefill_stats *ps, boo
     return ok;
 }
 
-static bool run_single_chunk(k3_engine *engine, const uint32_t *toks, uint32_t n,
-                             bool clear_cache, const char *name, uint32_t cont_n,
-                             bool expect_ep, case_record *out, char *err, size_t err_sz) {
+static bool run_single_chunk_ps(k3_engine *engine, const uint32_t *toks, uint32_t n,
+                                bool clear_cache, const char *name, uint32_t cont_n,
+                                bool expect_ep, case_record *out,
+                                k3_engine_prefill_stats *out_ps,
+                                char *err, size_t err_sz) {
     if (!k3_engine_reset_state(engine, clear_cache, err, err_sz)) return false;
     uint32_t nxt = 0u;
     float val = 0.0f;
@@ -241,7 +243,15 @@ static bool run_single_chunk(k3_engine *engine, const uint32_t *toks, uint32_t n
         snprintf(err, err_sz, "ledger mismatch on %s", name);
         return false;
     }
+    if (out_ps) *out_ps = ps;
     return record_case_from_engine(engine, name, nxt, val, cont_n, out, err, err_sz);
+}
+
+static bool run_single_chunk(k3_engine *engine, const uint32_t *toks, uint32_t n,
+                             bool clear_cache, const char *name, uint32_t cont_n,
+                             bool expect_ep, case_record *out, char *err, size_t err_sz) {
+    return run_single_chunk_ps(engine, toks, n, clear_cache, name, cont_n,
+                               expect_ep, out, NULL, err, err_sz);
 }
 
 static bool run_two_chunks(k3_engine *engine, const uint32_t *toks, uint32_t n1, uint32_t n2,
@@ -388,6 +398,13 @@ int main(int argc, char **argv) {
             fprintf(stderr, "clean Prompt A failed: %s\n", err); return 1;
         }
         const case_record *refA = find_record(oracles, n_oracles, "promptA_512_c4");
+        if (oracle_path != NULL && refA == NULL) {
+            fprintf(stderr, "FAIL: explicit --oracle %s does not contain required promptA_512_c4 record\n",
+                    oracle_path);
+            k3_engine_destroy(engine);
+            free(toks_a); free(toks_b);
+            return 1;
+        }
         if (refA) {
             if (!compare_records("clean_promptA_vs_oracle", refA, &cleanA, true)) all_ok = false;
         } else {
@@ -407,8 +424,9 @@ int main(int argc, char **argv) {
             uint32_t nt = 0u; float nv = 0.0f; k3_engine_prefill_stats ps;
             bool ok_b = k3_engine_forward_range(engine, toks_b, 512u, &nt, &nv, &ps, err, sizeof(err));
             unsetenv("MOONSHINE_EP_TEST_FAULT");
-            printf("  [%s] fault1 after_l1_write injected: ok=%d err='%s'\n", !ok_b ? "PASS" : "FAIL", (int)ok_b, err);
-            if (ok_b) all_ok = false;
+            const bool f1_ok = (!ok_b && strstr(err, "injected fault after L1 write") != NULL);
+            printf("  [%s] fault1 after_l1_write injected: ok=%d err='%s'\n", f1_ok ? "PASS" : "FAIL", (int)ok_b, err);
+            if (!f1_ok) all_ok = false;
             case_record recA;
             if (!run_single_chunk(engine, toks_a, 512u, false, "recover_f1", 4u, true, &recA, err, sizeof(err))) {
                 fprintf(stderr, "recover_f1 failed: %s\n", err); return 1;
@@ -427,12 +445,19 @@ int main(int argc, char **argv) {
             uint32_t nt = 0u; float nv = 0.0f; k3_engine_prefill_stats ps;
             bool ok_b = k3_engine_forward_range(engine, toks_b, 512u, &nt, &nv, &ps, err, sizeof(err));
             unsetenv("MOONSHINE_EP_TEST_FAULT");
-            printf("  [%s] fault2 after_l2_wave injected: ok=%d err='%s'\n", !ok_b ? "PASS" : "FAIL", (int)ok_b, err);
-            if (ok_b) all_ok = false;
+            const bool f2_ok = (!ok_b && strstr(err, "injected fault after completed L2 wave") != NULL);
+            printf("  [%s] fault2 after_l2_wave injected: ok=%d err='%s'\n", f2_ok ? "PASS" : "FAIL", (int)ok_b, err);
+            if (!f2_ok) all_ok = false;
             case_record recA;
-            if (!run_single_chunk(engine, toks_a, 512u, false, "recover_f2_retain", 4u, true, &recA, err, sizeof(err))) {
+            k3_engine_prefill_stats rec_ps;
+            if (!run_single_chunk_ps(engine, toks_a, 512u, false, "recover_f2_retain", 4u, true,
+                                     &recA, &rec_ps, err, sizeof(err))) {
                 fprintf(stderr, "recover_f2 failed: %s\n", err); return 1;
             }
+            const bool f2_retained = (rec_ps.ep_l1_hit_experts > 0u && rec_ps.ep_l2_hit_experts > 0u);
+            printf("  [%s] fault2 retained cache verified: l1_hits=%u l2_hits=%u\n",
+                   f2_retained ? "PASS" : "FAIL", rec_ps.ep_l1_hit_experts, rec_ps.ep_l2_hit_experts);
+            if (!f2_retained) all_ok = false;
             if (!compare_records("recover_after_l2_wave", refA, &recA, true)) all_ok = false;
         }
 
@@ -447,11 +472,13 @@ int main(int argc, char **argv) {
             uint32_t nt = 0u; float nv = 0.0f; k3_engine_prefill_stats ps;
             bool ok_b = k3_engine_forward_range(engine, toks_b, 512u, &nt, &nv, &ps, err, sizeof(err));
             unsetenv("MOONSHINE_EP_TEST_FAULT");
-            printf("  [%s] fault3 mid_wave_desync injected: ok=%d err='%s'\n", !ok_b ? "PASS" : "FAIL", (int)ok_b, err);
-            if (ok_b) all_ok = false;
+            const bool f3_ok = (!ok_b && strstr(err, "injected fault mid-wave while recv active") != NULL);
+            printf("  [%s] fault3 mid_wave_desync injected: ok=%d err='%s'\n", f3_ok ? "PASS" : "FAIL", (int)ok_b, err);
+            if (!f3_ok) all_ok = false;
             bool ok_unreset = k3_engine_forward_range(engine, toks_a, 512u, &nt, &nv, &ps, err, sizeof(err));
-            printf("  [%s] fault3 unreset retry blocked: ok=%d err='%s'\n", !ok_unreset ? "PASS" : "FAIL", (int)ok_unreset, err);
-            if (ok_unreset) all_ok = false;
+            const bool f3_blk = (!ok_unreset && strstr(err, "desynced") != NULL);
+            printf("  [%s] fault3 unreset retry blocked: ok=%d err='%s'\n", f3_blk ? "PASS" : "FAIL", (int)ok_unreset, err);
+            if (!f3_blk) all_ok = false;
             case_record recA;
             if (!run_single_chunk(engine, toks_a, 512u, false, "recover_f3_reconn", 4u, true, &recA, err, sizeof(err))) {
                 fprintf(stderr, "recover_f3 failed: %s\n", err); return 1;
@@ -469,8 +496,13 @@ int main(int argc, char **argv) {
             uint32_t nt = 0u; float nv = 0.0f;
             bool ok_d = k3_engine_forward_token(engine, tmp.next_tok, &nt, &nv, err, sizeof(err));
             unsetenv("MOONSHINE_EP_TEST_FAULT");
-            printf("  [%s] fault4 mid_decode_desync injected: ok=%d err='%s'\n", !ok_d ? "PASS" : "FAIL", (int)ok_d, err);
-            if (ok_d) all_ok = false;
+            const bool f4_ok = (!ok_d && strstr(err, "injected fault mid-decode with R1 RPC inflight") != NULL);
+            printf("  [%s] fault4 mid_decode_desync injected: ok=%d err='%s'\n", f4_ok ? "PASS" : "FAIL", (int)ok_d, err);
+            if (!f4_ok) all_ok = false;
+            bool ok_unreset = k3_engine_forward_token(engine, tmp.next_tok, &nt, &nv, err, sizeof(err));
+            const bool f4_blk = (!ok_unreset && strstr(err, "desynced") != NULL);
+            printf("  [%s] fault4 unreset decode blocked: ok=%d err='%s'\n", f4_blk ? "PASS" : "FAIL", (int)ok_unreset, err);
+            if (!f4_blk) all_ok = false;
             case_record recA;
             if (!run_single_chunk(engine, toks_a, 512u, false, "recover_f4_reconn", 4u, true, &recA, err, sizeof(err))) {
                 fprintf(stderr, "recover_f4 failed: %s\n", err); return 1;
@@ -491,14 +523,16 @@ int main(int argc, char **argv) {
             uint32_t nt = 0u; float nv = 0.0f; k3_engine_prefill_stats ps;
             bool ok_b = k3_engine_forward_range(engine, toks_b, 512u, &nt, &nv, &ps, err, sizeof(err));
             unsetenv("MOONSHINE_EP_TEST_FAULT");
+            const bool f5_ok = (!ok_b && strstr(err, "injected fault after L1 write during sync fallback") != NULL);
             printf("  [%s] fault5 pthread_eagain_after_l1 injected: ok=%d err='%s'\n",
-                   !ok_b ? "PASS" : "FAIL", (int)ok_b, err);
-            if (ok_b) all_ok = false;
+                   f5_ok ? "PASS" : "FAIL", (int)ok_b, err);
+            if (!f5_ok) all_ok = false;
             /* Unreset retry MUST fail closed because EpRecvGuard marked desync on reply_pending! */
             bool ok_unreset = k3_engine_forward_range(engine, toks_a, 512u, &nt, &nv, &ps, err, sizeof(err));
+            const bool f5_blk = (!ok_unreset && strstr(err, "desynced") != NULL);
             printf("  [%s] fault5 unreset retry blocked (desync armed): ok=%d err='%s'\n",
-                   !ok_unreset ? "PASS" : "FAIL", (int)ok_unreset, err);
-            if (ok_unreset) all_ok = false;
+                   f5_blk ? "PASS" : "FAIL", (int)ok_unreset, err);
+            if (!f5_blk) all_ok = false;
             /* Reset must reconnect, reset both tiers, and match fresh continuation oracle! */
             case_record recA;
             if (!run_single_chunk(engine, toks_a, 512u, false, "recover_f5_sync_desync", 4u, true, &recA, err, sizeof(err))) {
@@ -508,16 +542,22 @@ int main(int argc, char **argv) {
         }
 
         /* Fault 6: pthread_create EAGAIN fallback WITHOUT local fault -> synchronous receive
-         * path must complete every wave cleanly, leave link healthy, and match oracle bit-exact! */
+         * path must execute on every wave, leave link healthy, and match oracle bit-exact! */
         {
             setenv("MOONSHINE_EP_TEST_FAULT", "pthread_eagain_ok", 1);
             case_record syncA;
-            bool ok_sync = run_single_chunk(engine, toks_a, 512u, true, "sync_fallback_ok", 4u, true,
-                                            &syncA, err, sizeof(err));
+            k3_engine_prefill_stats sync_ps;
+            memset(&sync_ps, 0, sizeof(sync_ps));
+            bool ok_sync = run_single_chunk_ps(engine, toks_a, 512u, true, "sync_fallback_ok", 4u, true,
+                                               &syncA, &sync_ps, err, sizeof(err));
             unsetenv("MOONSHINE_EP_TEST_FAULT");
-            printf("  [%s] fault6 pthread_eagain_ok sync fallback completed: ok=%d err='%s'\n",
-                   ok_sync ? "PASS" : "FAIL", (int)ok_sync, ok_sync ? "none" : err);
-            if (!ok_sync) all_ok = false;
+            const bool f6_sync_used = (ok_sync && sync_ps.ep_wave_count >= 92u &&
+                                       sync_ps.ep_prefill_sync_fallbacks == sync_ps.ep_wave_count);
+            printf("  [%s] fault6 pthread_eagain_ok sync fallback proved: ok=%d sync_fallbacks=%u/%u err='%s'\n",
+                   f6_sync_used ? "PASS" : "FAIL", (int)ok_sync,
+                   sync_ps.ep_prefill_sync_fallbacks, sync_ps.ep_wave_count,
+                   ok_sync ? "none" : err);
+            if (!f6_sync_used) all_ok = false;
             else if (!compare_records("sync_fallback_vs_oracle", refA, &syncA, true)) all_ok = false;
         }
     }

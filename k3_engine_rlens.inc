@@ -695,7 +695,23 @@ static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_siz
         cfg.qd = 2u;
     } else if (strcmp(mode_env, "r0_d1") == 0 || strcmp(mode_env, "1") == 0 || strcmp(mode_env, "on") == 0) {
         cfg.mode = K3_RLENS_R0_D1;
-        cfg.qd = 2u;
+        if (engine->ep_enabled) {
+            if (engine->ep_r1_has_mzg2 && engine->ep_r1_has_prefetch) {
+                /* Promoted strict <=1.02x EP=2 reference: 1+1 tau=0.03. */
+                cfg.qd = 1u;
+                cfg.r1_qd = 1u;
+                cfg.tau_kda = 0.03f;
+                cfg.tau_dsa = 0.03f;
+            } else {
+                /* Strict <=1.02x Rank-0-only fallback when peer lacks R1 prefetch. */
+                cfg.qd = 1u;
+                cfg.r1_qd = 0u;
+                cfg.tau_kda = 0.02f;
+                cfg.tau_dsa = 0.02f;
+            }
+        } else {
+            cfg.qd = 2u;
+        }
     } else {
         engine_error(error, error_size,
                      "unknown MOONSHINE_RLENS_PREFETCH='%s' (expected off|b1a|b1b|r0_d05|r0_d1)",
@@ -733,5 +749,19 @@ static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_siz
     const char *btau_env = getenv("MOONSHINE_RLENS_BTAU");
     if (btau_env && btau_env[0]) cfg.d05_boundary_tau = strtof(btau_env, NULL);
 
-    return k3_engine_rlens_configure(engine, &cfg, error, error_size);
+    if (!k3_engine_rlens_configure(engine, &cfg, error, error_size)) {
+        return false;
+    }
+    const uint32_t eff_r1_qd =
+        (engine->ep_enabled && engine->ep_r1_has_mzg2 && engine->ep_r1_has_prefetch) ?
+            engine->rlens->cfg.r1_qd : 0u;
+    fprintf(stderr,
+            "[k3-rlens] effective: mode=%s qd=%u r1_qd=%u (eff_r1_qd=%u) "
+            "tau_kda=%.3f tau_dsa=%.3f fire=%u ep=%u r1_pf_neg=%u r1_stats_neg=%u dlfu_hl=%.1f\n",
+            mode_env, engine->rlens->cfg.qd, engine->rlens->cfg.r1_qd, eff_r1_qd,
+            engine->rlens->cfg.tau_kda, engine->rlens->cfg.tau_dsa,
+            engine->rlens->cfg.fire_at_inflight, (unsigned)engine->ep_enabled,
+            (unsigned)engine->ep_r1_has_prefetch, (unsigned)engine->ep_r1_has_stats,
+            engine->ep_enabled ? engine->ep_default_dlfu_hl : 0.0);
+    return true;
 }

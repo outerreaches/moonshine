@@ -779,15 +779,23 @@ digests at all `128/128` steps) measures:
 - **10-request fresh balanced cold confirmation (`5` cyclic + `5` reverse orders across code, tools/JSON, prose, math, multilingual, and 1.6K-tok RFC; `1,280` dec tok/arm, `50/50` arms `EXACT PASS`):**
   - `OFF`: `1.1392 t/s` (`mean 877.8 ms`, `p95 1050.8 ms`, `ttft 63.75s`, `req 176.11s`, `hit 71.83%`, `skew 1.25×`)
   - `1+0 τ=0.02`: `1.1950 t/s` (`+4.90%`, `+5.244s` saved, `95% CI [+5.107, +5.380]`, `amp_self = 1.0132×`, `amp_vs_off = 1.0165×`, `max 1.0188×`, `10/10 <= 1.02×`, `skew 1.56×`)
-  - **`1+1 τ=0.03` (promoted strict `<= 1.02×` `EP=2` reference):** **`1.2070 t/s`** (**`+5.95%`**, `+6.308s` saved vs `OFF` `[+5.990, +6.627]`; **`+1.065s` over `1+0 τ=0.02`, `95% CI [+0.844, +1.285]`, 10/10 positive**; `amp_self = 1.0115×`, **`amp_vs_off = 1.0127×`**, **`max 1.0139×`**, **`10/10 <= 1.02×`**, `skew 1.37×`; ready at first check `r0: 43,031/43,032` [`1` wait], `r1: 18,612/18,618` [`6` waits, `0.01s` total])
+  - **`1+1 τ=0.03` (default strict `<= 1.02×` `EP=2` policy):** **`1.2070 t/s`** (**`+5.95%`**, `+6.308s` saved vs `OFF` `[+5.990, +6.627]`; **`+1.065s` over `1+0 τ=0.02`, `95% CI [+0.844, +1.285]`, 10/10 positive**; `amp_self = 1.0115×`, **`amp_vs_off = 1.0127×`**, **`max 1.0139×`**, **`10/10 <= 1.02×`**, `skew 1.37×`; ready at first check `r0: 43,031/43,032` [`1` wait], `r1: 18,612/18,618` [`6` waits, `0.01s` total])
   - `2+0 τ=0.02`: `1.2126 t/s` (`+6.44%`, `+6.796s` saved, `amp_self = 1.0224×`, `amp_vs_off = 1.0281×`, `max 1.0331×`, `skew 1.75×`, `r0` waits `19,737`, extra admissions `+2,986`)
   - **`1+1 τ=0.02` (equal-`QD=2` placement winner):** **`1.2254 t/s`** (**`+7.57%`**, `+7.903s` saved vs `OFF` `[+7.615, +8.191]`; **`+1.108s` over `2+0 τ=0.02`, `95% CI [+0.992, +1.223]`, 10/10 positive**; `amp_self = 1.0223×`, `amp_vs_off = 1.0236×`, `max 1.0263×`, `skew 1.38×`; ready at first check `r0: 52,125/52,126` [`1` wait], `r1: 25,820/25,828` [`8` waits, `0.01s` total]; extra admissions `+665`, `-78%` vs `2+0`)
 - **5-request retained-cache 5×5 Latin-square confirmation (`primer 0`, `25/25` arms `EXACT PASS`):** replicates cold results (`OFF`: `1.1359 t/s`; **`1+1 τ=0.03`**: **`1.2040 t/s`**, `+6.00%`, `amp_vs_off = 1.0129×`, `max 1.0141×`, `5/5 <= 1.02×`, **`+1.252s` `[+1.071, +1.433]` over `1+0 τ=0.02`**; **`1+1 τ=0.02`**: **`1.2225 t/s`**, `+7.63%`, `amp_vs_off = 1.0242×`, **`+1.224s` `[+0.974, +1.474]` over `2+0 τ=0.02`**).
+- **Long-context sparse-decode qualification (`2,048`-boundary crossing, linked Turn-2 follow-ups, unrelated `512`-tok natural primer control, `4,096` linked, and `8,192` cold; `slots=64/L`, `ctx=10240`, `512` timed tokens/turn, rotated arm orders, `18/18` arm-turns `EXACT PASS` across all 8 64-bit state/route/weight/logit digests, `0`-byte follower telemetry drift, `VmSwap = 0 kB`):**
+  - Pooled across all 6 turns (`3,072` timed tokens/arm): `OFF` `1.1008 t/s` (`2,790.69s`, `skew 1.23×`) vs **`1+1 τ=0.03` `1.1672 t/s` (`+6.03%`**, **`+26.46s/turn` `95% CI [+22.39, +30.52]`**, `dp95 = -88.7 ms` [`-98.8` to `-74.3 ms`], **`amp_vs_off = 1.0152×`**, **`max 1.0164×`**, **`6/6 <= 1.02×`**, `skew 1.34×`, `r0` `90.5%` / `100.0%` rdy1, `r1` `88.2%` / `99.92%` rdy1, `0.070s` total `r1` wait).
+  - By contrast, the former Rank-0-only strict reference (`1+0 τ=0.02`) reached `+4.73%` (`1.1528 t/s`) and **breached `1.02×` on `0/6` long-context turns** (`1.0201×–1.0248×`, pooled `1.0217×`) due to accumulated Rank-0 routing skew (`1.50×–1.57×`) and `-0.20%` cache hit-rate drag. Across all 21 short + long-context qualification requests/turns, **`1+1 τ=0.03` passes `21/21 <= 1.02×`** (worst `1.0164×`) with zero latency spike across `pos=2048` (`+6.76%/+7.33%` pre-`2,048`, `+5.85%/+6.01%` post-`2,048`, `+5.18%/+6.66%` at `4K` T1/T2, `+5.13%` at `8K`).
 - **Opt-in higher-traffic 3-prompt screen (`prompts 1,2,3`, `hl=16.0`):** `2+2 τ=0.02` reaches `1.2554 t/s` (`+9.14%`, `amp_vs_off = 1.0329×`), and opt-in peak `2+2 τ=0.00` reaches `1.3447 t/s` pooled (`+16.90%`, peak `1.4053 t/s` on Go WAL, `amp_vs_off = 1.3049×`).
 
 Runtime tuning knobs (all default-safe and bit-exact): `MOONSHINE_DSA_BATCH=1|0`
 (default `1`), `MOONSHINE_EP_SPLIT_MODE=byte_row|legacy` (default `byte_row`),
-`MOONSHINE_EP_DLFU_HL=<float>` (default `16.0`), and `MOONSHINE_RLENS_R1_QD=0..2`.
+`MOONSHINE_EP_DLFU_HL=<float>` (default `16.0`), and `MOONSHINE_RLENS_PREFETCH=r0_d1`
+(auto-selects `qd=1, r1_qd=1, tau=0.03, fire=1` when `EP=2` negotiates
+`K3_TP_CAP_R1_PREFETCH`, falling back to `qd=1, r1_qd=0, tau=0.02` on peers
+without `R1_PREFETCH`, and printing `[k3-rlens] effective: ...` on startup;
+override with `MOONSHINE_RLENS_QD`, `MOONSHINE_RLENS_R1_QD`,
+`MOONSHINE_RLENS_TAU_KDA`, `MOONSHINE_RLENS_TAU_DSA`).
 
 ## Remaining qualification gates
 

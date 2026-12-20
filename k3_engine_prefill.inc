@@ -2643,6 +2643,7 @@ static bool prefill_stream_routed_layer(
                     snprintf(error, error_size, "%s", recv_args.err);
                 }
             } else {
+                stats->ep_prefill_sync_fallbacks++;
                 recv_ok = k3_tp_recv_all(engine->ep_conn.fd0, engine->ep_out_host,
                                          out_bytes, error, error_size);
             }
@@ -3414,13 +3415,8 @@ static bool k3_engine_forward_range_impl(
         size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (stats) memset(stats, 0, sizeof(*stats));
-    if (!engine || !engine->causal_state_valid ||
-        !input_tokens || !next_token ||
+    if (!engine || !input_tokens || !next_token ||
         token_count < 2u ||
-        engine->decoded_layers != 0u ||
-        engine->token_position > engine->context ||
-        token_count >
-            engine->context - engine->token_position ||
         engine->staging_slots < K3_ENGINE_TOP_K ||
         (backend != K3_PREFILL_PROJECTION_DEFAULT &&
          backend !=
@@ -3432,6 +3428,15 @@ static bool k3_engine_forward_range_impl(
     if (engine->ep_enabled && engine->ep_link_desynced) {
         engine_error(error, error_size,
                      "EP=2 peer link desynced after prior failure; reset or recreate engine");
+        return false;
+    }
+    if (!engine->causal_state_valid ||
+        engine->decoded_layers != 0u ||
+        engine->token_position > engine->context ||
+        token_count >
+            engine->context - engine->token_position) {
+        engine_error(error, error_size,
+                     "invalid K3 token-range request");
         return false;
     }
     k3_expert_cache_stats cache_stats;

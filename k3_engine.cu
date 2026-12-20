@@ -4087,9 +4087,7 @@ extern "C" bool k3_engine_forward_token(
         char *error,
         size_t error_size) {
     if (error && error_size) error[0] = '\0';
-    if (!engine || !next_token ||
-        !engine->causal_state_valid ||
-        engine->decoded_layers != 0u) {
+    if (!engine || !next_token) {
         engine_error(error, error_size,
                      "invalid K3 token-forward request");
         return false;
@@ -4097,6 +4095,11 @@ extern "C" bool k3_engine_forward_token(
     if (engine->ep_enabled && engine->ep_link_desynced) {
         engine_error(error, error_size,
                      "EP=2 peer link desynced after prior failure; reset or recreate engine");
+        return false;
+    }
+    if (!engine->causal_state_valid || engine->decoded_layers != 0u) {
+        engine_error(error, error_size,
+                     "invalid K3 token-forward request");
         return false;
     }
     if (!k3_engine_load_embedding(

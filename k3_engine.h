@@ -85,6 +85,7 @@ typedef struct {
     uint32_t ep_r1_read_requests;
     uint64_t ep_r1_physical_read_bytes;
     uint32_t ep_wave_count;
+    uint32_t ep_prefill_sync_fallbacks;
     uint64_t selected_expert_routes;
     uint64_t unique_experts_across_layers;
     uint32_t min_unique_experts_per_layer;
