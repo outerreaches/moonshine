@@ -1134,6 +1134,17 @@ tools/k3_rlens_bench.o: tools/k3_rlens_bench.c k3_engine.h k3_rlens_math.h k3_to
 tools/k3_rlens_bench: tools/k3_rlens_bench.o libmoonshine.a
 	$(HIPCC) $(HIPFLAGS) -o $@ tools/k3_rlens_bench.o libmoonshine.a $(ROCM_LDLIBS) $(ICU_LDLIBS)
 
+k3_engine_fault.o: k3_engine.cu k3_engine_state.inc k3_engine_prefill.inc \
+	k3_engine_ep.inc k3_engine_rlens.inc k3_engine.h k3_rlens_math.h \
+	k3_bundle.h k3_prefill.h k3_static_store.h k3_expert_cache.h \
+	ergo_expert_cache.h k3_io_uring.h k3_striped_io.h k3_tp.h \
+	k3_mzg.h k3_mzg2.h k3_rocm_ops.h k3_safetensors.h
+	$(HIPCC) $(HIPFLAGS) -DMOONSHINE_ENABLE_FAULT_INJECT -I. -c -o $@ $<
+
+tests/test_k3_ep2_recovery.o: tests/test_k3_ep2_recovery.c k3_engine.h k3_prefill.h
+tests/test_k3_ep2_recovery: tests/test_k3_ep2_recovery.o k3_engine_fault.o $(filter-out k3_engine.o,$(K3_OBJS))
+	$(HIPCC) $(HIPFLAGS) -o $@ $^ $(ROCM_LDLIBS) $(ICU_LDLIBS)
+
 $(ROCM_TESTS): %: %.o libmoonshine.a
 	$(HIPCC) $(HIPFLAGS) -o $@ $< libmoonshine.a $(ROCM_LDLIBS)
 
@@ -1801,6 +1812,7 @@ clean:
 		tools/transcode_mzg2_layer tools/transcode_mzg2_layer.o \
 		tools/bench_k31_dsa tools/bench_k31_dsa.o \
 		tools/k3_rlens_bench tools/k3_rlens_bench.o \
+		k3_engine_fault.o tests/test_k3_ep2_recovery tests/test_k3_ep2_recovery.o \
 		tools/screen_static_q8 tools/screen_static_q8.o \
 		tools/ergo_m3_parity tools/ergo_m3_parity.o \
 		tools/transcode_ergo_mzg2_layer tools/transcode_ergo_mzg2_layer.o \

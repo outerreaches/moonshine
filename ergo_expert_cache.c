@@ -9,6 +9,7 @@
 typedef struct {
     bool     occupied;
     bool     filling;
+    bool     from_prefill;
     uint16_t layer;
     uint16_t expert;
 } SlotEntry;
@@ -62,6 +63,8 @@ struct ergo_expert_cache {
     uint32_t          plan_hits;
     uint32_t          plan_misses;
     uint32_t          plan_filtered;
+    uint32_t          plan_filtered_prefill;
+    uint64_t          plan_filtered_age_sum;
     uint32_t          plan_touch_count;
     uint32_t          plan_admit_count;
     PendingTouch     *plan_touches; /* [experts_per_layer] */
@@ -137,8 +140,10 @@ static bool select_slot_two_ranges(const ergo_expert_cache *c,
                                    double                   cand_score,
                                    bool                     apply_filter,
                                    uint32_t                *out_slot,
-                                   bool                    *out_evicted)
+                                   bool                    *out_evicted,
+                                   uint32_t                *out_blocking_slot)
 {
+    if (out_blocking_slot) *out_blocking_slot = ERGO_EXPERT_CACHE_NO_SLOT;
     const uint32_t begins[2] = { b0, b1 };
     const uint32_t ends[2] = { e0, e1 };
 
@@ -193,6 +198,7 @@ static bool select_slot_two_ranges(const ergo_expert_cache *c,
         return false;
     }
     if (dlfu && apply_filter && cand_score < best_score) {
+        if (out_blocking_slot) *out_blocking_slot = best_slot;
         return false;
     }
     *out_slot = best_slot;
@@ -209,11 +215,13 @@ static bool select_slot(const ergo_expert_cache *c,
                         double                   cand_score,
                         bool                     apply_filter,
                         uint32_t                *out_slot,
-                        bool                    *out_evicted)
+                        bool                    *out_evicted,
+                        uint32_t                *out_blocking_slot)
 {
     return select_slot_two_ranges(c, slot_begin, slot_end, 0u, 0u,
                                   cur_layer, prot_cur_layer, slot_used_in_plan,
-                                  cand_score, apply_filter, out_slot, out_evicted);
+                                  cand_score, apply_filter, out_slot, out_evicted,
+                                  out_blocking_slot);
 }
 
 typedef struct {
@@ -429,13 +437,16 @@ bool ergo_expert_cache_plan(ergo_expert_cache        *c,
 
     uint32_t admit_n = 0u;
     uint32_t filtered = 0u;
+    uint32_t filtered_prefill = 0u;
+    uint64_t filtered_age_sum = 0u;
     if (slot_end > slot_begin) {
         for (uint16_t i = 0u; i < miss_n; i++) {
             uint32_t dst = ERGO_EXPERT_CACHE_NO_SLOT;
+            uint32_t blocking_slot = ERGO_EXPERT_CACHE_NO_SLOT;
             bool evicted = false;
             if (select_slot(c, slot_begin, slot_end, layer, c->scratch_prot,
                             c->scratch_slot_busy, misses[i].prospective_score,
-                            c->admission_filter, &dst, &evicted)) {
+                            c->admission_filter, &dst, &evicted, &blocking_slot)) {
                 c->scratch_slot_busy[dst] = 1u;
                 accesses[misses[i].rank].admit = true;
                 accesses[misses[i].rank].destination_slot = dst;
@@ -450,6 +461,14 @@ bool ergo_expert_cache_plan(ergo_expert_cache        *c,
                 pa->victim_expert = evicted ? c->slots[dst].expert : 0u;
             } else {
                 filtered++;
+                if (blocking_slot < c->total_slots && c->slots[blocking_slot].occupied) {
+                    const SlotEntry *bse = &c->slots[blocking_slot];
+                    if (bse->from_prefill) filtered_prefill++;
+                    const ExpertMeta *bem = &c->experts[expert_idx(c, bse->layer, bse->expert)];
+                    if (c->touch_counter >= bem->last_touch) {
+                        filtered_age_sum += (c->touch_counter - bem->last_touch);
+                    }
+                }
             }
         }
     }
@@ -461,6 +480,8 @@ bool ergo_expert_cache_plan(ergo_expert_cache        *c,
     c->plan_hits = hits;
     c->plan_misses = (uint32_t)expert_count - hits;
     c->plan_filtered = filtered;
+    c->plan_filtered_prefill = filtered_prefill;
+    c->plan_filtered_age_sum = filtered_age_sum;
     c->plan_touch_count = touch_n;
     c->plan_admit_count = admit_n;
     return true;
@@ -572,17 +593,17 @@ bool ergo_expert_cache_plan_prefill_warm(ergo_expert_cache *c,
                     picked = select_slot_two_ranges(
                         c, c->local_slots, c->total_slots, 0u, c->local_slots,
                         layer, c->scratch_prot, c->scratch_slot_busy,
-                        cands[i].prospective_score, filter_prefill, &dst, &evicted);
+                        cands[i].prospective_score, filter_prefill, &dst, &evicted, NULL);
                 } else {
                     picked = select_slot_two_ranges(
                         c, 0u, c->local_slots, c->local_slots, c->total_slots,
                         layer, c->scratch_prot, c->scratch_slot_busy,
-                        cands[i].prospective_score, filter_prefill, &dst, &evicted);
+                        cands[i].prospective_score, filter_prefill, &dst, &evicted, NULL);
                 }
             } else {
                 picked = select_slot(c, slot_begin, slot_end, layer, c->scratch_prot,
                                      c->scratch_slot_busy, cands[i].prospective_score,
-                                     filter_prefill, &dst, &evicted);
+                                     filter_prefill, &dst, &evicted, NULL);
             }
             if (picked) {
                 c->scratch_slot_busy[dst] = 1u;
@@ -611,6 +632,8 @@ bool ergo_expert_cache_plan_prefill_warm(ergo_expert_cache *c,
     c->plan_hits = 0u;
     c->plan_misses = 0u;
     c->plan_filtered = 0u;
+    c->plan_filtered_prefill = 0u;
+    c->plan_filtered_age_sum = 0u;
     c->plan_touch_count = touch_n;
     c->plan_admit_count = admit_n;
     return true;
@@ -659,16 +682,21 @@ bool ergo_expert_cache_commit(ergo_expert_cache *c,
                 vm->slot = ERGO_EXPERT_CACHE_NO_SLOT;
             }
             c->stats.evictions++;
+            if (!c->plan_is_prefill && se->from_prefill) {
+                c->stats.evictions_prefill_victim++;
+            }
         }
         if (pa->dst_slot >= c->local_slots) {
             /* Remote L2 slot filled asynchronously: keep filling=true until ACK! */
             se->occupied = false;
             se->filling = true;
+            se->from_prefill = c->plan_is_prefill;
             se->layer = layer;
             se->expert = pa->expert;
         } else {
             se->occupied = true;
             se->filling = false;
+            se->from_prefill = c->plan_is_prefill;
             se->layer = layer;
             se->expert = pa->expert;
             c->experts[expert_idx(c, layer, pa->expert)].slot = pa->dst_slot;
@@ -685,6 +713,8 @@ bool ergo_expert_cache_commit(ergo_expert_cache *c,
         c->stats.hits += c->plan_hits;
         c->stats.misses += c->plan_misses;
         c->stats.filtered_misses += c->plan_filtered;
+        c->stats.filtered_prefill_victim += c->plan_filtered_prefill;
+        c->stats.filtered_victim_age_sum += c->plan_filtered_age_sum;
     }
 
     maybe_renormalize(c, layer);
@@ -779,7 +809,7 @@ bool ergo_expert_cache_reserve_remote_demotion(ergo_expert_cache *c,
     bool evicted = false;
     const double eff_score = vscore / 1.05;
     if (!select_slot(c, c->local_slots, c->total_slots, protected_layer,
-                     protected_experts, NULL, eff_score, true, &dst, &evicted)) {
+                     protected_experts, NULL, eff_score, true, &dst, &evicted, NULL)) {
         return false;
     }
     SlotEntry *se = &c->slots[dst];
@@ -789,9 +819,11 @@ bool ergo_expert_cache_reserve_remote_demotion(ergo_expert_cache *c,
             vm->slot = ERGO_EXPERT_CACHE_NO_SLOT;
         }
         c->stats.evictions++;
+        if (se->from_prefill) c->stats.evictions_prefill_victim++;
     }
     se->occupied = false;
     se->filling = true;
+    se->from_prefill = false;
     se->layer = victim_layer;
     se->expert = victim_expert;
     *out_remote_slot = dst;
@@ -820,10 +852,20 @@ bool ergo_expert_cache_reserve_remote_decode_admit(ergo_expert_cache *c,
             : (c->layer_weight_scale[layer] * c->inv_decay_per_token);
     const double prospective = em->raw_score + step_weight;
     uint32_t dst = ERGO_EXPERT_CACHE_NO_SLOT;
+    uint32_t blocking_slot = ERGO_EXPERT_CACHE_NO_SLOT;
     bool evicted = false;
     if (!select_slot(c, c->local_slots, c->total_slots, layer,
                      protected_experts, NULL, prospective, c->admission_filter,
-                     &dst, &evicted)) {
+                     &dst, &evicted, &blocking_slot)) {
+        c->stats.filtered_misses++;
+        if (blocking_slot < c->total_slots && c->slots[blocking_slot].occupied) {
+            const SlotEntry *bse = &c->slots[blocking_slot];
+            if (bse->from_prefill) c->stats.filtered_prefill_victim++;
+            const ExpertMeta *bem = &c->experts[expert_idx(c, bse->layer, bse->expert)];
+            if (c->touch_counter >= bem->last_touch) {
+                c->stats.filtered_victim_age_sum += (c->touch_counter - bem->last_touch);
+            }
+        }
         return false;
     }
     SlotEntry *se = &c->slots[dst];
@@ -833,9 +875,11 @@ bool ergo_expert_cache_reserve_remote_decode_admit(ergo_expert_cache *c,
             vm->slot = ERGO_EXPERT_CACHE_NO_SLOT;
         }
         c->stats.evictions++;
+        if (se->from_prefill) c->stats.evictions_prefill_victim++;
     }
     se->occupied = false;
     se->filling = true;
+    se->from_prefill = false;
     se->layer = layer;
     se->expert = expert_id;
     *out_remote_slot = dst;

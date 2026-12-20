@@ -1,5 +1,6 @@
 #include "ergo_expert_cache.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -300,37 +301,169 @@ int main(void)
     }
 
     /* 8. P2 prefill-planner early-exit bit-identity check (exact reviewer
-     *    92-layer x 896-expert x 68/L + 6,482 L2 4,096-token synthetic epoch). */
+     *    92-layer x 896-expert x 68/L + 6,482 L2 4,096-token synthetic epoch).
+     *    Verify all 82,432 destination slots (329,728 bytes) against an
+     *    independent un-pruned reference simulator AND the little-endian
+     *    FNV-64 golden digest UINT64_C(0x74e6ab00eef7d77c). */
     {
+        typedef struct {
+            bool occupied;
+            uint16_t layer;
+            uint16_t expert;
+        } RefSlot;
+        typedef struct {
+            uint32_t slot;
+            double raw_score;
+            uint64_t last_touch;
+        } RefMeta;
+        typedef struct {
+            uint16_t expert;
+            double score;
+            uint64_t prev_touch;
+        } RefCand;
+        const uint32_t ref_layers = 92u, ref_experts = 896u;
+        const uint32_t ref_l1 = 92u * 68u, ref_l2 = 6482u;
+        const uint32_t ref_total = ref_l1 + ref_l2;
+        RefSlot *rslots = (RefSlot *)calloc(ref_total, sizeof(RefSlot));
+        RefMeta *rmeta = (RefMeta *)calloc((size_t)ref_layers * ref_experts, sizeof(RefMeta));
+        uint8_t *rbusy = (uint8_t *)calloc(ref_total, 1u);
+        CHECK(rslots && rmeta && rbusy, "p2 ref alloc");
+        for (uint32_t i = 0u; i < ref_layers * ref_experts; ++i) {
+            rmeta[i].slot = ERGO_EXPERT_CACHE_NO_SLOT;
+        }
+        double r_scale = pow(pow(2.0, 1.0 / 16.0), 4096.0);
+        if (r_scale > 1e100) r_scale = 1.0;
+        uint64_t r_touch = 0u;
+
         ergo_expert_cache *c = NULL;
         CHECK(ergo_expert_cache_create_tiered(&c, 92u, 896u, 68u, 6482u,
                                               ERGO_CACHE_POLICY_GLOBAL_DLFU,
                                               16.0, true, err, sizeof err),
               "p2 create 92-layer");
         const uint32_t local_slots = ergo_expert_cache_local_slot_count(c);
-        CHECK(local_slots == 92u * 68u, "p2 local_slots");
+        CHECK(local_slots == ref_l1, "p2 local_slots");
         double scores[896];
         uint8_t prot[896];
         uint32_t admit[896];
+        uint32_t ref_admit[896];
         memset(prot, 0, sizeof prot);
 
         ergo_expert_cache_advance_prefill_epoch(c, 4096u);
         uint32_t total_admits = 0u;
         uint64_t map_fnv = UINT64_C(14695981039346656037);
         for (uint16_t layer = 0u; layer < 92u; ++layer) {
+            RefCand rcands[896];
+            uint16_t rcand_n = 0u;
             for (uint16_t e = 0u; e < 896u; ++e) {
                 scores[e] = (e < 866u)
                     ? (double)(1u + ((17u * (uint32_t)layer + 631u * (uint32_t)e) % 866u)) / 866.0
                     : 0.0;
+                ref_admit[e] = ERGO_EXPERT_CACHE_NO_SLOT;
+                if (scores[e] > 0.0) {
+                    const uint32_t ei = (uint32_t)layer * ref_experts + e;
+                    if (rmeta[ei].slot == ERGO_EXPERT_CACHE_NO_SLOT) {
+                        rcands[rcand_n].expert = e;
+                        rcands[rcand_n].score = rmeta[ei].raw_score + scores[e] * r_scale;
+                        rcands[rcand_n].prev_touch = rmeta[ei].last_touch;
+                        rcand_n++;
+                    }
+                }
             }
+            /* Insertion sort matching cmp_miss_desc (score desc, prev_touch desc, expert asc). */
+            for (uint16_t i = 1u; i < rcand_n; ++i) {
+                RefCand key = rcands[i];
+                uint16_t j = i;
+                while (j > 0u) {
+                    const RefCand *p = &rcands[j - 1u];
+                    bool after = (key.score > p->score) ||
+                                 (key.score == p->score && key.prev_touch > p->prev_touch) ||
+                                 (key.score == p->score && key.prev_touch == p->prev_touch &&
+                                  key.expert < p->expert);
+                    if (!after) break;
+                    rcands[j] = rcands[j - 1u];
+                    j--;
+                }
+                rcands[j] = key;
+            }
+            /* Un-pruned brute-force reference selection (never breaks early). */
+            memset(rbusy, 0, ref_total);
+            uint32_t rl1_adm = 0u, rl2_adm = 0u;
+            for (uint16_t i = 0u; i < rcand_n; ++i) {
+                uint32_t b0 = (rl1_adm > rl2_adm) ? ref_l1 : 0u;
+                uint32_t e0 = (rl1_adm > rl2_adm) ? ref_total : ref_l1;
+                uint32_t b1 = (rl1_adm > rl2_adm) ? 0u : ref_l1;
+                uint32_t e1 = (rl1_adm > rl2_adm) ? ref_l1 : ref_total;
+                const uint32_t begs[2] = { b0, b1 }, ends[2] = { e0, e1 };
+                uint32_t picked = ERGO_EXPERT_CACHE_NO_SLOT;
+                for (int r = 0; r < 2 && picked == ERGO_EXPERT_CACHE_NO_SLOT; ++r) {
+                    for (uint32_t s = begs[r]; s < ends[r]; ++s) {
+                        if (!rbusy[s] && !rslots[s].occupied) { picked = s; break; }
+                    }
+                }
+                if (picked == ERGO_EXPERT_CACHE_NO_SLOT) {
+                    double bscore = 0.0;
+                    uint64_t btouch = UINT64_MAX;
+                    for (int r = 0; r < 2; ++r) {
+                        for (uint32_t s = begs[r]; s < ends[r]; ++s) {
+                            if (rbusy[s] || !rslots[s].occupied) continue;
+                            const RefMeta *vm = &rmeta[(uint32_t)rslots[s].layer * ref_experts + rslots[s].expert];
+                            if (picked == ERGO_EXPERT_CACHE_NO_SLOT ||
+                                vm->raw_score < bscore ||
+                                (vm->raw_score == bscore && vm->last_touch < btouch)) {
+                                picked = s;
+                                bscore = vm->raw_score;
+                                btouch = vm->last_touch;
+                            }
+                        }
+                    }
+                    if (picked != ERGO_EXPERT_CACHE_NO_SLOT && rcands[i].score < bscore) {
+                        picked = ERGO_EXPERT_CACHE_NO_SLOT;
+                    }
+                }
+                if (picked != ERGO_EXPERT_CACHE_NO_SLOT) {
+                    rbusy[picked] = 1u;
+                    ref_admit[rcands[i].expert] = picked;
+                    if (picked < ref_l1) rl1_adm++;
+                    else rl2_adm++;
+                }
+            }
+            /* Commit reference state. */
+            r_touch++;
+            for (uint16_t e = 0u; e < 896u; ++e) {
+                if (scores[e] > 0.0) {
+                    RefMeta *em = &rmeta[(uint32_t)layer * ref_experts + e];
+                    em->raw_score += scores[e] * r_scale;
+                    em->last_touch = r_touch;
+                }
+            }
+            for (uint16_t i = 0u; i < rcand_n; ++i) {
+                const uint16_t e = rcands[i].expert;
+                const uint32_t dst = ref_admit[e];
+                if (dst == ERGO_EXPERT_CACHE_NO_SLOT) continue;
+                if (rslots[dst].occupied) {
+                    RefMeta *vm = &rmeta[(uint32_t)rslots[dst].layer * ref_experts + rslots[dst].expert];
+                    if (vm->slot == dst) vm->slot = ERGO_EXPERT_CACHE_NO_SLOT;
+                }
+                rslots[dst].occupied = true;
+                rslots[dst].layer = layer;
+                rslots[dst].expert = e;
+                rmeta[(uint32_t)layer * ref_experts + e].slot = dst;
+            }
+            if (r_scale > 1e100) {
+                const double inv = 1.0 / r_scale;
+                for (uint32_t i = 0u; i < ref_layers * ref_experts; ++i) rmeta[i].raw_score *= inv;
+                r_scale = 1.0;
+            }
+
             CHECK(ergo_expert_cache_plan_prefill_warm(c, layer, scores, 896u, prot,
                                                       admit, err, sizeof err),
                   "p2 plan 92-layer");
             for (uint16_t e = 0u; e < 896u; ++e) {
+                CHECK(admit[e] == ref_admit[e], "p2 early-exit matches un-pruned reference slot-for-slot");
                 if (admit[e] != ERGO_EXPERT_CACHE_NO_SLOT) total_admits++;
-                const uint8_t *p = (const uint8_t *)&admit[e];
-                for (size_t b = 0; b < sizeof(uint32_t); ++b) {
-                    map_fnv ^= (uint64_t)p[b];
+                /* Endian-independent little-endian FNV-64 over uint32_t slot IDs. */
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    map_fnv ^= (uint64_t)((admit[e] >> (8u * b)) & 0xffu);
                     map_fnv *= UINT64_C(1099511628211);
                 }
             }
@@ -341,9 +474,28 @@ int main(void)
                 }
             }
         }
-        /* Must match exact admission count 35,761 verified against un-pruned planner! */
+        free(rslots);
+        free(rmeta);
+        free(rbusy);
+        /* Must match exact admission count 35,761 and little-endian FNV-64 golden! */
         CHECK(total_admits == 35761u, "p2 exact 35761 admissions");
-        CHECK(map_fnv != 0u, "p2 deterministic map digest");
+        CHECK(map_fnv == UINT64_C(0x74e6ab00eef7d77c), "p2 exact golden destination-map FNV64");
+
+        /* Also verify a decode miss against prefill-warmed cache records victim-origin stats. */
+        {
+            uint16_t uncached[1] = { 895u }; /* scores[895]==0 -> never warmed by prefill */
+            ergo_expert_cache_access acc[1];
+            CHECK(ergo_expert_cache_plan(c, 0u, uncached, 1u, acc, err, sizeof err),
+                  "p2 victim-origin decode plan");
+            CHECK(ergo_expert_cache_commit(c, err, sizeof err), "p2 victim-origin decode commit");
+            ergo_expert_cache_stats vs;
+            ergo_expert_cache_get_stats(c, &vs);
+            CHECK(vs.filtered_misses > 0u || vs.evictions_prefill_victim > 0u,
+                  "p2 victim-origin telemetry populated");
+            if (vs.filtered_misses > 0u) {
+                CHECK(vs.filtered_prefill_victim > 0u, "p2 filtered prefill victim tracked");
+            }
+        }
 
         /* Also verify a second epoch with protected hits never drops a qualifying candidate. */
         ergo_expert_cache_advance_prefill_epoch(c, 4096u);

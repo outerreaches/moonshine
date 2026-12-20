@@ -150,12 +150,26 @@ struct K3Follower {
     uint32_t       pf_pending_bytes[kR1PfMaxQd];
 
     uint64_t local_nvme_reads;
+    uint64_t demand_read_bytes;
     uint64_t l2_hit_execs;
     uint64_t fills_completed;
     uint64_t pf_submitted;
     uint64_t pf_matched;
-    uint64_t pf_ready_at_route;
+    uint64_t pf_ready_at_first_check;
+    uint64_t pf_wait_count;
+    uint64_t pf_wait_ns;
+    uint64_t pf_drain_ns;
+    uint64_t pf_read_bytes;
+    uint64_t pf_matched_bytes;
+    uint64_t pf_false_bytes;
 };
+
+static uint64_t follower_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
 
 static inline uint8_t *r1_slot_ptr(const K3Follower *f, uint32_t slot)
 {
@@ -164,10 +178,51 @@ static inline uint8_t *r1_slot_ptr(const K3Follower *f, uint32_t slot)
     return f->slot_chunks[ci] + (uint64_t)off * kExpertBytes;
 }
 
+static void follower_reset_counters(K3Follower *f)
+{
+    if (!f) return;
+    f->local_nvme_reads = 0u;
+    f->demand_read_bytes = 0u;
+    f->l2_hit_execs = 0u;
+    f->fills_completed = 0u;
+    f->pf_submitted = 0u;
+    f->pf_matched = 0u;
+    f->pf_ready_at_first_check = 0u;
+    f->pf_wait_count = 0u;
+    f->pf_wait_ns = 0u;
+    f->pf_drain_ns = 0u;
+    f->pf_read_bytes = 0u;
+    f->pf_matched_bytes = 0u;
+    f->pf_false_bytes = 0u;
+}
+
 static void follower_pf_drain_all(K3Follower *f)
 {
     if (!f || !f->pf_ring) return;
-    k3_striped_io_drain_ignore(f->pf_ring);
+    char dummy[128];
+    const uint64_t t0 = follower_now_ns();
+    bool waited = false;
+    while (k3_striped_io_inflight(f->pf_ring) > 0u) {
+        waited = true;
+        k3_striped_io_done comps[kR1PfSlots];
+        uint16_t got = 0u;
+        if (!k3_striped_io_wait(f->pf_ring, comps, kR1PfSlots, &got, dummy, sizeof(dummy))) {
+            k3_striped_io_drain_ignore(f->pf_ring);
+            break;
+        }
+        for (uint16_t ci = 0u; ci < got; ++ci) {
+            if (comps[ci].slot < kR1PfSlots) {
+                f->pf_slot_inflight[comps[ci].slot] = false;
+            }
+            if (comps[ci].result > 0) {
+                f->pf_read_bytes += (uint64_t)comps[ci].result;
+                f->pf_false_bytes += (uint64_t)comps[ci].result;
+            }
+        }
+    }
+    if (waited) {
+        f->pf_drain_ns += (follower_now_ns() - t0);
+    }
     for (uint32_t s = 0u; s < kR1PfSlots; ++s) {
         f->pf_slot_inflight[s] = false;
     }
@@ -180,6 +235,8 @@ static bool follower_pf_drain_bank(K3Follower *f, uint32_t bank,
 {
     if (!f || !f->pf_ring) return true;
     const uint32_t base = bank * kR1PfMaxQd;
+    const uint64_t t0 = follower_now_ns();
+    bool waited = false;
     for (;;) {
         bool any = false;
         for (uint32_t j = 0u; j < kR1PfMaxQd; ++j) {
@@ -188,13 +245,18 @@ static bool follower_pf_drain_bank(K3Follower *f, uint32_t bank,
                 break;
             }
         }
-        if (!any) return true;
+        if (!any) {
+            if (waited) f->pf_drain_ns += (follower_now_ns() - t0);
+            return true;
+        }
         if (k3_striped_io_inflight(f->pf_ring) == 0u) {
             for (uint32_t j = 0u; j < kR1PfMaxQd; ++j) {
                 f->pf_slot_inflight[base + j] = false;
             }
+            if (waited) f->pf_drain_ns += (follower_now_ns() - t0);
             return true;
         }
+        waited = true;
         k3_striped_io_done comps[kR1PfSlots];
         uint16_t got = 0u;
         if (!k3_striped_io_wait(f->pf_ring, comps, kR1PfSlots, &got, error, error_size)) {
@@ -203,6 +265,10 @@ static bool follower_pf_drain_bank(K3Follower *f, uint32_t bank,
         for (uint16_t ci = 0u; ci < got; ++ci) {
             if (comps[ci].slot < kR1PfSlots) {
                 f->pf_slot_inflight[comps[ci].slot] = false;
+            }
+            if (comps[ci].result > 0) {
+                f->pf_read_bytes += (uint64_t)comps[ci].result;
+                f->pf_false_bytes += (uint64_t)comps[ci].result;
             }
         }
     }
@@ -471,18 +537,24 @@ static bool run_moe_tasks(K3Follower *f,
                 if (pf_got > 0u) from_peek = true;
             }
             if (!from_peek) {
+                const uint64_t tw0 = follower_now_ns();
                 if (!k3_striped_io_wait(f->pf_ring, pf_comps, kR1PfSlots, &pf_got,
                                         error, error_size)) {
                     k3_striped_io_drain_ignore(f->mzg2_ring);
                     follower_pf_drain_all(f);
                     return false;
                 }
+                f->pf_wait_ns += (follower_now_ns() - tw0);
             }
             for (uint16_t ci = 0u; ci < pf_got; ++ci) {
                 const uint16_t slot = pf_comps[ci].slot;
                 const uint32_t comp_layer = (uint32_t)(pf_comps[ci].user_data >> 8u);
                 if (slot < kR1PfSlots) f->pf_slot_inflight[slot] = false;
                 if (comp_layer != layer || slot >= kR1PfSlots || pf_slot_task[slot] < 0) {
+                    if (pf_comps[ci].result > 0) {
+                        f->pf_read_bytes += (uint64_t)pf_comps[ci].result;
+                        f->pf_false_bytes += (uint64_t)pf_comps[ci].result;
+                    }
                     continue;
                 }
                 const uint32_t ti = (uint32_t)pf_slot_task[slot];
@@ -494,7 +566,10 @@ static bool run_moe_tasks(K3Follower *f,
                     follower_pf_drain_all(f);
                     return false;
                 }
-                if (from_peek) f->pf_ready_at_route++;
+                f->pf_read_bytes += (uint64_t)pf_comps[ci].result;
+                f->pf_matched_bytes += (uint64_t)pf_comps[ci].result;
+                if (from_peek) f->pf_ready_at_first_check++;
+                else f->pf_wait_count++;
                 const k3_tp_moe_task *tk = &tasks[ti];
                 const bool admit_l2 = (tk->flags & K3_TP_MOE_TASK_ADMIT_L2) != 0u;
                 const uint32_t err_idx = pf_err_used++;
@@ -518,7 +593,6 @@ static bool run_moe_tasks(K3Follower *f,
                     follower_pf_drain_all(f);
                     return false;
                 }
-                f->local_nvme_reads++;
                 pf_matched_rem--;
             }
         }
@@ -561,6 +635,7 @@ static bool run_moe_tasks(K3Follower *f,
                 return false;
             }
             f->local_nvme_reads++;
+            f->demand_read_bytes += (uint64_t)comps[ci].result;
             if (!launch_one(ti, dst_ptr)) {
                 k3_striped_io_drain_ignore(f->mzg2_ring);
                 return false;
@@ -707,6 +782,7 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
     local_hs.max_prefill_rows = kMaxPrefillRows;
     local_hs.capabilities =
         K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT |
+        K3_TP_CAP_STATS |
         (f->pf_ring ? K3_TP_CAP_R1_PREFETCH : 0u);
     local_hs.model_layout_crc64 = f->model_layout_crc64;
 
@@ -715,9 +791,11 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
         fprintf(stderr, "[k3-r1] handshake failed: %s\n", err);
         return;
     }
-    fprintf(stderr, "[k3-r1] session connected (slots=%u, link1=%u, mzg2=%u, experts=%u)\n",
+    follower_pf_drain_all(f);
+    follower_reset_counters(f);
+    fprintf(stderr, "[k3-r1] session connected (slots=%u, link1=%u, mzg2=%u, experts=%u, caps=0x%x)\n",
             f->r1_total_slots, local_hs.has_link1, local_hs.r1_has_mzg2,
-            f->experts_per_layer);
+            f->experts_per_layer, local_hs.capabilities);
 
     pthread_t fill_th;
     bool fill_th_active = false;
@@ -742,21 +820,51 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
         if (hdr.cmd == K3_TP_CMD_SHUTDOWN) {
             follower_pf_drain_all(f);
             fprintf(stderr,
-                    "[k3-r1] session shutdown requested (nvme=%llu l2_hits=%llu fills=%llu pf=%llu/%llu ready=%llu)\n",
+                    "[k3-r1] session shutdown (dem_nvme=%llu dem_bytes=%.1fM l2_hits=%llu fills=%llu "
+                    "pf=%llu/%llu rdy_first=%llu wait=%llu(%.1fms) drain=%.1fms pf_bytes=%.1fM(mat=%.1fM false=%.1fM))\n",
                     (unsigned long long)f->local_nvme_reads,
+                    (double)f->demand_read_bytes / (1024.0 * 1024.0),
                     (unsigned long long)f->l2_hit_execs,
                     (unsigned long long)f->fills_completed,
                     (unsigned long long)f->pf_matched,
                     (unsigned long long)f->pf_submitted,
-                    (unsigned long long)f->pf_ready_at_route);
+                    (unsigned long long)f->pf_ready_at_first_check,
+                    (unsigned long long)f->pf_wait_count,
+                    (double)f->pf_wait_ns * 1e-6,
+                    (double)f->pf_drain_ns * 1e-6,
+                    (double)f->pf_read_bytes / (1024.0 * 1024.0),
+                    (double)f->pf_matched_bytes / (1024.0 * 1024.0),
+                    (double)f->pf_false_bytes / (1024.0 * 1024.0));
             break;
+        }
+        if (hdr.cmd == K3_TP_CMD_STATS) {
+            if (hdr.flags & K3_TP_STATS_FLAG_DRAIN_PF) {
+                follower_pf_drain_all(f);
+            }
+            k3_tp_follower_stats st;
+            memset(&st, 0, sizeof(st));
+            st.local_nvme_reads = f->local_nvme_reads;
+            st.demand_read_bytes = f->demand_read_bytes;
+            st.l2_hit_execs = f->l2_hit_execs;
+            st.fills_completed = f->fills_completed;
+            st.pf_submitted = f->pf_submitted;
+            st.pf_matched = f->pf_matched;
+            st.pf_ready_at_first_check = f->pf_ready_at_first_check;
+            st.pf_wait_count = f->pf_wait_count;
+            st.pf_wait_ns = f->pf_wait_ns;
+            st.pf_drain_ns = f->pf_drain_ns;
+            st.pf_read_bytes = f->pf_read_bytes;
+            st.pf_matched_bytes = f->pf_matched_bytes;
+            st.pf_false_bytes = f->pf_false_bytes;
+            if (!k3_tp_send_all(conn->fd0, &st, sizeof(st), err, sizeof(err))) break;
+            continue;
         }
         if (hdr.cmd == K3_TP_CMD_PING || hdr.cmd == K3_TP_CMD_RESET_CACHE) {
             follower_pf_drain_all(f);
             (void)hipStreamSynchronize(f->compute_stream);
             cached_latent_layer = 0u;
             cached_latent_tokens = 0u;
-            uint32_t ok = 1u;
+            uint32_t ok = K3_TP_ACK_OK;
             if (!k3_tp_send_all(conn->fd0, &ok, sizeof(ok), err, sizeof(err))) break;
             continue;
         }

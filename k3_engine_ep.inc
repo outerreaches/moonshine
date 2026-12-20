@@ -74,8 +74,31 @@ static void ep_build_handshake(const k3_engine *engine, k3_tp_handshake *out)
     out->max_prefill_rows = 1024u * K3_ENGINE_TOP_K;
     out->capabilities =
         K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT |
-        K3_TP_CAP_R1_PREFETCH;
+        K3_TP_CAP_R1_PREFETCH | K3_TP_CAP_STATS;
     out->model_layout_crc64 = engine->model_layout_crc64;
+}
+
+static bool ep_query_follower_stats(k3_engine *engine,
+                                    bool drain_pf,
+                                    k3_tp_follower_stats *out,
+                                    char *error,
+                                    size_t error_size)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!engine || !engine->ep_enabled || !engine->ep_r1_has_stats ||
+        engine->ep_link_desynced || engine->ep_conn.fd0 < 0 || !out) {
+        return false;
+    }
+    k3_tp_msg_hdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.cmd = K3_TP_CMD_STATS;
+    mh.flags = drain_pf ? K3_TP_STATS_FLAG_DRAIN_PF : 0u;
+    if (!k3_tp_send_all(engine->ep_conn.fd0, &mh, sizeof(mh), error, error_size) ||
+        !k3_tp_recv_all(engine->ep_conn.fd0, out, sizeof(*out), error, error_size)) {
+        ep_mark_link_desynced(engine);
+        return false;
+    }
+    return true;
 }
 
 static bool ep_reconnect(k3_engine *engine, char *error, size_t error_size)
@@ -122,12 +145,14 @@ static bool ep_reconnect(k3_engine *engine, char *error, size_t error_size)
     engine->ep_max_prefill_rows = neg_rows;
     engine->ep_r1_has_prefetch =
         (peer_hs.capabilities & K3_TP_CAP_R1_PREFETCH) != 0u;
+    engine->ep_r1_has_stats =
+        (peer_hs.capabilities & K3_TP_CAP_STATS) != 0u;
     engine->ep_link_desynced = false;
     fprintf(stderr, "[k3-ep2] reconnected to %s:%u after prior link desync "
-                    "(max_tok=%u max_rows=%u r1_pf=%u)\n",
+                    "(max_tok=%u max_rows=%u r1_pf=%u r1_stats=%u)\n",
             engine->ep_peer0_host, (unsigned)engine->ep_peer0_port,
             engine->ep_max_prefill_tokens, engine->ep_max_prefill_rows,
-            (unsigned)engine->ep_r1_has_prefetch);
+            (unsigned)engine->ep_r1_has_prefetch, (unsigned)engine->ep_r1_has_stats);
     return true;
 }
 
@@ -315,13 +340,16 @@ static bool ep_init_optional(k3_engine *engine,
     engine->ep_r1_has_mzg2 = (peer_hs.r1_has_mzg2 != 0u);
     engine->ep_r1_has_prefetch =
         (peer_hs.capabilities & K3_TP_CAP_R1_PREFETCH) != 0u;
+    engine->ep_r1_has_stats =
+        (peer_hs.capabilities & K3_TP_CAP_STATS) != 0u;
     engine->ep_enabled = true;
     fprintf(stderr,
             "[k3-ep2] connected to %s:%u (v%u, L1=%u slots, L2=%u slots, "
-            "r1_mzg2=%u, r1_pf=%u, link1=%u, dlfu_hl=%.1f, max_tok=%u, max_rows=%u)\n",
+            "r1_mzg2=%u, r1_pf=%u, r1_stats=%u, link1=%u, dlfu_hl=%.1f, max_tok=%u, max_rows=%u)\n",
             h0, (unsigned)p0, K3_TP_VERSION,
             engine->ep_local_slots, engine->ep_remote_slots,
             (unsigned)engine->ep_r1_has_mzg2, (unsigned)engine->ep_r1_has_prefetch,
+            (unsigned)engine->ep_r1_has_stats,
             (unsigned)(engine->ep_conn.fd1 >= 0), engine->ep_default_dlfu_hl,
             engine->ep_max_prefill_tokens, engine->ep_max_prefill_rows);
     return true;
@@ -393,6 +421,7 @@ static bool ep_decode_moe_layer(
                     pf_slot_issuer[slot] = rl->pending_issuer_rank[j];
                     pf_matched_remaining++;
                     rl->stats.pf_matched++;
+                    rl->stats.r0_pf_matched++;
                     if (rl->pending_issuer_rank[j] < 3u) {
                         rl->stats.pf_rank_matched[rl->pending_issuer_rank[j]]++;
                     }
@@ -404,6 +433,7 @@ static bool ep_decode_moe_layer(
             }
             if (!found) {
                 rl->stats.pf_false_bytes += rl->pending_bytes[j];
+                rl->stats.r0_pf_false_bytes += rl->pending_bytes[j];
             }
         }
         rl->pending_layer = 0u;
@@ -743,6 +773,9 @@ static bool ep_decode_moe_layer(
                 const uint8_t ir = pf_slot_issuer[slot];
                 if (from_peek) {
                     rl->stats.pf_ready_at_route++;
+                    rl->stats.r0_pf_ready_at_first_check++;
+                } else {
+                    rl->stats.r0_pf_wait_count++;
                 }
                 if (from_peek || (tw1 - t_match_start) < 0.00015) {
                     rl->stats.pf_done_before_demand++;
@@ -971,14 +1004,18 @@ static bool ep_decode_moe_layer(
 
     /* 5. Receive Rank-1 outputs and copy into exact canonical M_EXPERT_OUTPUTS[rank]. */
     if (r1_task_count > 0u) {
-        const double t_w0 = engine->k3_profile ? ep_now_s() : 0.0;
+        const double t_w0 = (engine->k3_profile || rl) ? ep_now_s() : 0.0;
         if (!k3_tp_recv_all(engine->ep_conn.fd0, engine->ep_out_host,
                             (size_t)r1_task_count * latent_bytes, error, error_size)) {
             abort_ep();
             return false;
         }
         r1_rpc_inflight = false;
-        if (engine->k3_profile) engine->prof_r1_wire_s += ep_now_s() - t_w0;
+        if (engine->k3_profile || rl) {
+            const double dt_w = ep_now_s() - t_w0;
+            if (engine->k3_profile) engine->prof_r1_wire_s += dt_w;
+            if (rl) rl->stats.ep_peer_wait_s += dt_w;
+        }
         for (uint32_t i = 0u; i < r1_task_count; ++i) {
             const uint32_t rank = r1_task_ranks[i];
             uint8_t *dst = (uint8_t *)engine->moe_scratch[M_EXPERT_OUTPUTS] +

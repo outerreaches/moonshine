@@ -1977,19 +1977,27 @@ static bool prefill_stream_routed_layer(
         struct EpRecvGuard {
             k3_engine *engine;
             pthread_t th;
-            bool active;
-            EpRecvGuard(k3_engine *e) : engine(e), active(false) {}
+            bool thread_active;
+            bool reply_pending;
+            EpRecvGuard(k3_engine *e)
+                : engine(e), thread_active(false), reply_pending(false) {}
             ~EpRecvGuard() {
-                if (active) {
+                if (reply_pending) {
                     ep_mark_link_desynced(engine);
+                }
+                if (thread_active) {
                     (void)pthread_join(th, NULL);
                 }
             }
         } recv_guard(engine);
         ep_prefill_recv_args recv_args;
         memset(&recv_args, 0, sizeof(recv_args));
+        bool wave_has_l2_admit = false;
         if (r1_cnt > 0u) {
             for (uint32_t ti = r1_beg; ti < r1_wave_end[w]; ++ti) {
+                if (ep_r1_tasks[ti].flags & K3_TP_MOE_TASK_ADMIT_L2) {
+                    wave_has_l2_admit = true;
+                }
                 const uint16_t eid = (uint16_t)ep_r1_tasks[ti].expert_id;
                 const uint32_t cnt = csr_cnt[eid];
                 const uint32_t off = csr_off[eid];
@@ -2011,6 +2019,10 @@ static bool prefill_stream_routed_layer(
             hdr.arg0 = layer;
             hdr.arg1 = r1_cnt;
             hdr.arg2 = workspace->token_count;
+            /* Arm reply_pending BEFORE writing to fd0 so any partial send or
+             * subsequent local error before a complete receive marks desync,
+             * even when pthread_create falls back to synchronous receive. */
+            recv_guard.reply_pending = true;
             if (w == 0u) {
                 if (!k3_tp_send_two(engine->ep_conn.fd0, &hdr, sizeof(hdr),
                                     ep_r1_tasks + r1_beg,
@@ -2020,7 +2032,6 @@ static bool prefill_stream_routed_layer(
                                     engine->ep_latent_host, latent_bytes,
                                     engine->ep_row_ids_host, row_id_bytes,
                                     error, error_size)) {
-                    ep_mark_link_desynced(engine);
                     if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                     return false;
                 }
@@ -2032,7 +2043,6 @@ static bool prefill_stream_routed_layer(
                     !k3_tp_send_all(engine->ep_conn.fd0,
                                     engine->ep_row_ids_host, row_id_bytes,
                                     error, error_size)) {
-                    ep_mark_link_desynced(engine);
                     if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                     return false;
                 }
@@ -2043,10 +2053,22 @@ static bool prefill_stream_routed_layer(
             recv_args.buf = engine->ep_out_host;
             recv_args.bytes =
                 (size_t)wave_r1_rows * K3_ENGINE_LATENT * sizeof(uint16_t);
-            if (pthread_create(&recv_guard.th, NULL, ep_prefill_recv_main, &recv_args) == 0) {
-                recv_guard.active = true;
+            bool skip_recv_thread = false;
+#ifdef MOONSHINE_ENABLE_FAULT_INJECT
+            {
+                const char *fi = getenv("MOONSHINE_EP_TEST_FAULT");
+                if (fi && (strcmp(fi, "pthread_eagain_ok") == 0 ||
+                           (strcmp(fi, "pthread_eagain_after_l1") == 0 && wave_has_l2_admit))) {
+                    skip_recv_thread = true;
+                }
+            }
+#endif
+            if (!skip_recv_thread &&
+                pthread_create(&recv_guard.th, NULL, ep_prefill_recv_main, &recv_args) == 0) {
+                recv_guard.thread_active = true;
             }
         }
+        (void)wave_has_l2_admit;
 
         const double t_prof_pf_r0 = engine->k3_profile ? ep_now_s() : 0.0;
         const uint32_t r0_beg = r0_wave_beg[w];
@@ -2249,11 +2271,22 @@ static bool prefill_stream_routed_layer(
                                 abort_prefill_io(engine);
                                 return false;
                             }
-                            if (fi && strcmp(fi, "mid_wave_desync") == 0 && recv_guard.active) {
+                            if (fi && strcmp(fi, "mid_wave_desync") == 0 && recv_guard.thread_active) {
                                 (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
                                 (void)hipStreamSynchronize(engine->expert_stream);
                                 engine_error(error, error_size,
                                              "injected fault mid-wave while recv active layer=%u wave=%u",
+                                             layer, w);
+                                abort_prefill_io(engine);
+                                return false;
+                            }
+                            if (fi && strcmp(fi, "pthread_eagain_after_l1") == 0 &&
+                                recv_guard.reply_pending && !recv_guard.thread_active &&
+                                wave_has_l2_admit) {
+                                (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
+                                (void)hipStreamSynchronize(engine->expert_stream);
+                                engine_error(error, error_size,
+                                             "injected fault after L1 write during sync fallback layer=%u wave=%u",
                                              layer, w);
                                 abort_prefill_io(engine);
                                 return false;
@@ -2490,11 +2523,22 @@ static bool prefill_stream_routed_layer(
                                 abort_prefill_io(engine);
                                 return false;
                             }
-                            if (fi && strcmp(fi, "mid_wave_desync") == 0 && recv_guard.active) {
+                            if (fi && strcmp(fi, "mid_wave_desync") == 0 && recv_guard.thread_active) {
                                 (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
                                 (void)hipStreamSynchronize(engine->expert_stream);
                                 engine_error(error, error_size,
                                              "injected fault mid-wave while recv active layer=%u wave=%u",
+                                             layer, w);
+                                abort_prefill_io(engine);
+                                return false;
+                            }
+                            if (fi && strcmp(fi, "pthread_eagain_after_l1") == 0 &&
+                                recv_guard.reply_pending && !recv_guard.thread_active &&
+                                wave_has_l2_admit) {
+                                (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
+                                (void)hipStreamSynchronize(engine->expert_stream);
+                                engine_error(error, error_size,
+                                             "injected fault after L1 write during sync fallback layer=%u wave=%u",
                                              layer, w);
                                 abort_prefill_io(engine);
                                 return false;
@@ -2591,9 +2635,9 @@ static bool prefill_stream_routed_layer(
                 (size_t)wave_r1_rows * K3_ENGINE_LATENT * sizeof(uint16_t);
             const double t_prof_pf_w = engine->k3_profile ? ep_now_s() : 0.0;
             bool recv_ok = false;
-            if (recv_guard.active) {
+            if (recv_guard.thread_active) {
                 (void)pthread_join(recv_guard.th, NULL);
-                recv_guard.active = false;
+                recv_guard.thread_active = false;
                 recv_ok = recv_args.ok;
                 if (!recv_ok && error && error_size) {
                     snprintf(error, error_size, "%s", recv_args.err);
@@ -2603,10 +2647,11 @@ static bool prefill_stream_routed_layer(
                                          out_bytes, error, error_size);
             }
             if (!recv_ok) {
-                ep_mark_link_desynced(engine);
+                /* Leave recv_guard.reply_pending=true so ~EpRecvGuard marks link desynced. */
                 if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                 return false;
             }
+            recv_guard.reply_pending = false;
             if (engine->k3_profile) engine->prof_prefill_r1_wire_s += ep_now_s() - t_prof_pf_w;
             if (!k3_rocm_scatter_rows_bf16(
                     workspace->moe_scratch[M_EXPERT_OUTPUTS],

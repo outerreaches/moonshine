@@ -744,42 +744,46 @@ cache-abort invalidation + link-desync recovery), live `gfx1151` sweeps
 (`Q8`, `VmSwap = 0 kB`, 100% `EXACT_5/5` across all 5 causal state digests and
 exact winning greedy BF16 logit bits) measure:
 
-| Prompt tokens | Unique/L | Sparky `1× 9100 PRO` (`30/L`, ctx 8K) | Gorgon `1× 990 PRO` (`72/L`, perf, ctx 8K) | Two-Node `EP=2` (`68/L` or `64/L` + `~6.6K` L2) |
+| Prompt tokens | Unique/L | Sparky `1× 9100 PRO` (`30/L`, ctx 8K) | Gorgon `1× 990 PRO` (`72/L`, perf, ctx 8K) | Two-Node `EP=2` (`68/L` or `64/L` + `6,482–6,582` L2) |
 |---:|---:|---:|---:|---:|
 | `128` | `425.0` | `85.73s` (`1.49 t/s`) | `85.81s` (`1.49 t/s`) | `45.61s` (`2.81 t/s`, `1.88×` vs 1-node) |
-| `512` | `694.6` | `146.06s` (`3.51 t/s`) | `146.69s` (`3.49 t/s`) | `68.28s` (`7.50 t/s` synthetic) / `81.98s` (`6.25 t/s` prose) |
-| `2,048` | `828.6` | `195.20s` (`10.49 t/s`, `+12.5%`) | `198.01s` (`10.34 t/s`, `+13.3%`) | `123.91s` (`16.53 t/s` prose, `1.60×` vs 1-node opt) / `114.08s` (`17.95 t/s` synth) |
-| `4,096` | `866.2` | `234.60s` (`17.46 t/s`, `+18.9%`) | `240.27s` (`17.05 t/s`, `+19.7%`) | `168.07s` (`24.37 t/s` prose, `1.43×` vs 1-node opt) / `157.49s` (`26.01 t/s` synth, `+2.1%` vs pre-Opt-A/B) |
-| `8,192` | `781.9` | — | — | **`238.29s` (`34.38 t/s`, `+7.3%` vs `255.65s` pre-Opt-A/B: `mla 63.11→51.42s` `-18.5%`, `stream 127.11→121.22s` `-4.6%`, `waves 442→411`, `64/L`, ctx 10K)** |
+| `512` | `694.6` | `146.06s` (`3.51 t/s`) | `146.69s` (`3.49 t/s`) | `81.98s` (`6.25 t/s` natural prose) / `68.28s` (`7.50 t/s` synthetic) |
+| `2,048` | `828.6` | `195.20s` (`10.49 t/s`, `+12.5%`) | `198.01s` (`10.34 t/s`, `+13.3%`) | `123.91s` (`16.53 t/s` natural prose, `1.60×` vs 1-node) / `114.08s` (`17.95 t/s` synthetic) |
+| `4,096` | `866.2` | `234.60s` (`17.46 t/s`, `+18.9%`) | `240.27s` (`17.05 t/s`, `+19.7%`) | **`165.06s` (`24.82 t/s` natural 2×2 mean, `+2.40%` vs `169.02s` CTRL)** / `157.49s` (`26.01 t/s` synthetic) |
+| `8,192` | `884.7` (nat) | — | — | **`239.41s` (`34.22 t/s` natural 2×2 mean, `+7.81%`, `-18.70s` vs `258.11s` CTRL: `mla 63.46→51.66s` `-18.6%`, `stream 128.93→122.04s` `-5.3%`, `waves 413→324`, `interaction -0.09s`, `64/L`, ctx 10K)** / `238.29s` (`34.38 t/s` synthetic) |
 
-*Notes:* Pre-wave-batching `EP=2` fell back to single-node `1× NVMe` above `512`
-tokens (so the `+80.1%` at 2K and `+71.1%` at 4K vs prior `EP=2` reflect restoring
-distributed `EP=2` execution above 512 tokens; vs optimized single-node Gorgon the
-two-node speedup is `1.60×` at 2K and `1.43×` at 4K). Prefill parity compares all
-5 causal state digests and the winning greedy token/logit bits; decode parity in
-`k3_rlens_bench` additionally hashes the full `163,840`-element BF16 logit vector
-at every step (`l_cnt == n_tokens`).
+*Notes:* Natural-prose and synthetic token fixtures are kept separate above.
+Pre-wave-batching `EP=2` fell back to single-node `1× NVMe` above `512` tokens
+(so the `+80.1%` at 2K and `+71.1%` at 4K vs prior `EP=2` reflect restoring
+distributed `EP=2` execution above 512 tokens; vs optimized single-node Gorgon
+the two-node speedup is `1.60×` at 2K and `1.46×` at 4K). Prefill parity
+compares all 5 causal state digests and the winning greedy token/logit bits;
+decode parity in `k3_rlens_bench` additionally hashes the full `163,840`-element
+BF16 logit vector at every step (`l_cnt == n_tokens`). Build and run the 6-case
+live `EP=2` fault & recovery regression suite (including `pthread_create`
+`EAGAIN` synchronous fallback desync and success paths) via
+`make tests/test_k3_ep2_recovery`.
 
 #### Two-node `EP=2` real-prefill decode & parallel Rank-0 + Rank-1 Residual R-Lens
 
-With `K3_TP_CAP_R1_PREFETCH` enabled (`24`-byte zero-reply `K3_TP_CMD_MOE_PREFETCH`
-into a disjoint 2-bank `pf_ring` on Rank 1, `MOONSHINE_RLENS_R1_QD=1|2`, Global
-DLFU half-life verified unimodal peak at `MOONSHINE_EP_DLFU_HL=16`), live
-real-prefill `EP=2` decode on Gorgon (`68/L` = `6,256` L1) + Sparky (`6,582–6,609`
-L2, `128` decode tokens/request, `VmSwap = 0 kB`, 100% `EXACT PASS` across greedy
-tokens, all 5 causal state digests, ordered route IDs, weights, and full `163,840`
-BF16 logit digests at all `128/128` steps) measures:
+With `K3_TP_CAP_R1_PREFETCH` and `K3_TP_CAP_STATS` enabled (`24`-byte zero-reply
+`K3_TP_CMD_MOE_PREFETCH` into a disjoint 2-bank `pf_ring` on Rank 1, exact
+per-arm follower delta snapshots via `K3_TP_CMD_STATS` with `0`-byte physical
+read reconciliation against `io_uring` CQE completions, `MOONSHINE_RLENS_R1_QD=1|2`,
+and Global DLFU half-life `MOONSHINE_EP_DLFU_HL=16`), live real-prefill `EP=2`
+decode on Gorgon (`68/L` = `6,256` L1) + Sparky (`6,582` L2, `128` decode
+tokens/request, `VmSwap = 0 kB`, 100% `EXACT PASS` across greedy tokens, all 5
+causal state digests, ordered route IDs, weights, and full `163,840` BF16 logit
+digests at all `128/128` steps) measures:
 
-- **9-request paired baseline (Rank-0-only R-Lens, `1,152` decode tokens/arm, 3×3 Latin-square):**
-  - `OFF`: `1.1506 t/s` (`mean 869.1 ms`, `p95 1050.6 ms`, `hit 72.18%`)
-  - `R0_D1 (qd=1, τ=0.02)`: **`1.2067 t/s`** (`+4.88%`, 95% CI `[+4.76%, +5.00%]`, 9/9 positive, `dp95 -57.8 ms`, `100.0%` `ready_at_route`, `amp_vs_off = 1.0161×`)
-  - `R0_D1 (qd=2, r1qd=0, τ=0.02)`: **`1.2238 t/s`** (`+6.36%`, 95% CI `[+6.16%, +6.56%]`, 9/9 positive, `dp95 -80.2 ms`, `amp_vs_off = 1.0265×`)
-- **3-request paired Pareto frontier (Parallel Rank-0 + Rank-1 R-Lens, `confirm_code_go_wal`, `confirm_prose_apollo`, `confirm_tools_json`, `384` decode tokens/arm, `hl=16.0`):**
-  - `OFF`: `1.1503 t/s` (`mean 869.3 ms`, `hit 72.27%`)
-  - **`qd=1, r1qd=1, τ=0.03` (strict `< 1.02×` wear):** **`1.2209 t/s`** (**`+6.14%`**, `+50.3 ms/tok`, `dp95 -71.3 ms`, `P = 91.0%`, `0` joined, **`amp_vs_off = 1.0136×`**)
-  - **`qd=1, r1qd=1, τ=0.02` (zero-stall balanced):** **`1.2410 t/s`** (**`+7.88%`**, `+63.5 ms/tok`, `dp95 -89.3 ms`, `P = 87.1%`, `0` joined, **`amp_vs_off = 1.0240×`**)
-  - **`qd=2, r1qd=2, τ=0.02` (low-wear high-speed):** **`1.2554 t/s`** (**`+9.14%`**, `+72.8 ms/tok`, `dp95 -113.8 ms`, `P = 85.8%`, **`amp_vs_off = 1.0329×`**; beats prior Rank-0-only `τ=0.00` `1.135×` at `4×` lower wear)
-  - **`qd=2, r1qd=2, τ=0.00` (peak throughput):** **`1.3447 t/s`** pooled (**`+16.90%`**, `+125.7 ms/tok`, `dp95 -174.7 ms`, peak **`1.4053 t/s`** on Go WAL, `amp_vs_off = 1.3049×`)
+- **10-request fresh balanced cold confirmation (`5` cyclic + `5` reverse orders across code, tools/JSON, prose, math, multilingual, and 1.6K-tok RFC; `1,280` dec tok/arm, `50/50` arms `EXACT PASS`):**
+  - `OFF`: `1.1392 t/s` (`mean 877.8 ms`, `p95 1050.8 ms`, `ttft 63.75s`, `req 176.11s`, `hit 71.83%`, `skew 1.25×`)
+  - `1+0 τ=0.02`: `1.1950 t/s` (`+4.90%`, `+5.244s` saved, `95% CI [+5.107, +5.380]`, `amp_self = 1.0132×`, `amp_vs_off = 1.0165×`, `max 1.0188×`, `10/10 <= 1.02×`, `skew 1.56×`)
+  - **`1+1 τ=0.03` (promoted strict `<= 1.02×` `EP=2` reference):** **`1.2070 t/s`** (**`+5.95%`**, `+6.308s` saved vs `OFF` `[+5.990, +6.627]`; **`+1.065s` over `1+0 τ=0.02`, `95% CI [+0.844, +1.285]`, 10/10 positive**; `amp_self = 1.0115×`, **`amp_vs_off = 1.0127×`**, **`max 1.0139×`**, **`10/10 <= 1.02×`**, `skew 1.37×`; ready at first check `r0: 43,031/43,032` [`1` wait], `r1: 18,612/18,618` [`6` waits, `0.01s` total])
+  - `2+0 τ=0.02`: `1.2126 t/s` (`+6.44%`, `+6.796s` saved, `amp_self = 1.0224×`, `amp_vs_off = 1.0281×`, `max 1.0331×`, `skew 1.75×`, `r0` waits `19,737`, extra admissions `+2,986`)
+  - **`1+1 τ=0.02` (equal-`QD=2` placement winner):** **`1.2254 t/s`** (**`+7.57%`**, `+7.903s` saved vs `OFF` `[+7.615, +8.191]`; **`+1.108s` over `2+0 τ=0.02`, `95% CI [+0.992, +1.223]`, 10/10 positive**; `amp_self = 1.0223×`, `amp_vs_off = 1.0236×`, `max 1.0263×`, `skew 1.38×`; ready at first check `r0: 52,125/52,126` [`1` wait], `r1: 25,820/25,828` [`8` waits, `0.01s` total]; extra admissions `+665`, `-78%` vs `2+0`)
+- **5-request retained-cache 5×5 Latin-square confirmation (`primer 0`, `25/25` arms `EXACT PASS`):** replicates cold results (`OFF`: `1.1359 t/s`; **`1+1 τ=0.03`**: **`1.2040 t/s`**, `+6.00%`, `amp_vs_off = 1.0129×`, `max 1.0141×`, `5/5 <= 1.02×`, **`+1.252s` `[+1.071, +1.433]` over `1+0 τ=0.02`**; **`1+1 τ=0.02`**: **`1.2225 t/s`**, `+7.63%`, `amp_vs_off = 1.0242×`, **`+1.224s` `[+0.974, +1.474]` over `2+0 τ=0.02`**).
+- **Opt-in higher-traffic 3-prompt screen (`prompts 1,2,3`, `hl=16.0`):** `2+2 τ=0.02` reaches `1.2554 t/s` (`+9.14%`, `amp_vs_off = 1.0329×`), and opt-in peak `2+2 τ=0.00` reaches `1.3447 t/s` pooled (`+16.90%`, peak `1.4053 t/s` on Go WAL, `amp_vs_off = 1.3049×`).
 
 Runtime tuning knobs (all default-safe and bit-exact): `MOONSHINE_DSA_BATCH=1|0`
 (default `1`), `MOONSHINE_EP_SPLIT_MODE=byte_row|legacy` (default `byte_row`),

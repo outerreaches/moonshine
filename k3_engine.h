@@ -518,6 +518,37 @@ typedef struct {
     uint64_t r1_pf_matched;
     uint64_t r1_pf_false_bytes;
     uint64_t r1_pf_total_bytes;
+    /* Rank-0 scoped prefetch counters (never mixed with Rank 1). */
+    uint64_t r0_pf_submitted;
+    uint64_t r0_pf_matched;
+    uint64_t r0_pf_ready_at_first_check; /* Completed on initial k3_striped_io_peek */
+    uint64_t r0_pf_wait_count;           /* Matched Rank-0 prefetches needing io_wait after peek */
+    uint64_t r0_pf_false_bytes;
+    uint64_t r0_pf_total_bytes;
+    /* Rank-0 blocking wait on Rank-1 EP=2 peer replies during decode. */
+    double   ep_peer_wait_s;
+    /* Negotiated capabilities & exact follower delta counters (via K3_TP_CMD_STATS). */
+    uint32_t r1_pf_negotiated;
+    uint32_t r1_stats_available;
+    uint64_t r1_flw_demand_reads;
+    uint64_t r1_flw_demand_bytes;
+    uint64_t r1_flw_l2_hits;
+    uint64_t r1_flw_pf_submitted;
+    uint64_t r1_flw_pf_matched;
+    uint64_t r1_flw_pf_ready_at_first_check;
+    uint64_t r1_flw_pf_wait_count;
+    double   r1_flw_pf_wait_s;
+    double   r1_flw_pf_drain_s;
+    uint64_t r1_flw_pf_read_bytes;
+    uint64_t r1_flw_pf_matched_bytes;
+    uint64_t r1_flw_pf_false_bytes;
+    /* Expert cache admission / eviction / victim-origin deltas over the measured window. */
+    uint64_t cache_admissions;
+    uint64_t cache_evictions;
+    uint64_t cache_filtered_misses;
+    uint64_t cache_evictions_prefill_victim;
+    uint64_t cache_filtered_prefill_victim;
+    uint64_t cache_filtered_victim_age_sum;
     uint64_t pf_kda_submitted;
     uint64_t pf_kda_matched;
     uint64_t pf_dsa_submitted;
@@ -568,6 +599,7 @@ bool k3_engine_rlens_save_calib(k3_engine  *engine,
                                 size_t      error_size);
 
 void k3_engine_rlens_reset_stats(k3_engine *engine);
+bool k3_engine_rlens_sync_ep_stats(k3_engine *engine, char *error, size_t error_size);
 void k3_engine_rlens_get_stats(const k3_engine *engine, k3_rlens_stats *stats);
 
 void k3_engine_destroy(k3_engine *engine);

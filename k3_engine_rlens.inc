@@ -14,6 +14,11 @@
  */
 
 static void ep_mark_link_desynced(k3_engine *engine);
+static bool ep_query_follower_stats(k3_engine *engine,
+                                    bool drain_pf,
+                                    k3_tp_follower_stats *out,
+                                    char *error,
+                                    size_t error_size);
 
 struct k3_rlens_state {
     k3_rlens_config      cfg;
@@ -72,6 +77,11 @@ struct k3_rlens_state {
     uint8_t  pending_r1_issuer_rank[K3_RLENS_R1_MAX_QD];
     double   pending_submit_s;
     uint16_t *parity_logits_host;
+
+    k3_tp_follower_stats   flw_base;
+    bool                   flw_base_valid;
+    ergo_expert_cache_stats cache_base;
+    bool                   cache_base_valid;
 
     k3_rlens_stats stats;
 };
@@ -413,8 +423,10 @@ static bool rlens_submit_prepared(k3_engine *engine, char *error, size_t error_s
             rl->pending_bytes[j] = rl->prep_bytes[j];
             rl->pending_issuer_rank[j] = ir;
             rl->stats.pf_submitted++;
+            rl->stats.r0_pf_submitted++;
             if (ir < 3u) rl->stats.pf_rank_submitted[ir]++;
             rl->stats.pf_total_bytes += rl->prep_bytes[j];
+            rl->stats.r0_pf_total_bytes += rl->prep_bytes[j];
             if (is_dsa) rl->stats.pf_dsa_submitted++;
             else rl->stats.pf_kda_submitted++;
         }
@@ -579,9 +591,73 @@ extern "C" bool k3_engine_rlens_save_calib(k3_engine  *engine,
     return true;
 }
 
+static void rlens_populate_cache_deltas(const k3_engine *engine, k3_rlens_stats *stats) {
+    if (!engine || !engine->rlens || !stats) return;
+    const k3_rlens_state *rl = engine->rlens;
+    stats->r1_pf_negotiated = (engine->ep_enabled && engine->ep_r1_has_prefetch) ? 1u : 0u;
+    if (engine->ep_enabled && engine->ep_tiered_cache && rl->cache_base_valid) {
+        ergo_expert_cache_stats cur;
+        ergo_expert_cache_get_stats(engine->ep_tiered_cache, &cur);
+        stats->cache_admissions = cur.admissions - rl->cache_base.admissions;
+        stats->cache_evictions = cur.evictions - rl->cache_base.evictions;
+        stats->cache_filtered_misses = cur.filtered_misses - rl->cache_base.filtered_misses;
+        stats->cache_evictions_prefill_victim =
+            cur.evictions_prefill_victim - rl->cache_base.evictions_prefill_victim;
+        stats->cache_filtered_prefill_victim =
+            cur.filtered_prefill_victim - rl->cache_base.filtered_prefill_victim;
+        stats->cache_filtered_victim_age_sum =
+            cur.filtered_victim_age_sum - rl->cache_base.filtered_victim_age_sum;
+    }
+}
+
 extern "C" void k3_engine_rlens_reset_stats(k3_engine *engine) {
     if (!engine || !engine->rlens) return;
-    memset(&engine->rlens->stats, 0, sizeof(engine->rlens->stats));
+    k3_rlens_state *rl = engine->rlens;
+    rlens_drain_all(engine);
+    memset(&rl->stats, 0, sizeof(rl->stats));
+    rl->stats.r1_pf_negotiated = (engine->ep_enabled && engine->ep_r1_has_prefetch) ? 1u : 0u;
+    rl->cache_base_valid = false;
+    if (engine->ep_enabled && engine->ep_tiered_cache) {
+        ergo_expert_cache_get_stats(engine->ep_tiered_cache, &rl->cache_base);
+        rl->cache_base_valid = true;
+    }
+    rl->flw_base_valid = false;
+    if (engine->ep_enabled && engine->ep_r1_has_stats && !engine->ep_link_desynced) {
+        char dummy[128];
+        if (ep_query_follower_stats(engine, true, &rl->flw_base, dummy, sizeof(dummy))) {
+            rl->flw_base_valid = true;
+        }
+    }
+}
+
+extern "C" bool k3_engine_rlens_sync_ep_stats(k3_engine *engine, char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!engine || !engine->rlens) return true;
+    k3_rlens_state *rl = engine->rlens;
+    rlens_drain_all(engine);
+    rlens_populate_cache_deltas(engine, &rl->stats);
+    if (!engine->ep_enabled || !engine->ep_r1_has_stats || !rl->flw_base_valid) {
+        return true;
+    }
+    k3_tp_follower_stats cur;
+    if (!ep_query_follower_stats(engine, true, &cur, error, error_size)) {
+        return false;
+    }
+    rl->stats.r1_stats_available = 1u;
+    rl->stats.r1_flw_demand_reads = cur.local_nvme_reads - rl->flw_base.local_nvme_reads;
+    rl->stats.r1_flw_demand_bytes = cur.demand_read_bytes - rl->flw_base.demand_read_bytes;
+    rl->stats.r1_flw_l2_hits = cur.l2_hit_execs - rl->flw_base.l2_hit_execs;
+    rl->stats.r1_flw_pf_submitted = cur.pf_submitted - rl->flw_base.pf_submitted;
+    rl->stats.r1_flw_pf_matched = cur.pf_matched - rl->flw_base.pf_matched;
+    rl->stats.r1_flw_pf_ready_at_first_check =
+        cur.pf_ready_at_first_check - rl->flw_base.pf_ready_at_first_check;
+    rl->stats.r1_flw_pf_wait_count = cur.pf_wait_count - rl->flw_base.pf_wait_count;
+    rl->stats.r1_flw_pf_wait_s = (double)(cur.pf_wait_ns - rl->flw_base.pf_wait_ns) * 1e-9;
+    rl->stats.r1_flw_pf_drain_s = (double)(cur.pf_drain_ns - rl->flw_base.pf_drain_ns) * 1e-9;
+    rl->stats.r1_flw_pf_read_bytes = cur.pf_read_bytes - rl->flw_base.pf_read_bytes;
+    rl->stats.r1_flw_pf_matched_bytes = cur.pf_matched_bytes - rl->flw_base.pf_matched_bytes;
+    rl->stats.r1_flw_pf_false_bytes = cur.pf_false_bytes - rl->flw_base.pf_false_bytes;
+    return true;
 }
 
 extern "C" void k3_engine_rlens_get_stats(const k3_engine *engine, k3_rlens_stats *stats) {
@@ -589,6 +665,7 @@ extern "C" void k3_engine_rlens_get_stats(const k3_engine *engine, k3_rlens_stat
     memset(stats, 0, sizeof(*stats));
     if (!engine || !engine->rlens) return;
     *stats = engine->rlens->stats;
+    rlens_populate_cache_deltas(engine, stats);
 }
 
 /* Optional opt-in activation via MOONSHINE_RLENS_PREFETCH environment variable. */

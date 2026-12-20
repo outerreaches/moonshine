@@ -25,6 +25,10 @@ extern "C" {
 #define K3_TP_CAP_PREFILL_WAVES        (1u << 0) /* Multi-wave MOE_PREFILL (>512 tokens) */
 #define K3_TP_CAP_PREFILL_REUSE_LATENT (1u << 1) /* K3_TP_PREFILL_FLAG_REUSE_LATENT */
 #define K3_TP_CAP_R1_PREFETCH          (1u << 2) /* Zero-reply K3_TP_CMD_MOE_PREFETCH */
+#define K3_TP_CAP_STATS                (1u << 3) /* Follower telemetry snapshot via K3_TP_CMD_STATS */
+
+#define K3_TP_ACK_OK                   1u        /* Expected uint32_t ACK for PING / RESET_CACHE */
+#define K3_TP_STATS_FLAG_DRAIN_PF      1u        /* Drain follower pf_ring before snapshotting stats */
 
 #define K3_TP_DEFAULT_PORT0 51820u /* Activation / MoE RPC (link0) */
 #define K3_TP_DEFAULT_PORT1 51821u /* Async Tier-2 expert fill (link1) */
@@ -36,6 +40,7 @@ typedef enum {
     K3_TP_CMD_SHUTDOWN     = 4,
     K3_TP_CMD_PING         = 5,
     K3_TP_CMD_MOE_PREFETCH = 6, /* Zero-reply decode NVMe prefetch hint (ids packed in arg1/arg2) */
+    K3_TP_CMD_STATS        = 7, /* Snapshot cumulative follower counters (returns k3_tp_follower_stats) */
 } k3_tp_cmd;
 
 typedef enum {
@@ -101,6 +106,25 @@ typedef struct {
     uint32_t r1_slot;
     uint32_t status;        /* 0 = OK, non-zero = error */
 } k3_tp_fill_ack;
+
+/* Fixed-size 128-byte cumulative telemetry snapshot returned by K3_TP_CMD_STATS.
+ * Callers take before/after snapshots to compute exact per-arm/per-request deltas. */
+typedef struct {
+    uint64_t local_nvme_reads;        /* Demand NVMe expert reads completed on Rank 1 */
+    uint64_t demand_read_bytes;       /* Actual Rank-1 demand NVMe physical bytes completed */
+    uint64_t l2_hit_execs;            /* Resident L2 cache hits executed on Rank 1 */
+    uint64_t fills_completed;         /* Async link1 fills completed on Rank 1 */
+    uint64_t pf_submitted;            /* Rank-1 R-Lens prefetches submitted to pf_ring */
+    uint64_t pf_matched;              /* Rank-1 R-Lens prefetches matched by decode task */
+    uint64_t pf_ready_at_first_check; /* Matched Rank-1 prefetches ready on initial peek */
+    uint64_t pf_wait_count;           /* Matched Rank-1 prefetches needing io_wait after peek */
+    uint64_t pf_wait_ns;              /* Nanoseconds blocked waiting on matched Rank-1 prefetches */
+    uint64_t pf_drain_ns;             /* Nanoseconds blocked draining unmatched Rank-1 prefetches */
+    uint64_t pf_read_bytes;           /* Actual completed Rank-1 pf_ring physical read bytes (total) */
+    uint64_t pf_matched_bytes;        /* Actual completed Rank-1 pf_ring bytes for matched tasks */
+    uint64_t pf_false_bytes;          /* Actual completed Rank-1 pf_ring bytes for unmatched prefetches */
+    uint64_t reserved[3];
+} k3_tp_follower_stats;
 
 typedef struct {
     int  fd0;        /* Primary RPC socket (link0) */

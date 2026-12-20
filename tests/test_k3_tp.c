@@ -243,7 +243,7 @@ int main(void)
         }
     }
 
-    /* 6. Optional K3_TP_CAP_R1_PREFETCH capability bit & 24-byte MOE_PREFETCH header packing. */
+    /* 6. Optional K3_TP_CAP_R1_PREFETCH / K3_TP_CAP_STATS capability bits & structs. */
     {
         k3_tp_msg_hdr ph;
         memset(&ph, 0, sizeof(ph));
@@ -257,6 +257,11 @@ int main(void)
               "MOE_PREFETCH expert IDs pack/unpack cleanly");
         CHECK((K3_TP_CAP_R1_PREFETCH & (K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT)) == 0u,
               "R1_PREFETCH capability bit is disjoint");
+        CHECK((K3_TP_CAP_STATS & (K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT |
+                                  K3_TP_CAP_R1_PREFETCH)) == 0u,
+              "STATS capability bit is disjoint");
+        CHECK(sizeof(k3_tp_follower_stats) == 128u, "k3_tp_follower_stats is fixed 128 bytes");
+        CHECK(K3_TP_ACK_OK == 1u, "K3_TP_ACK_OK is 1");
     }
 
     k3_tp_conn_close(&cli);

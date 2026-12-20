@@ -39,6 +39,9 @@ typedef struct {
     uint64_t evictions;
     uint64_t prefill_warm_admissions;
     uint64_t filtered_misses;
+    uint64_t evictions_prefill_victim; /* Decode evictions replacing a prefill-warmed slot */
+    uint64_t filtered_prefill_victim;  /* Decode filter rejections blocked by a prefill-warmed slot */
+    uint64_t filtered_victim_age_sum;  /* Sum of (touch_counter - victim.last_touch) on filter rejections */
 } ergo_expert_cache_stats;
 
 /* Create an Ergo routed-expert cache controller.

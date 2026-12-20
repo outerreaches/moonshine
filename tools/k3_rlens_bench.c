@@ -251,7 +251,7 @@ static void build_eval_prompt(int prompt_id, const char **out_name,
             "high-BDP paths with intermittent tail loss and bufferbloat. Explain packet-number spaces, "
             "ACK-eliciting Probe Timeout (PTO) recovery, ECN-CE proportional rate reduction, pacing "
             "burst budgets, and stream head-of-line isolation during connection migration.");
-    } else {
+    } else if (prompt_id == 12) {
         *out_name = "req_k8s_scheduler_json";
         *out_sys = kSysJson;
         snprintf(user_buf, buf_sz,
@@ -259,6 +259,147 @@ static void build_eval_prompt(int prompt_id, const char **out_name,
             "heterogeneous APU/GPU clusters with USB4 RDMA/TCP links, NVMe weight-residency locality "
             "constraints, and zero-swap memory admission guards. Include schema definitions for "
             "PlacementRequest, NodeCapacitySnapshot, and PreemptionDecision plus two worked examples.");
+    } else if (prompt_id == 13) {
+        *out_name = "fresh_py_async_dag";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Implement in Python 3.12 (using asyncio.TaskGroup and typing.Protocol) a deterministic "
+            "directed-acyclic-graph (DAG) workflow executor supporting bounded concurrency semaphores, "
+            "cooperative cancellation scopes, exponential backoff retries with jitter, idempotency "
+            "checkpoints, and OpenTelemetry span propagation across fan-out/fan-in edges.");
+    } else if (prompt_id == 14) {
+        *out_name = "fresh_ts_ledger_tools";
+        *out_sys = kSysJson;
+        snprintf(user_buf, buf_sz,
+            "Design a TypeScript double-entry financial ledger reconciliation service and its OpenAI "
+            "tool-calling catalog. Provide strict JSON Schema tool definitions for post_journal_entry, "
+            "reconcile_settlement_batch, and issue_compensating_reversal, including idempotency-key "
+            "invariants, currency minor-unit validation, error codes, and two multi-tool call traces.");
+    } else if (prompt_id == 15) {
+        *out_name = "fresh_rust_ebpf_xdp";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Architect a Linux XDP/eBPF packet-filtering pipeline written in Rust (Aya) to mitigate "
+            "volumetric TCP SYN floods at 40 Gbps line rate. Detail stateless SYN-cookie generation "
+            "with SipHash-2-4, per-CPU BPF hash maps for rate-limit token buckets, BPF verifier "
+            "bounds-checking constraints, ring-buffer drop telemetry, and zero-downtime program swaps.");
+    } else if (prompt_id == 16) {
+        *out_name = "fresh_prose_venice_arsenale";
+        *out_sys = kSysHist;
+        snprintf(user_buf, buf_sz,
+            "Write a detailed historical and institutional analysis of the 15th-century Venetian "
+            "Arsenale and the state-operated Muda galley convoy system. Examine standardized "
+            "hull-component stockpiling, moving-line outfitting along the canal, guild labor "
+            "organization, the incanto auction of merchant galleys, commenda equity partnerships, "
+            "and how maritime risk-sharing underpinned Venice's Mediterranean trade dominance.");
+    } else if (prompt_id == 17) {
+        *out_name = "fresh_math_cheeger_spectral";
+        *out_sys = "You are a research mathematician writing rigorous, self-contained proofs.";
+        snprintf(user_buf, buf_sz,
+            "State and prove both sides of Cheeger's inequality relating the edge expansion "
+            "(conductance) h(G) of a finite d-regular graph to the second smallest eigenvalue "
+            "lambda_2 of its normalized Laplacian. Include the Rayleigh-quotient sweep-cut "
+            "construction, verify tightness on the n-cycle C_n, and explain the connection to "
+            "rapid mixing of lazy random walks on Ramanujan expander families.");
+    } else if (prompt_id == 18) {
+        *out_name = "fresh_multilang_zk_proofs";
+        *out_sys = "You are a multilingual cryptography educator fluent in French, German, and Japanese.";
+        snprintf(user_buf, buf_sz,
+            "Explain the core intuition of succinct non-interactive zero-knowledge proofs (zk-SNARKs), "
+            "arithmetic circuits (R1CS vs PLONKish gates), polynomial commitments (KZG vs FRI), and "
+            "trusted-setup ceremonies in three separate sections: first in French, second in German, "
+            "and third in Japanese, preserving technical precision across all three languages.");
+    } else if (prompt_id == 19) {
+        *out_name = "fresh_sql_olap_parquet";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Compare vectorized columnar execution engines (DuckDB and ClickHouse) scanning Apache "
+            "Parquet row groups on local NVMe arrays. Detail dictionary/RLE/delta-bitpack decoding, "
+            "zone-map min/max pruning, late materialization with selection vectors, SIMD bloom-filter "
+            "pushdown from hash joins, and external grace-hash spill-to-disk when memory pressure spikes.");
+    } else if (prompt_id == 20) {
+        *out_name = "fresh_bio_prime_editing";
+        *out_sys = "You are a molecular genetics specialist writing rigorous technical reviews.";
+        snprintf(user_buf, buf_sz,
+            "Provide a mechanistic comparison of CRISPR-Cas9 homology-directed repair (HDR), cytosine "
+            "and adenine base editors (CBE/ABE), and prime editing (PE2 through PE5max). Explain "
+            "pegRNA primer-binding-site and reverse-transcriptase template design, 3'-flap resolution, "
+            "DNA mismatch-repair (MMR) inhibition via dominant-negative MLH1dn, and genome-wide "
+            "off-target profiling methods such as CIRCLE-seq and nDigenome-seq.");
+    } else if (prompt_id == 21) {
+        *out_name = "fresh_tools_sre_incident";
+        *out_sys = kSysJson;
+        snprintf(user_buf, buf_sz,
+            "Build a complete OpenAI function-calling tool specification in strict JSON Schema for "
+            "an autonomous SRE incident-triage copilot. Define four tools (query_promql_range, "
+            "correlate_trace_anomalies, shift_canary_traffic, and open_postmortem_draft) with tight "
+            "enum/pattern constraints, blast-radius guardrails, and a realistic 4-step tool transcript "
+            "resolving a regional DNS resolver cache-poisoning spike.");
+    } else {
+        *out_name = "fresh_long_geo_sql_rfc";
+        *out_sys = kSysEng;
+        size_t pos = 0u;
+        pos += (size_t)snprintf(user_buf + pos, buf_sz - pos,
+            "Review the following multi-region distributed SQL engine design RFC across all sections, "
+            "then synthesize the top four correctness hazards and propose concrete protocol fixes "
+            "with invariants and quantitative latency budgets.\n\n");
+        static const char *kGeoSections[8] = {
+            "Section %d — Range Partitioning & Multi-Raft Consensus: Every SQL table is ordered by "
+            "primary key and split into 64 MiB contiguous ranges replicated across five availability "
+            "zones using Multi-Raft. Each range elects a leaseholder co-located with the Raft leader "
+            "so local point reads avoid quorum round-trips when the lease epoch remains valid within "
+            "the 250 ms bounded clock-uncertainty interval.\n\n",
+
+            "Section %d — Hybrid Logical Clocks & Commit Wait: Nodes maintain Hybrid Logical Clocks "
+            "(HLC) combining physical wall time synchronized via Chrony PTP with a 16-bit logical "
+            "counter. Strict serializability under clock skew is enforced via bounded uncertainty "
+            "restarts on reads encountering timestamps within [read_ts, read_ts + max_offset] and "
+            "optional commit-wait before acknowledging externally visible writes across regions.\n\n",
+
+            "Section %d — Parallel Commits & Transaction Record Pipelining: To cut multi-range "
+            "distributed transaction latency from two consensus RTTs to one, coordinators write "
+            "staging transaction records containing all intent keys concurrently with write intents. "
+            "Once every intent replicates and the staging record reaches quorum, the transaction is "
+            "implicitly committed and returns to the client while asynchronous resolution flips the "
+            "status bit and cleans up intent pointers.\n\n",
+
+            "Section %d — Follower Reads & Closed Timestamps: Analytical queries tolerant of "
+            "bounded staleness read from the nearest regional follower at timestamp (now - 3s). "
+            "Leaseholders periodically advance closed timestamps after confirming no future write "
+            "can be assigned an earlier HLC, broadcasting side-transport updates every 200 ms so "
+            "followers serve snapshot reads locally without contacting cross-continental leaders.\n\n",
+
+            "Section %d — Lock-Free Schema Changes & Online Backfills: DDL operations progress "
+            "through four leased states (ABSENT, DELETE_ONLY, WRITE_ONLY, PUBLIC) guaranteeing that "
+            "at most two adjacent schema versions coexist in the cluster at any instant. Index "
+            "backfills scan historical MVCC snapshots in bounded 8 MiB batches throttled by replica "
+            "admission control to keep OLTP p99 latency under 15 ms.\n\n",
+
+            "Section %d — Pebble LSM Compaction & Write-Stall Guardrails: Each storage node persists "
+            "MVCC keys inside a Pebble LSM tree with bloom filters per 64 KiB SSTable block and "
+            "L0 sublevel compaction. When L0 file counts exceed 24 or pending compaction debt passes "
+            "4 GiB, foreground writes enter smooth token-bucket pacing rather than abrupt stalls, "
+            "preventing cascading Raft election timeouts.\n\n",
+
+            "Section %d — Distributed Cost-Based Optimizer & Vectorized Flows: The SQL planner uses "
+            "HyperLogLog distinct-count sketches and equi-depth histograms refreshed automatically "
+            "after 20 percent table mutation. Execution compiles physical plans into columnar "
+            "1024-row batch operators streamed over gRPC with adaptive spill-to-disk hash joins "
+            "and memory-account budgets enforced per session.\n\n",
+
+            "Section %d — Disaster Recovery, Incremental Backups & PITR: Cluster-wide backups "
+            "export consistent MVCC revision ranges directly from SSTable iterators to S3-compatible "
+            "object stores with SHA-256 manifest verification. Point-in-time recovery replays "
+            "changefeed-archived intent deltas to any microsecond boundary inside the 7-day GC TTL "
+            "window while validating foreign-key integrity post-restore.\n\n"
+        };
+        for (int s = 0; s < 18 && pos + 700u < buf_sz; s++) {
+            pos += (size_t)snprintf(user_buf + pos, buf_sz - pos, kGeoSections[s % 8], s + 1);
+        }
+        snprintf(user_buf + pos, buf_sz - pos,
+            "Identify the top four coupled correctness hazards across Sections 1-18 (focusing on "
+            "parallel-commit recovery, HLC skew, closed timestamps, and schema transitions) and "
+            "give exact invariants and quantitative bounds.");
     }
 }
 
@@ -339,7 +480,9 @@ typedef struct {
 } arm_result;
 
 static bool run_arm(k3_engine *engine, const char *state_path,
-                    const k3_token_buffer *real_prompt, uint32_t first_tok,
+                    const k3_token_buffer *real_prompt,
+                    const k3_token_buffer *primer_prompt,
+                    uint32_t first_tok,
                     const bench_arm *arm, uint32_t warmup_tokens, uint32_t max_tokens,
                     arm_result *res, char *err, size_t err_sz) {
     memset(res, 0, sizeof(*res));
@@ -359,6 +502,26 @@ static bool run_arm(k3_engine *engine, const char *state_path,
         return false;
     }
     if (!k3_engine_reset_state(engine, true, err, err_sz)) return false;
+
+    if (primer_prompt != NULL) {
+        /* Retained-cache mode: warm L1/L2 deterministically with the fixed primer
+         * request, then reset causal KV/KDA state while RETAINING expert cache! */
+        k3_rlens_config off_cfg;
+        memset(&off_cfg, 0, sizeof(off_cfg));
+        off_cfg.mode = K3_RLENS_OFF;
+        off_cfg.qd = 1u;
+        off_cfg.d05_boundary_tau = 100.0f;
+        off_cfg.parity_hash = false;
+        if (!k3_engine_rlens_configure(engine, &off_cfg, err, err_sz)) return false;
+        uint32_t p_tok = 0u;
+        float p_val = 0.0f;
+        k3_engine_prefill_stats p_ps;
+        if (!k3_engine_forward_range(engine, primer_prompt->data, (uint32_t)primer_prompt->count,
+                                     &p_tok, &p_val, &p_ps, err, err_sz)) {
+            return false;
+        }
+        if (!k3_engine_reset_state(engine, false, err, err_sz)) return false;
+    }
 
     uint32_t cur = first_tok;
     if (real_prompt != NULL) {
@@ -429,6 +592,7 @@ static bool run_arm(k3_engine *engine, const char *state_path,
         }
     }
 
+    if (!k3_engine_rlens_sync_ep_stats(engine, err, err_sz)) return false;
     k3_engine_rlens_get_stats(engine, &res->stats);
     if (!k3_engine_get_state_digest(engine, &res->digest, err, err_sz)) return false;
     res->vmswap_kb = read_proc_kb("VmSwap:");
@@ -438,63 +602,104 @@ static bool run_arm(k3_engine *engine, const char *state_path,
     const double ms_tok = (res->wall_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
     const double hit_pct = s->demand_accesses ? 100.0 * (double)s->demand_hits / (double)s->demand_accesses : 0.0;
     const double pf_p = s->pf_submitted ? 100.0 * (double)s->pf_matched / (double)s->pf_submitted : 0.0;
-    const double pf_pk = s->pf_kda_submitted ? 100.0 * (double)s->pf_kda_matched / (double)s->pf_kda_submitted : 0.0;
-    const double pf_pd = s->pf_dsa_submitted ? 100.0 * (double)s->pf_dsa_matched / (double)s->pf_dsa_submitted : 0.0;
     const uint64_t r0_dem = (s->demand_read_bytes >= s->r1_demand_read_bytes)
                                 ? (s->demand_read_bytes - s->r1_demand_read_bytes) : 0u;
-    const uint64_t total_phys = s->demand_read_bytes + s->pf_false_bytes;
+    const uint64_t r0_tot = r0_dem + s->r0_pf_false_bytes;
+    const uint64_t r1_tot_est = s->r1_demand_read_bytes + s->r1_pf_false_bytes;
+    const uint64_t r1_flw_tot = s->r1_stats_available
+                                    ? (s->r1_flw_demand_bytes + s->r1_flw_pf_read_bytes)
+                                    : r1_tot_est;
+    const uint64_t total_phys = r0_tot + r1_flw_tot;
     const double amp_self = s->demand_read_bytes ? (double)total_phys / (double)s->demand_read_bytes : 1.0;
+    const double skew_r0_r1 = r1_flw_tot ? (double)r0_tot / (double)r1_flw_tot : 0.0;
     const double lead_ms = s->pf_lead_count ? (s->pf_lead_s * 1e3) / (double)s->pf_lead_count : 0.0;
     const double io_dem = (s->io_wait_demand_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
     const double io_pf = (s->pf_wait_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
+    const double peer_ms = (s->ep_peer_wait_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
+    const double flw_w_ms = (s->r1_flw_pf_wait_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
     const double drain_ms = (s->pf_unmatched_drain_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
     const double sub_ms = (s->pf_submit_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
 
     if (real_prompt != NULL) {
-        printf("  %-34s | ttft=%6.2fs tot=%6.2fs | %.4f t/s | mean=%6.1f p50=%6.1f p95=%6.1f max=%6.1f ms | "
-               "hit=%5.2f%% | pf=%5llu/%5llu (P=%4.1f%% K=%4.1f%% D=%4.1f%% rdy=%llu d=%llu j=%llu r1pf=%llu/%llu) | "
-               "amp_self=%.4fx (r0=%.1fM r1=%.1fM false=%.1fM r1f=%.1fM) | lead=%.2fms io=%.1f+%.1f dr=%.1f | swap=%ldkB\n",
+        printf("  %-26s | ttft=%5.2fs tot=%6.2fs | %.4f t/s | mean=%6.1f p50=%6.1f p95=%6.1f max=%6.1f ms | "
+               "hit=%5.2f%% | r0pf=%llu/%llu(rdy1=%llu w=%llu) r1pf=%llu/%llu[flw=%llu/%llu rdy1=%llu w=%llu(%.2fms) neg=%u] | "
+               "amp_self=%.4fx (r0=%.1fM[f=%.1fM] r1=%.1fM[flw=%.1fM f=%.1fM] skew=%.2fx) | "
+               "io=%.1f+%.1f peer=%.1f | c(a=%llu e=%llu f=%llu pe=%llu pf=%llu) | swap=%ldkB\n",
                res->name, res->ttft_s, res->total_s, tps, ms_tok, res->p50_ms, res->p95_ms, res->max_ms, hit_pct,
-               (unsigned long long)s->pf_matched, (unsigned long long)s->pf_submitted,
-               pf_p, pf_pk, pf_pd,
-               (unsigned long long)s->pf_ready_at_route,
-               (unsigned long long)s->pf_done_before_demand,
-               (unsigned long long)s->pf_joined,
-               (unsigned long long)s->r1_pf_matched,
-               (unsigned long long)s->r1_pf_submitted,
-               amp_self,
-               (double)r0_dem / (1024.0 * 1024.0),
-               (double)s->r1_demand_read_bytes / (1024.0 * 1024.0),
-               (double)s->pf_false_bytes / (1024.0 * 1024.0),
-               (double)s->r1_pf_false_bytes / (1024.0 * 1024.0),
-               lead_ms, io_dem, io_pf, drain_ms, res->vmswap_kb);
-    } else {
-        printf("  %-38s | %.4f t/s | mean=%6.1f p50=%6.1f p95=%6.1f max=%6.1f ms | hit=%5.2f%% | "
-               "pf=%5llu/%5llu (P=%4.1f%% K=%4.1f%% D=%4.1f%% rdy=%llu d=%llu j=%llu r1pf=%llu/%llu) | "
-               "r0=%llu/%llu(d%llu/j%llu) r1=%llu/%llu(d%llu/j%llu) | "
-               "amp_self=%.4fx (r0=%.1fM r1=%.1fM false=%.1fM r1f=%.1fM) | lead=%.2fms io=%.1f+%.1f dr=%.1f sub=%.1f | swap=%ldkB\n",
-               res->name, tps, ms_tok, res->p50_ms, res->p95_ms, res->max_ms, hit_pct,
-               (unsigned long long)s->pf_matched, (unsigned long long)s->pf_submitted,
-               pf_p, pf_pk, pf_pd,
-               (unsigned long long)s->pf_ready_at_route,
-               (unsigned long long)s->pf_done_before_demand, (unsigned long long)s->pf_joined,
+               (unsigned long long)s->r0_pf_matched, (unsigned long long)s->r0_pf_submitted,
+               (unsigned long long)s->r0_pf_ready_at_first_check, (unsigned long long)s->r0_pf_wait_count,
                (unsigned long long)s->r1_pf_matched, (unsigned long long)s->r1_pf_submitted,
-               (unsigned long long)s->pf_rank_matched[0], (unsigned long long)s->pf_rank_submitted[0],
-               (unsigned long long)s->pf_rank_done[0], (unsigned long long)s->pf_rank_joined[0],
-               (unsigned long long)s->pf_rank_matched[1], (unsigned long long)s->pf_rank_submitted[1],
-               (unsigned long long)s->pf_rank_done[1], (unsigned long long)s->pf_rank_joined[1],
+               (unsigned long long)s->r1_flw_pf_matched, (unsigned long long)s->r1_flw_pf_submitted,
+               (unsigned long long)s->r1_flw_pf_ready_at_first_check, (unsigned long long)s->r1_flw_pf_wait_count,
+               flw_w_ms, s->r1_pf_negotiated,
                amp_self,
-               (double)r0_dem / (1024.0 * 1024.0),
-               (double)s->r1_demand_read_bytes / (1024.0 * 1024.0),
-               (double)s->pf_false_bytes / (1024.0 * 1024.0),
-               (double)s->r1_pf_false_bytes / (1024.0 * 1024.0),
-               lead_ms, io_dem, io_pf, drain_ms, sub_ms, res->vmswap_kb);
+               (double)r0_tot / (1024.0 * 1024.0), (double)s->r0_pf_false_bytes / (1024.0 * 1024.0),
+               (double)r1_tot_est / (1024.0 * 1024.0), (double)r1_flw_tot / (1024.0 * 1024.0),
+               (double)(s->r1_stats_available ? s->r1_flw_pf_false_bytes : s->r1_pf_false_bytes) / (1024.0 * 1024.0),
+               skew_r0_r1,
+               io_dem, io_pf, peer_ms,
+               (unsigned long long)s->cache_admissions, (unsigned long long)s->cache_evictions,
+               (unsigned long long)s->cache_filtered_misses,
+               (unsigned long long)s->cache_evictions_prefill_victim,
+               (unsigned long long)s->cache_filtered_prefill_victim,
+               res->vmswap_kb);
+    } else {
+        printf("  %-34s | %.4f t/s | mean=%6.1f p50=%6.1f p95=%6.1f max=%6.1f ms | hit=%5.2f%% | "
+               "pf=%5llu/%5llu (P=%4.1f%% r0=%llu/%llu[rdy1=%llu w=%llu] r1=%llu/%llu[flw=%llu/%llu rdy1=%llu w=%llu]) | "
+               "amp_self=%.4fx (r0=%.1fM r1=%.1fM flw=%.1fM skew=%.2fx) | lead=%.2fms io=%.1f+%.1f peer=%.1f dr=%.1f sub=%.1f | swap=%ldkB\n",
+               res->name, tps, ms_tok, res->p50_ms, res->p95_ms, res->max_ms, hit_pct,
+               (unsigned long long)s->pf_matched, (unsigned long long)s->pf_submitted, pf_p,
+               (unsigned long long)s->r0_pf_matched, (unsigned long long)s->r0_pf_submitted,
+               (unsigned long long)s->r0_pf_ready_at_first_check, (unsigned long long)s->r0_pf_wait_count,
+               (unsigned long long)s->r1_pf_matched, (unsigned long long)s->r1_pf_submitted,
+               (unsigned long long)s->r1_flw_pf_matched, (unsigned long long)s->r1_flw_pf_submitted,
+               (unsigned long long)s->r1_flw_pf_ready_at_first_check, (unsigned long long)s->r1_flw_pf_wait_count,
+               amp_self,
+               (double)r0_tot / (1024.0 * 1024.0), (double)r1_tot_est / (1024.0 * 1024.0),
+               (double)r1_flw_tot / (1024.0 * 1024.0), skew_r0_r1,
+               lead_ms, io_dem, io_pf, peer_ms, drain_ms, sub_ms, res->vmswap_kb);
     }
     fflush(stdout);
     return true;
 }
 
-static bool check_exact(const arm_result *ref, const arm_result *cand) {
+static uint64_t arm_total_phys_bytes(const k3_rlens_stats *s, uint64_t *out_r0, uint64_t *out_r1) {
+    const uint64_t r0_dem = (s->demand_read_bytes >= s->r1_demand_read_bytes)
+                                ? (s->demand_read_bytes - s->r1_demand_read_bytes) : 0u;
+    const uint64_t r0_tot = r0_dem + s->r0_pf_false_bytes;
+    const uint64_t r1_tot = s->r1_stats_available
+                                ? (s->r1_flw_demand_bytes + s->r1_flw_pf_read_bytes)
+                                : (s->r1_demand_read_bytes + s->r1_pf_false_bytes);
+    if (out_r0) *out_r0 = r0_tot;
+    if (out_r1) *out_r1 = r1_tot;
+    return r0_tot + r1_tot;
+}
+
+static double student_t_95_two_sided(int df) {
+    static const double kT95[31] = {
+        0.0, 12.7062, 4.3027, 3.1824, 2.7764, 2.5706, 2.4469, 2.3646, 2.3060, 2.2622, 2.2281,
+        2.2010, 2.1788, 2.1604, 2.1448, 2.1314, 2.1199, 2.1098, 2.1009, 2.0930, 2.0860,
+        2.0796, 2.0739, 2.0687, 2.0639, 2.0595, 2.0555, 2.0518, 2.0484, 2.0452, 2.0423
+    };
+    if (df <= 0) return 0.0;
+    if (df <= 30) return kT95[df];
+    return 1.96;
+}
+
+typedef struct {
+    bool     ok;
+    uint32_t tok_mm;
+    bool     state5_ok;
+    bool     r_id_ok;
+    bool     w_ok;
+    bool     l_ok;
+    double   amp_self;
+    double   amp_vs_off;
+    double   r0_amp_vs_off;
+    double   r1_amp_vs_off;
+} parity_check_out;
+
+static bool check_exact_detail(const arm_result *ref, const arm_result *cand, parity_check_out *out) {
     uint32_t mm = 0u;
     if (ref->first_tok != cand->first_tok) mm += 10000u;
     const uint32_t n = ref->n_tokens < cand->n_tokens ? ref->n_tokens : cand->n_tokens;
@@ -527,30 +732,42 @@ static bool check_exact(const arm_result *ref, const arm_result *cand) {
         ? ((ref->stats.demand_misses == cand->stats.demand_misses) &&
            (ref->stats.demand_read_bytes == cand->stats.demand_read_bytes))
         : true;
-    const uint64_t ref_tot = ref->stats.demand_read_bytes + ref->stats.pf_false_bytes;
-    const uint64_t cand_tot = cand->stats.demand_read_bytes + cand->stats.pf_false_bytes;
+    uint64_t ref_r0 = 0u, ref_r1 = 0u, cand_r0 = 0u, cand_r1 = 0u;
+    const uint64_t ref_tot = arm_total_phys_bytes(&ref->stats, &ref_r0, &ref_r1);
+    const uint64_t cand_tot = arm_total_phys_bytes(&cand->stats, &cand_r0, &cand_r1);
     const double amp_self = cand->stats.demand_read_bytes
                                 ? (double)cand_tot / (double)cand->stats.demand_read_bytes : 1.0;
     const double amp_vs_off = ref_tot ? (double)cand_tot / (double)ref_tot : 1.0;
+    const double r0_amp = ref_r0 ? (double)cand_r0 / (double)ref_r0 : 1.0;
+    const double r1_amp = ref_r1 ? (double)cand_r1 / (double)ref_r1 : 1.0;
     const double gain_pct = ((ref->wall_s / cand->wall_s) - 1.0) * 100.0;
-    const double saved_ms = (ref->wall_s - cand->wall_s) * 1e3 / (double)(n ? n : 1u);
+    const double saved_s = ref->wall_s - cand->wall_s;
+    const double saved_ms = saved_s * 1e3 / (double)(n ? n : 1u);
     const double p95_delta = cand->p95_ms - ref->p95_ms;
     const bool ok = (mm == 0u && h_state && h_step && m_ok);
-    printf("    -> %-34s | %s | gain=%+6.2f%% (%+6.1f ms/tok) | dp95=%+6.1fms | "
-           "amp(self=%.4fx vs_off=%.4fx) | "
-           "tok=%u/%u state5=%s step=%s (r_id=%s r_hm=%s w=%s c=%s l=%s[%llu/%u]) misses=%llu/%llu\n",
-           cand->name, ok ? "EXACT PASS" : "EXACT FAIL", gain_pct, saved_ms, p95_delta,
-           amp_self, amp_vs_off,
-           mm, ref->n_tokens, h_state ? "OK" : "DIFF", h_step ? "OK" : "DIFF",
-           r_id_ok ? "OK" : "DIFF",
-           ref->stats.route_fnv64 == cand->stats.route_fnv64 ? "OK" : "DIFF",
-           w_ok ? "OK" : "DIFF",
-           ref->stats.cache_fnv64 == cand->stats.cache_fnv64 ? "OK" : "DIFF",
-           l_ok ? "OK" : "DIFF",
-           (unsigned long long)cand->stats.logit_hash_count, cand->n_tokens,
-           (unsigned long long)cand->stats.demand_misses,
-           (unsigned long long)ref->stats.demand_misses);
-    fflush(stdout);
+    if (out) {
+        out->ok = ok;
+        out->tok_mm = mm;
+        out->state5_ok = h_state;
+        out->r_id_ok = r_id_ok;
+        out->w_ok = w_ok;
+        out->l_ok = l_ok;
+        out->amp_self = amp_self;
+        out->amp_vs_off = amp_vs_off;
+        out->r0_amp_vs_off = r0_amp;
+        out->r1_amp_vs_off = r1_amp;
+    }
+    if (cand != ref) {
+        printf("    -> %-26s | %s | gain=%+6.2f%% (%+6.2fs / %+6.1f ms/tok) | dp95=%+6.1fms | "
+               "amp(self=%.4fx vs_off=%.4fx r0=%.4fx r1=%.4fx) | "
+               "tok=%u/%u state5=%s r_id=%s w=%s l=%s[%llu/%u]\n",
+               cand->name, ok ? "EXACT PASS" : "EXACT FAIL", gain_pct, saved_s, saved_ms, p95_delta,
+               amp_self, amp_vs_off, r0_amp, r1_amp,
+               mm, ref->n_tokens, h_state ? "OK" : "DIFF",
+               r_id_ok ? "OK" : "DIFF", w_ok ? "OK" : "DIFF", l_ok ? "OK" : "DIFF",
+               (unsigned long long)cand->stats.logit_hash_count, cand->n_tokens);
+        fflush(stdout);
+    }
     return ok;
 }
 
@@ -562,6 +779,11 @@ int main(int argc, char **argv) {
     const char *arms_arg = NULL;
     const char *prompts_arg = NULL;
     const char *csv_path = NULL;
+    const char *summary_csv_path = NULL;
+    const char *build_tag = "local";
+    const char *order_mode = "cyclic";
+    uint64_t order_seed = UINT64_C(20261220);
+    int primer_prompt_id = -1;
     uint16_t slots = 54u;
     uint32_t context = 4096u;
     uint32_t tokens = 64u;
@@ -578,6 +800,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--arms") == 0 && i + 1 < argc) arms_arg = argv[++i];
         else if (strcmp(argv[i], "--prompts") == 0 && i + 1 < argc) prompts_arg = argv[++i];
         else if (strcmp(argv[i], "--csv") == 0 && i + 1 < argc) csv_path = argv[++i];
+        else if (strcmp(argv[i], "--summary-csv") == 0 && i + 1 < argc) summary_csv_path = argv[++i];
+        else if (strcmp(argv[i], "--build-tag") == 0 && i + 1 < argc) build_tag = argv[++i];
+        else if (strcmp(argv[i], "--order-mode") == 0 && i + 1 < argc) order_mode = argv[++i];
+        else if (strcmp(argv[i], "--order-seed") == 0 && i + 1 < argc) order_seed = strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--primer-prompt") == 0 && i + 1 < argc) primer_prompt_id = atoi(argv[++i]);
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) slots = (uint16_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--context") == 0 && i + 1 < argc) context = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens = (uint32_t)atoi(argv[++i]);
@@ -588,8 +815,9 @@ int main(int argc, char **argv) {
         else {
             fprintf(stderr, "Usage: k3_rlens_bench [--model DIR] [--calibrate OUT] [--calib IN] "
                             "[--arms LIST] [--slots N] [--context N] [--tokens N] [--warmup N] "
-                            "[--prompt 0..12] [--prompts ID1,ID2,...] [--real-prefill] "
-                            "[--state PATH] [--reuse-state] [--csv OUT]\n");
+                            "[--prompt 0..22] [--prompts ID1,ID2,...] [--real-prefill] "
+                            "[--primer-prompt ID] [--order-mode cyclic|balanced] [--order-seed N] "
+                            "[--state PATH] [--reuse-state] [--csv OUT] [--summary-csv OUT] [--build-tag SHA]\n");
             return 2;
         }
     }
@@ -719,8 +947,78 @@ int main(int argc, char **argv) {
     if (csv_path) {
         cf = fopen(csv_path, "w");
         if (cf) {
-            fprintf(cf, "prompt,prompt_id,prompt_tokens,warmup,arm,order_idx,ttft_s,tok_idx,tok_id,tok_ms\n");
+            fprintf(cf, "prompt,prompt_id,prompt_tokens,cache_mode,arm,order_idx,ttft_s,tok_idx,tok_id,tok_ms\n");
         }
+    }
+    FILE *sf = NULL;
+    if (summary_csv_path) {
+        sf = fopen(summary_csv_path, "w");
+        if (sf) {
+            fprintf(sf,
+                "build_tag,cache_mode,prompt,prompt_id,prompt_tokens,arm,order_idx,first_tok,"
+                "ttft_s,decode_s,total_s,n_tokens,tps,mean_ms,p50_ms,p95_ms,max_ms,hit_pct,"
+                "parity_ok,tok_mm,state5_ok,r_id_ok,w_ok,l_ok,l_cnt,"
+                "r0_dem_bytes,r0_pf_false_bytes,r0_tot_bytes,"
+                "r1_dem_bytes,r1_pf_false_bytes,r1_tot_est_bytes,"
+                "r1_stats_avail,r1_flw_dem_reads,r1_flw_dem_bytes,r1_flw_l2_hits,"
+                "r1_flw_pf_sub,r1_flw_pf_mat,r1_flw_pf_rdy_first,r1_flw_pf_wait_cnt,"
+                "r1_flw_pf_wait_s,r1_flw_pf_drain_s,"
+                "r1_flw_pf_read_bytes,r1_flw_pf_mat_bytes,r1_flw_pf_false_bytes,r1_flw_tot_bytes,"
+                "amp_self,amp_vs_off,r0_amp_vs_off,r1_amp_vs_off,r0_r1_skew,"
+                "r0_pf_sub,r0_pf_mat,r0_pf_rdy_first,r0_pf_wait_cnt,r0_pf_wait_s,"
+                "r1_pf_neg,r1_pf_sub,r1_pf_mat,io_dem_s,peer_wait_s,"
+                "cache_admits,cache_evicts,cache_filtered,cache_evict_prefill,cache_filt_prefill,cache_filt_age_sum,"
+                "vmswap_kb\n");
+        }
+    }
+
+    /* Build deterministic balanced execution orders: cyclic + reverse cyclic, Fisher-Yates shuffled. */
+    int req_order[24][24];
+    for (int r = 0; r < n_prompts; r++) {
+        for (int o = 0; o < n_arms; o++) {
+            req_order[r][o] = (n_prompts > 1) ? ((r + o) % n_arms) : o;
+        }
+    }
+    if (strcmp(order_mode, "balanced") == 0 && n_prompts > 1 && n_arms > 1) {
+        int perms[48][24];
+        const int n_pool = 2 * n_arms;
+        for (int k = 0; k < n_arms; k++) {
+            for (int o = 0; o < n_arms; o++) {
+                perms[k][o] = (k + o) % n_arms;
+                perms[n_arms + k][o] = (k + (n_arms - 1 - o)) % n_arms;
+            }
+        }
+        int idx[48];
+        for (int i = 0; i < n_pool; i++) idx[i] = i;
+        uint64_t rng = order_seed ? order_seed : UINT64_C(20261220);
+        for (int i = n_pool - 1; i > 0; i--) {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            uint64_t v = rng * UINT64_C(2685821657736338717);
+            int j = (int)(v % (uint64_t)(i + 1));
+            int tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
+        }
+        for (int r = 0; r < n_prompts; r++) {
+            int p = idx[r % n_pool];
+            for (int o = 0; o < n_arms; o++) req_order[r][o] = perms[p][o];
+        }
+    }
+
+    char *puser = (char *)malloc(32768u);
+    if (!puser) { fprintf(stderr, "OOM\n"); return 1; }
+    k3_token_buffer primer_tb = {0};
+    const char *cache_mode_str = "cold";
+    char cache_mode_buf[64];
+    if (primer_prompt_id >= 0) {
+        const char *pr_name = NULL, *pr_sys = NULL;
+        build_eval_prompt(primer_prompt_id, &pr_name, &pr_sys, puser, 32768u);
+        if (!encode_prompt(tok, pr_sys, puser, true, "high", &primer_tb, err, sizeof(err))) {
+            fprintf(stderr, "primer prompt %d encode failed: %s\n", primer_prompt_id, err);
+            return 1;
+        }
+        snprintf(cache_mode_buf, sizeof(cache_mode_buf), "retained_p%d", primer_prompt_id);
+        cache_mode_str = cache_mode_buf;
+        printf("[CACHE MODE] retained-cache via primer %d (%s, %zu tok)\n",
+               primer_prompt_id, pr_name, primer_tb.count);
     }
 
     /* Pooled request-level accumulators across multi-prompt runs. */
@@ -729,19 +1027,27 @@ int main(int argc, char **argv) {
     double pool_total_s[24] = {0};
     uint64_t pool_tokens[24] = {0};
     uint64_t pool_dem_bytes[24] = {0};
-    uint64_t pool_r1_bytes[24] = {0};
-    uint64_t pool_false_bytes[24] = {0};
-    uint64_t pool_pf_sub[24] = {0};
-    uint64_t pool_pf_mat[24] = {0};
-    uint64_t pool_pf_rdy[24] = {0};
-    uint64_t pool_pf_done[24] = {0};
-    uint64_t pool_pf_join[24] = {0};
-    uint64_t pool_accesses[24] = {0};
-    uint64_t pool_hits[24] = {0};
+    uint64_t pool_r0_tot_bytes[24] = {0};
+    uint64_t pool_r1_tot_bytes[24] = {0};
+    uint64_t pool_r0_false_bytes[24] = {0};
+    uint64_t pool_r1_false_bytes[24] = {0};
+    uint64_t pool_r0_pf_sub[24] = {0}, pool_r0_pf_mat[24] = {0};
+    uint64_t pool_r0_pf_rdy[24] = {0}, pool_r0_pf_wait[24] = {0};
+    uint64_t pool_r1_flw_sub[24] = {0}, pool_r1_flw_mat[24] = {0};
+    uint64_t pool_r1_flw_rdy[24] = {0}, pool_r1_flw_wait[24] = {0};
+    double pool_r1_flw_wait_s[24] = {0}, pool_peer_wait_s[24] = {0};
+    uint64_t pool_accesses[24] = {0}, pool_hits[24] = {0};
+    uint64_t pool_cache_adm[24] = {0}, pool_cache_ev[24] = {0}, pool_cache_filt[24] = {0};
+    double req_decode_s[24][24];
+    double req_amp_off[24][24];
+    double req_r0_amp_off[24][24];
+    double req_r1_amp_off[24][24];
+    memset(req_decode_s, 0, sizeof(req_decode_s));
+    memset(req_amp_off, 0, sizeof(req_amp_off));
+    memset(req_r0_amp_off, 0, sizeof(req_r0_amp_off));
+    memset(req_r1_amp_off, 0, sizeof(req_r1_amp_off));
 
     bool all_ok = true;
-    char *puser = (char *)malloc(32768u);
-    if (!puser) { fprintf(stderr, "OOM\n"); return 1; }
 
     for (int pi = 0; pi < n_prompts; pi++) {
         const int pid = prompt_ids[pi];
@@ -756,8 +1062,10 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "prompt %d encode failed: %s\n", pid, err);
                 return 1;
             }
-            printf("\n==================== K3.1 REAL-PREFILL REQ [%d/%d: %s] (pp=%zu tok, dec=%u tok, slots=%u/L, rot=%d) ====================\n",
-                   pi + 1, n_prompts, pname, tb.count, tokens, slots, pi % n_arms);
+            printf("\n==================== K3.1 REAL-PREFILL REQ [%d/%d: %s] (pp=%zu tok, dec=%u tok, slots=%u/L, cache=%s, ord=[",
+                   pi + 1, n_prompts, pname, tb.count, tokens, slots, cache_mode_str);
+            for (int o = 0; o < n_arms; o++) printf("%s%d", o ? "," : "", req_order[pi][o]);
+            printf("]) ====================\n");
         } else {
             char tok_path[512];
             snprintf(tok_path, sizeof(tok_path), "%s.tok", state_path);
@@ -804,33 +1112,51 @@ int main(int argc, char **argv) {
         }
 
         arm_result results[24];
+        int arm_ord_pos[24];
         memset(results, 0, sizeof(results));
+        memset(arm_ord_pos, 0, sizeof(arm_ord_pos));
         for (int ord = 0; ord < n_arms; ord++) {
-            /* Rotate arm execution order across requests in multi-prompt mode. */
-            const int ai = (n_prompts > 1) ? ((pi + ord) % n_arms) : ord;
-            if (!run_arm(engine, state_path, real_prefill ? &tb : NULL, first_tok,
-                         &arms[ai], warmup, tokens, &results[ai], err, sizeof(err))) {
+            const int ai = req_order[pi][ord];
+            arm_ord_pos[ai] = ord;
+            if (!run_arm(engine, state_path, real_prefill ? &tb : NULL,
+                         primer_prompt_id >= 0 ? &primer_tb : NULL,
+                         first_tok, &arms[ai], warmup, tokens, &results[ai], err, sizeof(err))) {
                 fprintf(stderr, "arm %s failed: %s\n", arms[ai].name, err);
                 return 1;
             }
+            uint64_t r0_t = 0u, r1_t = 0u;
+            (void)arm_total_phys_bytes(&results[ai].stats, &r0_t, &r1_t);
             pool_ttft_s[ai] += results[ai].ttft_s;
             pool_decode_s[ai] += results[ai].wall_s;
             pool_total_s[ai] += results[ai].total_s;
             pool_tokens[ai] += results[ai].n_tokens;
             pool_dem_bytes[ai] += results[ai].stats.demand_read_bytes;
-            pool_r1_bytes[ai] += results[ai].stats.r1_demand_read_bytes;
-            pool_false_bytes[ai] += results[ai].stats.pf_false_bytes;
-            pool_pf_sub[ai] += results[ai].stats.pf_submitted;
-            pool_pf_mat[ai] += results[ai].stats.pf_matched;
-            pool_pf_rdy[ai] += results[ai].stats.pf_ready_at_route;
-            pool_pf_done[ai] += results[ai].stats.pf_done_before_demand;
-            pool_pf_join[ai] += results[ai].stats.pf_joined;
+            pool_r0_tot_bytes[ai] += r0_t;
+            pool_r1_tot_bytes[ai] += r1_t;
+            pool_r0_false_bytes[ai] += results[ai].stats.r0_pf_false_bytes;
+            pool_r1_false_bytes[ai] += results[ai].stats.r1_stats_available
+                                           ? results[ai].stats.r1_flw_pf_false_bytes
+                                           : results[ai].stats.r1_pf_false_bytes;
+            pool_r0_pf_sub[ai] += results[ai].stats.r0_pf_submitted;
+            pool_r0_pf_mat[ai] += results[ai].stats.r0_pf_matched;
+            pool_r0_pf_rdy[ai] += results[ai].stats.r0_pf_ready_at_first_check;
+            pool_r0_pf_wait[ai] += results[ai].stats.r0_pf_wait_count;
+            pool_r1_flw_sub[ai] += results[ai].stats.r1_flw_pf_submitted;
+            pool_r1_flw_mat[ai] += results[ai].stats.r1_flw_pf_matched;
+            pool_r1_flw_rdy[ai] += results[ai].stats.r1_flw_pf_ready_at_first_check;
+            pool_r1_flw_wait[ai] += results[ai].stats.r1_flw_pf_wait_count;
+            pool_r1_flw_wait_s[ai] += results[ai].stats.r1_flw_pf_wait_s;
+            pool_peer_wait_s[ai] += results[ai].stats.ep_peer_wait_s;
             pool_accesses[ai] += results[ai].stats.demand_accesses;
             pool_hits[ai] += results[ai].stats.demand_hits;
+            pool_cache_adm[ai] += results[ai].stats.cache_admissions;
+            pool_cache_ev[ai] += results[ai].stats.cache_evictions;
+            pool_cache_filt[ai] += results[ai].stats.cache_filtered_misses;
+            req_decode_s[pi][ai] = results[ai].wall_s;
             if (cf) {
                 for (uint32_t t = 0u; t < results[ai].n_tokens; t++) {
-                    fprintf(cf, "%s,%d,%u,%u,%s,%d,%.4f,%u,%u,%.4f\n",
-                            pname, pid, results[ai].prompt_tokens, warmup,
+                    fprintf(cf, "%s,%d,%u,%s,%s,%d,%.4f,%u,%u,%.4f\n",
+                            pname, pid, results[ai].prompt_tokens, cache_mode_str,
                             results[ai].name, ord, results[ai].ttft_s,
                             t, results[ai].tokens[t], results[ai].tok_ms[t]);
                 }
@@ -840,8 +1166,67 @@ int main(int argc, char **argv) {
 
         printf("  --- PARITY & PAIRED DELTA vs %s (ref arm #%d) ---\n", results[ref_idx].name, ref_idx);
         for (int i = 0; i < n_arms; i++) {
-            if (i == ref_idx) continue;
-            if (!check_exact(&results[ref_idx], &results[i])) all_ok = false;
+            parity_check_out pco;
+            memset(&pco, 0, sizeof(pco));
+            if (!check_exact_detail(&results[ref_idx], &results[i], &pco)) all_ok = false;
+            req_amp_off[pi][i] = pco.amp_vs_off;
+            req_r0_amp_off[pi][i] = pco.r0_amp_vs_off;
+            req_r1_amp_off[pi][i] = pco.r1_amp_vs_off;
+            if (sf) {
+                const arm_result *r = &results[i];
+                const k3_rlens_stats *s = &r->stats;
+                uint64_t r0_t = 0u, r1_t = 0u;
+                (void)arm_total_phys_bytes(s, &r0_t, &r1_t);
+                const uint64_t r0_dem = (s->demand_read_bytes >= s->r1_demand_read_bytes)
+                                            ? (s->demand_read_bytes - s->r1_demand_read_bytes) : 0u;
+                const uint64_t r1_est = s->r1_demand_read_bytes + s->r1_pf_false_bytes;
+                const uint64_t r1_flw = s->r1_flw_demand_bytes + s->r1_flw_pf_read_bytes;
+                const double tps = r->wall_s > 0.0 ? (double)r->n_tokens / r->wall_s : 0.0;
+                const double mean_ms = r->n_tokens ? (r->wall_s * 1e3 / (double)r->n_tokens) : 0.0;
+                const double hit_pct = s->demand_accesses ? 100.0 * (double)s->demand_hits / (double)s->demand_accesses : 0.0;
+                const double skew = r1_t ? (double)r0_t / (double)r1_t : 0.0;
+                fprintf(sf,
+                    "%s,%s,%s,%d,%u,%s,%d,%u,"
+                    "%.4f,%.4f,%.4f,%u,%.6f,%.3f,%.3f,%.3f,%.3f,%.4f,"
+                    "%d,%u,%d,%d,%d,%d,%llu,"
+                    "%llu,%llu,%llu,"
+                    "%llu,%llu,%llu,"
+                    "%u,%llu,%llu,%llu,"
+                    "%llu,%llu,%llu,%llu,"
+                    "%.6f,%.6f,"
+                    "%llu,%llu,%llu,%llu,"
+                    "%.6f,%.6f,%.6f,%.6f,%.4f,"
+                    "%llu,%llu,%llu,%llu,%.6f,"
+                    "%u,%llu,%llu,%.6f,%.6f,"
+                    "%llu,%llu,%llu,%llu,%llu,%llu,"
+                    "%ld\n",
+                    build_tag, cache_mode_str, pname, pid, r->prompt_tokens, r->name, arm_ord_pos[i], r->first_tok,
+                    r->ttft_s, r->wall_s, r->total_s, r->n_tokens, tps, mean_ms, r->p50_ms, r->p95_ms, r->max_ms, hit_pct,
+                    (int)pco.ok, pco.tok_mm, (int)pco.state5_ok, (int)pco.r_id_ok, (int)pco.w_ok, (int)pco.l_ok,
+                    (unsigned long long)s->logit_hash_count,
+                    (unsigned long long)r0_dem, (unsigned long long)s->r0_pf_false_bytes, (unsigned long long)r0_t,
+                    (unsigned long long)s->r1_demand_read_bytes, (unsigned long long)s->r1_pf_false_bytes, (unsigned long long)r1_est,
+                    s->r1_stats_available, (unsigned long long)s->r1_flw_demand_reads,
+                    (unsigned long long)s->r1_flw_demand_bytes, (unsigned long long)s->r1_flw_l2_hits,
+                    (unsigned long long)s->r1_flw_pf_submitted, (unsigned long long)s->r1_flw_pf_matched,
+                    (unsigned long long)s->r1_flw_pf_ready_at_first_check, (unsigned long long)s->r1_flw_pf_wait_count,
+                    s->r1_flw_pf_wait_s, s->r1_flw_pf_drain_s,
+                    (unsigned long long)s->r1_flw_pf_read_bytes, (unsigned long long)s->r1_flw_pf_matched_bytes,
+                    (unsigned long long)s->r1_flw_pf_false_bytes, (unsigned long long)r1_flw,
+                    pco.amp_self, pco.amp_vs_off, pco.r0_amp_vs_off, pco.r1_amp_vs_off, skew,
+                    (unsigned long long)s->r0_pf_submitted, (unsigned long long)s->r0_pf_matched,
+                    (unsigned long long)s->r0_pf_ready_at_first_check, (unsigned long long)s->r0_pf_wait_count,
+                    s->pf_wait_s,
+                    s->r1_pf_negotiated, (unsigned long long)s->r1_pf_submitted, (unsigned long long)s->r1_pf_matched,
+                    s->io_wait_demand_s, s->ep_peer_wait_s,
+                    (unsigned long long)s->cache_admissions, (unsigned long long)s->cache_evictions,
+                    (unsigned long long)s->cache_filtered_misses,
+                    (unsigned long long)s->cache_evictions_prefill_victim,
+                    (unsigned long long)s->cache_filtered_prefill_victim,
+                    (unsigned long long)s->cache_filtered_victim_age_sum,
+                    r->vmswap_kb);
+                fflush(sf);
+            }
         }
         for (int i = 0; i < n_arms; i++) {
             free(results[i].tokens);
@@ -851,44 +1236,92 @@ int main(int argc, char **argv) {
     }
 
     if (n_prompts > 1) {
-        const uint64_t ref_tot_bytes = pool_dem_bytes[ref_idx] + pool_false_bytes[ref_idx];
+        const uint64_t ref_tot_bytes = pool_r0_tot_bytes[ref_idx] + pool_r1_tot_bytes[ref_idx];
         const double ref_tps = pool_decode_s[ref_idx] > 0.0
                                    ? (double)pool_tokens[ref_idx] / pool_decode_s[ref_idx] : 0.0;
-        printf("\n==================== POOLED SUMMARY (%d REQUESTS, PARITY=%s) ====================\n",
-               n_prompts, all_ok ? "ALL EXACT PASS" : "FAIL");
+        const double tcrit = student_t_95_two_sided(n_prompts - 1);
+        printf("\n==================== POOLED SUMMARY (%d REQUESTS, CACHE=%s, PARITY=%s) ====================\n",
+               n_prompts, cache_mode_str, all_ok ? "ALL EXACT PASS" : "FAIL");
         for (int i = 0; i < n_arms; i++) {
             const double tps = pool_decode_s[i] > 0.0 ? (double)pool_tokens[i] / pool_decode_s[i] : 0.0;
             const double gain = ref_tps > 0.0 ? ((tps / ref_tps) - 1.0) * 100.0 : 0.0;
             const double saved_ms = pool_tokens[i]
                 ? ((pool_decode_s[ref_idx] - pool_decode_s[i]) * 1e3 / (double)pool_tokens[i]) : 0.0;
-            const uint64_t tot_b = pool_dem_bytes[i] + pool_false_bytes[i];
-            const uint64_t r0_b = pool_dem_bytes[i] >= pool_r1_bytes[i]
-                                      ? (pool_dem_bytes[i] - pool_r1_bytes[i]) : 0u;
+            const uint64_t tot_b = pool_r0_tot_bytes[i] + pool_r1_tot_bytes[i];
             const double amp_self = pool_dem_bytes[i] ? (double)tot_b / (double)pool_dem_bytes[i] : 1.0;
             const double amp_off = ref_tot_bytes ? (double)tot_b / (double)ref_tot_bytes : 1.0;
+            const double skew = pool_r1_tot_bytes[i] ? (double)pool_r0_tot_bytes[i] / (double)pool_r1_tot_bytes[i] : 0.0;
             const double hit_pct = pool_accesses[i]
                                        ? 100.0 * (double)pool_hits[i] / (double)pool_accesses[i] : 0.0;
-            printf("  %-34s | ttft_mean=%6.2fs req_mean=%6.2fs | %.4f t/s (%+6.2f%%, %+6.1f ms/tok) | "
-                   "hit=%5.2f%% | pf=%llu/%llu (rdy=%llu d=%llu j=%llu) | "
-                   "amp(self=%.4fx vs_off=%.4fx) [r0=%.2fG r1=%.2fG false=%.2fG]\n",
+            double max_amp = 0.0, max_r0_amp = 0.0, max_r1_amp = 0.0;
+            int under_cap = 0;
+            double dsum = 0.0;
+            for (int r = 0; r < n_prompts; r++) {
+                if (req_amp_off[r][i] > max_amp) max_amp = req_amp_off[r][i];
+                if (req_r0_amp_off[r][i] > max_r0_amp) max_r0_amp = req_r0_amp_off[r][i];
+                if (req_r1_amp_off[r][i] > max_r1_amp) max_r1_amp = req_r1_amp_off[r][i];
+                if (req_amp_off[r][i] <= 1.0200001) under_cap++;
+                dsum += (req_decode_s[r][ref_idx] - req_decode_s[r][i]);
+            }
+            const double dmean = dsum / (double)n_prompts;
+            double dvar = 0.0;
+            for (int r = 0; r < n_prompts; r++) {
+                double diff = (req_decode_s[r][ref_idx] - req_decode_s[r][i]) - dmean;
+                dvar += diff * diff;
+            }
+            const double dse = (n_prompts > 1) ? sqrt(dvar / (double)(n_prompts - 1) / (double)n_prompts) : 0.0;
+            const double dlo = dmean - tcrit * dse, dhi = dmean + tcrit * dse;
+            printf("  %-26s | ttft=%5.2fs req=%6.2fs | %.4f t/s (%+6.2f%%, %+6.1f ms/tok, saved=%+.2fs [%+.2f,%+.2f]) | "
+                   "hit=%5.2f%% | r0pf=%llu/%llu(r1=%llu w=%llu) flw_r1pf=%llu/%llu(r1=%llu w=%llu %.2fs) | "
+                   "amp(self=%.4fx off=%.4fx max=%.4fx <=1.02:%d/%d) [r0=%.2fG r1=%.2fG skew=%.2fx] | peer=%.2fs adm=%llu ev=%llu\n",
                    arms[i].name,
                    pool_ttft_s[i] / (double)n_prompts,
                    pool_total_s[i] / (double)n_prompts,
-                   tps, gain, saved_ms, hit_pct,
-                   (unsigned long long)pool_pf_mat[i], (unsigned long long)pool_pf_sub[i],
-                   (unsigned long long)pool_pf_rdy[i], (unsigned long long)pool_pf_done[i],
-                   (unsigned long long)pool_pf_join[i],
-                   amp_self, amp_off,
-                   (double)r0_b / 1073741824.0,
-                   (double)pool_r1_bytes[i] / 1073741824.0,
-                   (double)pool_false_bytes[i] / 1073741824.0);
+                   tps, gain, saved_ms, dmean, dlo, dhi, hit_pct,
+                   (unsigned long long)pool_r0_pf_mat[i], (unsigned long long)pool_r0_pf_sub[i],
+                   (unsigned long long)pool_r0_pf_rdy[i], (unsigned long long)pool_r0_pf_wait[i],
+                   (unsigned long long)pool_r1_flw_mat[i], (unsigned long long)pool_r1_flw_sub[i],
+                   (unsigned long long)pool_r1_flw_rdy[i], (unsigned long long)pool_r1_flw_wait[i],
+                   pool_r1_flw_wait_s[i],
+                   amp_self, amp_off, max_amp, under_cap, n_prompts,
+                   (double)pool_r0_tot_bytes[i] / 1073741824.0,
+                   (double)pool_r1_tot_bytes[i] / 1073741824.0,
+                   skew, pool_peer_wait_s[i],
+                   (unsigned long long)pool_cache_adm[i], (unsigned long long)pool_cache_ev[i]);
+        }
+        /* Pairwise paired 95% Student-t CIs between every non-ref pair (A vs B: positive = B faster than A). */
+        printf("  --- PAIRWISE REQUEST-LEVEL TIME SAVED (s / req, 95%% t-CI, df=%d) ---\n", n_prompts - 1);
+        for (int a = 0; a < n_arms; a++) {
+            for (int b = a + 1; b < n_arms; b++) {
+                double sum = 0.0;
+                int pos = 0;
+                for (int r = 0; r < n_prompts; r++) {
+                    double d = req_decode_s[r][a] - req_decode_s[r][b];
+                    sum += d;
+                    if (d > 0.0) pos++;
+                }
+                double m = sum / (double)n_prompts;
+                double v = 0.0;
+                for (int r = 0; r < n_prompts; r++) {
+                    double d = (req_decode_s[r][a] - req_decode_s[r][b]) - m;
+                    v += d * d;
+                }
+                double se = sqrt(v / (double)(n_prompts - 1) / (double)n_prompts);
+                printf("    %-26s -> %-26s | saved=%+6.3fs 95%%CI=[%+6.3f, %+6.3f] (%d/%d pos)\n",
+                       arms[a].name, arms[b].name, m, m - tcrit * se, m + tcrit * se, pos, n_prompts);
+            }
         }
         fflush(stdout);
     }
 
+    if (primer_prompt_id >= 0) k3_token_buffer_free(&primer_tb);
     if (cf) {
         fclose(cf);
         printf("[CSV] wrote %s\n", csv_path);
+    }
+    if (sf) {
+        fclose(sf);
+        printf("[SUMMARY CSV] wrote %s\n", summary_csv_path);
     }
     free(puser);
     k3_engine_destroy(engine);

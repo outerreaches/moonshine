@@ -281,6 +281,7 @@ struct k3_engine {
     bool ep_enabled;
     bool ep_r1_has_mzg2;
     bool ep_r1_has_prefetch;
+    bool ep_r1_has_stats;
     bool ep_link_desynced;
     bool ep_has_peer1;
     double ep_default_dlfu_hl;
@@ -2693,6 +2694,7 @@ static bool decode_routed_layer(
                     pf_slot_issuer[slot] = rl->pending_issuer_rank[j];
                     pf_matched_remaining++;
                     rl->stats.pf_matched++;
+                    rl->stats.r0_pf_matched++;
                     if (rl->pending_issuer_rank[j] < 3u) {
                         rl->stats.pf_rank_matched[rl->pending_issuer_rank[j]]++;
                     }
@@ -2704,6 +2706,7 @@ static bool decode_routed_layer(
             }
             if (!found) {
                 rl->stats.pf_false_bytes += rl->pending_bytes[j];
+                rl->stats.r0_pf_false_bytes += rl->pending_bytes[j];
             }
         }
         for (uint32_t mi = 0u; mi < miss_count; mi++) {
@@ -2854,6 +2857,9 @@ static bool decode_routed_layer(
                 const uint8_t ir = pf_slot_issuer[slot];
                 if (from_peek) {
                     rl->stats.pf_ready_at_route++;
+                    rl->stats.r0_pf_ready_at_first_check++;
+                } else {
+                    rl->stats.r0_pf_wait_count++;
                 }
                 if (from_peek || (tw1 - t_match_start) < 0.00015) {
                     rl->stats.pf_done_before_demand++;
@@ -4221,7 +4227,13 @@ extern "C" bool k3_engine_reset_state(
             mh.cmd = K3_TP_CMD_RESET_CACHE;
             uint32_t ack = 0u;
             if (!k3_tp_send_all(engine->ep_conn.fd0, &mh, sizeof(mh), error, error_size) ||
-                !k3_tp_recv_all(engine->ep_conn.fd0, &ack, sizeof(ack), error, error_size)) {
+                !k3_tp_recv_all(engine->ep_conn.fd0, &ack, sizeof(ack), error, error_size) ||
+                ack != K3_TP_ACK_OK) {
+                if (ack != K3_TP_ACK_OK && (!error || error[0] == '\0')) {
+                    engine_error(error, error_size,
+                                 "EP=2 RESET_CACHE invalid acknowledgement %u (expected %u)",
+                                 ack, K3_TP_ACK_OK);
+                }
                 ep_mark_link_desynced(engine);
                 return false;
             }
@@ -4232,7 +4244,13 @@ extern "C" bool k3_engine_reset_state(
         mh.cmd = K3_TP_CMD_PING;
         uint32_t ack = 0u;
         if (!k3_tp_send_all(engine->ep_conn.fd0, &mh, sizeof(mh), error, error_size) ||
-            !k3_tp_recv_all(engine->ep_conn.fd0, &ack, sizeof(ack), error, error_size)) {
+            !k3_tp_recv_all(engine->ep_conn.fd0, &ack, sizeof(ack), error, error_size) ||
+            ack != K3_TP_ACK_OK) {
+            if (ack != K3_TP_ACK_OK && (!error || error[0] == '\0')) {
+                engine_error(error, error_size,
+                             "EP=2 PING invalid acknowledgement %u (expected %u)",
+                             ack, K3_TP_ACK_OK);
+            }
             ep_mark_link_desynced(engine);
             return false;
         }

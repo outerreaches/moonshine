@@ -334,10 +334,15 @@ static void compare_scores(const float *looped,
             const float *right = batched + query * stride +
                                  head * MAX_TOKENS;
             for (uint32_t token = 0; token < count; token++) {
+                uint32_t lb = 0u, rb = 0u;
+                memcpy(&lb, &left[token], sizeof(lb));
+                memcpy(&rb, &right[token], sizeof(rb));
+                if (!isfinite(left[token]) || !isfinite(right[token]) || lb != rb) {
+                    (*mismatches)++;
+                }
                 float difference = fabsf(left[token] - right[token]);
-                if (difference != 0.0f) (*mismatches)++;
-                if (difference > *maximum_absolute) {
-                    *maximum_absolute = difference;
+                if (!isfinite(difference) || difference > *maximum_absolute) {
+                    *maximum_absolute = isfinite(difference) ? difference : INFINITY;
                 }
             }
         }
@@ -352,10 +357,17 @@ static void compare_bf16(const hip_bfloat16 *left,
     *mismatches = 0;
     *maximum_absolute = 0.0f;
     for (size_t i = 0; i < count; i++) {
-        float difference = fabsf((float)left[i] - (float)right[i]);
-        if (difference != 0.0f) (*mismatches)++;
-        if (difference > *maximum_absolute) {
-            *maximum_absolute = difference;
+        uint16_t lb = 0u, rb = 0u;
+        memcpy(&lb, &left[i], sizeof(lb));
+        memcpy(&rb, &right[i], sizeof(rb));
+        const float lf = (float)left[i];
+        const float rf = (float)right[i];
+        if (!isfinite(lf) || !isfinite(rf) || lb != rb) {
+            (*mismatches)++;
+        }
+        float difference = fabsf(lf - rf);
+        if (!isfinite(difference) || difference > *maximum_absolute) {
+            *maximum_absolute = isfinite(difference) ? difference : INFINITY;
         }
     }
 }
