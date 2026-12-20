@@ -165,6 +165,21 @@ Using `ergo_worker_rlens.inc` + `tools/ergo_rlens_bench.cu` + `tools/ergo_fit_r3
 | **`R0_D1 (tau=0.02, fire=1)` + `dlfu=6`** | **`0.6225 t/s`** | **`+14.88%`** (`+15.89 / +13.94%`) | **`+239.0 ms/tok`** | **`-371.1 ms`** | `54.92%` | **`0.963×`** (`-3.7%` net wear!) |
 | **`R0_D1 (tau=0.00, fire=1)` + `dlfu=6`** | **`0.6420 t/s`** | **`+18.48%`** (`+19.72 / +17.34%`) | **`+287.9 ms/tok`** | **`-401.6 ms`** | `54.92%` | **`1.006×`** (near-zero net wear!) |
 
+3. **Kimi K3.1 Pro — `128 GiB` Tight Residency (`slots=30/L`, `1×` Gen4/5 NVMe) & Two-Node `EP=2` (`72/L` L1 + `6,611` L2 = `216.3 GiB`, `2×` NVMe) on the exact same 2 unseen sessions (`warmup=16`, `48` tok/session, `EXACT PASS`: `0/48` tok, `state5=OK`, `w=OK`, `l=OK`, `VmSwap=0`):**
+
+| K3.1 Topology & Arm (`warmup=16`, 2 unseen sessions) | Pooled Speed | Pooled Gain (S1 / S2) | Mean `dp95` | Net SSD Reads vs `OFF` |
+|---|---:|---:|---:|---:|
+| **`128 GiB` (`30/L`, `1× NVMe`) — `OFF` (LRU)** | `0.4522 t/s` (`40.58%` hit) | — | — | `1.000×` |
+| `128 GiB` (`30/L`) — `OFF` + `dlfu=6` | **`0.4812 t/s`** (`44.82%` hit, `+4.24 pp`) | **`+6.39%`** (`+7.58 / +5.29%`) | `-231.8 ms` | **`0.929×`** (`-7.1%` wear!) |
+| **`128 GiB` (`30/L`) — `R0_D1 (tau=0.02, fire=1)` + `dlfu=6`** | **`0.5286 t/s`** | **`+16.88%`** (`+18.52 / +15.34%`) | **`-453.9 ms`** | **`0.941×`** (`-5.9%` net wear!) |
+| **`128 GiB` (`30/L`) — `R0_D1 (tau=0.00, fire=1)` + `dlfu=6`** | **`0.5413 t/s`** (peak `0.5603`) | **`+19.69%`** (`+21.54 / +17.96%`) | **`-484.7 ms`** | **`0.965×`** (`-3.5%` net wear!) |
+| **Two-Node `EP=2` (`72/L` + `6,611` L2, `2× NVMe`) — `OFF`** | `1.1345 t/s` (`71.26%` hit; `3.03 t/s` pp) | — | — | `1.000×` |
+| `EP=2` — `R0_D1 (qd=1, tau=0.02, fire=1)` (`100%` done) | **`1.1919 t/s`** | **`+5.06%`** (`+5.01 / +5.09%`) | `-51.5 ms` | **`1.011×`** |
+| **`EP=2` — `R0_D1 (qd=2, tau=0.02, fire=1)`** | **`1.2090 t/s`** | **`+6.57%`** (`+6.45 / +6.68%`) | **`-76.1 ms`** | **`1.023×`** |
+| **`EP=2` — `R0_D1 (qd=2, tau=0.00, fire=1)`** | **`1.2387 t/s`** (peak `1.2717`) | **`+9.18%`** (`+9.01 / +9.35%`) | **`-98.3 ms`** | `1.135×` |
+
+On prefill-warmed `moonshine-chat` (`EP=2`, `--experts 72 --context 8192 -n 64`, `91`-tok Go WAL prompt), all 3 runs matched SHA-256 identically and decode improved from `1.038 t/s` (`OFF`, `82.1%` hit) → **`1.111 t/s` (`+7.03%`, `τ=0.02`)** → **`1.136 t/s` (`+9.44%`, `τ=0.00`)**.
+
 *(Note: The `k3_mzg2.cu` 16 KiB LDS fast-LUT decoder + O(1) host model check passes `test_k31_mzg2_identity`, eliminates the 8,192-iteration host validation loop per miss, and reduces LDS symbol lookups 5→1, but measures neutral on `1× 990 PRO` cold `OFF` decode (`1889.7 ms` vs `1888.4 ms`) because `~100 µs` GPU decode is already hidden behind `~2.08 ms` single-NVMe DMA latency.)*
 
 ### Scope & Open Controls

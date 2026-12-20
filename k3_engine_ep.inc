@@ -235,6 +235,7 @@ static bool ep_decode_moe_layer(
 {
     ep_drain_fill_acks(engine);
 
+    k3_rlens_state *rl = engine->rlens;
     const uint16_t cache_layer = (uint16_t)(layer - 1u);
     const size_t latent_bytes = (size_t)K3_ENGINE_LATENT * sizeof(uint16_t);
     (void)routed_down;
@@ -245,7 +246,52 @@ static bool ep_decode_moe_layer(
         protect_mask[expert_ids[r]] = 1u;
     }
 
-    /* Pre-partition MZG2 misses between Rank 0 and Rank 1:
+    /* Match any pending Residual R-Lens prefetches in Rank-0 pf_ring against true
+     * uncached misses (absent from BOTH Gorgon L1 and Sparky L2) BEFORE splitting
+     * the remaining unmatched misses across Rank 0 and Rank 1. */
+    int32_t pf_slot_rank[2u * K3_RLENS_MAX_QD];
+    uint8_t pf_slot_issuer[2u * K3_RLENS_MAX_QD];
+    for (uint32_t s = 0u; s < 2u * K3_RLENS_MAX_QD; s++) {
+        pf_slot_rank[s] = -1;
+        pf_slot_issuer[s] = 0u;
+    }
+    bool pf_covered[K3_ENGINE_TOP_K];
+    memset(pf_covered, 0, sizeof(pf_covered));
+    uint32_t pf_matched_remaining = 0u;
+    if (rl && rl->pending_layer == layer && rl->pending_count > 0u) {
+        rl->stats.pf_lead_s += (rlens_now_s() - rl->pending_submit_s);
+        rl->stats.pf_lead_count++;
+        for (uint32_t j = 0u; j < rl->pending_count; j++) {
+            const uint16_t slot = rl->pending_slots[j];
+            const uint16_t eid = rl->pending_experts[j];
+            bool found = false;
+            for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; r++) {
+                if (!pf_covered[r] && expert_ids[r] == eid &&
+                    ergo_expert_cache_lookup(engine->ep_tiered_cache, cache_layer, eid) ==
+                        ERGO_EXPERT_CACHE_NO_SLOT) {
+                    pf_covered[r] = true;
+                    pf_slot_rank[slot] = (int32_t)r;
+                    pf_slot_issuer[slot] = rl->pending_issuer_rank[j];
+                    pf_matched_remaining++;
+                    rl->stats.pf_matched++;
+                    if (rl->pending_issuer_rank[j] < 3u) {
+                        rl->stats.pf_rank_matched[rl->pending_issuer_rank[j]]++;
+                    }
+                    if (rl->pending_is_dsa) rl->stats.pf_dsa_matched++;
+                    else rl->stats.pf_kda_matched++;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                rl->stats.pf_false_bytes += rl->pending_bytes[j];
+            }
+        }
+        rl->pending_layer = 0u;
+        rl->pending_count = 0u;
+    }
+
+    /* Pre-partition UNMATCHED MZG2 misses between Rank 0 and Rank 1:
      *  - Sort misses by ascending disk offset so each NVMe gets a tight range.
      *  - Assign ceil(m/2) to Rank 0 and floor(m/2) to Rank 1 so Rank 1 finishes
      *    ahead of Rank 0 on odd-miss layers without remote RPC/MZG2 tail stall. */
@@ -254,6 +300,7 @@ static bool ep_decode_moe_layer(
     uint32_t mzg2_miss_count = 0u;
     for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
         offload_rank[r] = false;
+        if (pf_covered[r]) continue;
         const uint32_t cur_slot = ergo_expert_cache_lookup(
             engine->ep_tiered_cache, cache_layer, expert_ids[r]);
         if (cur_slot == ERGO_EXPERT_CACHE_NO_SLOT &&
@@ -353,12 +400,33 @@ static bool ep_decode_moe_layer(
             }
         } else {
             physical_read_bytes += layouts[r].read_bytes;
-            r0_miss_ranks[r0_miss_count++] = r;
+            if (!pf_covered[r]) {
+                r0_miss_ranks[r0_miss_count++] = r;
+            }
+        }
+    }
+
+    if (rl) {
+        const uint32_t total_hits = (uint32_t)__builtin_popcount(hit_mask);
+        rl->stats.layers_decoded++;
+        rl->stats.demand_accesses += K3_ENGINE_TOP_K;
+        rl->stats.demand_hits += total_hits;
+        rl->stats.demand_misses += (K3_ENGINE_TOP_K - total_hits);
+        rl->stats.demand_read_bytes += physical_read_bytes;
+        if (rl->cfg.parity_hash) {
+            rl->stats.route_fnv64 = rlens_fnv64_update(
+                rl->stats.route_fnv64, expert_ids, K3_ENGINE_TOP_K * sizeof(uint16_t));
+            rl->stats.route_fnv64 = rlens_fnv64_update(
+                rl->stats.route_fnv64, &hit_mask, sizeof(hit_mask));
+            rl->stats.weight_fnv64 = rlens_fnv64_update(
+                rl->stats.weight_fnv64, engine->route_weights_host,
+                K3_ENGINE_TOP_K * sizeof(float));
         }
     }
 
     auto abort_ep = [&]() {
         k3_striped_io_drain_ignore(engine->staging_ring);
+        if (rl) rlens_drain_all(engine);
         (void)hipStreamSynchronize(engine->expert_stream);
         (void)hipStreamSynchronize(engine->shared_stream);
         for (uint32_t i = 0u; i < r1_task_count; ++i) {
@@ -421,6 +489,23 @@ static bool ep_decode_moe_layer(
         abort_ep();
         return false;
     }
+    bool rl_d1_gemv_launched = false;
+    bool rl_d1_prepared = false;
+    bool rl_d1_submitted = false;
+    if (rl && (rl->cfg.mode == K3_RLENS_R0_D1 || rl->cfg.mode == K3_RLENS_B1B_D1) &&
+        layer + 1u < K3_ENGINE_LAYERS &&
+        !(rl->cfg.skip_attnres_boundary && ((layer + 1u) % 12u == 0u))) {
+        if (!k3_rocm_bf16_gemv_f32(
+                rl->logits_dev, rl->router_weight_dev[layer],
+                engine->scratch[S_POST_NORM],
+                K3_ENGINE_EXPERTS, K3_ENGINE_HIDDEN, engine->shared_stream) ||
+            hipEventRecord(rl->ev_d1, engine->shared_stream) != hipSuccess) {
+            engine_error(error, error_size, "layer-%u EP=2 R-Lens d1 gemv launch failed", layer);
+            abort_ep();
+            return false;
+        }
+        rl_d1_gemv_launched = true;
+    }
     for (uint32_t h = 0u; h < r0_hit_count; ++h) {
         const uint32_t rank = r0_hit_ranks[h];
         uint8_t *base = (uint8_t *)k3_engine_cache_slot(engine, accesses[rank].source_slot);
@@ -428,6 +513,89 @@ static bool ep_decode_moe_layer(
             engine_error(error, error_size, "layer-%u EP=2 L1 hit launch failed", layer);
             abort_ep();
             return false;
+        }
+    }
+
+    bool r0_mzg2_decoded[K3_ENGINE_TOP_K];
+    memset(r0_mzg2_decoded, 0, sizeof(r0_mzg2_decoded));
+
+    /* Consume matched R-Lens prefetches in Rank-0 pf_ring immediately after L1 hits. */
+    if (pf_matched_remaining > 0u) {
+        const double t_match_start = rlens_now_s();
+        const uint32_t pf_total_slots = 2u * rl->alloc_qd;
+        while (pf_matched_remaining > 0u) {
+            k3_striped_io_done pf_comps[2u * K3_RLENS_MAX_QD];
+            uint16_t pf_got = 0u;
+            const double tw0 = rlens_now_s();
+            if (!k3_striped_io_wait(rl->ring, pf_comps, (uint16_t)pf_total_slots,
+                                    &pf_got, error, error_size)) {
+                abort_ep();
+                return false;
+            }
+            const double tw1 = rlens_now_s();
+            rl->stats.pf_wait_s += (tw1 - tw0);
+            for (uint16_t i = 0u; i < pf_got; i++) {
+                const uint16_t slot = pf_comps[i].slot;
+                const uint32_t comp_layer = (uint32_t)(pf_comps[i].user_data >> 8);
+                if (slot < pf_total_slots) rl->slot_inflight[slot] = false;
+                if (comp_layer != layer || slot >= pf_total_slots || pf_slot_rank[slot] < 0) {
+                    continue;
+                }
+                const uint32_t rank = (uint32_t)pf_slot_rank[slot];
+                pf_slot_rank[slot] = -1;
+                const uint64_t required_bytes = expert_required_read_bytes(&layouts[rank]);
+                if (pf_comps[i].result < 0 || (uint64_t)pf_comps[i].result < required_bytes) {
+                    engine_error(error, error_size,
+                                 "layer-%u EP=2 R-Lens completion slot=%u rank=%u result=%d",
+                                 layer, slot, rank, pf_comps[i].result);
+                    abort_ep();
+                    return false;
+                }
+                const uint8_t ir = pf_slot_issuer[slot];
+                if ((tw1 - t_match_start) < 0.00015) {
+                    rl->stats.pf_done_before_demand++;
+                    if (ir < 3u) rl->stats.pf_rank_done[ir]++;
+                } else {
+                    rl->stats.pf_joined++;
+                    if (ir < 3u) rl->stats.pf_rank_joined[ir]++;
+                }
+                void *cache_destination = accesses[rank].admit ?
+                    k3_engine_cache_slot(engine, accesses[rank].destination_slot) : NULL;
+                uint8_t *base = NULL;
+                if (layouts[rank].codec == K3_ENGINE_EXPERT_MZG2) {
+                    engine->mzg2_errors_host[rank] = 0u;
+                    void *decode_target = accesses[rank].admit ?
+                        cache_destination : engine->mzg2_prefill_output[rank % K3_ENGINE_STREAM_QD];
+                    if (!decode_target ||
+                        !k3_mzg2_store_launch(
+                            engine->mzg2_store, layer, expert_ids[rank],
+                            rl->host[slot], rl->dev[slot],
+                            layouts[rank].read_bytes, decode_target,
+                            &engine->mzg2_errors_device[rank],
+                            engine->expert_stream, error, error_size)) {
+                        abort_ep();
+                        return false;
+                    }
+                    r0_mzg2_decoded[rank] = true;
+                    base = (uint8_t *)decode_target;
+                } else {
+                    base = (uint8_t *)rl->dev[slot] +
+                           (layouts[rank].physical_start - layouts[rank].aligned_start);
+                }
+                if (!launch_expert(engine, rank, base, &layouts[rank])) {
+                    abort_ep();
+                    return false;
+                }
+                if (accesses[rank].admit && layouts[rank].codec != K3_ENGINE_EXPERT_MZG2 &&
+                    cache_destination) {
+                    if (hipMemcpyAsync(cache_destination, base, K3_ENGINE_EXPERT_BYTES,
+                                       hipMemcpyDeviceToDevice, engine->expert_stream) != hipSuccess) {
+                        abort_ep();
+                        return false;
+                    }
+                }
+                pf_matched_remaining--;
+            }
         }
     }
 
@@ -440,19 +608,40 @@ static bool ep_decode_moe_layer(
         }
     }
 
-    /* 4. Wait and launch Rank-0 NVMe misses. */
+    /* 4. Wait and launch Rank-0 NVMe misses (with zero-bubble R-Lens L+1 backfill). */
     uint32_t completed_misses = 0u;
     while (completed_misses < r0_miss_count) {
+        if (rl_d1_gemv_launched && !rl_d1_submitted &&
+            next_miss == r0_miss_count &&
+            k3_striped_io_inflight(engine->staging_ring) <= rl->cfg.fire_at_inflight) {
+            if (!rl_d1_prepared) {
+                if (hipEventSynchronize(rl->ev_d1) != hipSuccess ||
+                    !rlens_prepare_target(engine, layer + 1u, true, 0u, 0.0f, false, error, error_size)) {
+                    abort_ep();
+                    return false;
+                }
+                rl_d1_prepared = true;
+            }
+            if (!rlens_submit_prepared(engine, error, error_size)) {
+                abort_ep();
+                return false;
+            }
+            rl_d1_submitted = true;
+        }
         k3_striped_io_done completions[K3_ENGINE_STREAM_QD];
         uint16_t completion_count = 0u;
-        const double t_io0 = engine->k3_profile ? ep_now_s() : 0.0;
+        const double t_io0 = (engine->k3_profile || rl) ? ep_now_s() : 0.0;
         if (!k3_striped_io_wait(engine->staging_ring, completions,
                                 K3_ENGINE_STREAM_QD, &completion_count,
                                 error, error_size)) {
             abort_ep();
             return false;
         }
-        if (engine->k3_profile) engine->prof_r0_io_s += ep_now_s() - t_io0;
+        if (engine->k3_profile || rl) {
+            const double dt_io = ep_now_s() - t_io0;
+            if (engine->k3_profile) engine->prof_r0_io_s += dt_io;
+            if (rl) rl->stats.io_wait_demand_s += dt_io;
+        }
         uint16_t refill_count = 0u;
         while (next_miss < r0_miss_count && refill_count < completion_count) {
             const uint32_t rank = r0_miss_ranks[next_miss++];
@@ -463,6 +652,14 @@ static bool ep_decode_moe_layer(
                                         error, error_size)) {
             abort_ep();
             return false;
+        }
+        if (rl_d1_gemv_launched && !rl_d1_prepared &&
+            hipEventQuery(rl->ev_d1) == hipSuccess) {
+            if (!rlens_prepare_target(engine, layer + 1u, true, 0u, 0.0f, false, error, error_size)) {
+                abort_ep();
+                return false;
+            }
+            rl_d1_prepared = true;
         }
         for (uint16_t i = 0u; i < completion_count; ++i) {
             const uint32_t rank = (uint32_t)completions[i].user_data;
@@ -540,6 +737,7 @@ static bool ep_decode_moe_layer(
                     abort_ep();
                     return false;
                 }
+                r0_mzg2_decoded[rank] = true;
                 base = (uint8_t *)decode_target;
             } else {
                 base = (uint8_t *)engine->staging_device[rank] +
@@ -559,6 +757,24 @@ static bool ep_decode_moe_layer(
             }
             completed_misses++;
         }
+    }
+
+    /* Fire layer L+1 R-Lens prefetches BEFORE waiting on Sparky RPC or expert_stream
+     * sync so Gorgon's NVMe overlaps both R1 tail and layer L+1 attention! */
+    if (rl_d1_gemv_launched && !rl_d1_submitted) {
+        if (!rl_d1_prepared) {
+            if (hipEventSynchronize(rl->ev_d1) != hipSuccess ||
+                !rlens_prepare_target(engine, layer + 1u, true, 0u, 0.0f, false, error, error_size)) {
+                abort_ep();
+                return false;
+            }
+            rl_d1_prepared = true;
+        }
+        if (!rlens_submit_prepared(engine, error, error_size)) {
+            abort_ep();
+            return false;
+        }
+        rl_d1_submitted = true;
     }
 
     /* 5. Receive Rank-1 outputs and copy into exact canonical M_EXPERT_OUTPUTS[rank]. */
@@ -592,9 +808,8 @@ static bool ep_decode_moe_layer(
     }
     if (engine->k3_profile) engine->prof_exp_sync_s += ep_now_s() - t_es0;
     if (engine->mzg2_store) {
-        for (uint32_t i = 0u; i < r0_miss_count; ++i) {
-            const uint32_t rank = r0_miss_ranks[i];
-            if (layouts[rank].codec == K3_ENGINE_EXPERT_MZG2 &&
+        for (uint32_t rank = 0u; rank < K3_ENGINE_TOP_K; ++rank) {
+            if (r0_mzg2_decoded[rank] &&
                 engine->mzg2_errors_host[rank] != 0u) {
                 engine_error(error, error_size, "layer-%u EP=2 MZG2 error 0x%x",
                              layer, engine->mzg2_errors_host[rank]);

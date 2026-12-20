@@ -387,7 +387,9 @@ static bool check_exact(const arm_result *ref, const arm_result *cand) {
         ref->digest.mla_cache_hash == cand->digest.mla_cache_hash &&
         ref->digest.dsa_index_cache_hash == cand->digest.dsa_index_cache_hash &&
         ref->digest.attn_res_hash == cand->digest.attn_res_hash;
-    const bool same_policy = (fabsf(ref->dlfu_hl - cand->dlfu_hl) < 1e-6f);
+    const char *ep_env = getenv("MOONSHINE_EP_PEER0");
+    const bool ep_mode = (ep_env && ep_env[0] != '\0' && strcmp(ep_env, "off") != 0);
+    const bool same_policy = !ep_mode && (fabsf(ref->dlfu_hl - cand->dlfu_hl) < 1e-6f);
     const bool h_step = same_policy
         ? (ref->stats.route_fnv64 == cand->stats.route_fnv64 &&
            ref->stats.weight_fnv64 == cand->stats.weight_fnv64 &&

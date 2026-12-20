@@ -2329,7 +2329,7 @@ static bool decode_routed_layer(
     }
     const bool is_dsa =
         engine->model_profile.attention_by_layer[layer] == K31_ATTENTION_DSA;
-    if (rl && !engine->ep_enabled) {
+    if (rl) {
         bool want_d05 = false;
         if (rl->cfg.mode == K3_RLENS_CALIB_R0) {
             want_d05 = true;
@@ -2462,7 +2462,7 @@ static bool decode_routed_layer(
     }
 
     const uint16_t cache_layer = (uint16_t)(layer - 1u);
-    if (rl && !engine->ep_enabled) {
+    if (rl) {
         const double pre_s = rlens_now_s() - rl_layer_t0;
         if (is_dsa) { rl->stats.dsa_pre_moe_s += pre_s; rl->stats.dsa_layers++; }
         else        { rl->stats.kda_pre_moe_s += pre_s; rl->stats.kda_layers++; }

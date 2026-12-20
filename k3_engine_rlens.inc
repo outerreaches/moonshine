@@ -269,17 +269,26 @@ static bool rlens_prepare_target(k3_engine *engine,
         return false;
     }
 
-    uint16_t res_ids[K3_ENGINE_EXPERTS];
-    uint16_t res_cnt = 0u;
-    if (!k3_expert_cache_snapshot_layer(engine->cache_policy, target_cache_layer,
-                                        res_ids, K3_ENGINE_EXPERTS, &res_cnt,
-                                        error, error_size)) {
-        return false;
-    }
     uint8_t resident[K3_ENGINE_EXPERTS];
     memset(resident, 0, sizeof(resident));
-    for (uint16_t i = 0u; i < res_cnt; i++) {
-        if (res_ids[i] < K3_ENGINE_EXPERTS) resident[res_ids[i]] = 1u;
+    if (engine->ep_enabled && engine->ep_tiered_cache) {
+        for (uint16_t eid = 0u; eid < K3_ENGINE_EXPERTS; eid++) {
+            if (ergo_expert_cache_lookup(engine->ep_tiered_cache, target_cache_layer, eid) !=
+                ERGO_EXPERT_CACHE_NO_SLOT) {
+                resident[eid] = 1u;
+            }
+        }
+    } else {
+        uint16_t res_ids[K3_ENGINE_EXPERTS];
+        uint16_t res_cnt = 0u;
+        if (!k3_expert_cache_snapshot_layer(engine->cache_policy, target_cache_layer,
+                                            res_ids, K3_ENGINE_EXPERTS, &res_cnt,
+                                            error, error_size)) {
+            return false;
+        }
+        for (uint16_t i = 0u; i < res_cnt; i++) {
+            if (res_ids[i] < K3_ENGINE_EXPERTS) resident[res_ids[i]] = 1u;
+        }
     }
 
     const bool target_is_dsa =

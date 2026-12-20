@@ -536,14 +536,20 @@ MOONSHINE_RLENS_PREFETCH=r0_d1 MOONSHINE_RLENS_CALIB=./k3_rlens_r0.bin \
 
 On 192 GiB `gfx1151` (`1×` Gen4 NVMe, `VmSwap=0`), controlled live validations
 delivered:
-- **Kimi K3.1 Pro (`slots=54/L`):** **`+10.57%`** (`1.014×` reads, default
-  `τ=0.02`) and **`+13.28%`** (`1.046×` reads, opt `τ=0.00`) across 4 unseen
-  sessions under pure LRU (`21/21` 9-way exact; alongside `+9.98% / +12.95%`
-  over `512t` and `+9.82% / +11.69%` at `4.9K` context). Stacking opt-in
-  Per-Layer Decayed-LFU (`MOONSHINE_K3_CACHE_DLFU_HL=6`) adds `+4.36%` alone
-  (`0.948×` reads) and reaches **`+14.88%`** (`0.963×` **net** SSD reads vs LRU
-  `OFF`) at `τ=0.02` and **`+18.48%`** (`1.006×` net reads, up to `0.668 t/s`)
-  at `τ=0.00` across unseen Code & Prose (`0/48` tok diffs, `state5/w/l=OK`).
+- **Kimi K3.1 Pro (`slots=54/L` / `30/L` / Two-Node `EP=2`):** On `192 GiB`
+  (`54/L`, pure LRU), **`+10.57%`** (`1.014×`, default `τ=0.02`) and
+  **`+13.28%`** (`1.046×`, opt `τ=0.00`) across 4 unseen sessions (`21/21`
+  9-way exact; alongside `+9.98% / +12.95%` over `512t` and `+9.82% / +11.69%`
+  at `4.9K`). Stacking opt-in Per-Layer Decayed-LFU
+  (`MOONSHINE_K3_CACHE_DLFU_HL=6`) reaches **`+14.88%`** (`0.963×` **net** SSD
+  reads vs LRU `OFF`) / **`+18.48%`** (`1.006×`, up to `0.668 t/s`) on
+  `192 GiB` (`54/L`), and **`+16.88%`** (`0.529 t/s`, `0.941×` net reads) /
+  **`+19.69%`** (`0.541 t/s`, up to `0.560 t/s`, `0.965×` net reads) on
+  `128 GiB` (`30/L`). On **Two-Node `EP=2`** (`72/L` L1 + `6,611` L2 =
+  `216.3 GiB`, `2×` NVMe), Residual R-Lens filters the combined L1+L2 pool and
+  delivers **`+5.06%`** (`qd=1`, `1.011×`), **`+6.57%`** (`1.209 t/s`, `1.023×`,
+  `τ=0.02`), and **`+9.18%`** (`1.239 t/s`, peak `1.272 t/s`, `τ=0.00`; `+7.0% /
+  +9.4%` on prefill-warmed `moonshine-chat`, SHA-256 identical).
 - **Amazon Ergo 1.1T (`slots=58/L`, opt-in `MOONSHINE_ERGO_RLENS_MODE=r32` in
   `tools/ergo_server`):** **`+12.43%`** (`1.446 t/s`, `1.021×` reads, `τ=0.035`)
   and **`+16.45%`** (`1.498 t/s`, `1.069×` reads, `τ=0.00`, up to `1.535 t/s`)
