@@ -113,7 +113,7 @@ static void build_eval_prompt(int prompt_id, const char **out_name,
             "inference scheduler supporting admission control, KV-cache prefix affinity routing, health probes, "
             "graceful draining, and deterministic rollback. Provide three concrete tool definitions with "
             "exact JSON Schema constraints, error taxonomy codes, and two example multi-step tool-call transcripts.");
-    } else {
+    } else if (prompt_id == 4) {
         *out_name = "confirm_dsa_2200";
         *out_sys = kSysEng;
         /* Build a rich ~2,200-token realistic technical RFC context crossing the 2,048 DSA threshold. */
@@ -194,6 +194,71 @@ static void build_eval_prompt(int prompt_id, const char **out_name,
         snprintf(user_buf + pos, buf_sz - pos,
             "Now synthesize the top five coupled failure modes across Sections 1 through 22, ranked by "
             "blast radius, with concrete mitigation invariants and quantitative telemetry thresholds.");
+    } else if (prompt_id == 5) {
+        *out_name = "req_cpp_slab_alloc";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Design a lock-free thread-caching slab allocator in C++20 for fixed-size 64B to 4KiB "
+            "objects on NUMA Linux servers. Detail per-thread magazine refill/drain watermarks, "
+            "remote-free intrusive MPSC transfer lists using tagged pointers, hugepage span metadata "
+            "lookup without global mutexes, and memory-order proofs preventing use-after-reclaim races.");
+    } else if (prompt_id == 6) {
+        *out_name = "req_sql_mvcc_vacuum";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Analyze multi-version concurrency control (MVCC) storage architectures comparing PostgreSQL "
+            "append-only heap tuples with MySQL InnoDB undo-log rollback segments. Explain snapshot "
+            "isolation visibility rules, write-skew anomalies, Serializable Snapshot Isolation (SSI) "
+            "SIREAD lock tracking, transaction ID wraparound freezing, and autovacuum bloat mitigation "
+            "under heavy hot-key updates.");
+    } else if (prompt_id == 7) {
+        *out_name = "req_tls13_handshake";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Walk through the complete TLS 1.3 (RFC 8446) 1-RTT and 0-RTT PSK handshake state machines "
+            "and HKDF-Expand-Label key schedule. Derive exact transcript hash inputs for Early Secret, "
+            "Handshake Secret, and Master Secret, explain why 0-RTT early data lacks forward secrecy and "
+            "is vulnerable to replay attacks, and specify concrete server-side anti-replay defenses.");
+    } else if (prompt_id == 8) {
+        *out_name = "req_llvm_regalloc";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Explain modern SSA-based register allocation comparing Chaitin-Briggs graph coloring, "
+            "linear scan with live-interval splitting, and LLVM's greedy priority-queue allocator. "
+            "Detail live-range splitting around hot loops, rematerialization of cheap constants, "
+            "register coalescing tradeoffs, and how ABI callee-saved spill placement minimizes prolog overhead.");
+    } else if (prompt_id == 9) {
+        *out_name = "req_linux_iouring";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Write a deep systems architecture guide for building a zero-copy NVMe storage engine on "
+            "Linux io_uring with O_DIRECT, registered fixed buffers, fixed files, SQPOLL kernel threads, "
+            "and NVMe passthrough commands. Analyze submission-queue memory barriers, CQE batch draining, "
+            "I/O queue-depth saturation curves, and failure handling for partial short reads at EOF.");
+    } else if (prompt_id == 10) {
+        *out_name = "req_gpu_wmma_sched";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Design a high-utilization RDNA 3.5 / gfx1151 Wave32 BF16/MXFP4 matrix-multiplication kernel "
+            "using WMMA 16x16x16 instructions, LDS double-buffering with XOR bank-conflict swizzling, "
+            "and micro-scaled E8M0 block dequantization in registers. Analyze VGPR occupancy limits, "
+            "unified LPDDR5X memory bandwidth balance, and small-M GEMV versus GEMM dispatch thresholds.");
+    } else if (prompt_id == 11) {
+        *out_name = "req_net_quic_cc";
+        *out_sys = kSysEng;
+        snprintf(user_buf, buf_sz,
+            "Compare CUBIC, BBRv2, and BBRv3 congestion control inside QUIC (RFC 9000 / RFC 9002) over "
+            "high-BDP paths with intermittent tail loss and bufferbloat. Explain packet-number spaces, "
+            "ACK-eliciting Probe Timeout (PTO) recovery, ECN-CE proportional rate reduction, pacing "
+            "burst budgets, and stream head-of-line isolation during connection migration.");
+    } else {
+        *out_name = "req_k8s_scheduler_json";
+        *out_sys = kSysJson;
+        snprintf(user_buf, buf_sz,
+            "Specify a deterministic distributed job-placement API using strict JSON Schema for "
+            "heterogeneous APU/GPU clusters with USB4 RDMA/TCP links, NVMe weight-residency locality "
+            "constraints, and zero-swap memory admission guards. Include schema definitions for "
+            "PlacementRequest, NodeCapacitySnapshot, and PreemptionDecision plus two worked examples.");
     }
 }
 
@@ -235,6 +300,7 @@ static bool parse_arm(const char *spec, bench_arm *out) {
     bool set_taud = false;
     while ((tok = strtok_r(NULL, ":", &save_inner)) != NULL) {
         if (strncmp(tok, "qd=", 3) == 0) out->cfg.qd = (uint32_t)strtoul(tok + 3, NULL, 10);
+        else if (strncmp(tok, "r1qd=", 5) == 0) out->cfg.r1_qd = (uint32_t)strtoul(tok + 5, NULL, 10);
         else if (strncmp(tok, "tau=", 4) == 0) {
             out->cfg.tau_kda = strtof(tok + 4, NULL);
             if (!set_taud) out->cfg.tau_dsa = out->cfg.tau_kda;
@@ -255,10 +321,15 @@ typedef struct {
     char                   name[96];
     k3_rlens_mode          mode;
     float                  dlfu_hl;
+    uint32_t               prompt_tokens;
+    uint32_t               first_tok;
+    double                 ttft_s;
+    k3_engine_prefill_stats prefill_stats;
     uint32_t               n_tokens;
     uint32_t              *tokens;
     double                *tok_ms;
     double                 wall_s;
+    double                 total_s;
     double                 p50_ms;
     double                 p95_ms;
     double                 max_ms;
@@ -267,7 +338,8 @@ typedef struct {
     long                   vmswap_kb;
 } arm_result;
 
-static bool run_arm(k3_engine *engine, const char *state_path, uint32_t first_tok,
+static bool run_arm(k3_engine *engine, const char *state_path,
+                    const k3_token_buffer *real_prompt, uint32_t first_tok,
                     const bench_arm *arm, uint32_t warmup_tokens, uint32_t max_tokens,
                     arm_result *res, char *err, size_t err_sz) {
     memset(res, 0, sizeof(*res));
@@ -287,24 +359,44 @@ static bool run_arm(k3_engine *engine, const char *state_path, uint32_t first_to
         return false;
     }
     if (!k3_engine_reset_state(engine, true, err, err_sz)) return false;
-    k3_engine_state_file_info finfo;
-    if (!k3_engine_import_state(engine, state_path, &finfo, err, err_sz)) return false;
 
     uint32_t cur = first_tok;
-    if (warmup_tokens > 0u) {
-        k3_rlens_config wcfg;
-        memset(&wcfg, 0, sizeof(wcfg));
-        wcfg.mode = K3_RLENS_OFF;
-        wcfg.qd = 1u;
-        wcfg.d05_boundary_tau = 100.0f;
-        wcfg.parity_hash = false;
-        if (!k3_engine_rlens_configure(engine, &wcfg, err, err_sz)) return false;
-        for (uint32_t w = 0u; w < warmup_tokens; w++) {
-            uint32_t nxt = 0u;
-            float val = 0.0f;
-            if (!k3_engine_forward_token(engine, cur, &nxt, &val, err, err_sz)) return false;
-            cur = nxt;
-            if (nxt == K3_TOKEN_EOS || nxt == K3_TOKEN_END_OF_MSG) break;
+    if (real_prompt != NULL) {
+        k3_rlens_config off_cfg;
+        memset(&off_cfg, 0, sizeof(off_cfg));
+        off_cfg.mode = K3_RLENS_OFF;
+        off_cfg.qd = 1u;
+        off_cfg.d05_boundary_tau = 100.0f;
+        off_cfg.parity_hash = false;
+        if (!k3_engine_rlens_configure(engine, &off_cfg, err, err_sz)) return false;
+        float pval = 0.0f;
+        res->prompt_tokens = (uint32_t)real_prompt->count;
+        const double tp0 = now_s();
+        if (!k3_engine_forward_range(engine, real_prompt->data, (uint32_t)real_prompt->count,
+                                     &cur, &pval, &res->prefill_stats, err, err_sz)) {
+            return false;
+        }
+        res->ttft_s = now_s() - tp0;
+        res->first_tok = cur;
+    } else {
+        k3_engine_state_file_info finfo;
+        if (!k3_engine_import_state(engine, state_path, &finfo, err, err_sz)) return false;
+        res->first_tok = cur;
+        if (warmup_tokens > 0u) {
+            k3_rlens_config wcfg;
+            memset(&wcfg, 0, sizeof(wcfg));
+            wcfg.mode = K3_RLENS_OFF;
+            wcfg.qd = 1u;
+            wcfg.d05_boundary_tau = 100.0f;
+            wcfg.parity_hash = false;
+            if (!k3_engine_rlens_configure(engine, &wcfg, err, err_sz)) return false;
+            for (uint32_t w = 0u; w < warmup_tokens; w++) {
+                uint32_t nxt = 0u;
+                float val = 0.0f;
+                if (!k3_engine_forward_token(engine, cur, &nxt, &val, err, err_sz)) return false;
+                cur = nxt;
+                if (nxt == K3_TOKEN_EOS || nxt == K3_TOKEN_END_OF_MSG) break;
+            }
         }
     }
 
@@ -323,6 +415,7 @@ static bool run_arm(k3_engine *engine, const char *state_path, uint32_t first_to
         if (nxt == K3_TOKEN_EOS || nxt == K3_TOKEN_END_OF_MSG) break;
     }
     res->wall_s = now_s() - t0;
+    res->total_s = res->ttft_s + res->wall_s;
 
     if (res->n_tokens > 0u) {
         double *sorted = (double *)malloc(res->n_tokens * sizeof(double));
@@ -347,35 +440,63 @@ static bool run_arm(k3_engine *engine, const char *state_path, uint32_t first_to
     const double pf_p = s->pf_submitted ? 100.0 * (double)s->pf_matched / (double)s->pf_submitted : 0.0;
     const double pf_pk = s->pf_kda_submitted ? 100.0 * (double)s->pf_kda_matched / (double)s->pf_kda_submitted : 0.0;
     const double pf_pd = s->pf_dsa_submitted ? 100.0 * (double)s->pf_dsa_matched / (double)s->pf_dsa_submitted : 0.0;
+    const uint64_t r0_dem = (s->demand_read_bytes >= s->r1_demand_read_bytes)
+                                ? (s->demand_read_bytes - s->r1_demand_read_bytes) : 0u;
     const uint64_t total_phys = s->demand_read_bytes + s->pf_false_bytes;
-    const double amp = s->demand_read_bytes ? (double)total_phys / (double)s->demand_read_bytes : 1.0;
+    const double amp_self = s->demand_read_bytes ? (double)total_phys / (double)s->demand_read_bytes : 1.0;
     const double lead_ms = s->pf_lead_count ? (s->pf_lead_s * 1e3) / (double)s->pf_lead_count : 0.0;
     const double io_dem = (s->io_wait_demand_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
     const double io_pf = (s->pf_wait_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
     const double drain_ms = (s->pf_unmatched_drain_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
     const double sub_ms = (s->pf_submit_s * 1e3) / (res->n_tokens ? res->n_tokens : 1u);
 
-    printf("  %-38s | %.4f t/s | mean=%6.1f p50=%6.1f p95=%6.1f max=%6.1f ms | hit=%5.2f%% | "
-           "pf=%5llu/%5llu (P=%4.1f%% K=%4.1f%% D=%4.1f%% d=%llu j=%llu) | "
-           "r0=%llu/%llu(d%llu/j%llu) r1=%llu/%llu(d%llu/j%llu) | "
-           "amp=%.4fx (dem=%.1fM false=%.1fM) | lead=%.2fms io=%.1f+%.1f dr=%.1f sub=%.1f | swap=%ldkB\n",
-           res->name, tps, ms_tok, res->p50_ms, res->p95_ms, res->max_ms, hit_pct,
-           (unsigned long long)s->pf_matched, (unsigned long long)s->pf_submitted,
-           pf_p, pf_pk, pf_pd,
-           (unsigned long long)s->pf_done_before_demand, (unsigned long long)s->pf_joined,
-           (unsigned long long)s->pf_rank_matched[0], (unsigned long long)s->pf_rank_submitted[0],
-           (unsigned long long)s->pf_rank_done[0], (unsigned long long)s->pf_rank_joined[0],
-           (unsigned long long)s->pf_rank_matched[1], (unsigned long long)s->pf_rank_submitted[1],
-           (unsigned long long)s->pf_rank_done[1], (unsigned long long)s->pf_rank_joined[1],
-           amp, (double)s->demand_read_bytes / (1024.0 * 1024.0),
-           (double)s->pf_false_bytes / (1024.0 * 1024.0),
-           lead_ms, io_dem, io_pf, drain_ms, sub_ms, res->vmswap_kb);
+    if (real_prompt != NULL) {
+        printf("  %-34s | ttft=%6.2fs tot=%6.2fs | %.4f t/s | mean=%6.1f p50=%6.1f p95=%6.1f max=%6.1f ms | "
+               "hit=%5.2f%% | pf=%5llu/%5llu (P=%4.1f%% K=%4.1f%% D=%4.1f%% rdy=%llu d=%llu j=%llu r1pf=%llu/%llu) | "
+               "amp_self=%.4fx (r0=%.1fM r1=%.1fM false=%.1fM r1f=%.1fM) | lead=%.2fms io=%.1f+%.1f dr=%.1f | swap=%ldkB\n",
+               res->name, res->ttft_s, res->total_s, tps, ms_tok, res->p50_ms, res->p95_ms, res->max_ms, hit_pct,
+               (unsigned long long)s->pf_matched, (unsigned long long)s->pf_submitted,
+               pf_p, pf_pk, pf_pd,
+               (unsigned long long)s->pf_ready_at_route,
+               (unsigned long long)s->pf_done_before_demand,
+               (unsigned long long)s->pf_joined,
+               (unsigned long long)s->r1_pf_matched,
+               (unsigned long long)s->r1_pf_submitted,
+               amp_self,
+               (double)r0_dem / (1024.0 * 1024.0),
+               (double)s->r1_demand_read_bytes / (1024.0 * 1024.0),
+               (double)s->pf_false_bytes / (1024.0 * 1024.0),
+               (double)s->r1_pf_false_bytes / (1024.0 * 1024.0),
+               lead_ms, io_dem, io_pf, drain_ms, res->vmswap_kb);
+    } else {
+        printf("  %-38s | %.4f t/s | mean=%6.1f p50=%6.1f p95=%6.1f max=%6.1f ms | hit=%5.2f%% | "
+               "pf=%5llu/%5llu (P=%4.1f%% K=%4.1f%% D=%4.1f%% rdy=%llu d=%llu j=%llu r1pf=%llu/%llu) | "
+               "r0=%llu/%llu(d%llu/j%llu) r1=%llu/%llu(d%llu/j%llu) | "
+               "amp_self=%.4fx (r0=%.1fM r1=%.1fM false=%.1fM r1f=%.1fM) | lead=%.2fms io=%.1f+%.1f dr=%.1f sub=%.1f | swap=%ldkB\n",
+               res->name, tps, ms_tok, res->p50_ms, res->p95_ms, res->max_ms, hit_pct,
+               (unsigned long long)s->pf_matched, (unsigned long long)s->pf_submitted,
+               pf_p, pf_pk, pf_pd,
+               (unsigned long long)s->pf_ready_at_route,
+               (unsigned long long)s->pf_done_before_demand, (unsigned long long)s->pf_joined,
+               (unsigned long long)s->r1_pf_matched, (unsigned long long)s->r1_pf_submitted,
+               (unsigned long long)s->pf_rank_matched[0], (unsigned long long)s->pf_rank_submitted[0],
+               (unsigned long long)s->pf_rank_done[0], (unsigned long long)s->pf_rank_joined[0],
+               (unsigned long long)s->pf_rank_matched[1], (unsigned long long)s->pf_rank_submitted[1],
+               (unsigned long long)s->pf_rank_done[1], (unsigned long long)s->pf_rank_joined[1],
+               amp_self,
+               (double)r0_dem / (1024.0 * 1024.0),
+               (double)s->r1_demand_read_bytes / (1024.0 * 1024.0),
+               (double)s->pf_false_bytes / (1024.0 * 1024.0),
+               (double)s->r1_pf_false_bytes / (1024.0 * 1024.0),
+               lead_ms, io_dem, io_pf, drain_ms, sub_ms, res->vmswap_kb);
+    }
     fflush(stdout);
     return true;
 }
 
 static bool check_exact(const arm_result *ref, const arm_result *cand) {
     uint32_t mm = 0u;
+    if (ref->first_tok != cand->first_tok) mm += 10000u;
     const uint32_t n = ref->n_tokens < cand->n_tokens ? ref->n_tokens : cand->n_tokens;
     for (uint32_t i = 0u; i < n; i++) {
         if (ref->tokens[i] != cand->tokens[i]) mm++;
@@ -390,29 +511,43 @@ static bool check_exact(const arm_result *ref, const arm_result *cand) {
     const char *ep_env = getenv("MOONSHINE_EP_PEER0");
     const bool ep_mode = (ep_env && ep_env[0] != '\0' && strcmp(ep_env, "off") != 0);
     const bool same_policy = !ep_mode && (fabsf(ref->dlfu_hl - cand->dlfu_hl) < 1e-6f);
+    const bool r_id_ok = (ref->stats.route_ids_fnv64 == cand->stats.route_ids_fnv64);
+    const bool w_ok = (ref->stats.weight_fnv64 == cand->stats.weight_fnv64);
+    const bool l_cnt_ok = (ref->stats.logit_hash_count == ref->n_tokens &&
+                           cand->stats.logit_hash_count == cand->n_tokens);
+    const bool l_ok = l_cnt_ok && (ref->stats.logit_fnv64 == cand->stats.logit_fnv64);
     const bool h_step = same_policy
-        ? (ref->stats.route_fnv64 == cand->stats.route_fnv64 &&
-           ref->stats.weight_fnv64 == cand->stats.weight_fnv64 &&
+        ? (r_id_ok &&
+           ref->stats.route_fnv64 == cand->stats.route_fnv64 &&
+           w_ok &&
            ref->stats.cache_fnv64 == cand->stats.cache_fnv64 &&
-           ref->stats.logit_fnv64 == cand->stats.logit_fnv64)
-        : (ref->stats.weight_fnv64 == cand->stats.weight_fnv64 &&
-           ref->stats.logit_fnv64 == cand->stats.logit_fnv64);
+           l_ok)
+        : (r_id_ok && w_ok && l_ok);
     const bool m_ok = same_policy
         ? ((ref->stats.demand_misses == cand->stats.demand_misses) &&
            (ref->stats.demand_read_bytes == cand->stats.demand_read_bytes))
         : true;
+    const uint64_t ref_tot = ref->stats.demand_read_bytes + ref->stats.pf_false_bytes;
+    const uint64_t cand_tot = cand->stats.demand_read_bytes + cand->stats.pf_false_bytes;
+    const double amp_self = cand->stats.demand_read_bytes
+                                ? (double)cand_tot / (double)cand->stats.demand_read_bytes : 1.0;
+    const double amp_vs_off = ref_tot ? (double)cand_tot / (double)ref_tot : 1.0;
     const double gain_pct = ((ref->wall_s / cand->wall_s) - 1.0) * 100.0;
     const double saved_ms = (ref->wall_s - cand->wall_s) * 1e3 / (double)(n ? n : 1u);
     const double p95_delta = cand->p95_ms - ref->p95_ms;
     const bool ok = (mm == 0u && h_state && h_step && m_ok);
     printf("    -> %-34s | %s | gain=%+6.2f%% (%+6.1f ms/tok) | dp95=%+6.1fms | "
-           "tok=%u/%u state5=%s step4=%s (r=%s w=%s c=%s l=%s) misses=%llu/%llu\n",
+           "amp(self=%.4fx vs_off=%.4fx) | "
+           "tok=%u/%u state5=%s step=%s (r_id=%s r_hm=%s w=%s c=%s l=%s[%llu/%u]) misses=%llu/%llu\n",
            cand->name, ok ? "EXACT PASS" : "EXACT FAIL", gain_pct, saved_ms, p95_delta,
+           amp_self, amp_vs_off,
            mm, ref->n_tokens, h_state ? "OK" : "DIFF", h_step ? "OK" : "DIFF",
+           r_id_ok ? "OK" : "DIFF",
            ref->stats.route_fnv64 == cand->stats.route_fnv64 ? "OK" : "DIFF",
-           ref->stats.weight_fnv64 == cand->stats.weight_fnv64 ? "OK" : "DIFF",
+           w_ok ? "OK" : "DIFF",
            ref->stats.cache_fnv64 == cand->stats.cache_fnv64 ? "OK" : "DIFF",
-           ref->stats.logit_fnv64 == cand->stats.logit_fnv64 ? "OK" : "DIFF",
+           l_ok ? "OK" : "DIFF",
+           (unsigned long long)cand->stats.logit_hash_count, cand->n_tokens,
            (unsigned long long)cand->stats.demand_misses,
            (unsigned long long)ref->stats.demand_misses);
     fflush(stdout);
@@ -425,6 +560,7 @@ int main(int argc, char **argv) {
     const char *calib_in = NULL;
     const char *state_path = "/tmp/k3_rlens_audit_state.bin";
     const char *arms_arg = NULL;
+    const char *prompts_arg = NULL;
     const char *csv_path = NULL;
     uint16_t slots = 54u;
     uint32_t context = 4096u;
@@ -432,6 +568,7 @@ int main(int argc, char **argv) {
     uint32_t warmup = 0u;
     int prompt_id = 1;
     bool reuse_state = false;
+    bool real_prefill = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_root = argv[++i];
@@ -439,6 +576,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--calib") == 0 && i + 1 < argc) calib_in = argv[++i];
         else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) state_path = argv[++i];
         else if (strcmp(argv[i], "--arms") == 0 && i + 1 < argc) arms_arg = argv[++i];
+        else if (strcmp(argv[i], "--prompts") == 0 && i + 1 < argc) prompts_arg = argv[++i];
         else if (strcmp(argv[i], "--csv") == 0 && i + 1 < argc) csv_path = argv[++i];
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) slots = (uint16_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--context") == 0 && i + 1 < argc) context = (uint32_t)atoi(argv[++i]);
@@ -446,10 +584,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_id = atoi(argv[++i]);
         else if (strcmp(argv[i], "--reuse-state") == 0) reuse_state = true;
+        else if (strcmp(argv[i], "--real-prefill") == 0) real_prefill = true;
         else {
             fprintf(stderr, "Usage: k3_rlens_bench [--model DIR] [--calibrate OUT] [--calib IN] "
                             "[--arms LIST] [--slots N] [--context N] [--tokens N] [--warmup N] "
-                            "[--prompt 0..4] [--state PATH] [--reuse-state] [--csv OUT]\n");
+                            "[--prompt 0..12] [--prompts ID1,ID2,...] [--real-prefill] "
+                            "[--state PATH] [--reuse-state] [--csv OUT]\n");
             return 2;
         }
     }
@@ -543,56 +683,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    const char *pname = NULL;
-    const char *psys = NULL;
-    char *puser = (char *)malloc(32768u);
-    if (!puser) { fprintf(stderr, "OOM\n"); return 1; }
-    build_eval_prompt(prompt_id, &pname, &psys, puser, 32768u);
-
-    uint32_t first_tok = 0u;
-    char tok_path[512];
-    snprintf(tok_path, sizeof(tok_path), "%s.tok", state_path);
-    bool loaded_tok = false;
-    if (reuse_state) {
-        FILE *fp = fopen(tok_path, "rb");
-        if (fp) {
-            loaded_tok = (fread(&first_tok, sizeof(uint32_t), 1u, fp) == 1u);
-            fclose(fp);
-        }
-    }
-    if (!loaded_tok) {
-        k3_token_buffer tb = {0};
-        if (!encode_prompt(tok, psys, puser, true, "high", &tb, err, sizeof(err)) ||
-            !k3_engine_reset_state(engine, true, err, sizeof(err))) {
-            fprintf(stderr, "prompt prep failed: %s\n", err);
-            return 1;
-        }
-        k3_rlens_config off_cfg;
-        memset(&off_cfg, 0, sizeof(off_cfg));
-        off_cfg.mode = K3_RLENS_OFF;
-        off_cfg.qd = 1u;
-        off_cfg.d05_boundary_tau = 100.0f;
-        (void)k3_engine_rlens_configure(engine, &off_cfg, err, sizeof(err));
-        float val = 0.0f;
-        k3_engine_prefill_stats ps;
-        const double t0 = now_s();
-        if (!k3_engine_forward_range(engine, tb.data, (uint32_t)tb.count, &first_tok, &val, &ps, err, sizeof(err))) {
-            fprintf(stderr, "prefill failed: %s\n", err);
-            return 1;
-        }
-        k3_engine_state_file_info finfo;
-        if (!k3_engine_export_state(engine, state_path, &finfo, err, sizeof(err))) {
-            fprintf(stderr, "export failed: %s\n", err);
-            return 1;
-        }
-        FILE *fp = fopen(tok_path, "wb");
-        if (fp) { fwrite(&first_tok, sizeof(uint32_t), 1u, fp); fclose(fp); }
-        printf("[PREFILL %s] %zu tok in %.2fs (%.2f t/s) -> first_tok=%u | state=%s\n",
-               pname, tb.count, now_s() - t0, (double)tb.count / (now_s() - t0), first_tok, state_path);
-        k3_token_buffer_free(&tb);
-    }
-    free(puser);
-
     const char *astr = arms_arg ? arms_arg : "OFF,R0_D1:qd=2:tau=0.02:fire=1,R0_D1:qd=2:tau=0.00:fire=1";
     bench_arm arms[24];
     int n_arms = 0;
@@ -607,48 +697,200 @@ int main(int argc, char **argv) {
     }
     free(acopy);
 
-    arm_result results[24];
     int ref_idx = 0;
     for (int i = 0; i < n_arms; i++) {
         if (arms[i].cfg.mode == K3_RLENS_OFF) { ref_idx = i; break; }
     }
 
-    printf("\n==================== K3.1 R-LENS BENCH [%s] (%u tok, warmup=%u, slots=%u/L) ====================\n",
-           pname, tokens, warmup, slots);
-    for (int i = 0; i < n_arms; i++) {
-        if (!run_arm(engine, state_path, first_tok, &arms[i], warmup, tokens, &results[i], err, sizeof(err))) {
-            fprintf(stderr, "arm %s failed: %s\n", arms[i].name, err);
-            return 1;
+    int prompt_ids[24];
+    int n_prompts = 0;
+    if (prompts_arg) {
+        char *pcopy = strdup(prompts_arg);
+        char *save_p = NULL;
+        for (char *p = strtok_r(pcopy, ",", &save_p); p && n_prompts < 24; p = strtok_r(NULL, ",", &save_p)) {
+            prompt_ids[n_prompts++] = atoi(p);
+        }
+        free(pcopy);
+    } else {
+        prompt_ids[n_prompts++] = prompt_id;
+    }
+
+    FILE *cf = NULL;
+    if (csv_path) {
+        cf = fopen(csv_path, "w");
+        if (cf) {
+            fprintf(cf, "prompt,prompt_id,prompt_tokens,warmup,arm,order_idx,ttft_s,tok_idx,tok_id,tok_ms\n");
         }
     }
+
+    /* Pooled request-level accumulators across multi-prompt runs. */
+    double pool_ttft_s[24] = {0};
+    double pool_decode_s[24] = {0};
+    double pool_total_s[24] = {0};
+    uint64_t pool_tokens[24] = {0};
+    uint64_t pool_dem_bytes[24] = {0};
+    uint64_t pool_r1_bytes[24] = {0};
+    uint64_t pool_false_bytes[24] = {0};
+    uint64_t pool_pf_sub[24] = {0};
+    uint64_t pool_pf_mat[24] = {0};
+    uint64_t pool_pf_rdy[24] = {0};
+    uint64_t pool_pf_done[24] = {0};
+    uint64_t pool_pf_join[24] = {0};
+    uint64_t pool_accesses[24] = {0};
+    uint64_t pool_hits[24] = {0};
 
     bool all_ok = true;
-    printf("  --- PARITY & PAIRED DELTA vs %s (ref arm #%d) ---\n", results[ref_idx].name, ref_idx);
-    for (int i = 0; i < n_arms; i++) {
-        if (i == ref_idx) continue;
-        if (!check_exact(&results[ref_idx], &results[i])) all_ok = false;
-    }
+    char *puser = (char *)malloc(32768u);
+    if (!puser) { fprintf(stderr, "OOM\n"); return 1; }
 
-    if (csv_path) {
-        FILE *cf = fopen(csv_path, "w");
-        if (cf) {
-            fprintf(cf, "prompt,warmup,arm,order_idx,tok_idx,tok_id,tok_ms\n");
-            for (int i = 0; i < n_arms; i++) {
-                for (uint32_t t = 0u; t < results[i].n_tokens; t++) {
-                    fprintf(cf, "%s,%u,%s,%d,%u,%u,%.4f\n",
-                            pname, warmup, results[i].name, i, t,
-                            results[i].tokens[t], results[i].tok_ms[t]);
+    for (int pi = 0; pi < n_prompts; pi++) {
+        const int pid = prompt_ids[pi];
+        const char *pname = NULL;
+        const char *psys = NULL;
+        build_eval_prompt(pid, &pname, &psys, puser, 32768u);
+
+        k3_token_buffer tb = {0};
+        uint32_t first_tok = 0u;
+        if (real_prefill) {
+            if (!encode_prompt(tok, psys, puser, true, "high", &tb, err, sizeof(err))) {
+                fprintf(stderr, "prompt %d encode failed: %s\n", pid, err);
+                return 1;
+            }
+            printf("\n==================== K3.1 REAL-PREFILL REQ [%d/%d: %s] (pp=%zu tok, dec=%u tok, slots=%u/L, rot=%d) ====================\n",
+                   pi + 1, n_prompts, pname, tb.count, tokens, slots, pi % n_arms);
+        } else {
+            char tok_path[512];
+            snprintf(tok_path, sizeof(tok_path), "%s.tok", state_path);
+            bool loaded_tok = false;
+            if (reuse_state && n_prompts == 1) {
+                FILE *fp = fopen(tok_path, "rb");
+                if (fp) {
+                    loaded_tok = (fread(&first_tok, sizeof(uint32_t), 1u, fp) == 1u);
+                    fclose(fp);
                 }
             }
-            fclose(cf);
-            printf("[CSV] wrote %s\n", csv_path);
+            if (!loaded_tok) {
+                if (!encode_prompt(tok, psys, puser, true, "high", &tb, err, sizeof(err)) ||
+                    !k3_engine_reset_state(engine, true, err, sizeof(err))) {
+                    fprintf(stderr, "prompt prep failed: %s\n", err);
+                    return 1;
+                }
+                k3_rlens_config off_cfg;
+                memset(&off_cfg, 0, sizeof(off_cfg));
+                off_cfg.mode = K3_RLENS_OFF;
+                off_cfg.qd = 1u;
+                off_cfg.d05_boundary_tau = 100.0f;
+                (void)k3_engine_rlens_configure(engine, &off_cfg, err, sizeof(err));
+                float val = 0.0f;
+                k3_engine_prefill_stats ps;
+                const double t0 = now_s();
+                if (!k3_engine_forward_range(engine, tb.data, (uint32_t)tb.count, &first_tok, &val, &ps, err, sizeof(err))) {
+                    fprintf(stderr, "prefill failed: %s\n", err);
+                    return 1;
+                }
+                k3_engine_state_file_info finfo;
+                if (!k3_engine_export_state(engine, state_path, &finfo, err, sizeof(err))) {
+                    fprintf(stderr, "export failed: %s\n", err);
+                    return 1;
+                }
+                FILE *fp = fopen(tok_path, "wb");
+                if (fp) { fwrite(&first_tok, sizeof(uint32_t), 1u, fp); fclose(fp); }
+                printf("[PREFILL %s] %zu tok in %.2fs (%.2f t/s) -> first_tok=%u | state=%s\n",
+                       pname, tb.count, now_s() - t0, (double)tb.count / (now_s() - t0), first_tok, state_path);
+                k3_token_buffer_free(&tb);
+            }
+            printf("\n==================== K3.1 R-LENS BENCH [%s] (%u tok, warmup=%u, slots=%u/L) ====================\n",
+                   pname, tokens, warmup, slots);
         }
+
+        arm_result results[24];
+        memset(results, 0, sizeof(results));
+        for (int ord = 0; ord < n_arms; ord++) {
+            /* Rotate arm execution order across requests in multi-prompt mode. */
+            const int ai = (n_prompts > 1) ? ((pi + ord) % n_arms) : ord;
+            if (!run_arm(engine, state_path, real_prefill ? &tb : NULL, first_tok,
+                         &arms[ai], warmup, tokens, &results[ai], err, sizeof(err))) {
+                fprintf(stderr, "arm %s failed: %s\n", arms[ai].name, err);
+                return 1;
+            }
+            pool_ttft_s[ai] += results[ai].ttft_s;
+            pool_decode_s[ai] += results[ai].wall_s;
+            pool_total_s[ai] += results[ai].total_s;
+            pool_tokens[ai] += results[ai].n_tokens;
+            pool_dem_bytes[ai] += results[ai].stats.demand_read_bytes;
+            pool_r1_bytes[ai] += results[ai].stats.r1_demand_read_bytes;
+            pool_false_bytes[ai] += results[ai].stats.pf_false_bytes;
+            pool_pf_sub[ai] += results[ai].stats.pf_submitted;
+            pool_pf_mat[ai] += results[ai].stats.pf_matched;
+            pool_pf_rdy[ai] += results[ai].stats.pf_ready_at_route;
+            pool_pf_done[ai] += results[ai].stats.pf_done_before_demand;
+            pool_pf_join[ai] += results[ai].stats.pf_joined;
+            pool_accesses[ai] += results[ai].stats.demand_accesses;
+            pool_hits[ai] += results[ai].stats.demand_hits;
+            if (cf) {
+                for (uint32_t t = 0u; t < results[ai].n_tokens; t++) {
+                    fprintf(cf, "%s,%d,%u,%u,%s,%d,%.4f,%u,%u,%.4f\n",
+                            pname, pid, results[ai].prompt_tokens, warmup,
+                            results[ai].name, ord, results[ai].ttft_s,
+                            t, results[ai].tokens[t], results[ai].tok_ms[t]);
+                }
+                fflush(cf);
+            }
+        }
+
+        printf("  --- PARITY & PAIRED DELTA vs %s (ref arm #%d) ---\n", results[ref_idx].name, ref_idx);
+        for (int i = 0; i < n_arms; i++) {
+            if (i == ref_idx) continue;
+            if (!check_exact(&results[ref_idx], &results[i])) all_ok = false;
+        }
+        for (int i = 0; i < n_arms; i++) {
+            free(results[i].tokens);
+            free(results[i].tok_ms);
+        }
+        if (real_prefill) k3_token_buffer_free(&tb);
     }
 
-    for (int i = 0; i < n_arms; i++) {
-        free(results[i].tokens);
-        free(results[i].tok_ms);
+    if (n_prompts > 1) {
+        const uint64_t ref_tot_bytes = pool_dem_bytes[ref_idx] + pool_false_bytes[ref_idx];
+        const double ref_tps = pool_decode_s[ref_idx] > 0.0
+                                   ? (double)pool_tokens[ref_idx] / pool_decode_s[ref_idx] : 0.0;
+        printf("\n==================== POOLED SUMMARY (%d REQUESTS, PARITY=%s) ====================\n",
+               n_prompts, all_ok ? "ALL EXACT PASS" : "FAIL");
+        for (int i = 0; i < n_arms; i++) {
+            const double tps = pool_decode_s[i] > 0.0 ? (double)pool_tokens[i] / pool_decode_s[i] : 0.0;
+            const double gain = ref_tps > 0.0 ? ((tps / ref_tps) - 1.0) * 100.0 : 0.0;
+            const double saved_ms = pool_tokens[i]
+                ? ((pool_decode_s[ref_idx] - pool_decode_s[i]) * 1e3 / (double)pool_tokens[i]) : 0.0;
+            const uint64_t tot_b = pool_dem_bytes[i] + pool_false_bytes[i];
+            const uint64_t r0_b = pool_dem_bytes[i] >= pool_r1_bytes[i]
+                                      ? (pool_dem_bytes[i] - pool_r1_bytes[i]) : 0u;
+            const double amp_self = pool_dem_bytes[i] ? (double)tot_b / (double)pool_dem_bytes[i] : 1.0;
+            const double amp_off = ref_tot_bytes ? (double)tot_b / (double)ref_tot_bytes : 1.0;
+            const double hit_pct = pool_accesses[i]
+                                       ? 100.0 * (double)pool_hits[i] / (double)pool_accesses[i] : 0.0;
+            printf("  %-34s | ttft_mean=%6.2fs req_mean=%6.2fs | %.4f t/s (%+6.2f%%, %+6.1f ms/tok) | "
+                   "hit=%5.2f%% | pf=%llu/%llu (rdy=%llu d=%llu j=%llu) | "
+                   "amp(self=%.4fx vs_off=%.4fx) [r0=%.2fG r1=%.2fG false=%.2fG]\n",
+                   arms[i].name,
+                   pool_ttft_s[i] / (double)n_prompts,
+                   pool_total_s[i] / (double)n_prompts,
+                   tps, gain, saved_ms, hit_pct,
+                   (unsigned long long)pool_pf_mat[i], (unsigned long long)pool_pf_sub[i],
+                   (unsigned long long)pool_pf_rdy[i], (unsigned long long)pool_pf_done[i],
+                   (unsigned long long)pool_pf_join[i],
+                   amp_self, amp_off,
+                   (double)r0_b / 1073741824.0,
+                   (double)pool_r1_bytes[i] / 1073741824.0,
+                   (double)pool_false_bytes[i] / 1073741824.0);
+        }
+        fflush(stdout);
     }
+
+    if (cf) {
+        fclose(cf);
+        printf("[CSV] wrote %s\n", csv_path);
+    }
+    free(puser);
     k3_engine_destroy(engine);
     k3_tokenizer_destroy(tok);
     return all_ok ? 0 : 3;

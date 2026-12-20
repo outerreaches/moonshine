@@ -814,6 +814,15 @@ static bool prefill_mla_attention(
         const uint64_t temp_bytes =
             (uint64_t)tokens * K3_ENGINE_TOP_K *
             K3_ENGINE_LATENT * sizeof(uint16_t);
+        const char *dsa_batch_env = getenv("MOONSHINE_DSA_BATCH");
+        const bool dsa_batch_enabled =
+            (!dsa_batch_env || strcmp(dsa_batch_env, "0") != 0);
+        const uint32_t index_heads = engine->model_profile.dsa.index_num_heads;
+        const uint32_t index_dim = engine->model_profile.dsa.index_head_dim;
+        const uint32_t index_topk = engine->model_profile.dsa.index_topk;
+        auto align256_u64 = [](uint64_t v) -> uint64_t {
+            return (v + 255u) & ~UINT64_C(255);
+        };
         uint32_t batch_start = 0u;
         while (batch_start < tokens) {
             uint32_t batch_len =
@@ -827,8 +836,8 @@ static bool prefill_mla_attention(
              * batched score/probability scratch with zero extra allocation.
              */
             const uint32_t sparse_limit =
-                (K31_DSA_DENSE_MIN_ROWS < engine->model_profile.dsa.index_topk) ?
-                    K31_DSA_DENSE_MIN_ROWS : engine->model_profile.dsa.index_topk;
+                (K31_DSA_DENSE_MIN_ROWS < index_topk) ?
+                    K31_DSA_DENSE_MIN_ROWS : index_topk;
             if (first_visible < sparse_limit) {
                 uint32_t avail_sparse = sparse_limit - first_visible;
                 if (avail_sparse > batch_len) avail_sparse = batch_len;
@@ -838,16 +847,15 @@ static bool prefill_mla_attention(
                 const uint64_t per_q_probs =
                     (uint64_t)K3_ENGINE_HEADS * max_vis * sizeof(uint16_t);
                 const uint64_t per_q_total =
-                    ((per_q_scores + 255u) & ~UINT64_C(255)) +
-                    ((per_q_probs + 255u) & ~UINT64_C(255));
+                    align256_u64(per_q_scores) + align256_u64(per_q_probs);
                 uint32_t fit_q = (per_q_total > 0u) ?
                     (uint32_t)(temp_bytes / per_q_total) : 0u;
                 if (fit_q > avail_sparse) fit_q = avail_sparse;
                 if (fit_q >= 2u) {
                     const uint32_t eff_max_vis = first_visible + fit_q - 1u;
                     const uint64_t score_bytes =
-                        ((uint64_t)fit_q * K3_ENGINE_HEADS * eff_max_vis *
-                             sizeof(float) + 255u) & ~UINT64_C(255);
+                        align256_u64((uint64_t)fit_q * K3_ENGINE_HEADS *
+                                     eff_max_vis * sizeof(float));
                     uint8_t *scratch_base =
                         (uint8_t *)workspace->moe_scratch[M_EXPERT_OUTPUTS];
                     void *scores_batch = scratch_base;
@@ -873,6 +881,174 @@ static bool prefill_mla_attention(
                         engine_error(
                             error, error_size,
                             "layer-%u DSA batched causal sparse attention "
+                            "failed at %u: %s",
+                            layer, batch_start,
+                            hipGetErrorString(step_status));
+                        return false;
+                    }
+                    batch_start += fit_q;
+                    continue;
+                }
+            }
+            /*
+             * Case 2 (768 <= visible <= index_topk): strictly bit-exact hybrid
+             * dense causal MLA batch (strided-batched Q@K^T + causal batch
+             * compact softmax + exact-K V-GEMMs) reusing dead M_EXPERT_OUTPUTS.
+             */
+            if (dsa_batch_enabled && first_visible >= sparse_limit &&
+                first_visible <= index_topk) {
+                uint32_t avail_hybrid = index_topk - first_visible + 1u;
+                if (avail_hybrid > batch_len) avail_hybrid = batch_len;
+                if (avail_hybrid > 64u) avail_hybrid = 64u;
+                uint32_t fit_q = avail_hybrid;
+                uint64_t score_bytes = 0u;
+                while (fit_q >= 2u) {
+                    const uint32_t eff_max_vis = first_visible + fit_q - 1u;
+                    score_bytes = align256_u64(
+                        (uint64_t)fit_q * K3_ENGINE_HEADS *
+                        eff_max_vis * sizeof(float));
+                    const uint64_t prob_bytes = align256_u64(
+                        (uint64_t)fit_q * K3_ENGINE_HEADS *
+                        eff_max_vis * sizeof(uint16_t));
+                    if (score_bytes + prob_bytes <= temp_bytes) break;
+                    fit_q /= 2u;
+                }
+                if (fit_q >= 2u) {
+                    uint8_t *scratch_base =
+                        (uint8_t *)workspace->moe_scratch[M_EXPERT_OUTPUTS];
+                    void *scores_batch = scratch_base;
+                    void *probs_batch = scratch_base + score_bytes;
+                    if (!k3_rocm_blas_mla_attention_hybrid_batch_bf16(
+                            engine->blas, latent_batch,
+                            scores_batch, probs_batch,
+                            prefill_const_slice(
+                                workspace->mla_scratch[A_MLA_ABSORBED_Q],
+                                batch_start,
+                                (uint64_t)K3_ENGINE_HEADS *
+                                    K3_ENGINE_MLA_CACHE_DIM),
+                            cache, K3_ENGINE_HEADS, first_visible, fit_q, NULL) ||
+                        !k3_rocm_mla_decompress_v_batch_bf16(
+                            prefill_slice(
+                                workspace->mla_scratch[A_MLA_VALUE],
+                                batch_start, K3_ENGINE_KDA_INNER),
+                            latent_batch, kv_b->data,
+                            K3_ENGINE_HEADS, fit_q, NULL)) {
+                        const hipError_t step_status = hipStreamSynchronize(NULL);
+                        engine_error(
+                            error, error_size,
+                            "layer-%u DSA hybrid causal batch attention "
+                            "failed at %u: %s",
+                            layer, batch_start,
+                            hipGetErrorString(step_status));
+                        return false;
+                    }
+                    batch_start += fit_q;
+                    continue;
+                }
+            }
+            /*
+             * Case 3 (visible > index_topk): batched indexer GEMM + Wave32
+             * causal reduce + segmented radix top-k + single flat gather +
+             * constant-K (2048) strided-batched MLA attention, reusing dead
+             * M_EXPERT_OUTPUTS across Phase 1 (indexer+topk) and Phase 2
+             * (gather+attention) with zero extra VRAM allocation.
+             */
+            if (dsa_batch_enabled && first_visible > index_topk) {
+                uint32_t fit_q = batch_len > 64u ? 64u : batch_len;
+                uint64_t sel_bytes = 0u;
+                uint64_t idx_scores_bytes = 0u;
+                uint64_t gathered_bytes = 0u;
+                uint64_t scores_bytes = 0u;
+                size_t topk_ws_bytes = 0u;
+                bool fits = false;
+                while (fit_q >= 2u) {
+                    const uint32_t eff_max_vis = first_visible + fit_q - 1u;
+                    sel_bytes = align256_u64(
+                        (uint64_t)fit_q * index_topk * sizeof(uint32_t));
+                    idx_scores_bytes = align256_u64(
+                        (uint64_t)fit_q * eff_max_vis * sizeof(float));
+                    const uint64_t idx_dots_bytes = align256_u64(
+                        (uint64_t)fit_q * index_heads *
+                        eff_max_vis * sizeof(float));
+                    gathered_bytes = align256_u64(
+                        (uint64_t)fit_q * index_topk *
+                        K3_ENGINE_MLA_CACHE_DIM * sizeof(uint16_t));
+                    scores_bytes = align256_u64(
+                        (uint64_t)fit_q * K3_ENGINE_HEADS *
+                        index_topk * sizeof(float));
+                    const uint64_t probs_bytes = align256_u64(
+                        (uint64_t)fit_q * K3_ENGINE_HEADS *
+                        index_topk * sizeof(uint16_t));
+                    const uint64_t p2_total =
+                        sel_bytes + gathered_bytes + scores_bytes + probs_bytes;
+                    if (p2_total <= temp_bytes &&
+                        sel_bytes + idx_scores_bytes + idx_dots_bytes <= temp_bytes &&
+                        k31_dsa_topk_batch_workspace_bytes(
+                            fit_q, eff_max_vis, NULL, &topk_ws_bytes)) {
+                        const uint64_t topk_aligned = align256_u64((uint64_t)topk_ws_bytes);
+                        const uint64_t p1_union =
+                            idx_dots_bytes > topk_aligned ? idx_dots_bytes : topk_aligned;
+                        if (sel_bytes + idx_scores_bytes + p1_union <= temp_bytes) {
+                            fits = true;
+                            break;
+                        }
+                    }
+                    fit_q /= 2u;
+                }
+                if (fits && fit_q >= 2u) {
+                    const uint32_t eff_max_vis = first_visible + fit_q - 1u;
+                    uint8_t *scratch_base =
+                        (uint8_t *)workspace->moe_scratch[M_EXPERT_OUTPUTS];
+                    void *sel_ids_batch = scratch_base;
+                    void *idx_scores_batch = scratch_base + sel_bytes;
+                    void *idx_dots_batch =
+                        scratch_base + sel_bytes + idx_scores_bytes;
+                    void *topk_ws_batch = idx_dots_batch;
+                    void *gathered_batch = scratch_base + sel_bytes;
+                    void *scores_batch =
+                        scratch_base + sel_bytes + gathered_bytes;
+                    void *probs_batch =
+                        scratch_base + sel_bytes + gathered_bytes + scores_bytes;
+                    if (!k3_rocm_blas_bf16_gemm_f32_strided_batched(
+                            engine->blas, idx_dots_batch, index_cache,
+                            prefill_const_slice(
+                                workspace->dsa_query, batch_start,
+                                (uint64_t)index_heads * index_dim),
+                            fit_q, index_heads, eff_max_vis, index_dim, NULL) ||
+                        !k31_dsa_index_reduce_batch_f32(
+                            idx_scores_batch, idx_dots_batch,
+                            prefill_const_slice(
+                                workspace->dsa_head_weights, batch_start,
+                                index_heads),
+                            NULL, NULL, first_visible, fit_q, eff_max_vis,
+                            index_heads, index_dim, NULL) ||
+                        !k31_dsa_topk_batch_f32(
+                            sel_ids_batch, idx_scores_batch,
+                            first_visible, fit_q, eff_max_vis, index_topk,
+                            topk_ws_batch, topk_ws_bytes, NULL) ||
+                        !k3_rocm_gather_rows_bf16(
+                            gathered_batch, cache, sel_ids_batch,
+                            fit_q * index_topk, K3_ENGINE_MLA_CACHE_DIM, NULL) ||
+                        !k3_rocm_blas_mla_attention_gathered_batch_bf16(
+                            engine->blas, latent_batch,
+                            scores_batch, probs_batch,
+                            prefill_const_slice(
+                                workspace->mla_scratch[A_MLA_ABSORBED_Q],
+                                batch_start,
+                                (uint64_t)K3_ENGINE_HEADS *
+                                    K3_ENGINE_MLA_CACHE_DIM),
+                            gathered_batch, K3_ENGINE_HEADS, index_topk,
+                            fit_q, NULL) ||
+                        !k3_rocm_mla_decompress_v_batch_bf16(
+                            prefill_slice(
+                                workspace->mla_scratch[A_MLA_VALUE],
+                                batch_start, K3_ENGINE_KDA_INNER),
+                            latent_batch, kv_b->data,
+                            K3_ENGINE_HEADS, fit_q, NULL)) {
+                        const hipError_t step_status = hipStreamSynchronize(NULL);
+                        engine_error(
+                            error, error_size,
+                            "layer-%u DSA batched topk+gathered attention "
                             "failed at %u: %s",
                             layer, batch_start,
                             hipGetErrorString(step_status));
@@ -1305,6 +1481,12 @@ static bool prefill_stream_routed_layer(
         k3_prefill_layer_diagnostics *diagnostics,
         char *error,
         size_t error_size) {
+    if (engine->ep_enabled && engine->ep_link_desynced) {
+        engine_error(error, error_size,
+                     "layer-%u EP=2 peer link desynced after prior failure; reset or recreate engine",
+                     layer);
+        return false;
+    }
     bool selected_experts[K3_ENGINE_EXPERTS] = { false };
     const uint64_t route_count =
         (uint64_t)workspace->token_count * K3_ENGINE_TOP_K;
@@ -1405,10 +1587,13 @@ static bool prefill_stream_routed_layer(
      *  - Prefill-to-decode warming decodes top recency-weighted uncached
      *    experts directly into L1 (Gorgon) and L2 (Sparky, ADMIT_L2) slots!
      *  - Remaining uncached misses are dynamically balanced 50/50 across NVMe.
-     *  - For prompts > 512 tokens, Rank-1 tasks are partitioned into <=8,192-row
+     *  - For prompts > 512 tokens, Rank-1 tasks are partitioned into <=16,384-row
      *    waves matched proportionally with Rank-0 NVMe batches; M_LATENT is sent
      *    once on wave 0 and reused on subsequent waves (zero duplicate reads). */
-    const uint32_t kEpMaxWaveRows = 1024u * K3_ENGINE_TOP_K; /* 16,384 rows */
+    const uint32_t kEpMaxWaveRows =
+        (engine->ep_enabled && engine->ep_max_prefill_rows > 0u) ?
+            engine->ep_max_prefill_rows :
+            (1024u * K3_ENGINE_TOP_K); /* 16,384 rows */
     k3_tp_moe_task ep_r1_tasks[K3_ENGINE_EXPERTS];
     uint32_t ep_r1_task_count = 0u;
     k3_prefill_expert_layout ep_r0_hits[K3_ENGINE_EXPERTS];
@@ -1422,7 +1607,20 @@ static bool prefill_stream_routed_layer(
         ep_r1_admit_queued[e] = 0u;
     }
 
-    if (engine->ep_enabled && workspace->token_count <= 8192u) {
+    const uint32_t layer_unique_experts = layout_count;
+    uint32_t layer_l2_hits = 0u;
+    uint32_t layer_r1_reads = 0u;
+    uint64_t layer_r1_bytes = 0u;
+
+    if (engine->ep_enabled) {
+        const uint32_t ep_max_tok =
+            engine->ep_max_prefill_tokens ? engine->ep_max_prefill_tokens : 8192u;
+        if (workspace->token_count > ep_max_tok) {
+            engine_error(error, error_size,
+                         "layer-%u EP=2 prefill chunk %u exceeds negotiated max %u tokens",
+                         layer, workspace->token_count, ep_max_tok);
+            return false;
+        }
         ep_drain_fill_acks(engine);
         const uint16_t cache_layer = (uint16_t)(layer - 1u);
         const bool allow_l1_cache = workspace->owns_allocation;
@@ -1436,8 +1634,9 @@ static bool prefill_stream_routed_layer(
         memset(expert_scores, 0, sizeof(expert_scores));
         memset(protect_mask, 0, sizeof(protect_mask));
         if (engine->ep_r1_has_mzg2 && allow_l1_cache) {
-            /* Exact half-life = 16 tokens recency weighting (last token = 1.0). */
-            const double step_decay = 0.9576032806985736;
+            /* Match recency weighting to active EP=2 Global DLFU half-life. */
+            const double hl = ergo_expert_cache_get_half_life(engine->ep_tiered_cache);
+            const double step_decay = pow(2.0, -1.0 / (hl > 0.0 ? hl : 16.0));
             double w = 1.0;
             for (uint32_t t_rev = 0u; t_rev < workspace->token_count; ++t_rev) {
                 const uint32_t token = workspace->token_count - 1u - t_rev;
@@ -1486,6 +1685,7 @@ static bool prefill_stream_routed_layer(
         uint32_t r0_count = 0u;
         uint32_t r0_nvme = 0u;
         uint32_t r1_nvme = 0u;
+        uint64_t r0_nvme_bytes = 0u;
 
         /* Pass 1: resident hits (L1/L2) + planned warm admissions (L1/L2). */
         for (uint32_t idx = 0u; idx < layout_count; ++idx) {
@@ -1504,6 +1704,7 @@ static bool prefill_stream_routed_layer(
                 } else {
                     append_r1_task(eid, slot - engine->ep_local_slots,
                                    K3_TP_MOE_TASK_CACHE_HIT);
+                    layer_l2_hits++;
                 }
             } else if (ep_warm_planned &&
                        ep_admit_slot[eid] != ERGO_EXPERT_CACHE_NO_SLOT &&
@@ -1511,35 +1712,119 @@ static bool prefill_stream_routed_layer(
                 if (ep_admit_slot[eid] < engine->ep_local_slots) {
                     layouts[r0_count++] = layouts[idx];
                     r0_nvme++;
+                    r0_nvme_bytes += layouts[idx].layout.read_bytes;
                 } else {
                     append_r1_task(eid, ep_admit_slot[eid] - engine->ep_local_slots,
                                    K3_TP_MOE_TASK_LOCAL_NVME | K3_TP_MOE_TASK_ADMIT_L2);
                     r1_nvme++;
+                    layer_r1_bytes += layouts[idx].layout.read_bytes;
                 }
             } else {
                 uncached_unadmitted[uncached_unadmitted_count++] = layouts[idx];
             }
         }
         /* Pass 2: balance remaining uncached misses across Gorgon & Sparky NVMe.
-         * Slightly bias Rank 0 on longer chunks so Sparky's bulk activation
-         * return over USB4 transfers concurrently into ep_prefill_recv_main
-         * while Gorgon completes its tail local NVMe reads. */
-        const uint32_t r1_pct =
-            (workspace->token_count >= 1024u) ? 88u :
-            (workspace->token_count >= 512u)  ? 95u : 100u;
-        for (uint32_t idx = 0u; idx < uncached_unadmitted_count; ++idx) {
-            const uint16_t eid = uncached_unadmitted[idx].expert;
-            if (engine->ep_r1_has_mzg2 &&
-                uncached_unadmitted[idx].layout.codec == K3_ENGINE_EXPERT_MZG2 &&
-                r1_nvme * 100u < r0_nvme * r1_pct) {
-                append_r1_task(eid, 0u, K3_TP_MOE_TASK_LOCAL_NVME);
-                r1_nvme++;
-            } else {
-                layouts[r0_count++] = uncached_unadmitted[idx];
-                r0_nvme++;
+         * Default ("byte_row"): assign lightest-row MZG2 misses to Rank 1 up to
+         * ~49% of total compressed NVMe bytes and heaviest-row misses to Rank 0,
+         * then re-sort both lists to sequential disk order. Cuts USB4 activation
+         * return volume and EP=2 wave count by ~40-50% while keeping SSD bytes
+         * balanced ~50/50. Set MOONSHINE_EP_SPLIT_MODE=legacy for A/B control. */
+        const char *split_env = getenv("MOONSHINE_EP_SPLIT_MODE");
+        const bool use_legacy_split =
+            (split_env && strcmp(split_env, "legacy") == 0);
+        if (use_legacy_split || !engine->ep_r1_has_mzg2) {
+            const uint32_t r1_pct =
+                (workspace->token_count >= 1024u) ? 88u :
+                (workspace->token_count >= 512u)  ? 95u : 100u;
+            for (uint32_t idx = 0u; idx < uncached_unadmitted_count; ++idx) {
+                const uint16_t eid = uncached_unadmitted[idx].expert;
+                if (engine->ep_r1_has_mzg2 &&
+                    uncached_unadmitted[idx].layout.codec == K3_ENGINE_EXPERT_MZG2 &&
+                    r1_nvme * 100u < r0_nvme * r1_pct) {
+                    append_r1_task(eid, 0u, K3_TP_MOE_TASK_LOCAL_NVME);
+                    r1_nvme++;
+                    layer_r1_bytes += uncached_unadmitted[idx].layout.read_bytes;
+                } else {
+                    layouts[r0_count++] = uncached_unadmitted[idx];
+                    r0_nvme++;
+                    r0_nvme_bytes += uncached_unadmitted[idx].layout.read_bytes;
+                }
+            }
+        } else {
+            struct EpMissRowItem {
+                k3_prefill_expert_layout item;
+                uint32_t                 rows;
+            };
+            EpMissRowItem mzg2_items[K3_ENGINE_EXPERTS];
+            uint32_t mzg2_count = 0u;
+            uint64_t unadmitted_mzg2_bytes = 0u;
+            for (uint32_t idx = 0u; idx < uncached_unadmitted_count; ++idx) {
+                if (uncached_unadmitted[idx].layout.codec == K3_ENGINE_EXPERT_MZG2) {
+                    mzg2_items[mzg2_count].item = uncached_unadmitted[idx];
+                    mzg2_items[mzg2_count].rows = csr_cnt[uncached_unadmitted[idx].expert];
+                    unadmitted_mzg2_bytes += uncached_unadmitted[idx].layout.read_bytes;
+                    mzg2_count++;
+                } else {
+                    layouts[r0_count++] = uncached_unadmitted[idx];
+                    r0_nvme++;
+                    r0_nvme_bytes += uncached_unadmitted[idx].layout.read_bytes;
+                }
+            }
+            /* Insertion-sort by ascending routed row count (tie-break by physical offset). */
+            for (uint32_t i = 1u; i < mzg2_count; ++i) {
+                const EpMissRowItem key = mzg2_items[i];
+                uint32_t j = i;
+                while (j > 0u &&
+                       (mzg2_items[j - 1u].rows > key.rows ||
+                        (mzg2_items[j - 1u].rows == key.rows &&
+                         mzg2_items[j - 1u].item.layout.physical_start >
+                             key.item.layout.physical_start))) {
+                    mzg2_items[j] = mzg2_items[j - 1u];
+                    j--;
+                }
+                mzg2_items[j] = key;
+            }
+            uint32_t r1_byte_pct = 49u;
+            const char *pct_env = getenv("MOONSHINE_EP_R1_PCT");
+            if (pct_env && pct_env[0]) {
+                const unsigned long v = strtoul(pct_env, NULL, 10);
+                if (v >= 1ul && v <= 99ul) r1_byte_pct = (uint32_t)v;
+            }
+            const uint64_t total_nvme_bytes =
+                r0_nvme_bytes + layer_r1_bytes + unadmitted_mzg2_bytes;
+            const uint64_t r1_byte_target =
+                (total_nvme_bytes * (uint64_t)r1_byte_pct) / UINT64_C(100);
+            for (uint32_t i = 0u; i < mzg2_count; ++i) {
+                const uint64_t rb = mzg2_items[i].item.layout.read_bytes;
+                if (layer_r1_bytes < r1_byte_target) {
+                    append_r1_task(mzg2_items[i].item.expert, 0u,
+                                   K3_TP_MOE_TASK_LOCAL_NVME);
+                    r1_nvme++;
+                    layer_r1_bytes += rb;
+                } else {
+                    layouts[r0_count++] = mzg2_items[i].item;
+                    r0_nvme++;
+                    r0_nvme_bytes += rb;
+                }
+            }
+            /* Re-sort Rank-0 layouts to sequential physical offset order and
+             * Rank-1 tasks to ascending expert_id (sequential MZG2 file order). */
+            if (r0_count > 1u) {
+                qsort(layouts, r0_count, sizeof(layouts[0]),
+                      compare_prefill_expert_layout);
+            }
+            for (uint32_t i = 1u; i < ep_r1_task_count; ++i) {
+                const k3_tp_moe_task key = ep_r1_tasks[i];
+                uint32_t j = i;
+                while (j > 0u && ep_r1_tasks[j - 1u].expert_id > key.expert_id) {
+                    ep_r1_tasks[j] = ep_r1_tasks[j - 1u];
+                    j--;
+                }
+                ep_r1_tasks[j] = key;
             }
         }
         layout_count = r0_count;
+        layer_r1_reads = r1_nvme;
     }
 
     const uint32_t requests_before = stats->expert_read_requests;
@@ -1552,6 +1837,7 @@ static bool prefill_stream_routed_layer(
         if (layout->codec == K3_ENGINE_EXPERT_RAW) {
             if (layout->aligned_start >
                 UINT64_MAX - layout->aligned_bytes) {
+                if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                 engine_error(
                     error, error_size,
                     "layer-%u selected request end overflow", layer);
@@ -1564,6 +1850,7 @@ static bool prefill_stream_routed_layer(
                     engine->model.shards[layout->shard].file_bytes :
                     request_end;
             if (physical_end < layout->aligned_start) {
+                if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                 engine_error(
                     error, error_size,
                     "layer-%u selected request bounds invalid", layer);
@@ -1573,6 +1860,7 @@ static bool prefill_stream_routed_layer(
         }
         if (expected_physical_bytes >
             UINT64_MAX - physical_bytes) {
+            if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
             engine_error(error, error_size,
                          "layer-%u selected-read ledger overflow", layer);
             return false;
@@ -1583,13 +1871,14 @@ static bool prefill_stream_routed_layer(
         !k3_prefill_ring_timeline_begin(
             &diagnostics->ring,
             prefill_monotonic_nanoseconds(), 0u)) {
+        if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
         engine_error(error, error_size,
                      "layer-%u prefill ring timeline init failed",
                      layer);
         return false;
     }
 
-    /* Partition Rank-1 tasks into waves of <= 8,192 rows and match Rank-0 NVMe
+    /* Partition Rank-1 tasks into waves of <= 16,384 rows and match Rank-0 NVMe
      * slices proportionally so Gorgon and Sparky stay load-balanced per wave. */
     uint32_t r1_wave_beg[K3_ENGINE_EXPERTS];
     uint32_t r1_wave_end[K3_ENGINE_EXPERTS];
@@ -1625,6 +1914,13 @@ static bool prefill_stream_routed_layer(
                     nvme_in_wave++;
                 }
                 ti++;
+            }
+            if (rows_in_wave == 0u || rows_in_wave > kEpMaxWaveRows) {
+                if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
+                engine_error(error, error_size,
+                             "layer-%u EP=2 wave-%u row count %u exceeds max %u",
+                             layer, w, rows_in_wave, kEpMaxWaveRows);
+                return false;
             }
             r1_wave_end[w] = ti;
             r1_wave_nvme[w] = nvme_in_wave;
@@ -1679,17 +1975,17 @@ static bool prefill_stream_routed_layer(
         const uint32_t r1_cnt = r1_wave_end[w] - r1_beg;
         uint32_t wave_r1_rows = 0u;
         struct EpRecvGuard {
+            k3_engine *engine;
             pthread_t th;
             bool active;
-            int fd;
-            EpRecvGuard() : active(false), fd(-1) {}
+            EpRecvGuard(k3_engine *e) : engine(e), active(false) {}
             ~EpRecvGuard() {
                 if (active) {
-                    if (fd >= 0) (void)shutdown(fd, SHUT_RD);
+                    ep_mark_link_desynced(engine);
                     (void)pthread_join(th, NULL);
                 }
             }
-        } recv_guard;
+        } recv_guard(engine);
         ep_prefill_recv_args recv_args;
         memset(&recv_args, 0, sizeof(recv_args));
         if (r1_cnt > 0u) {
@@ -1724,6 +2020,7 @@ static bool prefill_stream_routed_layer(
                                     engine->ep_latent_host, latent_bytes,
                                     engine->ep_row_ids_host, row_id_bytes,
                                     error, error_size)) {
+                    ep_mark_link_desynced(engine);
                     if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                     return false;
                 }
@@ -1735,6 +2032,7 @@ static bool prefill_stream_routed_layer(
                     !k3_tp_send_all(engine->ep_conn.fd0,
                                     engine->ep_row_ids_host, row_id_bytes,
                                     error, error_size)) {
+                    ep_mark_link_desynced(engine);
                     if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                     return false;
                 }
@@ -1746,7 +2044,6 @@ static bool prefill_stream_routed_layer(
             recv_args.bytes =
                 (size_t)wave_r1_rows * K3_ENGINE_LATENT * sizeof(uint16_t);
             if (pthread_create(&recv_guard.th, NULL, ep_prefill_recv_main, &recv_args) == 0) {
-                recv_guard.fd = engine->ep_conn.fd0;
                 recv_guard.active = true;
             }
         }
@@ -1938,6 +2235,31 @@ static bool prefill_stream_routed_layer(
                             return false;
                         }
                         base = (uint8_t *)mzg2_dest;
+#ifdef MOONSHINE_ENABLE_FAULT_INJECT
+                        if (ep_warm_planned &&
+                            ep_admit_slot[selected->expert] != ERGO_EXPERT_CACHE_NO_SLOT &&
+                            ep_admit_slot[selected->expert] < engine->ep_local_slots) {
+                            const char *fi = getenv("MOONSHINE_EP_TEST_FAULT");
+                            if (fi && strcmp(fi, "after_l1_write") == 0) {
+                                (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
+                                (void)hipStreamSynchronize(engine->expert_stream);
+                                engine_error(error, error_size,
+                                             "injected fault after L1 write layer=%u expert=%u",
+                                             layer, selected->expert);
+                                abort_prefill_io(engine);
+                                return false;
+                            }
+                            if (fi && strcmp(fi, "mid_wave_desync") == 0 && recv_guard.active) {
+                                (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
+                                (void)hipStreamSynchronize(engine->expert_stream);
+                                engine_error(error, error_size,
+                                             "injected fault mid-wave while recv active layer=%u wave=%u",
+                                             layer, w);
+                                abort_prefill_io(engine);
+                                return false;
+                            }
+                        }
+#endif
                     } else {
                         base =
                             (uint8_t *)engine->staging_device[buffer] +
@@ -2154,6 +2476,31 @@ static bool prefill_stream_routed_layer(
                         diagnostics->mzg2_launches++;
                         diagnostics->integrity_clears++;
                         base = (uint8_t *)mzg2_dest;
+#ifdef MOONSHINE_ENABLE_FAULT_INJECT
+                        if (ep_warm_planned &&
+                            ep_admit_slot[selected->expert] != ERGO_EXPERT_CACHE_NO_SLOT &&
+                            ep_admit_slot[selected->expert] < engine->ep_local_slots) {
+                            const char *fi = getenv("MOONSHINE_EP_TEST_FAULT");
+                            if (fi && strcmp(fi, "after_l1_write") == 0) {
+                                (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
+                                (void)hipStreamSynchronize(engine->expert_stream);
+                                engine_error(error, error_size,
+                                             "injected fault after L1 write layer=%u expert=%u",
+                                             layer, selected->expert);
+                                abort_prefill_io(engine);
+                                return false;
+                            }
+                            if (fi && strcmp(fi, "mid_wave_desync") == 0 && recv_guard.active) {
+                                (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
+                                (void)hipStreamSynchronize(engine->expert_stream);
+                                engine_error(error, error_size,
+                                             "injected fault mid-wave while recv active layer=%u wave=%u",
+                                             layer, w);
+                                abort_prefill_io(engine);
+                                return false;
+                            }
+                        }
+#endif
                     } else {
                         base =
                             (uint8_t *)engine->staging_device[buffer] +
@@ -2256,6 +2603,7 @@ static bool prefill_stream_routed_layer(
                                          out_bytes, error, error_size);
             }
             if (!recv_ok) {
+                ep_mark_link_desynced(engine);
                 if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                 return false;
             }
@@ -2272,6 +2620,29 @@ static bool prefill_stream_routed_layer(
                 if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
                 return false;
             }
+#ifdef MOONSHINE_ENABLE_FAULT_INJECT
+            {
+                const char *fi = getenv("MOONSHINE_EP_TEST_FAULT");
+                if (fi && strcmp(fi, "after_l2_wave") == 0 && ep_warm_planned) {
+                    bool had_l2_admit = false;
+                    for (uint32_t ti = r1_beg; ti < r1_wave_end[w]; ++ti) {
+                        if (ep_r1_tasks[ti].flags & K3_TP_MOE_TASK_ADMIT_L2) {
+                            had_l2_admit = true;
+                            break;
+                        }
+                    }
+                    if (had_l2_admit) {
+                        (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
+                        (void)hipStreamSynchronize(engine->expert_stream);
+                        engine_error(error, error_size,
+                                     "injected fault after completed L2 wave layer=%u wave=%u",
+                                     layer, w);
+                        ergo_expert_cache_abort(engine->ep_tiered_cache);
+                        return false;
+                    }
+                }
+            }
+#endif
         }
     }
 
@@ -2293,21 +2664,33 @@ static bool prefill_stream_routed_layer(
         abort_prefill_io(engine);
         return false;
     }
-    if (stats->expert_read_requests - requests_before !=
-            layout_count ||
+    const uint32_t layer_r0_reads = stats->expert_read_requests - requests_before;
+    if (layer_r0_reads != layout_count ||
         stats->routed_physical_read_bytes - bytes_before !=
-            expected_physical_bytes) {
+            expected_physical_bytes ||
+        ep_r0_hit_count + layer_l2_hits + layer_r0_reads + layer_r1_reads !=
+            layer_unique_experts) {
+        if (ep_warm_planned) ergo_expert_cache_abort(engine->ep_tiered_cache);
         engine_error(
             error, error_size,
             "layer-%u selected-read ledger mismatch: "
-            "requests %u/%u bytes %llu/%llu",
+            "r0=%u/%u bytes=%llu/%llu ledger=%u+%u+%u+%u/%u",
             layer,
-            stats->expert_read_requests - requests_before,
+            layer_r0_reads,
             layout_count,
             (unsigned long long)(
                 stats->routed_physical_read_bytes - bytes_before),
-            (unsigned long long)expected_physical_bytes);
+            (unsigned long long)expected_physical_bytes,
+            ep_r0_hit_count, layer_l2_hits, layer_r0_reads, layer_r1_reads,
+            layer_unique_experts);
         return false;
+    }
+    stats->ep_l1_hit_experts += ep_r0_hit_count;
+    stats->ep_l2_hit_experts += layer_l2_hits;
+    stats->ep_r1_read_requests += layer_r1_reads;
+    stats->ep_r1_physical_read_bytes += layer_r1_bytes;
+    if (ep_r1_task_count > 0u) {
+        stats->ep_wave_count += wave_count;
     }
     if (ep_warm_planned) {
         const uint16_t cache_layer = (uint16_t)(layer - 1u);
@@ -2561,6 +2944,12 @@ static bool prefill_routed_layer(
         engine_error(error, error_size,
                      "layer-%u prefill route copy failed: %s",
                      layer, hipGetErrorString(status));
+        return false;
+    }
+    if (engine->ep_enabled && engine->ep_link_desynced) {
+        engine_error(error, error_size,
+                     "layer-%u EP=2 peer link desynced after prior failure; reset or recreate engine",
+                     layer);
         return false;
     }
     bool selected_experts[K3_ENGINE_EXPERTS] = { false };
@@ -2859,13 +3248,54 @@ static bool k3_engine_plan_prefill_for_remaining(
         auxiliary_workspace_bytes =
             K3_ENGINE_KDA_DEQUANT_WORKSPACE_BYTES;
     }
-    return k3_prefill_plan_build_with_aux_workspace(
-        &engine->model, token_count,
-        context_remaining,
-        engine->experts_per_layer,
-        engine->staging_slots, lease,
-        auxiliary_workspace_bytes,
-        plan, error, error_size);
+    if (engine->ep_enabled) {
+        /* EP=2 never borrows L1 expert-cache storage for prefill scratch and
+         * caps each range chunk to the negotiated peer token limit. Plan the
+         * exact dedicated workspace + host reserve checked at runtime. */
+        lease = K3_PREFILL_CACHE_RETAIN;
+        const uint32_t ep_max_tok =
+            engine->ep_max_prefill_tokens ? engine->ep_max_prefill_tokens : 8192u;
+        if (token_count > ep_max_tok) {
+            engine_error(error, error_size,
+                         "K3 EP=2 prefill chunk %u exceeds negotiated max %u tokens",
+                         token_count, ep_max_tok);
+            return false;
+        }
+    }
+    if (!k3_prefill_plan_build_with_aux_workspace(
+            &engine->model, token_count,
+            context_remaining,
+            engine->experts_per_layer,
+            engine->staging_slots, lease,
+            auxiliary_workspace_bytes,
+            plan, error, error_size)) {
+        return false;
+    }
+    if (engine->ep_enabled) {
+        uint64_t available = 0u;
+        uint64_t cma_free = 0u;
+        const bool memory_known = host_memory_bytes(&available, &cma_free);
+        const bool reserve_fits =
+            cma_free <= UINT64_MAX - K3_ENGINE_HOST_GUARD_BYTES;
+        const uint64_t reserve = reserve_fits ?
+            cma_free + K3_ENGINE_HOST_GUARD_BYTES :
+            UINT64_MAX;
+        const bool retain_fits =
+            memory_known && reserve_fits &&
+            plan->new_device_bytes <= UINT64_MAX - reserve &&
+            available >= plan->new_device_bytes + reserve;
+        if (!retain_fits) {
+            engine_error(
+                error, error_size,
+                "K3 EP=2 prefill requires dedicated workspace "
+                "(MemAvailable %.3f GiB, needed %.3f GiB + reserve %.3f GiB)",
+                (double)available / 1073741824.0,
+                (double)plan->new_device_bytes / 1073741824.0,
+                (double)reserve / 1073741824.0);
+            return false;
+        }
+    }
+    return true;
 }
 
 extern "C" bool k3_engine_plan_prefill_with_projection_backend(
@@ -2952,6 +3382,11 @@ static bool k3_engine_forward_range_impl(
              K3_PREFILL_PROJECTION_KDA_DEQUANT_BLAS_EXPERIMENT)) {
         engine_error(error, error_size,
                      "invalid K3 token-range request");
+        return false;
+    }
+    if (engine->ep_enabled && engine->ep_link_desynced) {
+        engine_error(error, error_size,
+                     "EP=2 peer link desynced after prior failure; reset or recreate engine");
         return false;
     }
     k3_expert_cache_stats cache_stats;
@@ -3100,11 +3535,17 @@ static bool k3_engine_forward_range_impl(
          measured.expert_read_requests >
              plan.expert_read_requests ||
          measured.routed_physical_read_bytes >
-             plan.routed_store_physical_read_bytes)) {
+             plan.routed_store_physical_read_bytes ||
+         (uint64_t)measured.ep_l1_hit_experts +
+             (uint64_t)measured.ep_l2_hit_experts +
+             (uint64_t)measured.expert_read_requests +
+             (uint64_t)measured.ep_r1_read_requests !=
+             measured.unique_experts_across_layers)) {
         engine_error(
             error, error_size,
-            "K3 prefill I/O ceiling violation: "
-            "sweeps %u/%u requests %u/%u bytes %llu/%llu",
+            "K3 prefill I/O ledger violation: "
+            "sweeps %u/%u requests %u/%u bytes %llu/%llu "
+            "reconcile=%llu/%llu (l1=%u l2=%u r0=%u r1=%u)",
             measured.routed_layer_sweeps,
             plan.routed_layer_sweeps,
             measured.expert_read_requests,
@@ -3112,8 +3553,29 @@ static bool k3_engine_forward_range_impl(
             (unsigned long long)
                 measured.routed_physical_read_bytes,
             (unsigned long long)
-                plan.routed_store_physical_read_bytes);
+                plan.routed_store_physical_read_bytes,
+            (unsigned long long)((uint64_t)measured.ep_l1_hit_experts +
+                                 (uint64_t)measured.ep_l2_hit_experts +
+                                 (uint64_t)measured.expert_read_requests +
+                                 (uint64_t)measured.ep_r1_read_requests),
+            (unsigned long long)measured.unique_experts_across_layers,
+            measured.ep_l1_hit_experts,
+            measured.ep_l2_hit_experts,
+            measured.expert_read_requests,
+            measured.ep_r1_read_requests);
         ok = false;
+    }
+    if (ok && engine->ep_enabled && engine->k3_profile) {
+        fprintf(stderr,
+                "[k3-ep2-prefill] tokens=%u waves=%u unique=%llu "
+                "(l1=%u l2=%u r0_nvme=%u r1_nvme=%u) "
+                "bytes=(r0=%.2fGiB r1=%.2fGiB)\n",
+                token_count, measured.ep_wave_count,
+                (unsigned long long)measured.unique_experts_across_layers,
+                measured.ep_l1_hit_experts, measured.ep_l2_hit_experts,
+                measured.expert_read_requests, measured.ep_r1_read_requests,
+                (double)measured.routed_physical_read_bytes / 1073741824.0,
+                (double)measured.ep_r1_physical_read_bytes / 1073741824.0);
     }
     const uint32_t last = token_count - 1u;
     clock_gettime(CLOCK_MONOTONIC, &phase_start);

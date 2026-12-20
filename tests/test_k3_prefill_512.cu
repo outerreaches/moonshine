@@ -195,15 +195,21 @@ int main(int argc, char **argv) {
         CHECK(next == 40493u && value == 28.25f,
               "32768-token default output changed");
     }
+    const uint64_t accounted_experts =
+        (uint64_t)measured.ep_l1_hit_experts +
+        (uint64_t)measured.ep_l2_hit_experts +
+        (uint64_t)measured.expert_read_requests +
+        (uint64_t)measured.ep_r1_read_requests;
+    const uint64_t total_physical_bytes =
+        measured.routed_physical_read_bytes +
+        measured.ep_r1_physical_read_bytes;
     CHECK(measured.routed_layer_sweeps == 92u &&
-          measured.expert_read_requests ==
-              measured.unique_experts_across_layers &&
-          measured.expert_read_requests > 0u &&
-          measured.expert_read_requests <= 82432u &&
+          accounted_experts == measured.unique_experts_across_layers &&
+          measured.unique_experts_across_layers > 0u &&
+          measured.unique_experts_across_layers <= 82432u &&
           measured.selected_expert_routes ==
               (uint64_t)92u * token_count * 16u &&
-          measured.routed_physical_read_bytes > 0u &&
-          measured.routed_physical_read_bytes <=
+          total_physical_bytes <=
               K3_ROUTED_PHYSICAL_BYTES_CEILING &&
           (token_count > 512u ||
            measured.routed_physical_read_bytes <

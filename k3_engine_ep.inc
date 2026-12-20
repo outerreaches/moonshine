@@ -45,6 +45,92 @@ static double ep_now_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static void ep_mark_link_desynced(k3_engine *engine)
+{
+    if (!engine || !engine->ep_enabled) return;
+    engine->ep_link_desynced = true;
+    if (engine->ep_conn.fd0 >= 0) {
+        (void)shutdown(engine->ep_conn.fd0, SHUT_RDWR);
+    }
+    if (engine->ep_conn.fd1 >= 0) {
+        (void)shutdown(engine->ep_conn.fd1, SHUT_RDWR);
+    }
+}
+
+static void ep_build_handshake(const k3_engine *engine, k3_tp_handshake *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->magic = K3_TP_MAGIC;
+    out->version = K3_TP_VERSION;
+    out->role = 0u;
+    out->moe_layers = K3_ENGINE_MOE_LAYERS;
+    out->experts_per_layer = K3_ENGINE_EXPERTS;
+    out->top_k = K3_ENGINE_TOP_K;
+    out->latent_dim = K3_ENGINE_LATENT;
+    out->expert_hidden = K3_ENGINE_EXPERT_HIDDEN;
+    out->expert_bytes = K3_ENGINE_EXPERT_BYTES;
+    out->has_link1 = (engine->ep_conn.fd1 >= 0) ? 1u : 0u;
+    out->max_prefill_tokens = 8192u;
+    out->max_prefill_rows = 1024u * K3_ENGINE_TOP_K;
+    out->capabilities =
+        K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT |
+        K3_TP_CAP_R1_PREFETCH;
+    out->model_layout_crc64 = engine->model_layout_crc64;
+}
+
+static bool ep_reconnect(k3_engine *engine, char *error, size_t error_size)
+{
+    if (!engine || !engine->ep_enabled) return true;
+    k3_tp_conn_close(&engine->ep_conn);
+    k3_tp_conn_init(&engine->ep_conn);
+    engine->ep_pending_fills = 0u;
+    memset(engine->ep_fill_slots, 0, sizeof(engine->ep_fill_slots));
+
+    if (!k3_tp_connect(&engine->ep_conn,
+                       engine->ep_peer0_host, engine->ep_peer0_port,
+                       engine->ep_has_peer1 ? engine->ep_peer1_host : NULL,
+                       engine->ep_has_peer1 ? engine->ep_peer1_port : 0u,
+                       15000u, error, error_size)) {
+        engine->ep_link_desynced = true;
+        return false;
+    }
+
+    k3_tp_handshake local_hs;
+    ep_build_handshake(engine, &local_hs);
+    k3_tp_handshake peer_hs;
+    if (!k3_tp_do_handshake(&engine->ep_conn, &local_hs, &peer_hs, error, error_size)) {
+        k3_tp_conn_close(&engine->ep_conn);
+        engine->ep_link_desynced = true;
+        return false;
+    }
+    if (peer_hs.r1_total_slots < engine->ep_remote_slots ||
+        (engine->ep_r1_has_mzg2 && peer_hs.r1_has_mzg2 == 0u)) {
+        k3_tp_conn_close(&engine->ep_conn);
+        engine->ep_link_desynced = true;
+        engine_error(error, error_size,
+                     "EP=2 reconnect peer capability regressed (slots=%u<%u mzg2=%u)",
+                     peer_hs.r1_total_slots, engine->ep_remote_slots, peer_hs.r1_has_mzg2);
+        return false;
+    }
+    const uint32_t neg_tokens =
+        peer_hs.max_prefill_tokens < local_hs.max_prefill_tokens ?
+            peer_hs.max_prefill_tokens : local_hs.max_prefill_tokens;
+    const uint32_t neg_rows =
+        peer_hs.max_prefill_rows < local_hs.max_prefill_rows ?
+            peer_hs.max_prefill_rows : local_hs.max_prefill_rows;
+    engine->ep_max_prefill_tokens = neg_tokens;
+    engine->ep_max_prefill_rows = neg_rows;
+    engine->ep_r1_has_prefetch =
+        (peer_hs.capabilities & K3_TP_CAP_R1_PREFETCH) != 0u;
+    engine->ep_link_desynced = false;
+    fprintf(stderr, "[k3-ep2] reconnected to %s:%u after prior link desync "
+                    "(max_tok=%u max_rows=%u r1_pf=%u)\n",
+            engine->ep_peer0_host, (unsigned)engine->ep_peer0_port,
+            engine->ep_max_prefill_tokens, engine->ep_max_prefill_rows,
+            (unsigned)engine->ep_r1_has_prefetch);
+    return true;
+}
+
 static void ep_destroy(k3_engine *engine)
 {
     if (!engine) return;
@@ -74,20 +160,22 @@ static void ep_destroy(k3_engine *engine)
                 engine->prof_prefill_r0_s, engine->prof_prefill_r1_wire_s);
     }
     if (engine->ep_enabled) {
-        char dummy[128];
-        if (engine->ep_conn.fd1 >= 0) {
-            k3_tp_fill_hdr fh;
-            memset(&fh, 0, sizeof(fh));
-            fh.cmd = K3_TP_FILL_SHUTDOWN;
-            (void)k3_tp_send_all(engine->ep_conn.fd1, &fh, sizeof(fh),
-                                 dummy, sizeof(dummy));
-        }
-        if (engine->ep_conn.fd0 >= 0) {
-            k3_tp_msg_hdr mh;
-            memset(&mh, 0, sizeof(mh));
-            mh.cmd = K3_TP_CMD_SHUTDOWN;
-            (void)k3_tp_send_all(engine->ep_conn.fd0, &mh, sizeof(mh),
-                                 dummy, sizeof(dummy));
+        if (!engine->ep_link_desynced) {
+            char dummy[128];
+            if (engine->ep_conn.fd1 >= 0) {
+                k3_tp_fill_hdr fh;
+                memset(&fh, 0, sizeof(fh));
+                fh.cmd = K3_TP_FILL_SHUTDOWN;
+                (void)k3_tp_send_all(engine->ep_conn.fd1, &fh, sizeof(fh),
+                                     dummy, sizeof(dummy));
+            }
+            if (engine->ep_conn.fd0 >= 0) {
+                k3_tp_msg_hdr mh;
+                memset(&mh, 0, sizeof(mh));
+                mh.cmd = K3_TP_CMD_SHUTDOWN;
+                (void)k3_tp_send_all(engine->ep_conn.fd0, &mh, sizeof(mh),
+                                     dummy, sizeof(dummy));
+            }
         }
         k3_tp_conn_close(&engine->ep_conn);
     }
@@ -151,24 +239,41 @@ static bool ep_init_optional(k3_engine *engine,
     }
 
     k3_tp_handshake local_hs;
-    memset(&local_hs, 0, sizeof(local_hs));
-    local_hs.magic = K3_TP_MAGIC;
-    local_hs.version = K3_TP_VERSION;
-    local_hs.role = 0u;
-    local_hs.moe_layers = K3_ENGINE_MOE_LAYERS;
-    local_hs.experts_per_layer = K3_ENGINE_EXPERTS;
-    local_hs.top_k = K3_ENGINE_TOP_K;
-    local_hs.latent_dim = K3_ENGINE_LATENT;
-    local_hs.expert_hidden = K3_ENGINE_EXPERT_HIDDEN;
-    local_hs.expert_bytes = K3_ENGINE_EXPERT_BYTES;
-    local_hs.has_link1 = (engine->ep_conn.fd1 >= 0) ? 1u : 0u;
-    local_hs.model_layout_crc64 = engine->model_layout_crc64;
+    ep_build_handshake(engine, &local_hs);
 
     k3_tp_handshake peer_hs;
     if (!k3_tp_do_handshake(&engine->ep_conn, &local_hs, &peer_hs, error, error_size)) {
         k3_tp_conn_close(&engine->ep_conn);
         return false;
     }
+
+    snprintf(engine->ep_peer0_host, sizeof(engine->ep_peer0_host), "%s", h0);
+    engine->ep_peer0_port = p0;
+    engine->ep_has_peer1 = (peer1 != NULL);
+    if (peer1) {
+        snprintf(engine->ep_peer1_host, sizeof(engine->ep_peer1_host), "%s", h1);
+        engine->ep_peer1_port = p1;
+    } else {
+        engine->ep_peer1_host[0] = '\0';
+        engine->ep_peer1_port = 0u;
+    }
+    engine->ep_link_desynced = false;
+    engine->ep_max_prefill_tokens =
+        peer_hs.max_prefill_tokens < local_hs.max_prefill_tokens ?
+            peer_hs.max_prefill_tokens : local_hs.max_prefill_tokens;
+    engine->ep_max_prefill_rows =
+        peer_hs.max_prefill_rows < local_hs.max_prefill_rows ?
+            peer_hs.max_prefill_rows : local_hs.max_prefill_rows;
+
+    double ep_dlfu_hl = 16.0;
+    {
+        const char *hl_env = getenv("MOONSHINE_EP_DLFU_HL");
+        if (hl_env && hl_env[0]) {
+            const double v = strtod(hl_env, NULL);
+            if (isfinite(v) && v > 0.0) ep_dlfu_hl = v;
+        }
+    }
+    engine->ep_default_dlfu_hl = ep_dlfu_hl;
 
     if (!ergo_expert_cache_create_tiered(
             &engine->ep_tiered_cache,
@@ -177,7 +282,7 @@ static bool ep_init_optional(k3_engine *engine,
             local_slots_per_layer,
             peer_hs.r1_total_slots,
             ERGO_CACHE_POLICY_GLOBAL_DLFU,
-            16.0,
+            ep_dlfu_hl,
             true,
             error, error_size)) {
         k3_tp_conn_close(&engine->ep_conn);
@@ -208,11 +313,17 @@ static bool ep_init_optional(k3_engine *engine,
     engine->ep_local_slots = ergo_expert_cache_local_slot_count(engine->ep_tiered_cache);
     engine->ep_remote_slots = peer_hs.r1_total_slots;
     engine->ep_r1_has_mzg2 = (peer_hs.r1_has_mzg2 != 0u);
+    engine->ep_r1_has_prefetch =
+        (peer_hs.capabilities & K3_TP_CAP_R1_PREFETCH) != 0u;
     engine->ep_enabled = true;
     fprintf(stderr,
-            "[k3-ep2] connected to %s:%u (L1=%u slots, L2=%u slots, r1_mzg2=%u, link1=%u)\n",
-            h0, (unsigned)p0, engine->ep_local_slots, engine->ep_remote_slots,
-            (unsigned)engine->ep_r1_has_mzg2, (unsigned)(engine->ep_conn.fd1 >= 0));
+            "[k3-ep2] connected to %s:%u (v%u, L1=%u slots, L2=%u slots, "
+            "r1_mzg2=%u, r1_pf=%u, link1=%u, dlfu_hl=%.1f, max_tok=%u, max_rows=%u)\n",
+            h0, (unsigned)p0, K3_TP_VERSION,
+            engine->ep_local_slots, engine->ep_remote_slots,
+            (unsigned)engine->ep_r1_has_mzg2, (unsigned)engine->ep_r1_has_prefetch,
+            (unsigned)(engine->ep_conn.fd1 >= 0), engine->ep_default_dlfu_hl,
+            engine->ep_max_prefill_tokens, engine->ep_max_prefill_rows);
     return true;
 }
 
@@ -230,6 +341,12 @@ static bool ep_decode_moe_layer(
         char *error,
         size_t error_size)
 {
+    if (engine->ep_link_desynced) {
+        engine_error(error, error_size,
+                     "layer-%u EP=2 peer link desynced after prior failure; reset or recreate engine",
+                     layer);
+        return false;
+    }
     ep_drain_fill_acks(engine);
 
     k3_rlens_state *rl = engine->rlens;
@@ -253,11 +370,16 @@ static bool ep_decode_moe_layer(
         pf_slot_issuer[s] = 0u;
     }
     bool pf_covered[K3_ENGINE_TOP_K];
+    bool r1_pf_covered[K3_ENGINE_TOP_K];
     memset(pf_covered, 0, sizeof(pf_covered));
+    memset(r1_pf_covered, 0, sizeof(r1_pf_covered));
     uint32_t pf_matched_remaining = 0u;
-    if (rl && rl->pending_layer == layer && rl->pending_count > 0u) {
+    if (rl && ((rl->pending_layer == layer && rl->pending_count > 0u) ||
+               (rl->pending_r1_layer == layer && rl->pending_r1_count > 0u))) {
         rl->stats.pf_lead_s += (rlens_now_s() - rl->pending_submit_s);
         rl->stats.pf_lead_count++;
+    }
+    if (rl && rl->pending_layer == layer && rl->pending_count > 0u) {
         for (uint32_t j = 0u; j < rl->pending_count; j++) {
             const uint16_t slot = rl->pending_slots[j];
             const uint16_t eid = rl->pending_experts[j];
@@ -287,17 +409,47 @@ static bool ep_decode_moe_layer(
         rl->pending_layer = 0u;
         rl->pending_count = 0u;
     }
+    if (rl && rl->pending_r1_layer == layer && rl->pending_r1_count > 0u) {
+        for (uint32_t j = 0u; j < rl->pending_r1_count; j++) {
+            const uint16_t eid = rl->pending_r1_experts[j];
+            bool found = false;
+            for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; r++) {
+                if (!pf_covered[r] && !r1_pf_covered[r] && expert_ids[r] == eid &&
+                    layouts[r].codec == K3_ENGINE_EXPERT_MZG2 &&
+                    ergo_expert_cache_lookup(engine->ep_tiered_cache, cache_layer, eid) ==
+                        ERGO_EXPERT_CACHE_NO_SLOT) {
+                    r1_pf_covered[r] = true;
+                    rl->stats.pf_matched++;
+                    rl->stats.r1_pf_matched++;
+                    if (rl->pending_r1_issuer_rank[j] < 3u) {
+                        rl->stats.pf_rank_matched[rl->pending_r1_issuer_rank[j]]++;
+                    }
+                    if (rl->pending_r1_is_dsa) rl->stats.pf_dsa_matched++;
+                    else rl->stats.pf_kda_matched++;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                rl->stats.pf_false_bytes += rl->pending_r1_bytes[j];
+                rl->stats.r1_pf_false_bytes += rl->pending_r1_bytes[j];
+            }
+        }
+        rl->pending_r1_layer = 0u;
+        rl->pending_r1_count = 0u;
+    }
 
     /* Pre-partition UNMATCHED MZG2 misses between Rank 0 and Rank 1:
-     *  - Sort misses by ascending disk offset so each NVMe gets a tight range.
-     *  - Assign ceil(m/2) to Rank 0 and floor(m/2) to Rank 1 so Rank 1 finishes
-     *    ahead of Rank 0 on odd-miss layers without remote RPC/MZG2 tail stall. */
+     *  - Pin matched Rank-1 prefetches to Rank 1 so Sparky hits its pf_ring
+     *    with zero duplicate NVMe read.
+     *  - Sort remaining unmatched misses by ascending disk offset and assign
+     *    ceil(m/2) to Rank 0 and floor(m/2) to Rank 1. */
     bool offload_rank[K3_ENGINE_TOP_K];
     uint32_t mzg2_miss_ranks[K3_ENGINE_TOP_K];
     uint32_t mzg2_miss_count = 0u;
     for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
-        offload_rank[r] = false;
-        if (pf_covered[r]) continue;
+        offload_rank[r] = r1_pf_covered[r];
+        if (pf_covered[r] || r1_pf_covered[r]) continue;
         const uint32_t cur_slot = ergo_expert_cache_lookup(
             engine->ep_tiered_cache, cache_layer, expert_ids[r]);
         if (cur_slot == ERGO_EXPERT_CACHE_NO_SLOT &&
@@ -362,10 +514,12 @@ static bool ep_decode_moe_layer(
     uint32_t r1_task_count = 0u;
     uint32_t hit_mask = 0u;
     uint64_t physical_read_bytes = 0u;
+    uint64_t r1_physical_read_bytes = 0u;
 
     for (uint32_t r = 0u; r < K3_ENGINE_TOP_K; ++r) {
         if (offload_rank[r]) {
             physical_read_bytes += layouts[r].read_bytes;
+            r1_physical_read_bytes += layouts[r].read_bytes;
             uint32_t r_slot = ERGO_EXPERT_CACHE_NO_SLOT;
             uint32_t flags = K3_TP_MOE_TASK_LOCAL_NVME;
             if (ergo_expert_cache_reserve_remote_decode_admit(
@@ -410,7 +564,10 @@ static bool ep_decode_moe_layer(
         rl->stats.demand_hits += total_hits;
         rl->stats.demand_misses += (K3_ENGINE_TOP_K - total_hits);
         rl->stats.demand_read_bytes += physical_read_bytes;
+        rl->stats.r1_demand_read_bytes += r1_physical_read_bytes;
         if (rl->cfg.parity_hash) {
+            rl->stats.route_ids_fnv64 = rlens_fnv64_update(
+                rl->stats.route_ids_fnv64, expert_ids, K3_ENGINE_TOP_K * sizeof(uint16_t));
             rl->stats.route_fnv64 = rlens_fnv64_update(
                 rl->stats.route_fnv64, expert_ids, K3_ENGINE_TOP_K * sizeof(uint16_t));
             rl->stats.route_fnv64 = rlens_fnv64_update(
@@ -421,7 +578,12 @@ static bool ep_decode_moe_layer(
         }
     }
 
+    bool r1_rpc_inflight = false;
     auto abort_ep = [&]() {
+        if (r1_rpc_inflight) {
+            ep_mark_link_desynced(engine);
+            r1_rpc_inflight = false;
+        }
         k3_striped_io_drain_ignore(engine->staging_ring);
         if (rl) rlens_drain_all(engine);
         (void)hipStreamSynchronize(engine->expert_stream);
@@ -442,6 +604,7 @@ static bool ep_decode_moe_layer(
         hdr.arg0 = layer;
         hdr.arg1 = r1_task_count;
         hdr.arg2 = 1u;
+        r1_rpc_inflight = true;
         if (!k3_tp_send_two(engine->ep_conn.fd0, &hdr, sizeof(hdr),
                             r1_tasks, r1_task_count * sizeof(k3_tp_moe_task),
                             error, error_size) ||
@@ -450,6 +613,18 @@ static bool ep_decode_moe_layer(
             abort_ep();
             return false;
         }
+#ifdef MOONSHINE_ENABLE_FAULT_INJECT
+        {
+            const char *fi = getenv("MOONSHINE_EP_TEST_FAULT");
+            if (fi && strcmp(fi, "mid_decode_desync") == 0) {
+                (void)unsetenv("MOONSHINE_EP_TEST_FAULT");
+                engine_error(error, error_size,
+                             "injected fault mid-decode with R1 RPC inflight layer=%u", layer);
+                abort_ep();
+                return false;
+            }
+        }
+#endif
     }
 
     /* 2. Submit Rank-0 local NVMe misses immediately. */
@@ -520,17 +695,34 @@ static bool ep_decode_moe_layer(
     if (pf_matched_remaining > 0u) {
         const double t_match_start = rlens_now_s();
         const uint32_t pf_total_slots = 2u * rl->alloc_qd;
+        bool did_initial_peek = false;
         while (pf_matched_remaining > 0u) {
             k3_striped_io_done pf_comps[2u * K3_RLENS_MAX_QD];
             uint16_t pf_got = 0u;
+            bool from_peek = false;
             const double tw0 = rlens_now_s();
-            if (!k3_striped_io_wait(rl->ring, pf_comps, (uint16_t)pf_total_slots,
-                                    &pf_got, error, error_size)) {
-                abort_ep();
-                return false;
+            if (!did_initial_peek) {
+                did_initial_peek = true;
+                if (!k3_striped_io_peek(rl->ring, pf_comps, (uint16_t)pf_total_slots,
+                                        &pf_got, error, error_size)) {
+                    abort_ep();
+                    return false;
+                }
+                if (pf_got > 0u) {
+                    from_peek = true;
+                }
+            }
+            if (!from_peek) {
+                if (!k3_striped_io_wait(rl->ring, pf_comps, (uint16_t)pf_total_slots,
+                                        &pf_got, error, error_size)) {
+                    abort_ep();
+                    return false;
+                }
             }
             const double tw1 = rlens_now_s();
-            rl->stats.pf_wait_s += (tw1 - tw0);
+            if (!from_peek) {
+                rl->stats.pf_wait_s += (tw1 - tw0);
+            }
             for (uint16_t i = 0u; i < pf_got; i++) {
                 const uint16_t slot = pf_comps[i].slot;
                 const uint32_t comp_layer = (uint32_t)(pf_comps[i].user_data >> 8);
@@ -549,7 +741,10 @@ static bool ep_decode_moe_layer(
                     return false;
                 }
                 const uint8_t ir = pf_slot_issuer[slot];
-                if ((tw1 - t_match_start) < 0.00015) {
+                if (from_peek) {
+                    rl->stats.pf_ready_at_route++;
+                }
+                if (from_peek || (tw1 - t_match_start) < 0.00015) {
                     rl->stats.pf_done_before_demand++;
                     if (ir < 3u) rl->stats.pf_rank_done[ir]++;
                 } else {
@@ -782,6 +977,7 @@ static bool ep_decode_moe_layer(
             abort_ep();
             return false;
         }
+        r1_rpc_inflight = false;
         if (engine->k3_profile) engine->prof_r1_wire_s += ep_now_s() - t_w0;
         for (uint32_t i = 0u; i < r1_task_count; ++i) {
             const uint32_t rank = r1_task_ranks[i];
@@ -818,6 +1014,7 @@ static bool ep_decode_moe_layer(
 
     if (plan_count > 0u &&
         !ergo_expert_cache_commit(engine->ep_tiered_cache, error, error_size)) {
+        abort_ep();
         return false;
     }
     for (uint32_t i = 0u; i < r1_task_count; ++i) {

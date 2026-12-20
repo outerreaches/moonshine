@@ -609,11 +609,163 @@ int test_causal_sparse_batch_equivalence(void) {
     return 0;
 }
 
+static int test_index_reduce_batch_equivalence(void) {
+    const uint32_t first_visible = 2049u;
+    const uint32_t query_count = 17u;
+    const uint32_t max_visible = first_visible + query_count - 1u;
+    const uint32_t heads = 32u;
+    const uint32_t dim = 128u;
+
+    std::vector<float> dots((size_t)query_count * heads * max_visible);
+    std::vector<hip_bfloat16> weights((size_t)query_count * heads);
+    for (size_t i = 0; i < dots.size(); i++) {
+        /* Include exact zeros and negative values to exercise ReLU and -0.0f paths. */
+        const uint32_t r = static_cast<uint32_t>(i % 11u);
+        dots[i] = (r == 0u) ? 0.0f : (r < 4u ? -0.5f * (float)r : (random_unit() * 4.0f - 1.5f));
+    }
+    for (size_t i = 0; i < weights.size(); i++) {
+        weights[i] = random_bf16(1.2f);
+    }
+
+    float *d_dots = nullptr, *d_ref_scores = nullptr, *d_batch_scores = nullptr;
+    hip_bfloat16 *d_weights = nullptr;
+    HIP_CHECK(hipMalloc(&d_dots, dots.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_weights, weights.size() * sizeof(hip_bfloat16)));
+    HIP_CHECK(hipMalloc(&d_ref_scores, (size_t)query_count * max_visible * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_batch_scores, (size_t)query_count * max_visible * sizeof(float)));
+    HIP_CHECK(hipMemset(d_ref_scores, 0, (size_t)query_count * max_visible * sizeof(float)));
+    HIP_CHECK(hipMemset(d_batch_scores, 0, (size_t)query_count * max_visible * sizeof(float)));
+    HIP_CHECK(hipMemcpy(d_dots, dots.data(), dots.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_weights, weights.data(), weights.size() * sizeof(hip_bfloat16), hipMemcpyHostToDevice));
+
+    /* Single-query reference expects contiguous [heads, vis] per query. */
+    std::vector<float> ref_flat((size_t)query_count * max_visible, 0.0f);
+    float *d_single_dots = nullptr, *d_single_out = nullptr;
+    HIP_CHECK(hipMalloc(&d_single_dots, (size_t)heads * max_visible * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_single_out, (size_t)max_visible * sizeof(float)));
+    for (uint32_t q = 0u; q < query_count; q++) {
+        const uint32_t vis = first_visible + q;
+        std::vector<float> q_dots((size_t)heads * vis);
+        for (uint32_t h = 0u; h < heads; h++) {
+            std::memcpy(q_dots.data() + (size_t)h * vis,
+                        dots.data() + ((size_t)q * heads + h) * max_visible,
+                        (size_t)vis * sizeof(float));
+        }
+        HIP_CHECK(hipMemcpy(d_single_dots, q_dots.data(),
+                            q_dots.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK(k31_dsa_index_reduce_f32(
+                  d_single_out, d_single_dots,
+                  d_weights + (size_t)q * heads,
+                  nullptr, nullptr, vis, heads, dim, nullptr),
+              "single-query index_reduce reference");
+        HIP_CHECK(hipMemcpy(ref_flat.data() + (size_t)q * max_visible,
+                            d_single_out, (size_t)vis * sizeof(float),
+                            hipMemcpyDeviceToHost));
+    }
+
+    CHECK(k31_dsa_index_reduce_batch_f32(
+              d_batch_scores, d_dots, d_weights, nullptr, nullptr,
+              first_visible, query_count, max_visible, heads, dim, nullptr),
+          "batched 32-head index_reduce launch");
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> batch_flat((size_t)query_count * max_visible);
+    HIP_CHECK(hipMemcpy(batch_flat.data(), d_batch_scores,
+                        batch_flat.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (uint32_t q = 0u; q < query_count; q++) {
+        const uint32_t vis = first_visible + q;
+        CHECK(std::memcmp(ref_flat.data() + (size_t)q * max_visible,
+                          batch_flat.data() + (size_t)q * max_visible,
+                          (size_t)vis * sizeof(float)) == 0,
+              "batched 32-head index_reduce differs bitwise from single-query");
+    }
+
+    HIP_CHECK(hipFree(d_single_out));
+    HIP_CHECK(hipFree(d_single_dots));
+    HIP_CHECK(hipFree(d_batch_scores));
+    HIP_CHECK(hipFree(d_ref_scores));
+    HIP_CHECK(hipFree(d_weights));
+    HIP_CHECK(hipFree(d_dots));
+    return 0;
+}
+
+static int test_topk_batch_equivalence(void) {
+    const uint32_t first_visible = 2049u;
+    const uint32_t query_count = 16u;
+    const uint32_t max_visible = first_visible + query_count - 1u;
+    const uint32_t top_k = 2048u;
+
+    std::vector<float> scores((size_t)query_count * max_visible, -INFINITY);
+    for (uint32_t q = 0u; q < query_count; q++) {
+        const uint32_t vis = first_visible + q;
+        for (uint32_t k = 0u; k < vis; k++) {
+            if (q == 1u) {
+                /* Heavy tie-breaking stress case */
+                scores[(size_t)q * max_visible + k] = static_cast<float>(k % 13u) - 6.0f;
+            } else if (q == 2u) {
+                /* Mix of ties and -INFINITY padding */
+                scores[(size_t)q * max_visible + k] =
+                    (k % 5u == 0u) ? -INFINITY : static_cast<float>(k % 19u);
+            } else {
+                scores[(size_t)q * max_visible + k] = random_unit() * 4.0f - 2.0f;
+            }
+        }
+    }
+
+    float *d_scores = nullptr;
+    uint32_t *d_batch_ids = nullptr;
+    uint32_t *d_single_ids = nullptr;
+    void *d_batch_ws = nullptr;
+    void *d_single_ws = nullptr;
+    size_t batch_ws_bytes = 0u, single_ws_bytes = 0u;
+    CHECK(k31_dsa_topk_batch_workspace_bytes(query_count, max_visible, nullptr, &batch_ws_bytes),
+          "query batched top-k workspace");
+    CHECK(k31_dsa_topk_workspace_bytes(max_visible, nullptr, &single_ws_bytes),
+          "query single top-k workspace");
+    HIP_CHECK(hipMalloc(&d_scores, scores.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_batch_ids, (size_t)query_count * top_k * sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&d_single_ids, (size_t)top_k * sizeof(uint32_t)));
+    HIP_CHECK(hipMalloc(&d_batch_ws, batch_ws_bytes));
+    HIP_CHECK(hipMalloc(&d_single_ws, single_ws_bytes));
+    HIP_CHECK(hipMemcpy(d_scores, scores.data(), scores.size() * sizeof(float), hipMemcpyHostToDevice));
+
+    CHECK(k31_dsa_topk_batch_f32(
+              d_batch_ids, d_scores, first_visible, query_count, max_visible,
+              top_k, d_batch_ws, batch_ws_bytes, nullptr),
+          "batched segmented top-k launch");
+    std::vector<uint32_t> batch_ids((size_t)query_count * top_k);
+    HIP_CHECK(hipMemcpy(batch_ids.data(), d_batch_ids,
+                        batch_ids.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+
+    std::vector<uint32_t> single_ids(top_k);
+    for (uint32_t q = 0u; q < query_count; q++) {
+        const uint32_t vis = first_visible + q;
+        CHECK(k31_dsa_topk_f32(
+                  d_single_ids, d_scores + (size_t)q * max_visible,
+                  vis, top_k, d_single_ws, single_ws_bytes, nullptr),
+              "single top-k reference");
+        HIP_CHECK(hipMemcpy(single_ids.data(), d_single_ids,
+                            (size_t)top_k * sizeof(uint32_t), hipMemcpyDeviceToHost));
+        CHECK(std::memcmp(single_ids.data(),
+                          batch_ids.data() + (size_t)q * top_k,
+                          (size_t)top_k * sizeof(uint32_t)) == 0,
+              "batched segmented top-k differs from single-query top-k");
+    }
+
+    HIP_CHECK(hipFree(d_single_ws));
+    HIP_CHECK(hipFree(d_batch_ws));
+    HIP_CHECK(hipFree(d_single_ids));
+    HIP_CHECK(hipFree(d_batch_ids));
+    HIP_CHECK(hipFree(d_scores));
+    return 0;
+}
+
 int main(void) {
     if (test_topk() != 0 || test_indexer() != 0 ||
         test_sparse_attention() != 0 ||
         test_decode_prefill_equivalence() != 0 ||
-        test_causal_sparse_batch_equivalence() != 0) return 1;
+        test_causal_sparse_batch_equivalence() != 0 ||
+        test_index_reduce_batch_equivalence() != 0 ||
+        test_topk_batch_equivalence() != 0) return 1;
     std::puts("PASS: K3.1 DSA top-k and sparse-attention ROCm primitives");
     return 0;
 }

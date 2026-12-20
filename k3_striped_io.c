@@ -243,6 +243,53 @@ static void push_ready(k3_striped_io *io, const k3_striped_io_done *item) {
     io->ready_count++;
 }
 
+static bool ingest_raw_completions(k3_striped_io *io,
+                                   const k3_io_completion *comps,
+                                   uint16_t got,
+                                   char *error,
+                                   size_t error_size) {
+    for (uint16_t i = 0u; i < got; ++i) {
+        const uint16_t slot = (uint16_t)comps[i].user_data;
+        if (slot >= io->slot_count || !io->slots[slot].active) {
+            striped_err(error, error_size, "striped_io completion for inactive slot");
+            return false;
+        }
+        const bool is_d1 = (comps[i].buffer_index >= io->slot_count);
+        striped_slot_state *st = &io->slots[slot];
+        const uint32_t min_need = is_d1 ? st->min_d1 : st->min_d0;
+        if (comps[i].result < 0) {
+            if (st->err_code == 0) st->err_code = comps[i].result;
+        } else {
+            const uint32_t got_b = (uint32_t)comps[i].result;
+            st->bytes_accum += got_b;
+            if (got_b < min_need && st->err_code == 0) {
+                st->err_code = -EIO;
+            }
+        }
+        if (--st->parts_left == 0u) {
+            k3_striped_io_done item;
+            item.slot = slot;
+            item.user_data = st->user_data;
+            item.bytes_read = st->bytes_accum;
+            item.result = (st->err_code != 0) ? st->err_code : (int32_t)st->bytes_accum;
+            st->active = false;
+            io->inflight_slots--;
+            push_ready(io, &item);
+        }
+    }
+    return true;
+}
+
+static uint16_t pop_ready(k3_striped_io *io, k3_striped_io_done *done, uint16_t capacity) {
+    uint16_t out_n = 0u;
+    while (io->ready_count > 0u && out_n < capacity) {
+        done[out_n++] = io->ready_q[io->ready_head];
+        io->ready_head = (uint16_t)((io->ready_head + 1u) % io->slot_count);
+        io->ready_count--;
+    }
+    return out_n;
+}
+
 bool k3_striped_io_wait(k3_striped_io *io,
                         k3_striped_io_done *done,
                         uint16_t capacity,
@@ -263,44 +310,39 @@ bool k3_striped_io_wait(k3_striped_io *io,
         if (!k3_io_uring_wait(io->ring, comps, 64u, &got, error, error_size)) {
             return false;
         }
-        for (uint16_t i = 0u; i < got; ++i) {
-            const uint16_t slot = (uint16_t)comps[i].user_data;
-            if (slot >= io->slot_count || !io->slots[slot].active) {
-                striped_err(error, error_size, "striped_io completion for inactive slot");
-                return false;
-            }
-            const bool is_d1 = (comps[i].buffer_index >= io->slot_count);
-            striped_slot_state *st = &io->slots[slot];
-            const uint32_t min_need = is_d1 ? st->min_d1 : st->min_d0;
-            if (comps[i].result < 0) {
-                if (st->err_code == 0) st->err_code = comps[i].result;
-            } else {
-                const uint32_t got_b = (uint32_t)comps[i].result;
-                st->bytes_accum += got_b;
-                if (got_b < min_need && st->err_code == 0) {
-                    st->err_code = -EIO;
-                }
-            }
-            if (--st->parts_left == 0u) {
-                k3_striped_io_done item;
-                item.slot = slot;
-                item.user_data = st->user_data;
-                item.bytes_read = st->bytes_accum;
-                item.result = (st->err_code != 0) ? st->err_code : (int32_t)st->bytes_accum;
-                st->active = false;
-                io->inflight_slots--;
-                push_ready(io, &item);
-            }
+        if (!ingest_raw_completions(io, comps, got, error, error_size)) {
+            return false;
         }
     }
 
-    uint16_t out_n = 0u;
-    while (io->ready_count > 0u && out_n < capacity) {
-        done[out_n++] = io->ready_q[io->ready_head];
-        io->ready_head = (uint16_t)((io->ready_head + 1u) % io->slot_count);
-        io->ready_count--;
+    *done_count = pop_ready(io, done, capacity);
+    return true;
+}
+
+bool k3_striped_io_peek(k3_striped_io *io,
+                        k3_striped_io_done *done,
+                        uint16_t capacity,
+                        uint16_t *done_count,
+                        char *error,
+                        size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (done_count) *done_count = 0u;
+    if (!io || !done || capacity == 0u || !done_count) {
+        striped_err(error, error_size, "invalid k3_striped_io_peek arguments");
+        return false;
     }
-    *done_count = out_n;
+    while (io->inflight_slots > 0u) {
+        k3_io_completion comps[64];
+        uint16_t got = 0u;
+        if (!k3_io_uring_peek(io->ring, comps, 64u, &got, error, error_size)) {
+            return false;
+        }
+        if (got == 0u) break;
+        if (!ingest_raw_completions(io, comps, got, error, error_size)) {
+            return false;
+        }
+    }
+    *done_count = pop_ready(io, done, capacity);
     return true;
 }
 

@@ -81,10 +81,15 @@ static void test_candidate_selection(void) {
     /* Mark #1 (ID 25) as resident; #2 (24), #3 (23), #4 (22) uncached */
     res[25] = 1u;
 
-    uint16_t out[K3_RLENS_MAX_QD] = {0};
+    uint16_t out[K3_RLENS_MAX_TOTAL_CANDS] = {0};
     uint32_t n = k3_rlens_select_candidates(raw, 1.0f, beff, rbias, res, 3u, 0.0f, out);
     assert(n == 3u);
     assert(out[0] == 24u && out[1] == 23u && out[2] == 22u);
+
+    /* Multi-rank candidate depth (up to K3_RLENS_MAX_TOTAL_CANDS = 6) */
+    n = k3_rlens_select_candidates(raw, 1.0f, beff, rbias, res, 5u, 0.0f, out);
+    assert(n == 5u);
+    assert(out[0] == 24u && out[1] == 23u && out[2] == 22u && out[3] == 21u && out[4] == 20u);
 
     /* Tight threshold filters out low-margin #16 (ID 10) while keeping top uncached */
     memset(res, 0, sizeof(res));

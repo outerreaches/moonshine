@@ -625,8 +625,30 @@ bool k3_tp_do_handshake(k3_tp_conn            *conn,
     }
     if (peer.magic != K3_TP_MAGIC || peer.version != K3_TP_VERSION) {
         tp_set_error(error, error_size,
-                     "k3_tp handshake bad magic/version: got 0x%llx v%u",
-                     (unsigned long long)peer.magic, peer.version);
+                     "k3_tp handshake bad magic/version: got 0x%llx v%u (expected v%u)",
+                     (unsigned long long)peer.magic, peer.version, K3_TP_VERSION);
+        return false;
+    }
+    if (local->version != K3_TP_VERSION) {
+        tp_set_error(error, error_size,
+                     "k3_tp handshake invalid local version %u (expected %u)",
+                     local->version, K3_TP_VERSION);
+        return false;
+    }
+    const uint32_t req_caps =
+        K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT;
+    if (local->max_prefill_tokens == 0u || local->max_prefill_rows == 0u ||
+        peer.max_prefill_tokens == 0u || peer.max_prefill_rows == 0u ||
+        local->max_prefill_rows < local->max_prefill_tokens ||
+        peer.max_prefill_rows < peer.max_prefill_tokens ||
+        (local->capabilities & req_caps) != req_caps ||
+        (peer.capabilities & req_caps) != req_caps) {
+        tp_set_error(error, error_size,
+                     "k3_tp handshake prefill capability mismatch "
+                     "(tokens=%u/%u rows=%u/%u caps=0x%x/0x%x)",
+                     local->max_prefill_tokens, peer.max_prefill_tokens,
+                     local->max_prefill_rows, peer.max_prefill_rows,
+                     local->capabilities, peer.capabilities);
         return false;
     }
     if (peer.role == local->role || (peer.role != 0u && peer.role != 1u)) {

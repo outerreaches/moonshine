@@ -491,6 +491,170 @@ int main(void) {
                output_count * sizeof(hip_bfloat16)) == 0;
     printf("  public batch API: %s direct strided fixture\n",
            api_exact ? "matches" : "DIFFERS FROM");
+
+    hip_bfloat16 *api_ref_output = (hip_bfloat16 *)malloc(
+        output_count * sizeof(hip_bfloat16));
+    if (!api_ref_output) {
+        fprintf(stderr, "FAIL: api_ref_output allocation\n");
+        return 1;
+    }
+
+    /* Verify public hybrid batch API (768..800 and 2017..2048) vs single-query API. */
+    bool hybrid_api_exact = true;
+    const uint32_t hybrid_starts[2] = { 768u, 2017u };
+    for (int hi = 0; hi < 2; hi++) {
+        const uint32_t first_tok = hybrid_starts[hi];
+        const uint32_t q_cnt = 32u;
+        const size_t h_out_cnt = (size_t)q_cnt * HEADS * LATENT;
+        for (uint32_t q = 0u; q < q_cnt; q++) {
+            if (!k3_rocm_blas_mla_attention_bf16(
+                    api_blas,
+                    (hip_bfloat16 *)d_loop_output + (uint64_t)q * HEADS * LATENT,
+                    d_loop_scores, d_loop_probabilities,
+                    (const hip_bfloat16 *)d_queries + (uint64_t)q * HEADS * CACHE_DIM,
+                    d_cache, HEADS, first_tok + q, NULL)) {
+                fprintf(stderr, "FAIL: single-query MLA reference at %u\n", first_tok + q);
+                return 1;
+            }
+        }
+        if (!k3_rocm_blas_mla_attention_hybrid_batch_bf16(
+                api_blas, d_batch_output, d_batch_scores, d_batch_probabilities,
+                d_queries, d_cache, HEADS, first_tok, q_cnt, NULL)) {
+            fprintf(stderr, "FAIL: public hybrid batch API at %u\n", first_tok);
+            return 1;
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        HIP_CHECK(hipMemcpy(api_ref_output, d_loop_output,
+                            h_out_cnt * sizeof(hip_bfloat16), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(repeat_output, d_batch_output,
+                            h_out_cnt * sizeof(hip_bfloat16), hipMemcpyDeviceToHost));
+        uint64_t mm = 0u;
+        float ma = 0.0f;
+        compare_bf16(api_ref_output, repeat_output, h_out_cnt, &mm, &ma);
+        printf("  public hybrid API [%u..%u]: %llu/%zu mismatches, max_abs %.9g\n",
+               first_tok, first_tok + q_cnt - 1u, (unsigned long long)mm, h_out_cnt, ma);
+        if (mm != 0u) hybrid_api_exact = false;
+    }
+
+    /* Verify public gathered batch API (constant selected_count=2048) vs single-query API. */
+    bool gathered_api_exact = true;
+    {
+        const uint32_t sel_cnt = 2048u;
+        const uint32_t q_cnt = 16u;
+        const size_t g_cache_elems = (size_t)q_cnt * sel_cnt * CACHE_DIM;
+        const size_t g_out_elems = (size_t)q_cnt * HEADS * LATENT;
+        void *d_gcache = NULL;
+        HIP_CHECK(hipMalloc(&d_gcache, g_cache_elems * sizeof(hip_bfloat16)));
+        hipLaunchKernelGGL(fill_bf16,
+                           dim3((g_cache_elems + THREADS - 1u) / THREADS),
+                           dim3(THREADS), 0, 0,
+                           (hip_bfloat16 *)d_gcache, g_cache_elems,
+                           UINT32_C(0x6b336763));
+        HIP_CHECK(hipGetLastError());
+        for (uint32_t q = 0u; q < q_cnt; q++) {
+            if (!k3_rocm_blas_mla_attention_bf16(
+                    api_blas,
+                    (hip_bfloat16 *)d_loop_output + (uint64_t)q * HEADS * LATENT,
+                    d_loop_scores, d_loop_probabilities,
+                    (const hip_bfloat16 *)d_queries + (uint64_t)q * HEADS * CACHE_DIM,
+                    (const hip_bfloat16 *)d_gcache + (uint64_t)q * sel_cnt * CACHE_DIM,
+                    HEADS, sel_cnt, NULL)) {
+                fprintf(stderr, "FAIL: single-query gathered MLA ref\n");
+                return 1;
+            }
+        }
+        if (!k3_rocm_blas_mla_attention_gathered_batch_bf16(
+                api_blas, d_batch_output, d_batch_scores, d_batch_probabilities,
+                d_queries, d_gcache, HEADS, sel_cnt, q_cnt, NULL)) {
+            fprintf(stderr, "FAIL: public gathered batch API\n");
+            return 1;
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        HIP_CHECK(hipMemcpy(api_ref_output, d_loop_output,
+                            g_out_elems * sizeof(hip_bfloat16), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(repeat_output, d_batch_output,
+                            g_out_elems * sizeof(hip_bfloat16), hipMemcpyDeviceToHost));
+        uint64_t mm = 0u;
+        float ma = 0.0f;
+        compare_bf16(api_ref_output, repeat_output, g_out_elems, &mm, &ma);
+        printf("  public gathered API (K=%u, Q=%u): %llu/%zu mismatches, max_abs %.9g\n",
+               sel_cnt, q_cnt, (unsigned long long)mm, g_out_elems, ma);
+        if (mm != 0u) gathered_api_exact = false;
+        HIP_CHECK(hipFree(d_gcache));
+    }
+    free(api_ref_output);
+
+    /* Verify strided-batched F32 indexer GEMM across 2K, 4K, and 8K vs single-query. */
+    bool indexer_gemm_exact = true;
+    const uint32_t idx_starts[3] = { 2049u, 4096u, 8161u };
+    for (int ii = 0; ii < 3; ii++) {
+        const uint32_t first_vis = idx_starts[ii];
+        const uint32_t q_cnt = 32u;
+        const uint32_t max_vis = first_vis + q_cnt - 1u;
+        const uint32_t idx_heads = 32u;
+        const uint32_t idx_dim = 128u;
+        void *d_idx_keys = NULL, *d_idx_q = NULL, *d_idx_batch = NULL, *d_idx_single = NULL;
+        HIP_CHECK(hipMalloc(&d_idx_keys, (size_t)max_vis * idx_dim * sizeof(hip_bfloat16)));
+        HIP_CHECK(hipMalloc(&d_idx_q, (size_t)q_cnt * idx_heads * idx_dim * sizeof(hip_bfloat16)));
+        HIP_CHECK(hipMalloc(&d_idx_batch, (size_t)q_cnt * idx_heads * max_vis * sizeof(float)));
+        HIP_CHECK(hipMalloc(&d_idx_single, (size_t)idx_heads * max_vis * sizeof(float)));
+        hipLaunchKernelGGL(fill_bf16,
+                           dim3(((size_t)max_vis * idx_dim + THREADS - 1u) / THREADS),
+                           dim3(THREADS), 0, 0,
+                           (hip_bfloat16 *)d_idx_keys, (size_t)max_vis * idx_dim,
+                           UINT32_C(0x6964786b));
+        hipLaunchKernelGGL(fill_bf16,
+                           dim3(((size_t)q_cnt * idx_heads * idx_dim + THREADS - 1u) / THREADS),
+                           dim3(THREADS), 0, 0,
+                           (hip_bfloat16 *)d_idx_q, (size_t)q_cnt * idx_heads * idx_dim,
+                           UINT32_C(0x69647871));
+        if (!k3_rocm_blas_bf16_gemm_f32_strided_batched(
+                api_blas, d_idx_batch, d_idx_keys, d_idx_q,
+                q_cnt, idx_heads, max_vis, idx_dim, NULL)) {
+            fprintf(stderr, "FAIL: strided-batched indexer GEMM\n");
+            return 1;
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        float *h_batch = (float *)malloc((size_t)q_cnt * idx_heads * max_vis * sizeof(float));
+        float *h_single = (float *)malloc((size_t)idx_heads * max_vis * sizeof(float));
+        HIP_CHECK(hipMemcpy(h_batch, d_idx_batch,
+                            (size_t)q_cnt * idx_heads * max_vis * sizeof(float),
+                            hipMemcpyDeviceToHost));
+        uint64_t idx_mm = 0u;
+        float idx_ma = 0.0f;
+        for (uint32_t q = 0u; q < q_cnt; q++) {
+            const uint32_t vis = first_vis + q;
+            if (!k3_rocm_blas_bf16_gemm_f32(
+                    api_blas, d_idx_single, d_idx_keys,
+                    (const hip_bfloat16 *)d_idx_q + (uint64_t)q * idx_heads * idx_dim,
+                    idx_heads, vis, idx_dim, NULL)) {
+                fprintf(stderr, "FAIL: single indexer GEMM\n");
+                return 1;
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            HIP_CHECK(hipMemcpy(h_single, d_idx_single,
+                                (size_t)idx_heads * vis * sizeof(float),
+                                hipMemcpyDeviceToHost));
+            for (uint32_t h = 0u; h < idx_heads; h++) {
+                const float *srow = h_single + (size_t)h * vis;
+                const float *brow = h_batch + ((size_t)q * idx_heads + h) * max_vis;
+                for (uint32_t k = 0u; k < vis; k++) {
+                    float d = fabsf(srow[k] - brow[k]);
+                    if (d != 0.0f) idx_mm++;
+                    if (d > idx_ma) idx_ma = d;
+                }
+            }
+        }
+        printf("  indexer strided GEMM [%u..%u]: %llu mismatches, max_abs %.9g\n",
+               first_vis, max_vis, (unsigned long long)idx_mm, idx_ma);
+        if (idx_mm != 0u) indexer_gemm_exact = false;
+        free(h_single);
+        free(h_batch);
+        HIP_CHECK(hipFree(d_idx_single));
+        HIP_CHECK(hipFree(d_idx_batch));
+        HIP_CHECK(hipFree(d_idx_q));
+        HIP_CHECK(hipFree(d_idx_keys));
+    }
     k3_rocm_blas_context_destroy(api_blas);
 
     float hybrid_ms = time_path(handle, run_hybrid,
@@ -565,6 +729,7 @@ int main(void) {
     HIP_CHECK(hipFree(d_cache));
     BLAS_CHECK(hipblasDestroy(handle));
     if (score_mismatches != 0u || hybrid_mismatches != 0u || !api_exact ||
+        !hybrid_api_exact || !gathered_api_exact || !indexer_gemm_exact ||
         !repeatable || !atomics_same ||
         locked_atomics != HIPBLAS_ATOMICS_NOT_ALLOWED) {
         fprintf(stderr, "K3 MLA batch determinism: FAIL\n");

@@ -280,6 +280,16 @@ struct k3_engine {
     /* Optional EP=2 (exclusive 2-tier L1+L2 global DLFU + dual/quad-NVMe) */
     bool ep_enabled;
     bool ep_r1_has_mzg2;
+    bool ep_r1_has_prefetch;
+    bool ep_link_desynced;
+    bool ep_has_peer1;
+    double ep_default_dlfu_hl;
+    char ep_peer0_host[128];
+    char ep_peer1_host[128];
+    uint16_t ep_peer0_port;
+    uint16_t ep_peer1_port;
+    uint32_t ep_max_prefill_tokens;
+    uint32_t ep_max_prefill_rows;
     bool k3_profile;
     double prof_attn_router_s;
     double prof_rdown_s;
@@ -338,6 +348,8 @@ static uint64_t engine_model_layout_crc64(
 static bool rollback_decode_diagnostics_capture(k3_engine *engine);
 static bool rollback_prefill_diagnostics_capture(k3_engine *engine);
 static void ep_destroy(k3_engine *engine);
+static void ep_mark_link_desynced(k3_engine *engine);
+static bool ep_reconnect(k3_engine *engine, char *error, size_t error_size);
 static bool ep_init_optional(k3_engine *engine,
                              uint16_t local_slots_per_layer,
                              char *error,
@@ -2643,6 +2655,8 @@ static bool decode_routed_layer(
         rl->stats.demand_misses += miss_count;
         rl->stats.demand_read_bytes += physical_read_bytes;
         if (rl->cfg.parity_hash) {
+            rl->stats.route_ids_fnv64 = rlens_fnv64_update(
+                rl->stats.route_ids_fnv64, expert_ids, sizeof(expert_ids));
             rl->stats.route_fnv64 = rlens_fnv64_update(
                 rl->stats.route_fnv64, expert_ids, sizeof(expert_ids));
             rl->stats.route_fnv64 = rlens_fnv64_update(
@@ -2791,17 +2805,34 @@ static bool decode_routed_layer(
     if (pf_matched_remaining > 0u) {
         const double t_match_start = rlens_now_s();
         const uint32_t pf_total_slots = 2u * rl->alloc_qd;
+        bool did_initial_peek = false;
         while (pf_matched_remaining > 0u) {
             k3_striped_io_done pf_comps[2u * K3_RLENS_MAX_QD];
             uint16_t pf_got = 0u;
+            bool from_peek = false;
             const double tw0 = rlens_now_s();
-            if (!k3_striped_io_wait(rl->ring, pf_comps, (uint16_t)pf_total_slots,
-                                    &pf_got, error, error_size)) {
-                abort_layer_moe(engine, cache_layer);
-                return false;
+            if (!did_initial_peek) {
+                did_initial_peek = true;
+                if (!k3_striped_io_peek(rl->ring, pf_comps, (uint16_t)pf_total_slots,
+                                        &pf_got, error, error_size)) {
+                    abort_layer_moe(engine, cache_layer);
+                    return false;
+                }
+                if (pf_got > 0u) {
+                    from_peek = true;
+                }
+            }
+            if (!from_peek) {
+                if (!k3_striped_io_wait(rl->ring, pf_comps, (uint16_t)pf_total_slots,
+                                        &pf_got, error, error_size)) {
+                    abort_layer_moe(engine, cache_layer);
+                    return false;
+                }
             }
             const double tw1 = rlens_now_s();
-            rl->stats.pf_wait_s += (tw1 - tw0);
+            if (!from_peek) {
+                rl->stats.pf_wait_s += (tw1 - tw0);
+            }
             for (uint16_t i = 0u; i < pf_got; i++) {
                 const uint16_t slot = pf_comps[i].slot;
                 const uint32_t comp_layer = (uint32_t)(pf_comps[i].user_data >> 8);
@@ -2821,7 +2852,10 @@ static bool decode_routed_layer(
                     return false;
                 }
                 const uint8_t ir = pf_slot_issuer[slot];
-                if ((tw1 - t_match_start) < 0.00015) {
+                if (from_peek) {
+                    rl->stats.pf_ready_at_route++;
+                }
+                if (from_peek || (tw1 - t_match_start) < 0.00015) {
                     rl->stats.pf_done_before_demand++;
                     if (ir < 3u) rl->stats.pf_rank_done[ir]++;
                 } else {
@@ -3399,15 +3433,21 @@ extern "C" bool k3_engine_decode_greedy(
         return false;
     }
     hipError_t status = hipStreamSynchronize(NULL);
-    if (status == hipSuccess && engine->rlens && engine->rlens->cfg.parity_hash &&
-        engine->rlens->parity_logits_host) {
-        if (hipMemcpy(engine->rlens->parity_logits_host, engine->logits,
-                      (size_t)K3_ENGINE_VOCAB * sizeof(uint16_t),
-                      hipMemcpyDeviceToHost) == hipSuccess) {
+    if (status == hipSuccess && engine->rlens && engine->rlens->cfg.parity_hash) {
+        if (!engine->rlens->parity_logits_host) {
+            engine_error(error, error_size,
+                         "K3 parity logits host buffer is not allocated");
+            return false;
+        }
+        status = hipMemcpy(engine->rlens->parity_logits_host, engine->logits,
+                           (size_t)K3_ENGINE_VOCAB * sizeof(uint16_t),
+                           hipMemcpyDeviceToHost);
+        if (status == hipSuccess) {
             engine->rlens->stats.logit_fnv64 = rlens_fnv64_update(
                 engine->rlens->stats.logit_fnv64,
                 engine->rlens->parity_logits_host,
                 (size_t)K3_ENGINE_VOCAB * sizeof(uint16_t));
+            engine->rlens->stats.logit_hash_count++;
         }
     }
     if (status != hipSuccess) {
@@ -4048,6 +4088,11 @@ extern "C" bool k3_engine_forward_token(
                      "invalid K3 token-forward request");
         return false;
     }
+    if (engine->ep_enabled && engine->ep_link_desynced) {
+        engine_error(error, error_size,
+                     "EP=2 peer link desynced after prior failure; reset or recreate engine");
+        return false;
+    }
     if (!k3_engine_load_embedding(
             engine, input_token, engine->token_buffer[0],
             error, error_size) ||
@@ -4082,7 +4127,18 @@ extern "C" bool k3_engine_forward_token(
 
 extern "C" bool k3_engine_set_cache_dlfu(k3_engine *engine, float half_life) {
     if (!engine || !engine->cache_policy) return false;
-    return k3_expert_cache_set_dlfu(engine->cache_policy, half_life);
+    if (!k3_expert_cache_set_dlfu(engine->cache_policy, half_life)) {
+        return false;
+    }
+    if (engine->ep_tiered_cache) {
+        const double eff_hl =
+            (half_life > 0.0f) ? (double)half_life :
+            (engine->ep_default_dlfu_hl > 0.0 ? engine->ep_default_dlfu_hl : 16.0);
+        if (!ergo_expert_cache_set_half_life(engine->ep_tiered_cache, eff_hl)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 extern "C" bool k3_engine_reset_state(
@@ -4132,6 +4188,15 @@ extern "C" bool k3_engine_reset_state(
             hipGetErrorString(status));
         return false;
     }
+    if (engine->ep_enabled && engine->ep_link_desynced) {
+        /* A prior EP=2 RPC or receive aborted mid-flight; reconnect cleanly and
+         * reset both tiers before allowing reuse so stale wire bytes or L2 slots
+         * can never leak into a subsequent request. */
+        if (!ep_reconnect(engine, error, error_size)) {
+            return false;
+        }
+        clear_expert_cache = true;
+    }
     if (clear_expert_cache) {
         for (uint16_t layer = 0u;
              layer < K3_ENGINE_MOE_LAYERS; layer++) {
@@ -4145,17 +4210,31 @@ extern "C" bool k3_engine_reset_state(
         }
         if (engine->ep_enabled && engine->ep_tiered_cache) {
             ep_drain_fill_acks(engine);
+            ergo_expert_cache_abort(engine->ep_tiered_cache);
             if (!ergo_expert_cache_reset(engine->ep_tiered_cache, error, error_size)) {
                 return false;
             }
+            engine->ep_pending_fills = 0u;
+            memset(engine->ep_fill_slots, 0, sizeof(engine->ep_fill_slots));
             k3_tp_msg_hdr mh;
             memset(&mh, 0, sizeof(mh));
             mh.cmd = K3_TP_CMD_RESET_CACHE;
             uint32_t ack = 0u;
             if (!k3_tp_send_all(engine->ep_conn.fd0, &mh, sizeof(mh), error, error_size) ||
                 !k3_tp_recv_all(engine->ep_conn.fd0, &ack, sizeof(ack), error, error_size)) {
+                ep_mark_link_desynced(engine);
                 return false;
             }
+        }
+    } else if (engine->ep_enabled && engine->ep_r1_has_prefetch) {
+        k3_tp_msg_hdr mh;
+        memset(&mh, 0, sizeof(mh));
+        mh.cmd = K3_TP_CMD_PING;
+        uint32_t ack = 0u;
+        if (!k3_tp_send_all(engine->ep_conn.fd0, &mh, sizeof(mh), error, error_size) ||
+            !k3_tp_recv_all(engine->ep_conn.fd0, &ack, sizeof(ack), error, error_size)) {
+            ep_mark_link_desynced(engine);
+            return false;
         }
     }
     engine->decoded_layers = 0u;

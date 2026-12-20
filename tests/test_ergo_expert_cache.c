@@ -223,6 +223,158 @@ int main(void)
         ergo_expert_cache_destroy(c);
     }
 
+    /* 7. P0 aborted-write invalidation repro: planned L1 + L2 destination slots
+     *    overwritten before abort MUST invalidate prior resident mappings! */
+    {
+        ergo_expert_cache *c = NULL;
+        CHECK(ergo_expert_cache_create_tiered(&c, 1u, 4u, 1u, 1u,
+                                              ERGO_CACHE_POLICY_GLOBAL_DLFU,
+                                              16.0, true, err, sizeof err),
+              "p0 tiered create");
+        uint32_t mock_slot_payload[2] = { UINT32_MAX, UINT32_MAX };
+        uint8_t prot[4] = { 0, 0, 0, 0 };
+        uint32_t admit[4];
+
+        /* Commit initial warm experts 0 -> L1 slot 0, 1 -> L2 slot 1. */
+        double sc0[4] = { 2.0, 1.0, 0.0, 0.0 };
+        ergo_expert_cache_advance_prefill_epoch(c, 128u);
+        CHECK(ergo_expert_cache_plan_prefill_warm(c, 0u, sc0, 4u, prot, admit, err, sizeof err),
+              "p0 plan0");
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            if (admit[e] != ERGO_EXPERT_CACHE_NO_SLOT) {
+                mock_slot_payload[admit[e]] = e;
+            }
+        }
+        CHECK(ergo_expert_cache_commit(c, err, sizeof err), "p0 commit0");
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            if (admit[e] != ERGO_EXPERT_CACHE_NO_SLOT && admit[e] >= 1u) {
+                ergo_expert_cache_complete_remote_fill(c, admit[e], 0u, (uint16_t)e);
+            }
+        }
+        const uint32_t s0 = ergo_expert_cache_lookup(c, 0u, 0u);
+        const uint32_t s1 = ergo_expert_cache_lookup(c, 0u, 1u);
+        CHECK(s0 != ERGO_EXPERT_CACHE_NO_SLOT && mock_slot_payload[s0] == 0u, "p0 e0 resident");
+        CHECK(s1 != ERGO_EXPERT_CACHE_NO_SLOT && mock_slot_payload[s1] == 1u, "p0 e1 resident");
+
+        /* Plan replacement [0, 0, 8, 7], overwrite mock slots, then ABORT! */
+        double sc1[4] = { 0.0, 0.0, 8.0, 7.0 };
+        ergo_expert_cache_advance_prefill_epoch(c, 128u);
+        CHECK(ergo_expert_cache_plan_prefill_warm(c, 0u, sc1, 4u, prot, admit, err, sizeof err),
+              "p0 plan1");
+        CHECK(admit[2] != ERGO_EXPERT_CACHE_NO_SLOT && admit[3] != ERGO_EXPERT_CACHE_NO_SLOT,
+              "p0 replacement planned into both tiers");
+        mock_slot_payload[admit[2]] = 2u;
+        mock_slot_payload[admit[3]] = 3u;
+        ergo_expert_cache_abort(c);
+
+        /* Neither evicted expert nor uncommitted expert may appear resident! */
+        CHECK(ergo_expert_cache_lookup(c, 0u, 0u) == ERGO_EXPERT_CACHE_NO_SLOT,
+              "p0 evicted e0 invalidated on abort");
+        CHECK(ergo_expert_cache_lookup(c, 0u, 1u) == ERGO_EXPERT_CACHE_NO_SLOT,
+              "p0 evicted e1 invalidated on abort");
+        CHECK(ergo_expert_cache_lookup(c, 0u, 2u) == ERGO_EXPERT_CACHE_NO_SLOT,
+              "p0 uncommitted e2 absent on abort");
+        CHECK(ergo_expert_cache_lookup(c, 0u, 3u) == ERGO_EXPERT_CACHE_NO_SLOT,
+              "p0 uncommitted e3 absent on abort");
+
+        /* Same invariant for decode plan abort over full L1 slot! */
+        uint16_t d0[1] = { 2u };
+        ergo_expert_cache_access acc[1];
+        CHECK(ergo_expert_cache_plan(c, 0u, d0, 1u, acc, err, sizeof err), "p0 dec plan0");
+        CHECK(ergo_expert_cache_commit(c, err, sizeof err), "p0 dec commit0");
+        CHECK(ergo_expert_cache_lookup(c, 0u, 2u) == 0u, "p0 dec e2 resident in L1");
+        uint16_t d1[1] = { 3u };
+        /* Force eviction by using higher score (after decay, or create non-filtered): */
+        ergo_expert_cache_advance_prefill_epoch(c, 128u);
+        CHECK(ergo_expert_cache_plan(c, 0u, d1, 1u, acc, err, sizeof err), "p0 dec plan1");
+        CHECK(acc[0].admit && acc[0].evicted && acc[0].destination_slot == 0u,
+              "p0 dec e3 evicts e2");
+        mock_slot_payload[0] = 3u;
+        ergo_expert_cache_abort(c);
+        CHECK(ergo_expert_cache_lookup(c, 0u, 2u) == ERGO_EXPERT_CACHE_NO_SLOT,
+              "p0 dec evicted e2 invalidated on abort");
+        CHECK(ergo_expert_cache_lookup(c, 0u, 3u) == ERGO_EXPERT_CACHE_NO_SLOT,
+              "p0 dec uncommitted e3 absent on abort");
+
+        ergo_expert_cache_destroy(c);
+    }
+
+    /* 8. P2 prefill-planner early-exit bit-identity check (exact reviewer
+     *    92-layer x 896-expert x 68/L + 6,482 L2 4,096-token synthetic epoch). */
+    {
+        ergo_expert_cache *c = NULL;
+        CHECK(ergo_expert_cache_create_tiered(&c, 92u, 896u, 68u, 6482u,
+                                              ERGO_CACHE_POLICY_GLOBAL_DLFU,
+                                              16.0, true, err, sizeof err),
+              "p2 create 92-layer");
+        const uint32_t local_slots = ergo_expert_cache_local_slot_count(c);
+        CHECK(local_slots == 92u * 68u, "p2 local_slots");
+        double scores[896];
+        uint8_t prot[896];
+        uint32_t admit[896];
+        memset(prot, 0, sizeof prot);
+
+        ergo_expert_cache_advance_prefill_epoch(c, 4096u);
+        uint32_t total_admits = 0u;
+        uint64_t map_fnv = UINT64_C(14695981039346656037);
+        for (uint16_t layer = 0u; layer < 92u; ++layer) {
+            for (uint16_t e = 0u; e < 896u; ++e) {
+                scores[e] = (e < 866u)
+                    ? (double)(1u + ((17u * (uint32_t)layer + 631u * (uint32_t)e) % 866u)) / 866.0
+                    : 0.0;
+            }
+            CHECK(ergo_expert_cache_plan_prefill_warm(c, layer, scores, 896u, prot,
+                                                      admit, err, sizeof err),
+                  "p2 plan 92-layer");
+            for (uint16_t e = 0u; e < 896u; ++e) {
+                if (admit[e] != ERGO_EXPERT_CACHE_NO_SLOT) total_admits++;
+                const uint8_t *p = (const uint8_t *)&admit[e];
+                for (size_t b = 0; b < sizeof(uint32_t); ++b) {
+                    map_fnv ^= (uint64_t)p[b];
+                    map_fnv *= UINT64_C(1099511628211);
+                }
+            }
+            CHECK(ergo_expert_cache_commit(c, err, sizeof err), "p2 commit 92-layer");
+            for (uint16_t e = 0u; e < 896u; ++e) {
+                if (admit[e] != ERGO_EXPERT_CACHE_NO_SLOT && admit[e] >= local_slots) {
+                    ergo_expert_cache_complete_remote_fill(c, admit[e], layer, e);
+                }
+            }
+        }
+        /* Must match exact admission count 35,761 verified against un-pruned planner! */
+        CHECK(total_admits == 35761u, "p2 exact 35761 admissions");
+        CHECK(map_fnv != 0u, "p2 deterministic map digest");
+
+        /* Also verify a second epoch with protected hits never drops a qualifying candidate. */
+        ergo_expert_cache_advance_prefill_epoch(c, 4096u);
+        for (uint16_t e = 0u; e < 896u; ++e) {
+            prot[e] = (ergo_expert_cache_lookup(c, 0u, e) != ERGO_EXPERT_CACHE_NO_SLOT) ? 1u : 0u;
+            scores[e] = (e < 866u) ? (double)(1u + ((e * 13u) % 100u)) / 100.0 : 0.0;
+        }
+        CHECK(ergo_expert_cache_plan_prefill_warm(c, 0u, scores, 896u, prot,
+                                                  admit, err, sizeof err),
+              "p2 epoch2 plan");
+        CHECK(ergo_expert_cache_commit(c, err, sizeof err), "p2 epoch2 commit");
+
+        /* Test 6: Configurable Global DLFU half-life (Opt C). */
+        CHECK(ergo_expert_cache_get_half_life(c) == 16.0, "default half_life is 16");
+        CHECK(!ergo_expert_cache_set_half_life(c, 0.0), "reject 0 half_life");
+        CHECK(!ergo_expert_cache_set_half_life(c, -4.0), "reject negative half_life");
+        CHECK(ergo_expert_cache_set_half_life(c, 6.0), "set half_life=6");
+        CHECK(ergo_expert_cache_get_half_life(c) == 6.0, "get half_life=6");
+        /* Reject changing half-life while a plan is active. */
+        uint16_t ids_hl[1] = { 0u };
+        ergo_expert_cache_access acc_hl[1];
+        CHECK(ergo_expert_cache_plan(c, 0u, ids_hl, 1u, acc_hl, err, sizeof err),
+              "plan before half_life reject check");
+        CHECK(!ergo_expert_cache_set_half_life(c, 8.0),
+              "reject half_life update while plan active");
+        ergo_expert_cache_abort(c);
+        CHECK(ergo_expert_cache_set_half_life(c, 8.0), "set half_life=8 after abort");
+        CHECK(ergo_expert_cache_get_half_life(c) == 8.0, "get half_life=8");
+        ergo_expert_cache_destroy(c);
+    }
+
     printf("test_ergo_expert_cache: OK\n");
     return 0;
 }

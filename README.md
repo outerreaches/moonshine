@@ -728,24 +728,62 @@ The experimental KDA BLAS backend passed the same 8K retrieval and reduced total
 prefill 1,068.850 → 809.570 seconds. It remains opt-in pending numerical/state
 qualification; use `MOONSHINE_RETRIEVAL_BACKEND=kda-blas` to reproduce it.
 
-### Bit-exact K3.1 prefill scaling (single-node and two-node `EP=2`)
+### Bit-exact K3.1 prefill scaling and two-node `EP=2` (decode + prefill)
 
 Layer-major prefill streams the unique expert union once per layer, so throughput
 scales strongly with prompt length as the bounded `<= 896`-expert/layer I/O cost
 amortizes across more tokens. With persistent-register 3-barrier KDA sequence
-scanning, strict-order Wave32 multi-wave MLA/DSA reductions, batched causal
-sparse attention, async 8-slot `io_uring` + mapped CSR route indexing, and
-wave-batched `EP=2` prefill (`<= 8,192` tokens, `16,384`-row waves, concurrent
-USB4 receive overlap, and `> 32`-row WMMA slice parity), live `gfx1151` sweeps
-(`ctx=8192`, `Q8`, `VmSwap = 0 kB`, 100% bit-exact across all 5 causal state
-digests and greedy logits) measure:
+scanning, strict-order Wave32 multi-wave MLA/DSA reductions, zero-allocation
+batched DSA attention across all regimes (`<768` causal sparse, `768..2,048`
+hybrid causal batch, `>2,048` strided-batched indexer + Wave32 0-barrier reduce
++ `DeviceSegmentedRadixSort` + constant-K gathered attention), async 8-slot
+`io_uring` + mapped CSR route indexing, and `K3_TP_VERSION=2` wave-batched `EP=2`
+prefill (`<= 8,192` tokens, `16,384`-row waves, `byte_row` wave balancing,
+concurrent USB4 receive overlap, `> 32`-row WMMA slice parity, and fail-closed
+cache-abort invalidation + link-desync recovery), live `gfx1151` sweeps
+(`Q8`, `VmSwap = 0 kB`, 100% `EXACT_5/5` across all 5 causal state digests and
+exact winning greedy BF16 logit bits) measure:
 
-| Prompt tokens | Unique/L | Sparky `1× 9100 PRO` (`30/L`) | Gorgon `1× 990 PRO` (`72/L`, perf) | Two-Node `EP=2` (`68/L` + `6,482` L2) |
+| Prompt tokens | Unique/L | Sparky `1× 9100 PRO` (`30/L`, ctx 8K) | Gorgon `1× 990 PRO` (`72/L`, perf, ctx 8K) | Two-Node `EP=2` (`68/L` or `64/L` + `~6.6K` L2) |
 |---:|---:|---:|---:|---:|
-| `128` | `425.0` | `85.73s` (`1.49 t/s`) | `85.81s` (`1.49 t/s`) | `45.61s` (`2.81 t/s`) |
-| `512` | `694.6` | `146.06s` (`3.51 t/s`) | `146.69s` (`3.49 t/s`) | `81.98s` (`6.25 t/s`) |
-| `2,048` | `828.6` | `195.20s` (`10.49 t/s`, `+12.5%`) | `198.01s` (`10.34 t/s`, `+13.3%`) | `123.91s` (`16.53 t/s`, `+80.1%`) |
-| `4,096` | `866.2` | `234.60s` (`17.46 t/s`, `+18.9%`) | `240.27s` (`17.05 t/s`, `+19.7%`) | `168.07s` (`24.37 t/s`, `+71.1%`) |
+| `128` | `425.0` | `85.73s` (`1.49 t/s`) | `85.81s` (`1.49 t/s`) | `45.61s` (`2.81 t/s`, `1.88×` vs 1-node) |
+| `512` | `694.6` | `146.06s` (`3.51 t/s`) | `146.69s` (`3.49 t/s`) | `68.28s` (`7.50 t/s` synthetic) / `81.98s` (`6.25 t/s` prose) |
+| `2,048` | `828.6` | `195.20s` (`10.49 t/s`, `+12.5%`) | `198.01s` (`10.34 t/s`, `+13.3%`) | `123.91s` (`16.53 t/s` prose, `1.60×` vs 1-node opt) / `114.08s` (`17.95 t/s` synth) |
+| `4,096` | `866.2` | `234.60s` (`17.46 t/s`, `+18.9%`) | `240.27s` (`17.05 t/s`, `+19.7%`) | `168.07s` (`24.37 t/s` prose, `1.43×` vs 1-node opt) / `157.49s` (`26.01 t/s` synth, `+2.1%` vs pre-Opt-A/B) |
+| `8,192` | `781.9` | — | — | **`238.29s` (`34.38 t/s`, `+7.3%` vs `255.65s` pre-Opt-A/B: `mla 63.11→51.42s` `-18.5%`, `stream 127.11→121.22s` `-4.6%`, `waves 442→411`, `64/L`, ctx 10K)** |
+
+*Notes:* Pre-wave-batching `EP=2` fell back to single-node `1× NVMe` above `512`
+tokens (so the `+80.1%` at 2K and `+71.1%` at 4K vs prior `EP=2` reflect restoring
+distributed `EP=2` execution above 512 tokens; vs optimized single-node Gorgon the
+two-node speedup is `1.60×` at 2K and `1.43×` at 4K). Prefill parity compares all
+5 causal state digests and the winning greedy token/logit bits; decode parity in
+`k3_rlens_bench` additionally hashes the full `163,840`-element BF16 logit vector
+at every step (`l_cnt == n_tokens`).
+
+#### Two-node `EP=2` real-prefill decode & parallel Rank-0 + Rank-1 Residual R-Lens
+
+With `K3_TP_CAP_R1_PREFETCH` enabled (`24`-byte zero-reply `K3_TP_CMD_MOE_PREFETCH`
+into a disjoint 2-bank `pf_ring` on Rank 1, `MOONSHINE_RLENS_R1_QD=1|2`, Global
+DLFU half-life verified unimodal peak at `MOONSHINE_EP_DLFU_HL=16`), live
+real-prefill `EP=2` decode on Gorgon (`68/L` = `6,256` L1) + Sparky (`6,582–6,609`
+L2, `128` decode tokens/request, `VmSwap = 0 kB`, 100% `EXACT PASS` across greedy
+tokens, all 5 causal state digests, ordered route IDs, weights, and full `163,840`
+BF16 logit digests at all `128/128` steps) measures:
+
+- **9-request paired baseline (Rank-0-only R-Lens, `1,152` decode tokens/arm, 3×3 Latin-square):**
+  - `OFF`: `1.1506 t/s` (`mean 869.1 ms`, `p95 1050.6 ms`, `hit 72.18%`)
+  - `R0_D1 (qd=1, τ=0.02)`: **`1.2067 t/s`** (`+4.88%`, 95% CI `[+4.76%, +5.00%]`, 9/9 positive, `dp95 -57.8 ms`, `100.0%` `ready_at_route`, `amp_vs_off = 1.0161×`)
+  - `R0_D1 (qd=2, r1qd=0, τ=0.02)`: **`1.2238 t/s`** (`+6.36%`, 95% CI `[+6.16%, +6.56%]`, 9/9 positive, `dp95 -80.2 ms`, `amp_vs_off = 1.0265×`)
+- **3-request paired Pareto frontier (Parallel Rank-0 + Rank-1 R-Lens, `confirm_code_go_wal`, `confirm_prose_apollo`, `confirm_tools_json`, `384` decode tokens/arm, `hl=16.0`):**
+  - `OFF`: `1.1503 t/s` (`mean 869.3 ms`, `hit 72.27%`)
+  - **`qd=1, r1qd=1, τ=0.03` (strict `< 1.02×` wear):** **`1.2209 t/s`** (**`+6.14%`**, `+50.3 ms/tok`, `dp95 -71.3 ms`, `P = 91.0%`, `0` joined, **`amp_vs_off = 1.0136×`**)
+  - **`qd=1, r1qd=1, τ=0.02` (zero-stall balanced):** **`1.2410 t/s`** (**`+7.88%`**, `+63.5 ms/tok`, `dp95 -89.3 ms`, `P = 87.1%`, `0` joined, **`amp_vs_off = 1.0240×`**)
+  - **`qd=2, r1qd=2, τ=0.02` (low-wear high-speed):** **`1.2554 t/s`** (**`+9.14%`**, `+72.8 ms/tok`, `dp95 -113.8 ms`, `P = 85.8%`, **`amp_vs_off = 1.0329×`**; beats prior Rank-0-only `τ=0.00` `1.135×` at `4×` lower wear)
+  - **`qd=2, r1qd=2, τ=0.00` (peak throughput):** **`1.3447 t/s`** pooled (**`+16.90%`**, `+125.7 ms/tok`, `dp95 -174.7 ms`, peak **`1.4053 t/s`** on Go WAL, `amp_vs_off = 1.3049×`)
+
+Runtime tuning knobs (all default-safe and bit-exact): `MOONSHINE_DSA_BATCH=1|0`
+(default `1`), `MOONSHINE_EP_SPLIT_MODE=byte_row|legacy` (default `byte_row`),
+`MOONSHINE_EP_DLFU_HL=<float>` (default `16.0`), and `MOONSHINE_RLENS_R1_QD=0..2`.
 
 ## Remaining qualification gates
 

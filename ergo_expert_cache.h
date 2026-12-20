@@ -144,11 +144,20 @@ bool ergo_expert_cache_commit(ergo_expert_cache *cache,
                               char              *error,
                               size_t             error_size);
 
+/* Abort an uncommitted plan and invalidate every planned destination slot
+ * (both L1 and L2) so partial device/remote writes can never leave a prior
+ * resident mapping pointing at overwritten bytes. */
 void ergo_expert_cache_abort(ergo_expert_cache *cache);
 
 bool ergo_expert_cache_reset(ergo_expert_cache *cache,
                              char              *error,
                              size_t             error_size);
+
+/* Update DLFU decay half-life (in tokens) when no plan is active. */
+bool ergo_expert_cache_set_half_life(ergo_expert_cache *cache,
+                                     double             half_life_tokens);
+
+double ergo_expert_cache_get_half_life(const ergo_expert_cache *cache);
 
 uint32_t ergo_expert_cache_slot_count(const ergo_expert_cache *cache);
 uint32_t ergo_expert_cache_layer_resident_count(const ergo_expert_cache *cache,

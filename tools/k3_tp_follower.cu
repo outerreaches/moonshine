@@ -35,6 +35,8 @@ constexpr uint32_t kMaxExpertBatch   = 1024u;
 constexpr uint32_t kMaxPrefillRows   = 16384u;
 constexpr uint32_t kR1IoSlots        = 8u;
 constexpr uint32_t kR1IoQd           = 4u;
+constexpr uint32_t kR1PfMaxQd        = 2u;
+constexpr uint32_t kR1PfSlots        = 2u * kR1PfMaxQd;
 constexpr uint32_t kExpertsPerChunk  = 128u;
 constexpr uint32_t kMaxExpertChunks  = 128u; /* up to 16,384 slots */
 
@@ -133,9 +135,26 @@ struct K3Follower {
     uint32_t      *io_err_dev;
     hipEvent_t     io_slot_done[kR1IoSlots];
 
+    /* Disjoint 2-bank Rank-1 R-Lens decode prefetch ring */
+    k3_striped_io *pf_ring;
+    void          *pf_stage_host[kR1PfSlots];
+    void          *pf_stage_dev[kR1PfSlots];
+    uint8_t       *pf_temp_dev[kR1PfMaxQd];
+    uint32_t      *pf_err_host;
+    uint32_t      *pf_err_dev;
+    bool           pf_slot_inflight[kR1PfSlots];
+    uint32_t       pf_pending_layer;
+    uint32_t       pf_pending_count;
+    uint16_t       pf_pending_slots[kR1PfMaxQd];
+    uint16_t       pf_pending_experts[kR1PfMaxQd];
+    uint32_t       pf_pending_bytes[kR1PfMaxQd];
+
     uint64_t local_nvme_reads;
     uint64_t l2_hit_execs;
     uint64_t fills_completed;
+    uint64_t pf_submitted;
+    uint64_t pf_matched;
+    uint64_t pf_ready_at_route;
 };
 
 static inline uint8_t *r1_slot_ptr(const K3Follower *f, uint32_t slot)
@@ -145,11 +164,64 @@ static inline uint8_t *r1_slot_ptr(const K3Follower *f, uint32_t slot)
     return f->slot_chunks[ci] + (uint64_t)off * kExpertBytes;
 }
 
+static void follower_pf_drain_all(K3Follower *f)
+{
+    if (!f || !f->pf_ring) return;
+    k3_striped_io_drain_ignore(f->pf_ring);
+    for (uint32_t s = 0u; s < kR1PfSlots; ++s) {
+        f->pf_slot_inflight[s] = false;
+    }
+    f->pf_pending_layer = 0u;
+    f->pf_pending_count = 0u;
+}
+
+static bool follower_pf_drain_bank(K3Follower *f, uint32_t bank,
+                                   char *error, size_t error_size)
+{
+    if (!f || !f->pf_ring) return true;
+    const uint32_t base = bank * kR1PfMaxQd;
+    for (;;) {
+        bool any = false;
+        for (uint32_t j = 0u; j < kR1PfMaxQd; ++j) {
+            if (f->pf_slot_inflight[base + j]) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return true;
+        if (k3_striped_io_inflight(f->pf_ring) == 0u) {
+            for (uint32_t j = 0u; j < kR1PfMaxQd; ++j) {
+                f->pf_slot_inflight[base + j] = false;
+            }
+            return true;
+        }
+        k3_striped_io_done comps[kR1PfSlots];
+        uint16_t got = 0u;
+        if (!k3_striped_io_wait(f->pf_ring, comps, kR1PfSlots, &got, error, error_size)) {
+            return false;
+        }
+        for (uint16_t ci = 0u; ci < got; ++ci) {
+            if (comps[ci].slot < kR1PfSlots) {
+                f->pf_slot_inflight[comps[ci].slot] = false;
+            }
+        }
+    }
+}
+
 static void destroy_follower(K3Follower *f)
 {
     if (!f) return;
+    follower_pf_drain_all(f);
+    k3_striped_io_destroy(f->pf_ring);
     k3_striped_io_destroy(f->mzg2_ring);
     k3_mzg2_store_destroy(f->mzg2_store);
+    for (uint32_t s = 0u; s < kR1PfSlots; ++s) {
+        if (f->pf_stage_host[s]) (void)hipHostFree(f->pf_stage_host[s]);
+    }
+    for (uint32_t j = 0u; j < kR1PfMaxQd; ++j) {
+        if (f->pf_temp_dev[j]) (void)hipFree(f->pf_temp_dev[j]);
+    }
+    if (f->pf_err_host) (void)hipHostFree(f->pf_err_host);
     for (uint32_t s = 0u; s < kR1IoSlots; ++s) {
         if (f->io_slot_done[s]) (void)hipEventDestroy(f->io_slot_done[s]);
         if (f->io_temp_dev[s]) (void)hipFree(f->io_temp_dev[s]);
@@ -242,8 +314,43 @@ static bool run_moe_tasks(K3Follower *f,
     uint32_t hit_idx[896];
     uint32_t nvme_idx[896];
     uint32_t num_hits = 0u, num_nvme = 0u;
+
+    /* Match any pending Rank-1 R-Lens decode prefetches against LOCAL_NVME tasks. */
+    int32_t pf_slot_task[kR1PfSlots];
+    uint32_t pf_slot_bytes[kR1PfSlots];
+    for (uint32_t s = 0u; s < kR1PfSlots; ++s) {
+        pf_slot_task[s] = -1;
+        pf_slot_bytes[s] = 0u;
+    }
+    bool task_pf_matched[kTopK];
+    memset(task_pf_matched, 0, sizeof(task_pf_matched));
+    uint32_t pf_matched_rem = 0u;
+    if (!is_prefill && f->pf_ring && f->pf_pending_layer == layer && f->pf_pending_count > 0u) {
+        for (uint32_t j = 0u; j < f->pf_pending_count; ++j) {
+            const uint16_t slot = f->pf_pending_slots[j];
+            const uint16_t eid = f->pf_pending_experts[j];
+            for (uint32_t i = 0u; i < num_tasks && i < kTopK; ++i) {
+                if (!task_pf_matched[i] &&
+                    (tasks[i].flags & K3_TP_MOE_TASK_LOCAL_NVME) &&
+                    tasks[i].expert_id == eid) {
+                    task_pf_matched[i] = true;
+                    pf_slot_task[slot] = (int32_t)i;
+                    pf_slot_bytes[slot] = f->pf_pending_bytes[j];
+                    pf_matched_rem++;
+                    f->pf_matched++;
+                    break;
+                }
+            }
+        }
+        f->pf_pending_layer = 0u;
+        f->pf_pending_count = 0u;
+    }
+
     for (uint32_t i = 0u; i < num_tasks; ++i) {
         if (tasks[i].flags & K3_TP_MOE_TASK_LOCAL_NVME) {
+            if (!is_prefill && i < kTopK && task_pf_matched[i]) {
+                continue;
+            }
             nvme_idx[num_nvme++] = i;
         } else {
             if (tasks[i].r1_slot >= f->r1_total_slots) {
@@ -263,7 +370,7 @@ static bool run_moe_tasks(K3Follower *f,
         return launch_decode_expert(f, base, ti, f->compute_stream, error, error_size);
     };
 
-    if (num_nvme == 0u) {
+    if (num_nvme == 0u && pf_matched_rem == 0u) {
         for (uint32_t h = 0u; h < num_hits; ++h) {
             const uint32_t ti = hit_idx[h];
             f->l2_hit_execs++;
@@ -326,14 +433,11 @@ static bool run_moe_tasks(K3Follower *f,
         return true;
     };
 
-    /* Submit initial QD NVMe reads FIRST.
-     * For decode (<=16 hits, <1ms total), launch ALL L2 hits immediately so
-     * they complete in parallel behind NVMe read #0 instead of stalling at
-     * the tail after NVMe completes. For prefill (up to hundreds of hits),
-     * interleave 2 upfront + 1 per completion to avoid starving slot reuse. */
+    /* Submit initial QD demand NVMe reads FIRST. */
     while (next_j < num_nvme && inflight < qd) {
         if (!submit_one()) {
             k3_striped_io_drain_ignore(f->mzg2_ring);
+            follower_pf_drain_all(f);
             return false;
         }
     }
@@ -343,7 +447,80 @@ static bool run_moe_tasks(K3Follower *f,
         f->l2_hit_execs++;
         if (!launch_one(ti, r1_slot_ptr(f, tasks[ti].r1_slot))) {
             k3_striped_io_drain_ignore(f->mzg2_ring);
+            follower_pf_drain_all(f);
             return false;
+        }
+    }
+
+    /* Consume matched Rank-1 R-Lens prefetches immediately (already in RAM or in-flight). */
+    uint32_t pf_err_used = 0u;
+    if (pf_matched_rem > 0u) {
+        bool did_initial_peek = false;
+        while (pf_matched_rem > 0u) {
+            k3_striped_io_done pf_comps[kR1PfSlots];
+            uint16_t pf_got = 0u;
+            bool from_peek = false;
+            if (!did_initial_peek) {
+                did_initial_peek = true;
+                if (!k3_striped_io_peek(f->pf_ring, pf_comps, kR1PfSlots, &pf_got,
+                                        error, error_size)) {
+                    k3_striped_io_drain_ignore(f->mzg2_ring);
+                    follower_pf_drain_all(f);
+                    return false;
+                }
+                if (pf_got > 0u) from_peek = true;
+            }
+            if (!from_peek) {
+                if (!k3_striped_io_wait(f->pf_ring, pf_comps, kR1PfSlots, &pf_got,
+                                        error, error_size)) {
+                    k3_striped_io_drain_ignore(f->mzg2_ring);
+                    follower_pf_drain_all(f);
+                    return false;
+                }
+            }
+            for (uint16_t ci = 0u; ci < pf_got; ++ci) {
+                const uint16_t slot = pf_comps[ci].slot;
+                const uint32_t comp_layer = (uint32_t)(pf_comps[ci].user_data >> 8u);
+                if (slot < kR1PfSlots) f->pf_slot_inflight[slot] = false;
+                if (comp_layer != layer || slot >= kR1PfSlots || pf_slot_task[slot] < 0) {
+                    continue;
+                }
+                const uint32_t ti = (uint32_t)pf_slot_task[slot];
+                pf_slot_task[slot] = -1;
+                if (pf_comps[ci].result < 0 || (uint32_t)pf_comps[ci].result < pf_slot_bytes[slot]) {
+                    snprintf(error, error_size, "R1 pf MZG2 read failed slot=%u res=%d exp=%u",
+                             slot, pf_comps[ci].result, pf_slot_bytes[slot]);
+                    k3_striped_io_drain_ignore(f->mzg2_ring);
+                    follower_pf_drain_all(f);
+                    return false;
+                }
+                if (from_peek) f->pf_ready_at_route++;
+                const k3_tp_moe_task *tk = &tasks[ti];
+                const bool admit_l2 = (tk->flags & K3_TP_MOE_TASK_ADMIT_L2) != 0u;
+                const uint32_t err_idx = pf_err_used++;
+                uint8_t *dst_ptr = f->pf_temp_dev[err_idx % kR1PfMaxQd];
+                if (admit_l2) {
+                    if (tk->r1_slot >= f->r1_total_slots) {
+                        snprintf(error, error_size, "R1 pf ADMIT_L2 invalid slot %u", tk->r1_slot);
+                        k3_striped_io_drain_ignore(f->mzg2_ring);
+                        follower_pf_drain_all(f);
+                        return false;
+                    }
+                    dst_ptr = r1_slot_ptr(f, tk->r1_slot);
+                }
+                f->pf_err_host[err_idx] = 0u;
+                if (!k3_mzg2_store_launch(f->mzg2_store, layer, tk->expert_id,
+                                          f->pf_stage_host[slot], f->pf_stage_dev[slot],
+                                          pf_slot_bytes[slot], dst_ptr, &f->pf_err_dev[err_idx],
+                                          f->compute_stream, error, error_size) ||
+                    !launch_one(ti, dst_ptr)) {
+                    k3_striped_io_drain_ignore(f->mzg2_ring);
+                    follower_pf_drain_all(f);
+                    return false;
+                }
+                f->local_nvme_reads++;
+                pf_matched_rem--;
+            }
         }
     }
 
@@ -388,7 +565,11 @@ static bool run_moe_tasks(K3Follower *f,
                 k3_striped_io_drain_ignore(f->mzg2_ring);
                 return false;
             }
-            (void)hipEventRecord(f->io_slot_done[s], f->compute_stream);
+            if (hipEventRecord(f->io_slot_done[s], f->compute_stream) != hipSuccess) {
+                snprintf(error, error_size, "R1 io_slot_done[%u] hipEventRecord failed", s);
+                k3_striped_io_drain_ignore(f->mzg2_ring);
+                return false;
+            }
             slot_has_event[s] = true;
             free_q[fq_tail++ % kR1IoSlots] = s;
             done_j++;
@@ -423,6 +604,12 @@ static bool run_moe_tasks(K3Follower *f,
     for (uint32_t s = 0u; s < kR1IoSlots; ++s) {
         if (slot_has_event[s] && f->io_err_host[s] != 0u) {
             snprintf(error, error_size, "R1 MZG2 integrity error flags=0x%x", f->io_err_host[s]);
+            return false;
+        }
+    }
+    for (uint32_t j = 0u; j < pf_err_used; ++j) {
+        if (f->pf_err_host[j] != 0u) {
+            snprintf(error, error_size, "R1 pf MZG2 integrity error flags=0x%x", f->pf_err_host[j]);
             return false;
         }
     }
@@ -516,6 +703,11 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
     local_hs.r1_total_slots = f->r1_total_slots;
     local_hs.has_link1 = (conn->fd1 >= 0) ? 1u : 0u;
     local_hs.r1_has_mzg2 = (f->mzg2_store != NULL) ? 1u : 0u;
+    local_hs.max_prefill_tokens = kMaxChunkTokens;
+    local_hs.max_prefill_rows = kMaxPrefillRows;
+    local_hs.capabilities =
+        K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT |
+        (f->pf_ring ? K3_TP_CAP_R1_PREFETCH : 0u);
     local_hs.model_layout_crc64 = f->model_layout_crc64;
 
     k3_tp_handshake peer_hs;
@@ -548,18 +740,80 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
             break;
         }
         if (hdr.cmd == K3_TP_CMD_SHUTDOWN) {
-            fprintf(stderr, "[k3-r1] session shutdown requested (nvme=%llu l2_hits=%llu fills=%llu)\n",
+            follower_pf_drain_all(f);
+            fprintf(stderr,
+                    "[k3-r1] session shutdown requested (nvme=%llu l2_hits=%llu fills=%llu pf=%llu/%llu ready=%llu)\n",
                     (unsigned long long)f->local_nvme_reads,
                     (unsigned long long)f->l2_hit_execs,
-                    (unsigned long long)f->fills_completed);
+                    (unsigned long long)f->fills_completed,
+                    (unsigned long long)f->pf_matched,
+                    (unsigned long long)f->pf_submitted,
+                    (unsigned long long)f->pf_ready_at_route);
             break;
         }
         if (hdr.cmd == K3_TP_CMD_PING || hdr.cmd == K3_TP_CMD_RESET_CACHE) {
+            follower_pf_drain_all(f);
             (void)hipStreamSynchronize(f->compute_stream);
             cached_latent_layer = 0u;
             cached_latent_tokens = 0u;
             uint32_t ok = 1u;
             if (!k3_tp_send_all(conn->fd0, &ok, sizeof(ok), err, sizeof(err))) break;
+            continue;
+        }
+        if (hdr.cmd == K3_TP_CMD_MOE_PREFETCH) {
+            const uint32_t layer = (uint32_t)hdr.arg0;
+            const uint32_t count = hdr.flags;
+            if (layer == 0u || layer > kMoeLayers || count > kR1PfMaxQd) {
+                fprintf(stderr, "[k3-r1] invalid MOE_PREFETCH layer=%u count=%u\n", layer, count);
+                break;
+            }
+            if (!f->pf_ring || !f->mzg2_store || count == 0u) {
+                continue;
+            }
+            const uint32_t bank = layer & 1u;
+            if (!follower_pf_drain_bank(f, bank, err, sizeof(err))) {
+                fprintf(stderr, "[k3-r1] MOE_PREFETCH drain bank failed: %s\n", err);
+                break;
+            }
+            uint16_t eids[kR1PfMaxQd];
+            eids[0] = (uint16_t)(hdr.arg1 & 0xffffu);
+            if (count >= 2u) eids[1] = (uint16_t)((hdr.arg1 >> 16u) & 0xffffu);
+            k3_striped_io_req reqs[kR1PfMaxQd];
+            uint32_t n_sub = 0u;
+            for (uint32_t j = 0u; j < count; ++j) {
+                if (eids[j] >= f->experts_per_layer) continue;
+                k3_mzg2_span sp;
+                if (!k3_mzg2_store_span(f->mzg2_store, layer, eids[j], &sp)) continue;
+                const uint16_t slot = (uint16_t)(bank * kR1PfMaxQd + n_sub);
+                reqs[n_sub].fd0 = sp.direct_fd;
+                reqs[n_sub].fd1 = sp.mirror_direct_fd;
+                reqs[n_sub].offset = sp.offset;
+                reqs[n_sub].bytes = sp.bytes;
+                reqs[n_sub].min_bytes = sp.bytes;
+                reqs[n_sub].split_bytes = sp.split_bytes;
+                reqs[n_sub].slot = slot;
+                reqs[n_sub].user_data = ((uint64_t)layer << 8u) | (uint64_t)slot;
+                f->pf_pending_slots[n_sub] = slot;
+                f->pf_pending_experts[n_sub] = eids[j];
+                f->pf_pending_bytes[n_sub] = sp.bytes;
+                n_sub++;
+            }
+            if (n_sub > 0u) {
+                if (!k3_striped_io_submit_batch(f->pf_ring, reqs, (uint16_t)n_sub,
+                                                err, sizeof(err))) {
+                    fprintf(stderr, "[k3-r1] MOE_PREFETCH submit failed: %s\n", err);
+                    break;
+                }
+                for (uint32_t j = 0u; j < n_sub; ++j) {
+                    f->pf_slot_inflight[f->pf_pending_slots[j]] = true;
+                }
+                f->pf_pending_layer = layer;
+                f->pf_pending_count = n_sub;
+                f->pf_submitted += n_sub;
+            } else {
+                f->pf_pending_layer = 0u;
+                f->pf_pending_count = 0u;
+            }
             continue;
         }
         if (hdr.cmd == K3_TP_CMD_MOE_DECODE) {
@@ -590,6 +844,7 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
             continue;
         }
         if (hdr.cmd == K3_TP_CMD_MOE_PREFILL) {
+            follower_pf_drain_all(f);
             const uint32_t layer = (uint32_t)hdr.arg0;
             const uint32_t num_tasks = hdr.arg1;
             const uint32_t num_tokens = hdr.arg2;
@@ -651,6 +906,7 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
         break;
     }
 
+    follower_pf_drain_all(f);
     if (fill_th_active) {
         if (conn->fd1 >= 0) (void)shutdown(conn->fd1, SHUT_RDWR);
         pthread_join(fill_th, NULL);
@@ -670,7 +926,7 @@ static void print_usage(const char *prog)
             "  --mzg2-dir2 <dir>           Second NVMe mirror for 2-drive single-ring striping\n"
             "  --mzg2-split-pct <N>        Drive-0 split %% (10-90, default 64)\n"
             "  --r1-slots <N>              Resident L2 expert slots (0 = auto from MemAvailable)\n"
-            "  --experts-per-layer <N>     384 (K3.1 Pro, default) or 896 (K3)\n"
+            "  --experts-per-layer <N>     896 (K3 / K3.1 Pro, default) or 384\n"
             "  --guard-gib <N>             Host RAM headroom guard in GiB (default 14)\n",
             prog, K3_TP_DEFAULT_PORT0, K3_TP_DEFAULT_PORT1);
 }
@@ -817,8 +1073,31 @@ int main(int argc, char **argv)
             destroy_follower(f);
             return 1;
         }
-        fprintf(stderr, "[k3-r1] local MZG2 enabled: %s%s%s\n",
-                mzg2_dir, dual ? " + " : "", dual ? mzg2_dir2 : "");
+        /* Allocate disjoint 2-bank Rank-1 R-Lens decode prefetch ring (~107 MiB). */
+        bool pf_ok = hipHostMalloc(&f->pf_err_host, kR1PfMaxQd * sizeof(uint32_t),
+                                   hipHostMallocMapped) == hipSuccess &&
+                     hipHostGetDevicePointer((void **)&f->pf_err_dev, f->pf_err_host, 0) == hipSuccess;
+        struct iovec pf_iovs[kR1PfSlots];
+        for (uint32_t s = 0u; pf_ok && s < kR1PfSlots; ++s) {
+            pf_ok = hipHostMalloc(&f->pf_stage_host[s], kStagingBytes,
+                                  hipHostMallocMapped) == hipSuccess &&
+                    hipHostGetDevicePointer(&f->pf_stage_dev[s], f->pf_stage_host[s], 0) == hipSuccess;
+            if (pf_ok) {
+                pf_iovs[s].iov_base = f->pf_stage_host[s];
+                pf_iovs[s].iov_len = kStagingBytes;
+            }
+        }
+        for (uint32_t j = 0u; pf_ok && j < kR1PfMaxQd; ++j) {
+            pf_ok = hipMalloc(&f->pf_temp_dev[j], kExpertBytes) == hipSuccess;
+        }
+        if (!pf_ok || !k3_striped_io_create(&f->pf_ring, pf_iovs, kR1PfSlots, dual,
+                                            err, sizeof(err))) {
+            fprintf(stderr, "[k3-r1] prefetch io_uring init failed: %s\n", err);
+            destroy_follower(f);
+            return 1;
+        }
+        fprintf(stderr, "[k3-r1] local MZG2 enabled: %s%s%s (r1_pf_qd=%u)\n",
+                mzg2_dir, dual ? " + " : "", dual ? mzg2_dir2 : "", kR1PfMaxQd);
     }
 
     /* Size and allocate resident L2 expert pool respecting MemAvailable guard. */

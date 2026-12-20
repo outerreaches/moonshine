@@ -80,6 +80,11 @@ typedef struct {
     uint64_t warm_cache_workspace_bytes;
     uint32_t routed_layer_sweeps;
     uint32_t expert_read_requests;
+    uint32_t ep_l1_hit_experts;
+    uint32_t ep_l2_hit_experts;
+    uint32_t ep_r1_read_requests;
+    uint64_t ep_r1_physical_read_bytes;
+    uint32_t ep_wave_count;
     uint64_t selected_expert_routes;
     uint64_t unique_experts_across_layers;
     uint32_t min_unique_experts_per_layer;
@@ -483,7 +488,8 @@ typedef enum {
 
 typedef struct {
     k3_rlens_mode mode;
-    uint32_t      qd;                    /* 1..3 speculative slots per layer */
+    uint32_t      qd;                    /* 0..3 Rank-0 speculative slots per layer */
+    uint32_t      r1_qd;                 /* 0..2 Rank-1 speculative slots per layer (EP=2) */
     float         tau_kda;               /* logit margin threshold on KDA layers */
     float         tau_dsa;               /* logit margin threshold on DSA layers */
     bool          skip_attnres_boundary; /* abstain on l % 12 == 0 (recommended true) */
@@ -500,12 +506,18 @@ typedef struct {
     uint64_t demand_hits;
     uint64_t demand_misses;
     uint64_t demand_read_bytes;
+    uint64_t r1_demand_read_bytes;
     uint64_t pf_submitted;
     uint64_t pf_matched;
+    uint64_t pf_ready_at_route;
     uint64_t pf_done_before_demand;
     uint64_t pf_joined;
     uint64_t pf_false_bytes;
     uint64_t pf_total_bytes;
+    uint64_t r1_pf_submitted;
+    uint64_t r1_pf_matched;
+    uint64_t r1_pf_false_bytes;
+    uint64_t r1_pf_total_bytes;
     uint64_t pf_kda_submitted;
     uint64_t pf_kda_matched;
     uint64_t pf_dsa_submitted;
@@ -525,10 +537,12 @@ typedef struct {
     uint64_t pf_rank_done[3];
     uint64_t pf_rank_joined[3];
     double   pf_unmatched_drain_s;
+    uint64_t route_ids_fnv64;
     uint64_t route_fnv64;
     uint64_t weight_fnv64;
     uint64_t cache_fnv64;
     uint64_t logit_fnv64;
+    uint64_t logit_hash_count;
 } k3_rlens_stats;
 
 /*

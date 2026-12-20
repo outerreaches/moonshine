@@ -62,6 +62,54 @@ bool topk_layout(uint32_t token_count,
     return true;
 }
 
+bool topk_batch_layout(uint32_t query_count,
+                       uint32_t max_visible,
+                       void *stream_pointer,
+                       size_t *sorted_scores_offset,
+                       size_t *sorted_ids_offset,
+                       size_t *initial_ids_offset,
+                       size_t *begin_offsets_offset,
+                       size_t *end_offsets_offset,
+                       size_t *sort_offset,
+                       size_t *total_bytes) {
+    if (query_count == 0u || max_visible == 0u ||
+        query_count > INT_MAX || max_visible > INT_MAX) {
+        return false;
+    }
+    const uint64_t total_items = (uint64_t)query_count * max_visible;
+    if (total_items == 0u || total_items > (uint64_t)INT_MAX) return false;
+    hipStream_t stream = static_cast<hipStream_t>(stream_pointer);
+    size_t sort_bytes = 0;
+    hipError_t status = hipcub::DeviceSegmentedRadixSort::SortPairsDescending(
+        nullptr, sort_bytes,
+        static_cast<const float *>(nullptr),
+        static_cast<float *>(nullptr),
+        static_cast<const uint32_t *>(nullptr),
+        static_cast<uint32_t *>(nullptr),
+        static_cast<int>(total_items),
+        static_cast<int>(query_count),
+        static_cast<const int *>(nullptr),
+        static_cast<const int *>(nullptr),
+        0, 32, stream);
+    if (status != hipSuccess) return false;
+    size_t cursor = 0;
+    if (!add_aligned(&cursor, (size_t)total_items * sizeof(float),
+                     sorted_scores_offset) ||
+        !add_aligned(&cursor, (size_t)total_items * sizeof(uint32_t),
+                     sorted_ids_offset) ||
+        !add_aligned(&cursor, (size_t)total_items * sizeof(uint32_t),
+                     initial_ids_offset) ||
+        !add_aligned(&cursor, (size_t)query_count * sizeof(int),
+                     begin_offsets_offset) ||
+        !add_aligned(&cursor, (size_t)query_count * sizeof(int),
+                     end_offsets_offset) ||
+        !add_aligned(&cursor, sort_bytes, sort_offset)) {
+        return false;
+    }
+    *total_bytes = cursor;
+    return true;
+}
+
 __global__ void layer_norm_kernel(
         hip_bfloat16 *output,
         const hip_bfloat16 *input,
@@ -194,10 +242,141 @@ __global__ void mask_padding_kernel(
     }
 }
 
+__global__ void init_segmented_topk_kernel(
+        uint32_t *initial_ids,
+        int *begin_offsets,
+        int *end_offsets,
+        uint32_t first_visible,
+        uint32_t query_count,
+        uint32_t max_visible,
+        uint32_t total_items) {
+    const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < total_items) {
+        initial_ids[index] = index % max_visible;
+    }
+    if (index < query_count) {
+        const int base = static_cast<int>(index * max_visible);
+        begin_offsets[index] = base;
+        end_offsets[index] = base + static_cast<int>(first_visible + index);
+    }
+}
+
+__global__ void extract_topk_batch_kernel(
+        uint32_t *selected_ids,
+        const float *sorted_scores,
+        const uint32_t *sorted_ids,
+        uint32_t first_visible,
+        uint32_t max_visible,
+        uint32_t top_k) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t q = blockIdx.y;
+    if (i >= top_k) return;
+    const uint32_t valid = first_visible + q;
+    const uint64_t src = (uint64_t)q * max_visible + i;
+    const uint64_t dst = (uint64_t)q * top_k + i;
+    if (i >= valid || sorted_scores[src] == -INFINITY) {
+        selected_ids[dst] = UINT32_MAX;
+    } else {
+        selected_ids[dst] = sorted_ids[src];
+    }
+}
+
 __device__ inline float dsa_fadd_strict(float a, float b) {
     float r = a + b;
     asm volatile("" : "+v"(r));
     return r;
+}
+
+__global__ void index_reduce_batch_32h_kernel(
+        float *scores,
+        const float *dots,
+        const hip_bfloat16 *head_weights,
+        const float *query_scales,
+        const float *key_scales,
+        uint32_t first_visible,
+        uint32_t max_visible,
+        uint32_t index_head_dim) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t key = blockIdx.x * 8u + wave;
+    const uint32_t q = blockIdx.y;
+    const uint32_t valid = first_visible + q;
+    const float inv_norm = rsqrtf((float)32u * index_head_dim);
+
+    if (warpSize == 32) {
+        if (key >= valid) return;
+        const uint64_t qh = (uint64_t)q * 32u + lane;
+        const float scale = query_scales ? query_scales[qh] : 1.0f;
+        const float prod = to_float(head_weights[qh]) * scale *
+            fmaxf(dots[qh * max_visible + key], 0.0f);
+        float v = dsa_fadd_strict(0.0f, prod);
+        v = dsa_fadd_strict(v, __shfl_down(v, 16));
+        v = dsa_fadd_strict(v, __shfl_down(v, 8));
+        v = dsa_fadd_strict(v, __shfl_down(v, 4));
+        v = dsa_fadd_strict(v, __shfl_down(v, 2));
+        v = dsa_fadd_strict(v, __shfl_down(v, 1));
+        if (lane == 0u) {
+            const float key_scale = key_scales ? key_scales[key] : 1.0f;
+            scores[(uint64_t)q * max_visible + key] = v * key_scale * inv_norm;
+        }
+        return;
+    }
+
+    __shared__ float sm[8][32];
+    float v = 0.0f;
+    if (key < valid) {
+        const uint64_t qh = (uint64_t)q * 32u + lane;
+        const float scale = query_scales ? query_scales[qh] : 1.0f;
+        v += to_float(head_weights[qh]) * scale *
+            fmaxf(dots[qh * max_visible + key], 0.0f);
+    }
+    sm[wave][lane] = v;
+    __syncthreads();
+    for (uint32_t width = 16u; width > 0u; width /= 2u) {
+        if (lane < width) sm[wave][lane] += sm[wave][lane + width];
+        __syncthreads();
+    }
+    if (lane == 0u && key < valid) {
+        const float key_scale = key_scales ? key_scales[key] : 1.0f;
+        scores[(uint64_t)q * max_visible + key] =
+            sm[wave][0] * key_scale * inv_norm;
+    }
+}
+
+__global__ void index_reduce_batch_general_kernel(
+        float *scores,
+        const float *dots,
+        const hip_bfloat16 *head_weights,
+        const float *query_scales,
+        const float *key_scales,
+        uint32_t first_visible,
+        uint32_t max_visible,
+        uint32_t index_heads,
+        uint32_t index_head_dim) {
+    const uint32_t key = blockIdx.x;
+    const uint32_t q = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (key >= first_visible + q) return;
+    float partial = 0.0f;
+    for (uint32_t head = tid; head < index_heads; head += blockDim.x) {
+        const uint64_t qh = (uint64_t)q * index_heads + head;
+        const float scale = query_scales ? query_scales[qh] : 1.0f;
+        partial += to_float(head_weights[qh]) * scale *
+            fmaxf(dots[qh * max_visible + key], 0.0f);
+    }
+    __shared__ float reduction[kThreads];
+    reduction[tid] = partial;
+    __syncthreads();
+    for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
+        if (tid < width) reduction[tid] += reduction[tid + width];
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        const float key_scale = key_scales ? key_scales[key] : 1.0f;
+        scores[(uint64_t)q * max_visible + key] = reduction[0] * key_scale *
+            rsqrtf((float)index_heads * index_head_dim);
+    }
 }
 
 __device__ inline float dsa_reduce_256_sum_w32(const float *sm, uint32_t lane) {
@@ -707,6 +886,52 @@ extern "C" bool k31_dsa_index_reduce_f32(
     return hipGetLastError() == hipSuccess;
 }
 
+extern "C" bool k31_dsa_index_reduce_batch_f32(
+        void *scores,
+        const void *head_dot_products,
+        const void *head_weights,
+        const void *query_scales,
+        const void *key_scales,
+        uint32_t first_visible,
+        uint32_t query_count,
+        uint32_t max_visible,
+        uint32_t index_heads,
+        uint32_t index_head_dim,
+        void *stream_pointer) {
+    if (query_count == 0u || max_visible == 0u) return true;
+    if (!scores || !head_dot_products || !head_weights ||
+        first_visible == 0u || index_heads == 0u || index_head_dim == 0u ||
+        query_count > 65535u ||
+        first_visible > UINT32_MAX - query_count + 1u ||
+        first_visible + query_count - 1u > max_visible) {
+        return false;
+    }
+    hipStream_t stream = static_cast<hipStream_t>(stream_pointer);
+    if (index_heads == 32u) {
+        const uint32_t key_blocks = (max_visible + 7u) / 8u;
+        hipLaunchKernelGGL(index_reduce_batch_32h_kernel,
+                           dim3(key_blocks, query_count), dim3(kThreads),
+                           0, stream,
+                           static_cast<float *>(scores),
+                           static_cast<const float *>(head_dot_products),
+                           static_cast<const hip_bfloat16 *>(head_weights),
+                           static_cast<const float *>(query_scales),
+                           static_cast<const float *>(key_scales),
+                           first_visible, max_visible, index_head_dim);
+        return hipGetLastError() == hipSuccess;
+    }
+    hipLaunchKernelGGL(index_reduce_batch_general_kernel,
+                       dim3(max_visible, query_count), dim3(kThreads),
+                       0, stream,
+                       static_cast<float *>(scores),
+                       static_cast<const float *>(head_dot_products),
+                       static_cast<const hip_bfloat16 *>(head_weights),
+                       static_cast<const float *>(query_scales),
+                       static_cast<const float *>(key_scales),
+                       first_visible, max_visible, index_heads, index_head_dim);
+    return hipGetLastError() == hipSuccess;
+}
+
 extern "C" bool k31_dsa_topk_workspace_bytes(
         uint32_t token_count,
         void *stream,
@@ -716,6 +941,79 @@ extern "C" bool k31_dsa_topk_workspace_bytes(
     size_t sorted_scores, sorted_ids, initial_ids, sort;
     return topk_layout(token_count, stream, &sorted_scores, &sorted_ids,
                        &initial_ids, &sort, workspace_bytes);
+}
+
+extern "C" bool k31_dsa_topk_batch_workspace_bytes(
+        uint32_t query_count,
+        uint32_t max_visible,
+        void *stream,
+        size_t *workspace_bytes) {
+    if (!workspace_bytes) return false;
+    *workspace_bytes = 0;
+    size_t sorted_scores, sorted_ids, initial_ids, beg_off, end_off, sort;
+    return topk_batch_layout(query_count, max_visible, stream,
+                             &sorted_scores, &sorted_ids, &initial_ids,
+                             &beg_off, &end_off, &sort, workspace_bytes);
+}
+
+extern "C" bool k31_dsa_topk_batch_f32(
+        void *selected_ids,
+        const void *scores,
+        uint32_t first_visible,
+        uint32_t query_count,
+        uint32_t max_visible,
+        uint32_t top_k,
+        void *workspace,
+        size_t workspace_bytes,
+        void *stream_pointer) {
+    if (!selected_ids || !scores || first_visible == 0u ||
+        query_count == 0u || max_visible == 0u || top_k == 0u ||
+        query_count > 65535u ||
+        first_visible > UINT32_MAX - query_count + 1u ||
+        first_visible + query_count - 1u > max_visible) {
+        return false;
+    }
+    size_t sorted_scores_offset, sorted_ids_offset, initial_ids_offset;
+    size_t begin_offsets_offset, end_offsets_offset, sort_offset, required;
+    if (!topk_batch_layout(query_count, max_visible, stream_pointer,
+                           &sorted_scores_offset, &sorted_ids_offset,
+                           &initial_ids_offset, &begin_offsets_offset,
+                           &end_offsets_offset, &sort_offset, &required) ||
+        !workspace || workspace_bytes < required) {
+        return false;
+    }
+    hipStream_t stream = static_cast<hipStream_t>(stream_pointer);
+    uint8_t *bytes = static_cast<uint8_t *>(workspace);
+    float *sorted_scores = reinterpret_cast<float *>(bytes + sorted_scores_offset);
+    uint32_t *sorted_ids = reinterpret_cast<uint32_t *>(bytes + sorted_ids_offset);
+    uint32_t *initial_ids = reinterpret_cast<uint32_t *>(bytes + initial_ids_offset);
+    int *begin_offsets = reinterpret_cast<int *>(bytes + begin_offsets_offset);
+    int *end_offsets = reinterpret_cast<int *>(bytes + end_offsets_offset);
+    void *sort_workspace = bytes + sort_offset;
+    size_t sort_bytes = required - sort_offset;
+    const uint32_t total_items = query_count * max_visible;
+    const uint32_t init_count = total_items > query_count ? total_items : query_count;
+    hipLaunchKernelGGL(init_segmented_topk_kernel,
+                       dim3((init_count + kThreads - 1u) / kThreads),
+                       dim3(kThreads), 0, stream,
+                       initial_ids, begin_offsets, end_offsets,
+                       first_visible, query_count, max_visible, total_items);
+    if (hipGetLastError() != hipSuccess) return false;
+    if (hipcub::DeviceSegmentedRadixSort::SortPairsDescending(
+            sort_workspace, sort_bytes,
+            static_cast<const float *>(scores), sorted_scores,
+            initial_ids, sorted_ids,
+            static_cast<int>(total_items), static_cast<int>(query_count),
+            begin_offsets, end_offsets, 0, 32, stream) != hipSuccess) {
+        return false;
+    }
+    hipLaunchKernelGGL(extract_topk_batch_kernel,
+                       dim3((top_k + kThreads - 1u) / kThreads, query_count),
+                       dim3(kThreads), 0, stream,
+                       static_cast<uint32_t *>(selected_ids),
+                       sorted_scores, sorted_ids,
+                       first_visible, max_visible, top_k);
+    return hipGetLastError() == hipSuccess;
 }
 
 extern "C" bool k31_dsa_topk_f32(

@@ -114,6 +114,18 @@ int main(void) {
     assert(sgot == 1u && sdone[0].result == 4096 && sdone[0].bytes_read == 4096u);
     assert(memcmp(bufs[0], golden + file_bytes - 4096u, 4096u) == 0);
 
+    /* 7. Verify non-blocking k3_striped_io_peek works when idle and when ready. */
+    sgot = 99u;
+    assert(k3_striped_io_peek(io, sdone, 1u, &sgot, err, sizeof(err)));
+    assert(sgot == 0u);
+    assert(k3_striped_io_submit(io, &reqs[0], err, sizeof(err)));
+    for (int spin = 0; spin < 10000 && sgot == 0u; ++spin) {
+        assert(k3_striped_io_peek(io, sdone, 1u, &sgot, err, sizeof(err)));
+        if (sgot == 0u) usleep(100);
+    }
+    assert(sgot == 1u && sdone[0].result == kSlotBytes && sdone[0].slot == 0u);
+    assert(k3_striped_io_inflight(io) == 0u);
+
     k3_striped_io_drain_ignore(io);
     k3_striped_io_destroy(io);
     for (int s = 0; s < kSlots; ++s) free(bufs[s]);

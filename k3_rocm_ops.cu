@@ -1651,6 +1651,20 @@ __device__ static inline float k3_reduce_256_tree_w32(const float *sm, uint32_t 
     return v;
 }
 
+__device__ static inline float k3_reduce_256_max_w32(const float *sm, uint32_t lane) {
+    float v = fmaxf(
+        fmaxf(fmaxf(sm[lane], sm[lane + 128u]),
+              fmaxf(sm[lane + 64u], sm[lane + 192u])),
+        fmaxf(fmaxf(sm[lane + 32u], sm[lane + 160u]),
+              fmaxf(sm[lane + 96u], sm[lane + 224u])));
+    v = fmaxf(v, __shfl_down(v, 16));
+    v = fmaxf(v, __shfl_down(v, 8));
+    v = fmaxf(v, __shfl_down(v, 4));
+    v = fmaxf(v, __shfl_down(v, 2));
+    v = fmaxf(v, __shfl_down(v, 1));
+    return v;
+}
+
 __global__ static void k3_mla_absorb_q_batch_kernel(
         hip_bfloat16       *absorbed_q,
         const hip_bfloat16 *q,
@@ -1830,17 +1844,25 @@ __global__ static void k3_mla_softmax_kernel(
     }
     reduction[tid] = local_maximum;
     __syncthreads();
-    for (uint32_t width = K3_ROCM_THREADS / 2u;
-         width > 0;
-         width /= 2u) {
-        if (tid < width) {
-            reduction[tid] =
-                fmaxf(reduction[tid], reduction[tid + width]);
+    if (warpSize == 32) {
+        if (tid < 32u) {
+            const float m = k3_reduce_256_max_w32(reduction, tid);
+            if (tid == 0u) maximum = m;
         }
         __syncthreads();
+    } else {
+        for (uint32_t width = K3_ROCM_THREADS / 2u;
+             width > 0;
+             width /= 2u) {
+            if (tid < width) {
+                reduction[tid] =
+                    fmaxf(reduction[tid], reduction[tid + width]);
+            }
+            __syncthreads();
+        }
+        if (tid == 0) maximum = reduction[0];
+        __syncthreads();
     }
-    if (tid == 0) maximum = reduction[0];
-    __syncthreads();
     float local_sum = 0.0f;
     for (uint32_t token = tid;
          token < token_count;
@@ -1849,19 +1871,105 @@ __global__ static void k3_mla_softmax_kernel(
     }
     reduction[tid] = local_sum;
     __syncthreads();
-    for (uint32_t width = K3_ROCM_THREADS / 2u;
-         width > 0;
-         width /= 2u) {
-        if (tid < width) reduction[tid] += reduction[tid + width];
+    if (warpSize == 32) {
+        if (tid < 32u) {
+            const float s = k3_reduce_256_tree_w32(reduction, tid);
+            if (tid == 0u) denominator = s;
+        }
+        __syncthreads();
+    } else {
+        for (uint32_t width = K3_ROCM_THREADS / 2u;
+             width > 0;
+             width /= 2u) {
+            if (tid < width) reduction[tid] += reduction[tid + width];
+            __syncthreads();
+        }
+        if (tid == 0) denominator = reduction[0];
         __syncthreads();
     }
-    if (tid == 0) denominator = reduction[0];
-    __syncthreads();
     for (uint32_t token = tid;
          token < token_count;
          token += blockDim.x) {
         probabilities[base + token] = k3_float_to_bf16(
             expf(scores[base + token] - maximum) / denominator);
+    }
+}
+
+__global__ static void k3_mla_causal_batch_softmax_compact_kernel(
+        hip_bfloat16 *probabilities,
+        const float  *scores,
+        uint32_t      head_count,
+        uint32_t      first_token_count,
+        uint32_t      maximum_token_count) {
+    const uint32_t query = blockIdx.x / head_count;
+    const uint32_t head = blockIdx.x % head_count;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t token_count = first_token_count + query;
+    const uint64_t query_base =
+        (uint64_t)query * head_count * maximum_token_count;
+    const uint64_t score_base =
+        query_base + (uint64_t)head * maximum_token_count;
+    const uint64_t prob_base =
+        query_base + (uint64_t)head * token_count;
+    __shared__ float reduction[K3_ROCM_THREADS];
+    __shared__ float maximum;
+    __shared__ float denominator;
+    float local_maximum = -INFINITY;
+    for (uint32_t token = tid;
+         token < token_count;
+         token += blockDim.x) {
+        local_maximum = fmaxf(local_maximum, scores[score_base + token]);
+    }
+    reduction[tid] = local_maximum;
+    __syncthreads();
+    if (warpSize == 32) {
+        if (tid < 32u) {
+            const float m = k3_reduce_256_max_w32(reduction, tid);
+            if (tid == 0u) maximum = m;
+        }
+        __syncthreads();
+    } else {
+        for (uint32_t width = K3_ROCM_THREADS / 2u;
+             width > 0;
+             width /= 2u) {
+            if (tid < width) {
+                reduction[tid] =
+                    fmaxf(reduction[tid], reduction[tid + width]);
+            }
+            __syncthreads();
+        }
+        if (tid == 0) maximum = reduction[0];
+        __syncthreads();
+    }
+    float local_sum = 0.0f;
+    for (uint32_t token = tid;
+         token < token_count;
+         token += blockDim.x) {
+        local_sum += expf(scores[score_base + token] - maximum);
+    }
+    reduction[tid] = local_sum;
+    __syncthreads();
+    if (warpSize == 32) {
+        if (tid < 32u) {
+            const float s = k3_reduce_256_tree_w32(reduction, tid);
+            if (tid == 0u) denominator = s;
+        }
+        __syncthreads();
+    } else {
+        for (uint32_t width = K3_ROCM_THREADS / 2u;
+             width > 0;
+             width /= 2u) {
+            if (tid < width) reduction[tid] += reduction[tid + width];
+            __syncthreads();
+        }
+        if (tid == 0) denominator = reduction[0];
+        __syncthreads();
+    }
+    for (uint32_t token = tid;
+         token < token_count;
+         token += blockDim.x) {
+        probabilities[prob_base + token] = k3_float_to_bf16(
+            expf(scores[score_base + token] - maximum) / denominator);
     }
 }
 
@@ -3149,6 +3257,48 @@ extern "C" bool k3_rocm_blas_bf16_gemm_f32(
                HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
 }
 
+extern "C" bool k3_rocm_blas_bf16_gemm_f32_strided_batched(
+        k3_rocm_blas_context *context,
+        void                 *output,
+        const void           *weights,
+        const void           *input,
+        uint32_t              batch_count,
+        uint32_t              vector_count,
+        uint32_t              rows,
+        uint32_t              columns,
+        void                 *stream_pointer) {
+    if (!context || !context->handle || !output || !weights || !input ||
+        batch_count == 0u || vector_count == 0u ||
+        rows == 0u || columns == 0u ||
+        batch_count > INT32_MAX || vector_count > INT32_MAX ||
+        rows > INT32_MAX || columns > INT32_MAX) {
+        return false;
+    }
+    const hipStream_t stream = (hipStream_t)stream_pointer;
+    if (hipblasSetStream(context->handle, stream) !=
+        HIPBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const hipblasStride input_stride =
+        (hipblasStride)vector_count * (hipblasStride)columns;
+    const hipblasStride output_stride =
+        (hipblasStride)vector_count * (hipblasStride)rows;
+    return hipblasGemmStridedBatchedEx(
+               context->handle,
+               HIPBLAS_OP_T, HIPBLAS_OP_N,
+               (int)rows, (int)vector_count, (int)columns,
+               &alpha,
+               weights, HIP_R_16BF, (int)columns, 0,
+               input, HIP_R_16BF, (int)columns, input_stride,
+               &beta,
+               output, HIP_R_32F, (int)rows, output_stride,
+               (int)batch_count,
+               HIPBLAS_COMPUTE_32F,
+               HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+}
+
 extern "C" bool k3_rocm_mla_pack_k_weight_bf16(
         void       *packed_k,
         const void *kv_b,
@@ -3417,6 +3567,154 @@ extern "C" bool k3_rocm_blas_mla_attention_batch_bf16(
         cache, HIP_R_16BF, K3_MLA_CACHE_DIM, 0,
         probability_workspace, HIP_R_16BF,
         (int)maximum_token_count, workspace_stride,
+        &beta,
+        output, HIP_R_16BF, K3_MLA_LATENT_DIM, output_stride,
+        (int)query_count,
+        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    return status == HIPBLAS_STATUS_SUCCESS;
+}
+
+extern "C" bool k3_rocm_blas_mla_attention_hybrid_batch_bf16(
+        k3_rocm_blas_context *context,
+        void                 *output,
+        void                 *score_workspace,
+        void                 *probability_workspace,
+        const void           *absorbed_q,
+        const void           *cache,
+        uint32_t              head_count,
+        uint32_t              first_token_count,
+        uint32_t              query_count,
+        void                 *stream_pointer) {
+    if (!context || !context->handle || !output || !score_workspace ||
+        !probability_workspace || !absorbed_q || !cache ||
+        head_count == 0 || first_token_count == 0 || query_count == 0 ||
+        query_count > UINT16_MAX ||
+        first_token_count > UINT32_MAX - query_count + 1u) {
+        return false;
+    }
+    const uint32_t maximum_token_count =
+        first_token_count + query_count - 1u;
+    if (head_count > INT32_MAX || maximum_token_count > INT32_MAX ||
+        (uint64_t)query_count * head_count > UINT32_MAX) {
+        return false;
+    }
+    hipStream_t stream = (hipStream_t)stream_pointer;
+    if (hipblasSetStream(context->handle, stream) !=
+        HIPBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    const float score_alpha = 0.07216878364870322f;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const hipblasStride query_stride =
+        (hipblasStride)head_count * K3_MLA_CACHE_DIM;
+    const hipblasStride workspace_stride =
+        (hipblasStride)head_count * maximum_token_count;
+    const uint64_t output_stride =
+        (uint64_t)head_count * K3_MLA_LATENT_DIM;
+    hipblasStatus_t status = hipblasGemmStridedBatchedEx(
+        context->handle,
+        HIPBLAS_OP_T, HIPBLAS_OP_N,
+        (int)maximum_token_count, (int)head_count,
+        K3_MLA_CACHE_DIM,
+        &score_alpha,
+        cache, HIP_R_16BF, K3_MLA_CACHE_DIM, 0,
+        absorbed_q, HIP_R_16BF, K3_MLA_CACHE_DIM, query_stride,
+        &beta,
+        score_workspace, HIP_R_32F,
+        (int)maximum_token_count, workspace_stride,
+        (int)query_count,
+        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    if (status != HIPBLAS_STATUS_SUCCESS) return false;
+    hipLaunchKernelGGL(k3_mla_causal_batch_softmax_compact_kernel,
+                       dim3(query_count * head_count),
+                       dim3(K3_ROCM_THREADS), 0, stream,
+                       (hip_bfloat16 *)probability_workspace,
+                       (const float *)score_workspace,
+                       head_count, first_token_count,
+                       maximum_token_count);
+    if (hipGetLastError() != hipSuccess) return false;
+    for (uint32_t query = 0u; query < query_count; query++) {
+        const uint32_t token_count = first_token_count + query;
+        status = hipblasGemmEx(
+            context->handle,
+            HIPBLAS_OP_N, HIPBLAS_OP_N,
+            K3_MLA_LATENT_DIM, (int)head_count, (int)token_count,
+            &alpha,
+            cache, HIP_R_16BF, K3_MLA_CACHE_DIM,
+            (const hip_bfloat16 *)probability_workspace +
+                (uint64_t)query * (uint64_t)workspace_stride,
+            HIP_R_16BF, (int)token_count,
+            &beta,
+            (hip_bfloat16 *)output + (uint64_t)query * output_stride,
+            HIP_R_16BF, K3_MLA_LATENT_DIM,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+        if (status != HIPBLAS_STATUS_SUCCESS) return false;
+    }
+    return true;
+}
+
+extern "C" bool k3_rocm_blas_mla_attention_gathered_batch_bf16(
+        k3_rocm_blas_context *context,
+        void                 *output,
+        void                 *score_workspace,
+        void                 *probability_workspace,
+        const void           *absorbed_q,
+        const void           *gathered_cache,
+        uint32_t              head_count,
+        uint32_t              selected_count,
+        uint32_t              query_count,
+        void                 *stream_pointer) {
+    if (!context || !context->handle || !output || !score_workspace ||
+        !probability_workspace || !absorbed_q || !gathered_cache ||
+        head_count == 0 || selected_count == 0 || query_count == 0 ||
+        query_count > UINT16_MAX || head_count > INT32_MAX ||
+        selected_count > INT32_MAX ||
+        (uint64_t)query_count * head_count > UINT32_MAX) {
+        return false;
+    }
+    hipStream_t stream = (hipStream_t)stream_pointer;
+    if (hipblasSetStream(context->handle, stream) !=
+        HIPBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    const float score_alpha = 0.07216878364870322f;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const hipblasStride cache_stride =
+        (hipblasStride)selected_count * K3_MLA_CACHE_DIM;
+    const hipblasStride query_stride =
+        (hipblasStride)head_count * K3_MLA_CACHE_DIM;
+    const hipblasStride workspace_stride =
+        (hipblasStride)head_count * selected_count;
+    const hipblasStride output_stride =
+        (hipblasStride)head_count * K3_MLA_LATENT_DIM;
+    hipblasStatus_t status = hipblasGemmStridedBatchedEx(
+        context->handle,
+        HIPBLAS_OP_T, HIPBLAS_OP_N,
+        (int)selected_count, (int)head_count, K3_MLA_CACHE_DIM,
+        &score_alpha,
+        gathered_cache, HIP_R_16BF, K3_MLA_CACHE_DIM, cache_stride,
+        absorbed_q, HIP_R_16BF, K3_MLA_CACHE_DIM, query_stride,
+        &beta,
+        score_workspace, HIP_R_32F, (int)selected_count, workspace_stride,
+        (int)query_count,
+        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    if (status != HIPBLAS_STATUS_SUCCESS) return false;
+    hipLaunchKernelGGL(k3_mla_softmax_kernel,
+                       dim3(query_count * head_count),
+                       dim3(K3_ROCM_THREADS), 0, stream,
+                       (hip_bfloat16 *)probability_workspace,
+                       (const float *)score_workspace,
+                       selected_count);
+    if (hipGetLastError() != hipSuccess) return false;
+    status = hipblasGemmStridedBatchedEx(
+        context->handle,
+        HIPBLAS_OP_N, HIPBLAS_OP_N,
+        K3_MLA_LATENT_DIM, (int)head_count, (int)selected_count,
+        &alpha,
+        gathered_cache, HIP_R_16BF, K3_MLA_CACHE_DIM, cache_stride,
+        probability_workspace, HIP_R_16BF, (int)selected_count, workspace_stride,
         &beta,
         output, HIP_R_16BF, K3_MLA_LATENT_DIM, output_stride,
         (int)query_count,

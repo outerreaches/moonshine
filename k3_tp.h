@@ -19,17 +19,23 @@ extern "C" {
  */
 
 #define K3_TP_MAGIC         UINT64_C(0x4B33455032303031) /* "K3EP2001" */
-#define K3_TP_VERSION       1u
+#define K3_TP_VERSION       2u
+
+/* Capability bitmask advertised in k3_tp_handshake.capabilities (K3_TP_VERSION >= 2). */
+#define K3_TP_CAP_PREFILL_WAVES        (1u << 0) /* Multi-wave MOE_PREFILL (>512 tokens) */
+#define K3_TP_CAP_PREFILL_REUSE_LATENT (1u << 1) /* K3_TP_PREFILL_FLAG_REUSE_LATENT */
+#define K3_TP_CAP_R1_PREFETCH          (1u << 2) /* Zero-reply K3_TP_CMD_MOE_PREFETCH */
 
 #define K3_TP_DEFAULT_PORT0 51820u /* Activation / MoE RPC (link0) */
 #define K3_TP_DEFAULT_PORT1 51821u /* Async Tier-2 expert fill (link1) */
 
 typedef enum {
-    K3_TP_CMD_MOE_DECODE  = 1, /* Decode MoE dispatch: returns N x latent_dim BF16 */
-    K3_TP_CMD_MOE_PREFILL = 2, /* Prefill MoE dispatch: returns T x latent_dim FP32 partial */
-    K3_TP_CMD_RESET_CACHE = 3, /* Barrier: reset remote L2 cache state */
-    K3_TP_CMD_SHUTDOWN    = 4,
-    K3_TP_CMD_PING        = 5,
+    K3_TP_CMD_MOE_DECODE   = 1, /* Decode MoE dispatch: returns N x latent_dim BF16 */
+    K3_TP_CMD_MOE_PREFILL  = 2, /* Prefill MoE dispatch: returns T x latent_dim FP32 partial */
+    K3_TP_CMD_RESET_CACHE  = 3, /* Barrier: reset remote L2 cache state */
+    K3_TP_CMD_SHUTDOWN     = 4,
+    K3_TP_CMD_PING         = 5,
+    K3_TP_CMD_MOE_PREFETCH = 6, /* Zero-reply decode NVMe prefetch hint (ids packed in arg1/arg2) */
 } k3_tp_cmd;
 
 typedef enum {
@@ -44,14 +50,18 @@ typedef struct {
     uint32_t version;
     uint32_t role;               /* 0 = Rank 0 (master), 1 = Rank 1 (follower) */
     uint32_t moe_layers;         /* 92 for K3 / K3.1 Pro */
-    uint32_t experts_per_layer;  /* 384 (K3.1 Pro) or 896 (K3) */
+    uint32_t experts_per_layer;  /* 896 (K3 / K3.1 Pro) */
     uint32_t top_k;              /* 16 */
-    uint32_t latent_dim;         /* 2048 */
-    uint32_t expert_hidden;      /* 5120 */
+    uint32_t latent_dim;         /* 3584 */
+    uint32_t expert_hidden;      /* 3072 */
     uint32_t expert_bytes;       /* 17,547,264 */
     uint32_t r1_total_slots;     /* Filled by Rank 1: resident L2 expert slots */
     uint32_t has_link1;          /* 0 or 1 */
     uint32_t r1_has_mzg2;        /* Filled by Rank 1: 1 if local MZG2 store is open */
+    uint32_t max_prefill_tokens; /* Max chunk tokens per MOE_PREFILL (8192) */
+    uint32_t max_prefill_rows;   /* Max rows per MOE_PREFILL wave (16384) */
+    uint32_t capabilities;       /* K3_TP_CAP_* bitmask */
+    uint32_t reserved;           /* Must be 0 */
     uint64_t model_layout_crc64; /* Layout identity guard (0 skips check if synthetic) */
 } k3_tp_handshake;
 

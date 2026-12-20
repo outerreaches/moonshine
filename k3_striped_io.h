@@ -85,6 +85,17 @@ bool k3_striped_io_wait(k3_striped_io *io,
                         char *error,
                         size_t error_size);
 
+/*
+ * Non-blocking userspace peek of already-completed logical slots (zero syscall).
+ * Returns true with *done_count == 0 when no logical slot has finished yet.
+ */
+bool k3_striped_io_peek(k3_striped_io *io,
+                        k3_striped_io_done *done,
+                        uint16_t capacity,
+                        uint16_t *done_count,
+                        char *error,
+                        size_t error_size);
+
 uint16_t k3_striped_io_inflight(const k3_striped_io *io);
 bool k3_striped_io_is_dual(const k3_striped_io *io);
 void k3_striped_io_drain_ignore(k3_striped_io *io);

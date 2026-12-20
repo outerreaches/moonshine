@@ -230,6 +230,22 @@ bool k3_rocm_blas_bf16_gemm_f32(
         void                 *stream);
 
 /*
+ * Strided-batched form of k3_rocm_blas_bf16_gemm_f32 sharing the same
+ * [rows, columns] BF16 weights across batch_count slices of [vector_count,
+ * columns] BF16 inputs and producing [batch_count, vector_count, rows] F32.
+ */
+bool k3_rocm_blas_bf16_gemm_f32_strided_batched(
+        k3_rocm_blas_context *context,
+        void                 *output,
+        const void           *weights,
+        const void           *input,
+        uint32_t              batch_count,
+        uint32_t              vector_count,
+        uint32_t              rows,
+        uint32_t              columns,
+        void                 *stream);
+
+/*
  * K3 MLA decode helpers. kv_b is the checkpoint-native BF16
  * [head_count * 256, 512] matrix, where each head stores 128 key rows then
  * 128 value rows. packed_k is a one-time reordered [head_count, 512, 128]
@@ -319,6 +335,44 @@ bool k3_rocm_blas_mla_attention_batch_bf16(
         const void           *cache,
         uint32_t              head_count,
         uint32_t              first_token_count,
+        uint32_t              query_count,
+        void                 *stream);
+
+/*
+ * Strictly bit-exact hybrid causal MLA batch for dense contiguous windows
+ * (e.g. 768 <= visible <= 2048): strided-batched Q@K^T, causal batch softmax
+ * writing compact per-query probabilities directly, and exact-K V-GEMMs so
+ * zero K-padding can alter FP32 reduction order.
+ */
+bool k3_rocm_blas_mla_attention_hybrid_batch_bf16(
+        k3_rocm_blas_context *context,
+        void                 *output,
+        void                 *score_workspace,
+        void                 *probability_workspace,
+        const void           *absorbed_q,
+        const void           *cache,
+        uint32_t              head_count,
+        uint32_t              first_token_count,
+        uint32_t              query_count,
+        void                 *stream);
+
+/*
+ * Strided-batched MLA attention over pre-gathered per-query sparse caches of
+ * constant width selected_count (e.g. DSA top_k = 2048). gathered_cache has
+ * shape [query_count, selected_count, 576] BF16, absorbed_q is
+ * [query_count, head_count, 576] BF16, score_workspace is F32 and
+ * probability_workspace is BF16 [query_count, head_count, selected_count],
+ * and output is [query_count, head_count, 512] BF16.
+ */
+bool k3_rocm_blas_mla_attention_gathered_batch_bf16(
+        k3_rocm_blas_context *context,
+        void                 *output,
+        void                 *score_workspace,
+        void                 *probability_workspace,
+        const void           *absorbed_q,
+        const void           *gathered_cache,
+        uint32_t              head_count,
+        uint32_t              selected_count,
         uint32_t              query_count,
         void                 *stream);
 

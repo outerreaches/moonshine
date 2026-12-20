@@ -10,12 +10,14 @@ extern "C" {
 #endif
 
 enum {
-    K3_RLENS_MOE_LAYERS  = 92u,
-    K3_RLENS_EXPERTS     = 896u,
-    K3_RLENS_TOP_K       = 16u,
-    K3_RLENS_MAX_QD      = 3u,
-    K3_RLENS_CALIB_MAGIC = 0x4B33524Cu, /* "K3RL" */
-    K3_RLENS_CALIB_VER   = 1u,
+    K3_RLENS_MOE_LAYERS      = 92u,
+    K3_RLENS_EXPERTS         = 896u,
+    K3_RLENS_TOP_K           = 16u,
+    K3_RLENS_MAX_QD          = 3u,
+    K3_RLENS_R1_MAX_QD       = 2u,
+    K3_RLENS_MAX_TOTAL_CANDS = 6u,
+    K3_RLENS_CALIB_MAGIC     = 0x4B33524Cu, /* "K3RL" */
+    K3_RLENS_CALIB_VER       = 1u,
 };
 
 typedef struct {
@@ -63,8 +65,9 @@ bool k3_rlens_calib_load(k3_rlens_calib_table *table,
 /*
  * Score all 896 experts using sigmoid(c * raw[e] + b_eff[e]) + router_bias[e],
  * find the 16th-largest score across all experts (cached + uncached), and pick
- * up to `qd` (1..K3_RLENS_MAX_QD) uncached experts with (score - kth) >= tau
- * in descending score order (tie-breaking by ascending expert ID).
+ * up to `qd` (1..K3_RLENS_MAX_TOTAL_CANDS) uncached experts with
+ * (score - kth) >= tau in descending score order (tie-breaking by ascending
+ * expert ID).
  *
  * `b_eff` may be NULL (zero-calibration B1a mode).
  */

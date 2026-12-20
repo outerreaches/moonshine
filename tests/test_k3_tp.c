@@ -82,6 +82,10 @@ static k3_tp_handshake make_hs(uint32_t role, uint32_t has_link1)
     h.r1_total_slots = role == 1u ? 5120u : 0u;
     h.has_link1 = has_link1;
     h.r1_has_mzg2 = role == 1u ? 1u : 0u;
+    h.max_prefill_tokens = 8192u;
+    h.max_prefill_rows = 16384u;
+    h.capabilities =
+        K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT;
     h.model_layout_crc64 = UINT64_C(0x123456789abcdef0);
     return h;
 }
@@ -121,7 +125,10 @@ int main(void)
     k3_tp_handshake c_hs = make_hs(0u, 1u);
     k3_tp_handshake peer_hs;
     CHECK(k3_tp_do_handshake(&cli, &c_hs, &peer_hs, err, sizeof(err)), err);
-    CHECK(peer_hs.r1_total_slots == 5120u && peer_hs.r1_has_mzg2 == 1u,
+    CHECK(peer_hs.r1_total_slots == 5120u && peer_hs.r1_has_mzg2 == 1u &&
+          peer_hs.max_prefill_tokens == 8192u && peer_hs.max_prefill_rows == 16384u &&
+          (peer_hs.capabilities & (K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT)) ==
+              (K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT),
           "peer handshake fields");
 
     uint8_t *sbuf = (uint8_t *)malloc(sa.exchange_bytes);
@@ -151,6 +158,106 @@ int main(void)
           "mismatch rejected");
     pthread_join(th, NULL);
     CHECK(sa.ok, sa.err);
+    k3_tp_conn_close(&cli);
+
+    /* 3. Old protocol version (v1 vs v2) must fail closed at handshake */
+    memset(&sa, 0, sizeof(sa));
+    sa.srv = &srv;
+    sa.local = make_hs(1u, 1u);
+    sa.expect_hs_ok = false;
+    CHECK(pthread_create(&th, NULL, server_thread, &sa) == 0, "spawn v1 mismatch server");
+    CHECK(k3_tp_connect(&cli, "127.0.0.1", p0, "127.0.0.1", p1, 5000u, err, sizeof(err)),
+          err);
+    c_hs = make_hs(0u, 1u);
+    c_hs.version = 1u;
+    CHECK(!k3_tp_do_handshake(&cli, &c_hs, &peer_hs, err, sizeof(err)),
+          "v1 version rejected");
+    pthread_join(th, NULL);
+    CHECK(sa.ok, sa.err);
+    k3_tp_conn_close(&cli);
+
+    /* 4. Missing wave/latent-reuse capabilities must fail closed at handshake */
+    memset(&sa, 0, sizeof(sa));
+    sa.srv = &srv;
+    sa.local = make_hs(1u, 1u);
+    sa.expect_hs_ok = false;
+    CHECK(pthread_create(&th, NULL, server_thread, &sa) == 0, "spawn cap mismatch server");
+    CHECK(k3_tp_connect(&cli, "127.0.0.1", p0, "127.0.0.1", p1, 5000u, err, sizeof(err)),
+          err);
+    c_hs = make_hs(0u, 1u);
+    c_hs.capabilities = K3_TP_CAP_PREFILL_WAVES; /* missing REUSE_LATENT */
+    CHECK(!k3_tp_do_handshake(&cli, &c_hs, &peer_hs, err, sizeof(err)),
+          "missing capability rejected");
+    pthread_join(th, NULL);
+    CHECK(sa.ok, sa.err);
+
+    /* 5. Synthetic wave-partitioner boundary check (16,383 / 16,384 / 16,385 rows)
+     *    and follower MXFP4 expert-batch split invariant (1..8,192 rows). */
+    {
+        const uint32_t max_wave_rows = 16384u;
+        const uint32_t totals[3] = { 16383u, 16384u, 16385u };
+        const uint32_t expected_waves[3] = { 1u, 1u, 2u };
+        for (int tc = 0; tc < 3; ++tc) {
+            uint32_t counts[256];
+            uint32_t n = 0u;
+            uint32_t rem = totals[tc];
+            while (rem > 0u) {
+                uint32_t take = rem > 500u ? 500u : rem;
+                counts[n++] = take;
+                rem -= take;
+            }
+            uint32_t waves = 0u;
+            uint32_t ti = 0u;
+            uint32_t summed = 0u;
+            while (ti < n) {
+                waves++;
+                uint32_t wrows = 0u;
+                while (ti < n) {
+                    if (wrows > 0u && wrows + counts[ti] > max_wave_rows) break;
+                    wrows += counts[ti++];
+                }
+                CHECK(wrows > 0u && wrows <= max_wave_rows, "wave row bound");
+                summed += wrows;
+            }
+            CHECK(waves == expected_waves[tc], "wave count at 16383/16384/16385");
+            CHECK(summed == totals[tc], "wave partition preserves total rows");
+        }
+        /* Follower kMaxExpertBatch=1024 tail-avoidance split check for every size 1..8192 */
+        for (uint32_t total = 1u; total <= 8192u; ++total) {
+            uint32_t off = 0u;
+            uint32_t slices = 0u;
+            while (off < total) {
+                uint32_t rem = total - off;
+                uint32_t cur = rem;
+                if (rem > 1024u) {
+                    cur = (rem - 1024u <= 32u) ? (1024u - 64u) : 1024u;
+                }
+                CHECK(cur > 0u && cur <= 1024u, "slice bound");
+                if (total > 1024u) {
+                    CHECK(cur > 32u, "no small-M <=32 tail split");
+                }
+                off += cur;
+                slices++;
+            }
+            CHECK(off == total && slices > 0u, "split sum exact");
+        }
+    }
+
+    /* 6. Optional K3_TP_CAP_R1_PREFETCH capability bit & 24-byte MOE_PREFETCH header packing. */
+    {
+        k3_tp_msg_hdr ph;
+        memset(&ph, 0, sizeof(ph));
+        ph.cmd = K3_TP_CMD_MOE_PREFETCH;
+        ph.flags = 2u;
+        ph.arg0 = 42u;
+        const uint16_t e0 = 123u, e1 = 895u;
+        ph.arg1 = (uint32_t)e0 | ((uint32_t)e1 << 16u);
+        CHECK(sizeof(ph) == 24u, "MOE_PREFETCH header is 24 bytes");
+        CHECK((ph.arg1 & 0xffffu) == e0 && ((ph.arg1 >> 16u) & 0xffffu) == e1,
+              "MOE_PREFETCH expert IDs pack/unpack cleanly");
+        CHECK((K3_TP_CAP_R1_PREFETCH & (K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT)) == 0u,
+              "R1_PREFETCH capability bit is disjoint");
+    }
 
     k3_tp_conn_close(&cli);
     k3_tp_conn_close(&srv);

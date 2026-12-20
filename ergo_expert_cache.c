@@ -595,6 +595,11 @@ bool ergo_expert_cache_plan_prefill_warm(ergo_expert_cache *c,
                 pa->evicted = evicted;
                 pa->victim_layer = evicted ? c->slots[dst].layer : 0u;
                 pa->victim_expert = evicted ? c->slots[dst].expert : 0u;
+            } else if (filter_prefill && isfinite(cands[i].prospective_score)) {
+                /* Candidates are sorted by decreasing prospective_score; once the
+                 * remaining non-protected, non-busy slots reject this finite score,
+                 * no lower-scoring candidate can qualify against the same pool. */
+                break;
             }
         }
     }
@@ -690,7 +695,27 @@ bool ergo_expert_cache_commit(ergo_expert_cache *c,
 void ergo_expert_cache_abort(ergo_expert_cache *c)
 {
     if (!c) return;
-    c->plan_active = false;
+    if (c->plan_active) {
+        /* Callers decode directly into planned L1/L2 destination slots before
+         * commit; an abort after partial writes must invalidate every planned
+         * destination so no prior resident mapping can point at clobbered bytes. */
+        for (uint32_t i = 0u; i < c->plan_admit_count; i++) {
+            const uint32_t dst = c->plan_admits[i].dst_slot;
+            if (dst >= c->total_slots) continue;
+            SlotEntry *se = &c->slots[dst];
+            if (se->occupied) {
+                ExpertMeta *vm = &c->experts[expert_idx(c, se->layer, se->expert)];
+                if (vm->slot == dst) {
+                    vm->slot = ERGO_EXPERT_CACHE_NO_SLOT;
+                }
+            }
+            se->occupied = false;
+            se->filling = false;
+        }
+        c->plan_admit_count = 0u;
+        c->plan_touch_count = 0u;
+        c->plan_active = false;
+    }
 }
 
 bool ergo_expert_cache_reset(ergo_expert_cache *c,
@@ -870,8 +895,15 @@ void ergo_expert_cache_cancel_remote_fill(ergo_expert_cache *c,
     if (!c || remote_slot < c->local_slots || remote_slot >= c->total_slots) {
         return;
     }
-    c->slots[remote_slot].filling = false;
-    c->slots[remote_slot].occupied = false;
+    SlotEntry *se = &c->slots[remote_slot];
+    if (se->occupied) {
+        ExpertMeta *vm = &c->experts[expert_idx(c, se->layer, se->expert)];
+        if (vm->slot == remote_slot) {
+            vm->slot = ERGO_EXPERT_CACHE_NO_SLOT;
+        }
+    }
+    se->filling = false;
+    se->occupied = false;
 }
 
 uint32_t ergo_expert_cache_layer_resident_count(const ergo_expert_cache *c,
@@ -895,6 +927,25 @@ void ergo_expert_cache_get_stats(const ergo_expert_cache *c,
     memset(stats, 0, sizeof *stats);
     if (!c) return;
     *stats = c->stats;
+}
+
+bool ergo_expert_cache_set_half_life(ergo_expert_cache *c,
+                                     double             half_life_tokens)
+{
+    if (!c || c->plan_active || !isfinite(half_life_tokens) ||
+        half_life_tokens <= 0.0) {
+        return false;
+    }
+    c->half_life_tokens = half_life_tokens;
+    c->inv_decay_per_token = pow(2.0, 1.0 / half_life_tokens);
+    c->inv_decay_per_layer =
+        pow(2.0, 1.0 / (half_life_tokens * (double)c->layer_count));
+    return true;
+}
+
+double ergo_expert_cache_get_half_life(const ergo_expert_cache *c)
+{
+    return c ? c->half_life_tokens : 0.0;
 }
 
 const char *ergo_cache_policy_name(ergo_cache_policy policy)

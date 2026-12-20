@@ -52,6 +52,26 @@ bool k31_dsa_index_reduce_f32(
         void       *stream);
 
 /*
+ * Batched causal indexer reduction for consecutive queries where query q sees
+ * keys [0, first_visible + q). head_dot_products is F32
+ * [query_count, index_heads, max_visible], head_weights is BF16
+ * [query_count, index_heads], and scores is F32 [query_count, max_visible].
+ * Preserves the exact FP32 reduction tree of k31_dsa_index_reduce_f32.
+ */
+bool k31_dsa_index_reduce_batch_f32(
+        void       *scores,
+        const void *head_dot_products,
+        const void *head_weights,
+        const void *query_scales,
+        const void *key_scales,
+        uint32_t    first_visible,
+        uint32_t    query_count,
+        uint32_t    max_visible,
+        uint32_t    index_heads,
+        uint32_t    index_head_dim,
+        void       *stream);
+
+/*
  * Return the aligned workspace required by k31_dsa_topk_f32. The input score
  * vector is not modified. Selection is score-descending with lower token IDs
  * breaking ties, matching the initial ascending-ID radix payload.
@@ -66,6 +86,29 @@ bool k31_dsa_topk_f32(
         void       *selected_ids,
         const void *scores,
         uint32_t    token_count,
+        uint32_t    top_k,
+        void       *workspace,
+        size_t      workspace_bytes,
+        void       *stream);
+
+/*
+ * Batched causal segmented radix top-k for consecutive queries where query q
+ * sorts segment [q * max_visible, q * max_visible + first_visible + q).
+ * scores is F32 [query_count, max_visible], selected_ids is uint32
+ * [query_count, top_k]. Bit-exact to repeated k31_dsa_topk_f32 calls.
+ */
+bool k31_dsa_topk_batch_workspace_bytes(
+        uint32_t query_count,
+        uint32_t max_visible,
+        void    *stream,
+        size_t  *workspace_bytes);
+
+bool k31_dsa_topk_batch_f32(
+        void       *selected_ids,
+        const void *scores,
+        uint32_t    first_visible,
+        uint32_t    query_count,
+        uint32_t    max_visible,
         uint32_t    top_k,
         void       *workspace,
         size_t      workspace_bytes,

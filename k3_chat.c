@@ -909,6 +909,11 @@ static void add_prefill_stats(k3_engine_prefill_stats *total,
     }
     total->routed_layer_sweeps += part->routed_layer_sweeps;
     total->expert_read_requests += part->expert_read_requests;
+    total->ep_l1_hit_experts += part->ep_l1_hit_experts;
+    total->ep_l2_hit_experts += part->ep_l2_hit_experts;
+    total->ep_r1_read_requests += part->ep_r1_read_requests;
+    total->ep_r1_physical_read_bytes += part->ep_r1_physical_read_bytes;
+    total->ep_wave_count += part->ep_wave_count;
     total->selected_expert_routes += part->selected_expert_routes;
     total->unique_experts_across_layers +=
         part->unique_experts_across_layers;
@@ -1563,6 +1568,42 @@ cleanup:
     return ok;
 }
 
+static bool preflight_current_prefill(
+        k3_chat_session *session,
+        size_t prompt_tokens,
+        uint32_t *range_chunk_tokens,
+        char *error,
+        size_t error_size) {
+    *range_chunk_tokens = 0u;
+    if (prompt_tokens <= session->sequential_prefill_limit) {
+        return true;
+    }
+    k3_prefill_plan plan;
+    char full_plan_error[512] = { 0 };
+    if (k3_engine_plan_prefill_with_projection_backend(
+            session->engine, (uint32_t)prompt_tokens,
+            K3_PREFILL_CACHE_BORROW_WARM_WORKSPACE,
+            session->range_backend, &plan,
+            full_plan_error, sizeof(full_plan_error))) {
+        return true;
+    }
+    uint32_t best = 0u;
+    char chunk_err[512] = { 0 };
+    if (largest_current_prefill_chunk(
+            session, (uint32_t)prompt_tokens - 1u, &best,
+            chunk_err, sizeof(chunk_err)) && best != 0u) {
+        *range_chunk_tokens = best;
+        return true;
+    }
+    set_error(
+        error, error_size,
+        "incremental prefill rejected before causal mutation: %s",
+        full_plan_error[0] != '\0' ?
+            full_plan_error :
+            (chunk_err[0] != '\0' ? chunk_err : "no two-token chunk fits"));
+    return false;
+}
+
 static bool preflight_replacement_prefill(
         k3_chat_session *session,
         size_t prompt_tokens,
@@ -1637,10 +1678,16 @@ bool k3_chat_session_turn(
     k3_token_buffer prompt = { 0 };
     bool ok = encode_turn_prompt(
         session, user_text, &prompt, error, error_size);
+    uint32_t range_chunk_tokens = 0u;
+    if (ok) {
+        ok = preflight_current_prefill(
+            session, prompt.count, &range_chunk_tokens,
+            error, error_size);
+    }
     if (ok) {
         ok = execute_encoded_turn(
             session, &prompt,
-            (uint32_t)prompt.count, 0u, 0u,
+            (uint32_t)prompt.count, 0u, range_chunk_tokens,
             max_generated_tokens, NULL, NULL,
             NULL, NULL, NULL, NULL,
             false, NULL, NULL,
@@ -1995,6 +2042,10 @@ bool k3_chat_session_complete_messages_with_options(
     if (ok && reused == 0u) {
         ok = preflight_replacement_prefill(
             session, prompt->count, clear_expert_cache,
+            &range_chunk_tokens, error, error_size);
+    } else if (ok && reused > 0u) {
+        ok = preflight_current_prefill(
+            session, prompt->count - reused,
             &range_chunk_tokens, error, error_size);
     }
     if (ok && reused == 0u) {

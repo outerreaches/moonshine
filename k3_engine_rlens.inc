@@ -13,6 +13,8 @@
  *   - Deterministic abstention on AttnRes-12 block boundaries (`l % 12 == 0`).
  */
 
+static void ep_mark_link_desynced(k3_engine *engine);
+
 struct k3_rlens_state {
     k3_rlens_config      cfg;
     bool                 calib_loaded;
@@ -47,7 +49,12 @@ struct k3_rlens_state {
     uint16_t          prep_slots[K3_RLENS_MAX_QD];
     uint16_t          prep_experts[K3_RLENS_MAX_QD];
     uint32_t          prep_bytes[K3_RLENS_MAX_QD];
+    uint8_t           prep_issuer_rank[K3_RLENS_MAX_QD];
     k3_striped_io_req prep_reqs[K3_RLENS_MAX_QD];
+    uint32_t          prep_r1_count;
+    uint16_t          prep_r1_experts[K3_RLENS_R1_MAX_QD];
+    uint32_t          prep_r1_bytes[K3_RLENS_R1_MAX_QD];
+    uint8_t           prep_r1_issuer_rank[K3_RLENS_R1_MAX_QD];
 
     /* In-flight prefetch metadata awaiting consumption by target_layer */
     uint32_t pending_layer;
@@ -57,6 +64,12 @@ struct k3_rlens_state {
     uint16_t pending_experts[K3_RLENS_MAX_QD];
     uint32_t pending_bytes[K3_RLENS_MAX_QD];
     uint8_t  pending_issuer_rank[K3_RLENS_MAX_QD];
+    uint32_t pending_r1_layer;
+    uint32_t pending_r1_count;
+    bool     pending_r1_is_dsa;
+    uint16_t pending_r1_experts[K3_RLENS_R1_MAX_QD];
+    uint32_t pending_r1_bytes[K3_RLENS_R1_MAX_QD];
+    uint8_t  pending_r1_issuer_rank[K3_RLENS_R1_MAX_QD];
     double   pending_submit_s;
     uint16_t *parity_logits_host;
 
@@ -90,8 +103,11 @@ static void rlens_drain_all(k3_engine *engine) {
     }
     rl->pending_layer = 0u;
     rl->pending_count = 0u;
+    rl->pending_r1_layer = 0u;
+    rl->pending_r1_count = 0u;
     rl->prep_valid = false;
     rl->prep_count = 0u;
+    rl->prep_r1_count = 0u;
     rl->cal_d1_valid = false;
 }
 
@@ -265,6 +281,7 @@ static bool rlens_prepare_target(k3_engine *engine,
 
     rl->prep_valid = false;
     rl->prep_count = 0u;
+    rl->prep_r1_count = 0u;
     if (!rlens_drain_bank(rl, bank, error, error_size)) {
         return false;
     }
@@ -304,39 +321,65 @@ static bool rlens_prepare_target(k3_engine *engine,
                             : NULL;
     const float tau = use_tau_override ? tau_override
                                        : (target_is_dsa ? rl->cfg.tau_dsa : rl->cfg.tau_kda);
-    uint32_t qd = qd_override ? qd_override : rl->cfg.qd;
-    if (qd > rl->alloc_qd) qd = rl->alloc_qd;
+    uint32_t r0_qd = qd_override ? qd_override : rl->cfg.qd;
+    if (r0_qd > rl->alloc_qd) r0_qd = rl->alloc_qd;
+    uint32_t r1_qd = (qd_override == 0u && engine->ep_enabled &&
+                      engine->ep_r1_has_mzg2 && engine->ep_r1_has_prefetch) ?
+                         rl->cfg.r1_qd : 0u;
+    if (r1_qd > K3_RLENS_R1_MAX_QD) r1_qd = K3_RLENS_R1_MAX_QD;
+    uint32_t total_qd = r0_qd + r1_qd;
+    if (total_qd > K3_RLENS_MAX_TOTAL_CANDS) total_qd = K3_RLENS_MAX_TOTAL_CANDS;
 
-    uint16_t best_id[K3_RLENS_MAX_QD];
-    const uint32_t n_cand = k3_rlens_select_candidates(
-        rl->logits_host, c, beff, rl->router_bias_host[target_cache_layer],
-        resident, qd, tau, best_id);
+    uint16_t best_id[K3_RLENS_MAX_TOTAL_CANDS];
+    const uint32_t n_cand = total_qd > 0u ?
+        k3_rlens_select_candidates(
+            rl->logits_host, c, beff, rl->router_bias_host[target_cache_layer],
+            resident, total_qd, tau, best_id) : 0u;
 
     uint32_t n_sub = 0u;
+    uint32_t n_r1 = 0u;
+    bool prefer_r1 = (r0_qd == 0u);
     for (uint32_t j = 0u; j < n_cand; j++) {
         k3_engine_expert_layout lay;
         if (!find_expert_layout(engine, target_layer, best_id[j], &lay, error, error_size)) {
             return false;
         }
-        const uint16_t slot = (uint16_t)(bank * rl->alloc_qd + j);
-        rl->prep_reqs[n_sub].fd0 = lay.read_fd;
-        rl->prep_reqs[n_sub].fd1 = lay.mirror_fd;
-        rl->prep_reqs[n_sub].offset = lay.read_offset;
-        rl->prep_reqs[n_sub].bytes = lay.read_bytes;
-        rl->prep_reqs[n_sub].min_bytes = (uint32_t)expert_required_read_bytes(&lay);
-        rl->prep_reqs[n_sub].split_bytes = lay.split_bytes;
-        rl->prep_reqs[n_sub].slot = slot;
-        rl->prep_reqs[n_sub].user_data = ((uint64_t)target_layer << 8) | (uint64_t)slot;
+        bool send_r1 = false;
+        if (lay.codec == K3_ENGINE_EXPERT_MZG2 && n_r1 < r1_qd) {
+            if (prefer_r1 || n_sub >= r0_qd) {
+                send_r1 = true;
+            }
+        }
+        if (send_r1) {
+            rl->prep_r1_experts[n_r1] = best_id[j];
+            rl->prep_r1_bytes[n_r1] = lay.read_bytes;
+            rl->prep_r1_issuer_rank[n_r1] = (uint8_t)j;
+            n_r1++;
+            if (n_sub < r0_qd) prefer_r1 = false;
+        } else if (n_sub < r0_qd) {
+            const uint16_t slot = (uint16_t)(bank * rl->alloc_qd + n_sub);
+            rl->prep_reqs[n_sub].fd0 = lay.read_fd;
+            rl->prep_reqs[n_sub].fd1 = lay.mirror_fd;
+            rl->prep_reqs[n_sub].offset = lay.read_offset;
+            rl->prep_reqs[n_sub].bytes = lay.read_bytes;
+            rl->prep_reqs[n_sub].min_bytes = (uint32_t)expert_required_read_bytes(&lay);
+            rl->prep_reqs[n_sub].split_bytes = lay.split_bytes;
+            rl->prep_reqs[n_sub].slot = slot;
+            rl->prep_reqs[n_sub].user_data = ((uint64_t)target_layer << 8) | (uint64_t)slot;
 
-        rl->prep_slots[n_sub] = slot;
-        rl->prep_experts[n_sub] = best_id[j];
-        rl->prep_bytes[n_sub] = lay.read_bytes;
-        n_sub++;
+            rl->prep_slots[n_sub] = slot;
+            rl->prep_experts[n_sub] = best_id[j];
+            rl->prep_bytes[n_sub] = lay.read_bytes;
+            rl->prep_issuer_rank[n_sub] = (uint8_t)j;
+            n_sub++;
+            if (n_r1 < r1_qd) prefer_r1 = true;
+        }
     }
 
     rl->prep_valid = true;
     rl->prep_target_layer = target_layer;
     rl->prep_count = n_sub;
+    rl->prep_r1_count = n_r1;
     rl->prep_is_dsa = target_is_dsa;
     rl->stats.pf_submit_s += (rlens_now_s() - t0);
     return true;
@@ -347,36 +390,81 @@ static bool rlens_submit_prepared(k3_engine *engine, char *error, size_t error_s
     if (!rl || !rl->prep_valid) return true;
     const double t0 = rlens_now_s();
     const uint32_t n_sub = rl->prep_count;
+    const uint32_t n_r1 = rl->prep_r1_count;
+    const uint32_t target_layer = rl->prep_target_layer;
+    const bool is_dsa = rl->prep_is_dsa;
     rl->prep_valid = false;
     rl->prep_count = 0u;
+    rl->prep_r1_count = 0u;
 
     if (n_sub == 0u) {
         rl->pending_layer = 0u;
         rl->pending_count = 0u;
-        return true;
+    } else {
+        if (!k3_striped_io_submit_batch(rl->ring, rl->prep_reqs, (uint16_t)n_sub, error, error_size)) {
+            return false;
+        }
+        for (uint32_t j = 0u; j < n_sub; j++) {
+            const uint16_t slot = rl->prep_slots[j];
+            const uint8_t ir = rl->prep_issuer_rank[j];
+            rl->slot_inflight[slot] = true;
+            rl->pending_slots[j] = slot;
+            rl->pending_experts[j] = rl->prep_experts[j];
+            rl->pending_bytes[j] = rl->prep_bytes[j];
+            rl->pending_issuer_rank[j] = ir;
+            rl->stats.pf_submitted++;
+            if (ir < 3u) rl->stats.pf_rank_submitted[ir]++;
+            rl->stats.pf_total_bytes += rl->prep_bytes[j];
+            if (is_dsa) rl->stats.pf_dsa_submitted++;
+            else rl->stats.pf_kda_submitted++;
+        }
+        rl->pending_layer = target_layer;
+        rl->pending_count = n_sub;
+        rl->pending_is_dsa = is_dsa;
     }
 
-    if (!k3_striped_io_submit_batch(rl->ring, rl->prep_reqs, (uint16_t)n_sub, error, error_size)) {
-        return false;
+    if (n_r1 == 0u || !engine->ep_enabled || !engine->ep_r1_has_prefetch ||
+        engine->ep_link_desynced) {
+        rl->pending_r1_layer = 0u;
+        rl->pending_r1_count = 0u;
+    } else {
+        k3_tp_msg_hdr hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.cmd = K3_TP_CMD_MOE_PREFETCH;
+        hdr.flags = n_r1;
+        hdr.arg0 = target_layer;
+        hdr.arg1 = (uint32_t)rl->prep_r1_experts[0];
+        if (n_r1 >= 2u) {
+            hdr.arg1 |= ((uint32_t)rl->prep_r1_experts[1] << 16u);
+        }
+        if (!k3_tp_send_all(engine->ep_conn.fd0, &hdr, sizeof(hdr), error, error_size)) {
+            ep_mark_link_desynced(engine);
+            rl->pending_r1_layer = 0u;
+            rl->pending_r1_count = 0u;
+            return false;
+        }
+        for (uint32_t j = 0u; j < n_r1; j++) {
+            const uint8_t ir = rl->prep_r1_issuer_rank[j];
+            rl->pending_r1_experts[j] = rl->prep_r1_experts[j];
+            rl->pending_r1_bytes[j] = rl->prep_r1_bytes[j];
+            rl->pending_r1_issuer_rank[j] = ir;
+            rl->stats.pf_submitted++;
+            rl->stats.r1_pf_submitted++;
+            if (ir < 3u) rl->stats.pf_rank_submitted[ir]++;
+            rl->stats.pf_total_bytes += rl->prep_r1_bytes[j];
+            rl->stats.r1_pf_total_bytes += rl->prep_r1_bytes[j];
+            if (is_dsa) rl->stats.pf_dsa_submitted++;
+            else rl->stats.pf_kda_submitted++;
+        }
+        rl->pending_r1_layer = target_layer;
+        rl->pending_r1_count = n_r1;
+        rl->pending_r1_is_dsa = is_dsa;
     }
-    for (uint32_t j = 0u; j < n_sub; j++) {
-        const uint16_t slot = rl->prep_slots[j];
-        rl->slot_inflight[slot] = true;
-        rl->pending_slots[j] = slot;
-        rl->pending_experts[j] = rl->prep_experts[j];
-        rl->pending_bytes[j] = rl->prep_bytes[j];
-        rl->pending_issuer_rank[j] = (uint8_t)j;
-        rl->stats.pf_submitted++;
-        if (j < 3u) rl->stats.pf_rank_submitted[j]++;
-        rl->stats.pf_total_bytes += rl->prep_bytes[j];
-        if (rl->prep_is_dsa) rl->stats.pf_dsa_submitted++;
-        else rl->stats.pf_kda_submitted++;
+
+    if (n_sub > 0u || n_r1 > 0u) {
+        rl->pending_submit_s = rlens_now_s();
+        rl->stats.pf_submit_s += (rl->pending_submit_s - t0);
     }
-    rl->pending_layer = rl->prep_target_layer;
-    rl->pending_count = n_sub;
-    rl->pending_is_dsa = rl->prep_is_dsa;
-    rl->pending_submit_s = rlens_now_s();
-    rl->stats.pf_submit_s += (rl->pending_submit_s - t0);
     return true;
 }
 
@@ -394,7 +482,8 @@ extern "C" bool k3_engine_rlens_configure(k3_engine             *engine,
     k3_rlens_state *rl = engine->rlens;
 
     k3_rlens_config norm = *cfg;
-    if (norm.qd < 1u) norm.qd = 1u;
+    if (norm.r1_qd > K3_RLENS_R1_MAX_QD) norm.r1_qd = K3_RLENS_R1_MAX_QD;
+    if (norm.qd == 0u && norm.r1_qd == 0u) norm.qd = 1u;
     if (norm.qd > K3_RLENS_MAX_QD) norm.qd = K3_RLENS_MAX_QD;
     if (norm.fire_at_inflight > 3u) norm.fire_at_inflight = 3u;
 
@@ -407,7 +496,8 @@ extern "C" bool k3_engine_rlens_configure(k3_engine             *engine,
     }
     if (norm.mode == K3_RLENS_B1A_D05 || norm.mode == K3_RLENS_R0_D05 ||
         norm.mode == K3_RLENS_R0_D1 || norm.mode == K3_RLENS_B1B_D1) {
-        if (!rlens_ensure_ring(engine, norm.qd, error, error_size)) {
+        const uint32_t ring_qd = norm.qd > 0u ? norm.qd : 1u;
+        if (!rlens_ensure_ring(engine, ring_qd, error, error_size)) {
             return false;
         }
     }
@@ -550,6 +640,8 @@ static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_siz
     }
     const char *qd_env = getenv("MOONSHINE_RLENS_QD");
     if (qd_env && qd_env[0]) cfg.qd = (uint32_t)strtoul(qd_env, NULL, 10);
+    const char *r1qd_env = getenv("MOONSHINE_RLENS_R1_QD");
+    if (r1qd_env && r1qd_env[0]) cfg.r1_qd = (uint32_t)strtoul(r1qd_env, NULL, 10);
     const char *tau_env = getenv("MOONSHINE_RLENS_TAU");
     if (tau_env && tau_env[0]) {
         cfg.tau_kda = strtof(tau_env, NULL);

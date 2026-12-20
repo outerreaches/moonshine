@@ -236,7 +236,7 @@ uint32_t k3_rlens_select_candidates(const float   *raw_logits,
     if (!raw_logits || !router_bias || !resident_bitmap || !out_ids || qd == 0u) {
         return 0u;
     }
-    if (qd > K3_RLENS_MAX_QD) qd = K3_RLENS_MAX_QD;
+    if (qd > K3_RLENS_MAX_TOTAL_CANDS) qd = K3_RLENS_MAX_TOTAL_CANDS;
 
     float scores[K3_RLENS_EXPERTS];
     float top16[K3_RLENS_TOP_K];
@@ -257,8 +257,8 @@ uint32_t k3_rlens_select_candidates(const float   *raw_logits,
     }
 
     const float thresh = top16[K3_RLENS_TOP_K - 1u] + tau;
-    uint16_t best_id[K3_RLENS_MAX_QD];
-    float    best_sc[K3_RLENS_MAX_QD];
+    uint16_t best_id[K3_RLENS_MAX_TOTAL_CANDS];
+    float    best_sc[K3_RLENS_MAX_TOTAL_CANDS];
     for (uint32_t j = 0u; j < qd; j++) {
         best_id[j] = 0xFFFFu;
         best_sc[j] = -1e30f;
