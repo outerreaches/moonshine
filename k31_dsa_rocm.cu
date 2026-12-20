@@ -194,6 +194,42 @@ __global__ void mask_padding_kernel(
     }
 }
 
+__device__ inline float dsa_fadd_strict(float a, float b) {
+    float r = a + b;
+    asm volatile("" : "+v"(r));
+    return r;
+}
+
+__device__ inline float dsa_reduce_256_sum_w32(const float *sm, uint32_t lane) {
+    const float a0 = dsa_fadd_strict(sm[lane], sm[lane + 128u]);
+    const float a1 = dsa_fadd_strict(sm[lane + 64u], sm[lane + 192u]);
+    const float a2 = dsa_fadd_strict(sm[lane + 32u], sm[lane + 160u]);
+    const float a3 = dsa_fadd_strict(sm[lane + 96u], sm[lane + 224u]);
+    const float b0 = dsa_fadd_strict(a0, a1);
+    const float b1 = dsa_fadd_strict(a2, a3);
+    float v = dsa_fadd_strict(b0, b1);
+    v = dsa_fadd_strict(v, __shfl_down(v, 16));
+    v = dsa_fadd_strict(v, __shfl_down(v, 8));
+    v = dsa_fadd_strict(v, __shfl_down(v, 4));
+    v = dsa_fadd_strict(v, __shfl_down(v, 2));
+    v = dsa_fadd_strict(v, __shfl_down(v, 1));
+    return v;
+}
+
+__device__ inline float dsa_reduce_256_max_w32(const float *sm, uint32_t lane) {
+    float v = fmaxf(
+        fmaxf(fmaxf(sm[lane], sm[lane + 128u]),
+              fmaxf(sm[lane + 64u], sm[lane + 192u])),
+        fmaxf(fmaxf(sm[lane + 32u], sm[lane + 160u]),
+              fmaxf(sm[lane + 96u], sm[lane + 224u])));
+    v = fmaxf(v, __shfl_down(v, 16));
+    v = fmaxf(v, __shfl_down(v, 8));
+    v = fmaxf(v, __shfl_down(v, 4));
+    v = fmaxf(v, __shfl_down(v, 2));
+    v = fmaxf(v, __shfl_down(v, 1));
+    return v;
+}
+
 __global__ void sparse_scores_kernel(
         float *scores,
         const hip_bfloat16 *query,
@@ -202,35 +238,43 @@ __global__ void sparse_scores_kernel(
         uint32_t selected_count,
         uint32_t cache_dim,
         float attention_scale) {
-    const uint32_t head = blockIdx.x;
+    const uint32_t selected = blockIdx.x;
+    const uint32_t head = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    const hip_bfloat16 *head_query = query + (uint64_t)head * cache_dim;
-    __shared__ float reduction[kThreads];
-    for (uint32_t selected = 0; selected < selected_count; selected++) {
-        const uint32_t token = selected_ids ? selected_ids[selected] : selected;
-        if (token == UINT32_MAX) {
-            if (tid == 0u) {
-                scores[(uint64_t)head * selected_count + selected] = -INFINITY;
-            }
-            __syncthreads();
-            continue;
-        }
-        const hip_bfloat16 *row = cache + (uint64_t)token * cache_dim;
-        float partial = 0.0f;
-        for (uint32_t d = tid; d < cache_dim; d += blockDim.x) {
-            partial += to_float(head_query[d]) * to_float(row[d]);
-        }
-        reduction[tid] = partial;
-        __syncthreads();
-        for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
-            if (tid < width) reduction[tid] += reduction[tid + width];
-            __syncthreads();
-        }
+    if (selected >= selected_count) return;
+    const uint32_t token = selected_ids ? selected_ids[selected] : selected;
+    if (token == UINT32_MAX) {
         if (tid == 0u) {
-            scores[(uint64_t)head * selected_count + selected] =
-                reduction[0] * attention_scale;
+            scores[(uint64_t)head * selected_count + selected] = -INFINITY;
         }
+        return;
+    }
+    const hip_bfloat16 *head_query = query + (uint64_t)head * cache_dim;
+    const hip_bfloat16 *row = cache + (uint64_t)token * cache_dim;
+    float partial = 0.0f;
+    for (uint32_t d = tid; d < cache_dim; d += blockDim.x) {
+        partial += to_float(head_query[d]) * to_float(row[d]);
+    }
+    __shared__ float reduction[kThreads];
+    reduction[tid] = partial;
+    __syncthreads();
+    if (warpSize == 32) {
+        if (tid < 32u) {
+            const float sum = dsa_reduce_256_sum_w32(reduction, tid);
+            if (tid == 0u) {
+                scores[(uint64_t)head * selected_count + selected] =
+                    sum * attention_scale;
+            }
+        }
+        return;
+    }
+    for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
+        if (tid < width) reduction[tid] += reduction[tid + width];
         __syncthreads();
+    }
+    if (tid == 0u) {
+        scores[(uint64_t)head * selected_count + selected] =
+            reduction[0] * attention_scale;
     }
 }
 
@@ -251,13 +295,21 @@ __global__ void sparse_softmax_kernel(
     }
     reduction[tid] = local_maximum;
     __syncthreads();
-    for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
-        if (tid < width) reduction[tid] = fmaxf(
-            reduction[tid], reduction[tid + width]);
+    if (warpSize == 32) {
+        if (tid < 32u) {
+            const float m = dsa_reduce_256_max_w32(reduction, tid);
+            if (tid == 0u) maximum = m;
+        }
+        __syncthreads();
+    } else {
+        for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
+            if (tid < width) reduction[tid] = fmaxf(
+                reduction[tid], reduction[tid + width]);
+            __syncthreads();
+        }
+        if (tid == 0u) maximum = reduction[0];
         __syncthreads();
     }
-    if (tid == 0u) maximum = reduction[0];
-    __syncthreads();
     if (maximum == -INFINITY) {
         for (uint32_t selected = tid; selected < selected_count;
              selected += blockDim.x) {
@@ -272,18 +324,28 @@ __global__ void sparse_softmax_kernel(
     }
     reduction[tid] = local_sum;
     __syncthreads();
-    for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
-        if (tid < width) reduction[tid] += reduction[tid + width];
+    if (warpSize == 32) {
+        if (tid < 32u) {
+            const float s = dsa_reduce_256_sum_w32(reduction, tid);
+            if (tid == 0u) denominator = s;
+        }
+        __syncthreads();
+    } else {
+        for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
+            if (tid < width) reduction[tid] += reduction[tid + width];
+            __syncthreads();
+        }
+        if (tid == 0u) denominator = reduction[0];
         __syncthreads();
     }
-    if (tid == 0u) denominator = reduction[0];
-    __syncthreads();
     for (uint32_t selected = tid; selected < selected_count;
          selected += blockDim.x) {
         probabilities[base + selected] = to_bf16(
             expf(scores[base + selected] - maximum) / denominator);
     }
 }
+
+constexpr uint32_t kSparseValuesLatentTile = 8u;
 
 __global__ void sparse_values_kernel(
         hip_bfloat16 *output,
@@ -293,28 +355,273 @@ __global__ void sparse_values_kernel(
         uint32_t selected_count,
         uint32_t cache_dim,
         uint32_t latent_dim) {
-    const uint32_t latent = blockIdx.x;
+    const uint32_t latent_base = blockIdx.x * kSparseValuesLatentTile;
     const uint32_t head = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    if (latent >= latent_dim) return;
-    float partial = 0.0f;
+    if (latent_base >= latent_dim) return;
+    const uint32_t count = (latent_base + kSparseValuesLatentTile <= latent_dim) ?
+        kSparseValuesLatentTile : (latent_dim - latent_base);
+    float partial[kSparseValuesLatentTile];
+#pragma unroll
+    for (uint32_t j = 0u; j < kSparseValuesLatentTile; j++) partial[j] = 0.0f;
+    const hip_bfloat16 *head_probs =
+        probabilities + (uint64_t)head * selected_count;
     for (uint32_t selected = tid; selected < selected_count;
          selected += blockDim.x) {
         const uint32_t token = selected_ids ? selected_ids[selected] : selected;
         if (token == UINT32_MAX) continue;
-        partial += to_float(probabilities[
-                       (uint64_t)head * selected_count + selected]) *
-                   to_float(cache[(uint64_t)token * cache_dim + latent]);
+        const float prob = to_float(head_probs[selected]);
+        const hip_bfloat16 *row =
+            cache + (uint64_t)token * cache_dim + latent_base;
+#pragma unroll
+        for (uint32_t j = 0u; j < kSparseValuesLatentTile; j++) {
+            if (j < count) {
+                partial[j] += prob * to_float(row[j]);
+            }
+        }
+    }
+    if (warpSize == 32) {
+        __shared__ float sm[kSparseValuesLatentTile][kThreads];
+#pragma unroll
+        for (uint32_t j = 0u; j < kSparseValuesLatentTile; j++) {
+            sm[j][tid] = partial[j];
+        }
+        __syncthreads();
+        const uint32_t wave = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        if (wave < count) {
+            const float sum = dsa_reduce_256_sum_w32(sm[wave], lane);
+            if (lane == 0u) {
+                output[(uint64_t)head * latent_dim + latent_base + wave] =
+                    to_bf16(sum);
+            }
+        }
+        return;
     }
     __shared__ float reduction[kThreads];
-    reduction[tid] = partial;
-    __syncthreads();
-    for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
-        if (tid < width) reduction[tid] += reduction[tid + width];
+    for (uint32_t j = 0u; j < count; j++) {
+        reduction[tid] = partial[j];
+        __syncthreads();
+        for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
+            if (tid < width) reduction[tid] += reduction[tid + width];
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            output[(uint64_t)head * latent_dim + latent_base + j] =
+                to_bf16(reduction[0]);
+        }
         __syncthreads();
     }
-    if (tid == 0u) {
-        output[(uint64_t)head * latent_dim + latent] = to_bf16(reduction[0]);
+}
+
+constexpr uint32_t kCausalScoreQTile = 8u;
+
+__global__ void causal_sparse_scores_batch_kernel(
+        float *scores,
+        const hip_bfloat16 *queries,
+        const hip_bfloat16 *cache,
+        uint32_t first_visible,
+        uint32_t query_count,
+        uint32_t max_visible,
+        uint32_t attention_heads,
+        uint32_t cache_dim,
+        float attention_scale) {
+    const uint32_t key = blockIdx.x;
+    const uint32_t head = blockIdx.y;
+    const uint32_t q_base = blockIdx.z * kCausalScoreQTile;
+    const uint32_t tid = threadIdx.x;
+    if (key >= max_visible || q_base >= query_count) return;
+    const uint32_t q_end = (q_base + kCausalScoreQTile <= query_count) ?
+        (q_base + kCausalScoreQTile) : query_count;
+    if (key >= first_visible + q_end - 1u) return;
+
+    const hip_bfloat16 *row = cache + (uint64_t)key * cache_dim;
+    const float c0 = (tid < cache_dim) ? to_float(row[tid]) : 0.0f;
+    const float c1 = (tid + 256u < cache_dim) ? to_float(row[tid + 256u]) : 0.0f;
+    const float c2 = (tid + 512u < cache_dim) ? to_float(row[tid + 512u]) : 0.0f;
+
+    const uint32_t nq = q_end - q_base;
+    if (warpSize == 32 && cache_dim <= 768u) {
+        __shared__ float sm[kCausalScoreQTile][kThreads];
+#pragma unroll
+        for (uint32_t j = 0u; j < kCausalScoreQTile; j++) {
+            float p = 0.0f;
+            if (j < nq && key < first_visible + q_base + j) {
+                const hip_bfloat16 *hq = queries +
+                    (((uint64_t)(q_base + j) * attention_heads + head) * cache_dim);
+                if (tid < cache_dim) p += to_float(hq[tid]) * c0;
+                if (tid + 256u < cache_dim) p += to_float(hq[tid + 256u]) * c1;
+                if (tid + 512u < cache_dim) p += to_float(hq[tid + 512u]) * c2;
+            }
+            sm[j][tid] = p;
+        }
+        __syncthreads();
+        const uint32_t wave = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        if (wave < nq && key < first_visible + q_base + wave) {
+            const float sum = dsa_reduce_256_sum_w32(sm[wave], lane);
+            if (lane == 0u) {
+                scores[(((uint64_t)(q_base + wave) * attention_heads + head) *
+                        max_visible) + key] = sum * attention_scale;
+            }
+        }
+        return;
+    }
+
+    __shared__ float reduction[kThreads];
+    for (uint32_t j = 0u; j < nq; j++) {
+        const uint32_t q = q_base + j;
+        if (key >= first_visible + q) continue;
+        const hip_bfloat16 *hq = queries +
+            (((uint64_t)q * attention_heads + head) * cache_dim);
+        float partial = 0.0f;
+        for (uint32_t d = tid; d < cache_dim; d += blockDim.x) {
+            partial += to_float(hq[d]) * to_float(row[d]);
+        }
+        reduction[tid] = partial;
+        __syncthreads();
+        for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
+            if (tid < width) reduction[tid] += reduction[tid + width];
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            scores[(((uint64_t)q * attention_heads + head) *
+                    max_visible) + key] = reduction[0] * attention_scale;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void causal_sparse_softmax_batch_kernel(
+        hip_bfloat16 *probabilities,
+        const float *scores,
+        uint32_t first_visible,
+        uint32_t max_visible,
+        uint32_t attention_heads) {
+    const uint32_t head = blockIdx.x;
+    const uint32_t q = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t selected_count = first_visible + q;
+    const uint64_t base =
+        ((uint64_t)q * attention_heads + head) * max_visible;
+    __shared__ float reduction[kThreads];
+    __shared__ float maximum;
+    __shared__ float denominator;
+    float local_maximum = -INFINITY;
+    for (uint32_t selected = tid; selected < selected_count;
+         selected += blockDim.x) {
+        local_maximum = fmaxf(local_maximum, scores[base + selected]);
+    }
+    reduction[tid] = local_maximum;
+    __syncthreads();
+    if (warpSize == 32) {
+        if (tid < 32u) {
+            const float m = dsa_reduce_256_max_w32(reduction, tid);
+            if (tid == 0u) maximum = m;
+        }
+        __syncthreads();
+    } else {
+        for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
+            if (tid < width) reduction[tid] = fmaxf(
+                reduction[tid], reduction[tid + width]);
+            __syncthreads();
+        }
+        if (tid == 0u) maximum = reduction[0];
+        __syncthreads();
+    }
+    float local_sum = 0.0f;
+    for (uint32_t selected = tid; selected < selected_count;
+         selected += blockDim.x) {
+        local_sum += expf(scores[base + selected] - maximum);
+    }
+    reduction[tid] = local_sum;
+    __syncthreads();
+    if (warpSize == 32) {
+        if (tid < 32u) {
+            const float s = dsa_reduce_256_sum_w32(reduction, tid);
+            if (tid == 0u) denominator = s;
+        }
+        __syncthreads();
+    } else {
+        for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
+            if (tid < width) reduction[tid] += reduction[tid + width];
+            __syncthreads();
+        }
+        if (tid == 0u) denominator = reduction[0];
+        __syncthreads();
+    }
+    for (uint32_t selected = tid; selected < selected_count;
+         selected += blockDim.x) {
+        probabilities[base + selected] = to_bf16(
+            expf(scores[base + selected] - maximum) / denominator);
+    }
+}
+
+__global__ void causal_sparse_values_batch_kernel(
+        hip_bfloat16 *output,
+        const hip_bfloat16 *probabilities,
+        const hip_bfloat16 *cache,
+        uint32_t first_visible,
+        uint32_t max_visible,
+        uint32_t attention_heads,
+        uint32_t cache_dim,
+        uint32_t latent_dim) {
+    const uint32_t latent_base = blockIdx.x * kSparseValuesLatentTile;
+    const uint32_t head = blockIdx.y;
+    const uint32_t q = blockIdx.z;
+    const uint32_t tid = threadIdx.x;
+    if (latent_base >= latent_dim) return;
+    const uint32_t selected_count = first_visible + q;
+    const uint32_t count = (latent_base + kSparseValuesLatentTile <= latent_dim) ?
+        kSparseValuesLatentTile : (latent_dim - latent_base);
+    float partial[kSparseValuesLatentTile];
+#pragma unroll
+    for (uint32_t j = 0u; j < kSparseValuesLatentTile; j++) partial[j] = 0.0f;
+    const hip_bfloat16 *head_probs = probabilities +
+        ((uint64_t)q * attention_heads + head) * max_visible;
+    for (uint32_t selected = tid; selected < selected_count;
+         selected += blockDim.x) {
+        const float prob = to_float(head_probs[selected]);
+        const hip_bfloat16 *row =
+            cache + (uint64_t)selected * cache_dim + latent_base;
+#pragma unroll
+        for (uint32_t j = 0u; j < kSparseValuesLatentTile; j++) {
+            if (j < count) {
+                partial[j] += prob * to_float(row[j]);
+            }
+        }
+    }
+    const uint64_t out_base =
+        ((uint64_t)q * attention_heads + head) * latent_dim + latent_base;
+    if (warpSize == 32) {
+        __shared__ float sm[kSparseValuesLatentTile][kThreads];
+#pragma unroll
+        for (uint32_t j = 0u; j < kSparseValuesLatentTile; j++) {
+            sm[j][tid] = partial[j];
+        }
+        __syncthreads();
+        const uint32_t wave = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        if (wave < count) {
+            const float sum = dsa_reduce_256_sum_w32(sm[wave], lane);
+            if (lane == 0u) {
+                output[out_base + wave] = to_bf16(sum);
+            }
+        }
+        return;
+    }
+    __shared__ float reduction[kThreads];
+    for (uint32_t j = 0u; j < count; j++) {
+        reduction[tid] = partial[j];
+        __syncthreads();
+        for (uint32_t width = blockDim.x / 2u; width > 0u; width /= 2u) {
+            if (tid < width) reduction[tid] += reduction[tid + width];
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            output[out_base + j] = to_bf16(reduction[0]);
+        }
+        __syncthreads();
     }
 }
 
@@ -495,7 +802,8 @@ extern "C" bool k31_dsa_sparse_attention_bf16(
     if (!score_workspace || !probability_workspace || !absorbed_q || !cache) {
         return false;
     }
-    hipLaunchKernelGGL(sparse_scores_kernel, dim3(attention_heads),
+    hipLaunchKernelGGL(sparse_scores_kernel,
+                       dim3(selected_count, attention_heads),
                        dim3(kThreads), 0, stream,
                        static_cast<float *>(score_workspace),
                        static_cast<const hip_bfloat16 *>(absorbed_q),
@@ -509,13 +817,69 @@ extern "C" bool k31_dsa_sparse_attention_bf16(
                        static_cast<const float *>(score_workspace),
                        selected_count);
     if (hipGetLastError() != hipSuccess) return false;
+    const uint32_t latent_tiles =
+        (latent_dim + kSparseValuesLatentTile - 1u) / kSparseValuesLatentTile;
     hipLaunchKernelGGL(sparse_values_kernel,
-                       dim3(latent_dim, attention_heads), dim3(kThreads),
+                       dim3(latent_tiles, attention_heads), dim3(kThreads),
                        0, stream,
                        static_cast<hip_bfloat16 *>(latent_output),
                        static_cast<const hip_bfloat16 *>(probability_workspace),
                        static_cast<const hip_bfloat16 *>(cache),
                        static_cast<const uint32_t *>(selected_ids),
                        selected_count, cache_dim, latent_dim);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool k31_dsa_causal_sparse_attention_batch_bf16(
+        void *latent_output,
+        void *score_workspace,
+        void *probability_workspace,
+        const void *absorbed_q,
+        const void *cache,
+        uint32_t first_visible,
+        uint32_t query_count,
+        uint32_t attention_heads,
+        uint32_t cache_dim,
+        uint32_t latent_dim,
+        float attention_scale,
+        void *stream_pointer) {
+    if (!latent_output || !score_workspace || !probability_workspace ||
+        !absorbed_q || !cache || first_visible == 0u || query_count == 0u ||
+        attention_heads == 0u || cache_dim == 0u || latent_dim == 0u ||
+        latent_dim > cache_dim || attention_heads > 65535u ||
+        query_count > 65535u || !isfinite(attention_scale) ||
+        attention_scale <= 0.0f) {
+        return false;
+    }
+    const uint32_t max_visible = first_visible + query_count - 1u;
+    hipStream_t stream = static_cast<hipStream_t>(stream_pointer);
+    const uint32_t q_tiles =
+        (query_count + kCausalScoreQTile - 1u) / kCausalScoreQTile;
+    hipLaunchKernelGGL(causal_sparse_scores_batch_kernel,
+                       dim3(max_visible, attention_heads, q_tiles),
+                       dim3(kThreads), 0, stream,
+                       static_cast<float *>(score_workspace),
+                       static_cast<const hip_bfloat16 *>(absorbed_q),
+                       static_cast<const hip_bfloat16 *>(cache),
+                       first_visible, query_count, max_visible,
+                       attention_heads, cache_dim, attention_scale);
+    if (hipGetLastError() != hipSuccess) return false;
+    hipLaunchKernelGGL(causal_sparse_softmax_batch_kernel,
+                       dim3(attention_heads, query_count),
+                       dim3(kThreads), 0, stream,
+                       static_cast<hip_bfloat16 *>(probability_workspace),
+                       static_cast<const float *>(score_workspace),
+                       first_visible, max_visible, attention_heads);
+    if (hipGetLastError() != hipSuccess) return false;
+    const uint32_t latent_tiles =
+        (latent_dim + kSparseValuesLatentTile - 1u) / kSparseValuesLatentTile;
+    hipLaunchKernelGGL(causal_sparse_values_batch_kernel,
+                       dim3(latent_tiles, attention_heads, query_count),
+                       dim3(kThreads), 0, stream,
+                       static_cast<hip_bfloat16 *>(latent_output),
+                       static_cast<const hip_bfloat16 *>(probability_workspace),
+                       static_cast<const hip_bfloat16 *>(cache),
+                       first_visible, max_visible, attention_heads,
+                       cache_dim, latent_dim);
     return hipGetLastError() == hipSuccess;
 }

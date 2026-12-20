@@ -14,6 +14,7 @@ static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_siz
 #include "k3_mzg.h"
 #include "k3_mzg2.h"
 #include "k3_prefill.h"
+#include "k3_prefill_route_index.h"
 #include "k3_rocm_ops.h"
 #include "k3_safetensors.h"
 
@@ -26,10 +27,12 @@ static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_siz
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -58,6 +61,7 @@ enum {
     K3_ENGINE_TOP_K = 16,
     K3_ENGINE_EXPERT_TENSOR_COUNT = 6,
     K3_ENGINE_STREAM_QD = 4,
+    K3_ENGINE_PREFILL_SLOTS = 8,
     K3_ENGINE_MOE_SCRATCH_COUNT = 13,
     K3_ENGINE_MLA_Q_LORA = 1536,
     K3_ENGINE_MLA_Q_HEAD = 192,
@@ -217,7 +221,14 @@ struct k3_engine {
     void **mzg_staging_host;
     uint32_t *mzg2_errors_host;
     uint32_t *mzg2_errors_device;
-    void *mzg2_prefill_output[K3_ENGINE_STREAM_QD];
+    void *mzg2_prefill_output[K3_ENGINE_PREFILL_SLOTS];
+    hipEvent_t prefill_slot_done[K3_ENGINE_PREFILL_SLOTS];
+    k3_prefill_route_index *prefill_route_index;
+    uint32_t *prefill_csr_tokens_host;
+    uint32_t *prefill_csr_tokens_dev;
+    uint32_t *prefill_csr_outputs_host;
+    uint32_t *prefill_csr_outputs_dev;
+    uint64_t prefill_csr_capacity;
     struct iovec *staging_iov;
     uint16_t staging_slots;
     uint16_t experts_per_layer;
@@ -640,10 +651,20 @@ extern "C" void k3_engine_destroy(k3_engine *engine) {
     if (engine->mzg2_errors_host) {
         (void)hipHostFree(engine->mzg2_errors_host);
     }
-    for (uint32_t i = 0u; i < K3_ENGINE_STREAM_QD; i++) {
+    for (uint32_t i = 0u; i < K3_ENGINE_PREFILL_SLOTS; i++) {
+        if (engine->prefill_slot_done[i]) {
+            (void)hipEventDestroy(engine->prefill_slot_done[i]);
+        }
         if (engine->mzg2_prefill_output[i]) {
             (void)hipFree(engine->mzg2_prefill_output[i]);
         }
+    }
+    k3_prefill_route_index_destroy(engine->prefill_route_index);
+    if (engine->prefill_csr_tokens_host) {
+        (void)hipHostFree(engine->prefill_csr_tokens_host);
+    }
+    if (engine->prefill_csr_outputs_host) {
+        (void)hipHostFree(engine->prefill_csr_outputs_host);
     }
     if (engine->route_weights_host) {
         (void)hipHostFree(engine->route_weights_host);
@@ -1208,7 +1229,7 @@ extern "C" bool k3_engine_create(
                 (uint64_t)staging_slots *
                     K3_ENGINE_STAGING_BYTES :
                 engine->mzg2_store ?
-                    (uint64_t)K3_ENGINE_STREAM_QD *
+                    (uint64_t)K3_ENGINE_PREFILL_SLOTS *
                         K3_ENGINE_EXPERT_BYTES :
                     0u,
             engine->cache_bytes, engine->mla_cache_bytes,
@@ -1332,7 +1353,7 @@ extern "C" bool k3_engine_create(
             (size_t)staging_slots *
                 sizeof(*engine->mzg2_errors_host));
         for (uint32_t buffer = 0u;
-             buffer < K3_ENGINE_STREAM_QD; buffer++) {
+             buffer < K3_ENGINE_PREFILL_SLOTS; buffer++) {
             status = hipMalloc(
                 &engine->mzg2_prefill_output[buffer],
                 K3_ENGINE_EXPERT_BYTES);
@@ -1345,6 +1366,23 @@ extern "C" bool k3_engine_create(
                 return false;
             }
         }
+    }
+    for (uint32_t slot = 0u; slot < K3_ENGINE_PREFILL_SLOTS; slot++) {
+        if (hipEventCreateWithFlags(
+                &engine->prefill_slot_done[slot],
+                hipEventDisableTiming) != hipSuccess) {
+            engine_error(error, error_size,
+                         "K3 prefill slot event creation failed");
+            k3_engine_destroy(engine);
+            return false;
+        }
+    }
+    if (!k3_prefill_route_index_create(
+            &engine->prefill_route_index, K3_ENGINE_EXPERTS)) {
+        engine_error(error, error_size,
+                     "K3 prefill route index creation failed");
+        k3_engine_destroy(engine);
+        return false;
     }
     for (uint16_t slot = 0; slot < staging_slots; slot++) {
         status = hipHostMalloc(
@@ -1450,7 +1488,7 @@ extern "C" bool k3_engine_create(
         (uint64_t)staging_slots * K3_ENGINE_STAGING_BYTES *
             (engine->mzg_store ? 2u : 1u) +
         (engine->mzg2_store ?
-            (uint64_t)K3_ENGINE_STREAM_QD *
+            (uint64_t)K3_ENGINE_PREFILL_SLOTS *
                 K3_ENGINE_EXPERT_BYTES :
             0u);
     measured.mzg_expert_store = engine->mzg_store != NULL;

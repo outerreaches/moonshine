@@ -67,6 +67,9 @@ typedef struct {
 #define K3_TP_MOE_TASK_LOCAL_NVME 1u /* Stream expert_id from Rank-1 local MZG2 NVMe */
 #define K3_TP_MOE_TASK_ADMIT_L2   2u /* Combined with LOCAL_NVME: decode directly into r1_slot */
 
+/* Optional hdr.flags bits for K3_TP_CMD_MOE_PREFILL multi-wave dispatch. */
+#define K3_TP_PREFILL_FLAG_REUSE_LATENT 1u /* Reuse h_latent_in from wave 0 of same layer */
+
 typedef struct {
     uint32_t r1_slot;    /* Flat L2 slot index in [0, r1_total_slots) */
     uint32_t row_count;  /* Number of tokens routed to this expert (1 in decode) */

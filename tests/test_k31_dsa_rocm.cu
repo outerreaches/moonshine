@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -544,10 +545,75 @@ static int test_decode_prefill_equivalence(void) {
     return 0;
 }
 
+int test_causal_sparse_batch_equivalence(void) {
+    const uint32_t first_visible = 5u;
+    const uint32_t query_count = 19u;
+    const uint32_t max_visible = first_visible + query_count - 1u;
+    const uint32_t heads = 8u;
+    const uint32_t cache_dim = 576u;
+    const uint32_t latent_dim = 512u;
+    const float scale = 0.07216878364870322f;
+
+    std::vector<hip_bfloat16> queries((size_t)query_count * heads * cache_dim);
+    std::vector<hip_bfloat16> cache((size_t)max_visible * cache_dim);
+    for (size_t i = 0; i < queries.size(); i++) {
+        queries[i] = hip_bfloat16(0.05f * sinf((float)i * 0.13f));
+    }
+    for (size_t i = 0; i < cache.size(); i++) {
+        cache[i] = hip_bfloat16(0.07f * cosf((float)i * 0.17f));
+    }
+
+    hip_bfloat16 *d_q = nullptr, *d_cache = nullptr;
+    hip_bfloat16 *d_ref = nullptr, *d_batch = nullptr;
+    float *d_scores = nullptr;
+    hip_bfloat16 *d_probs = nullptr;
+    const size_t out_elems = (size_t)query_count * heads * latent_dim;
+    const size_t score_elems = (size_t)query_count * heads * max_visible;
+    HIP_CHECK(hipMalloc(&d_q, queries.size() * sizeof(hip_bfloat16)));
+    HIP_CHECK(hipMalloc(&d_cache, cache.size() * sizeof(hip_bfloat16)));
+    HIP_CHECK(hipMalloc(&d_ref, out_elems * sizeof(hip_bfloat16)));
+    HIP_CHECK(hipMalloc(&d_batch, out_elems * sizeof(hip_bfloat16)));
+    HIP_CHECK(hipMalloc(&d_scores, score_elems * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_probs, score_elems * sizeof(hip_bfloat16)));
+    HIP_CHECK(hipMemcpy(d_q, queries.data(), queries.size() * sizeof(hip_bfloat16), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_cache, cache.data(), cache.size() * sizeof(hip_bfloat16), hipMemcpyHostToDevice));
+
+    for (uint32_t q = 0u; q < query_count; q++) {
+        CHECK(k31_dsa_sparse_attention_bf16(
+                  d_ref + (size_t)q * heads * latent_dim,
+                  d_scores, d_probs,
+                  d_q + (size_t)q * heads * cache_dim,
+                  d_cache, nullptr, first_visible + q,
+                  heads, cache_dim, latent_dim, scale, nullptr),
+              "single-query sparse attention reference");
+    }
+    CHECK(k31_dsa_causal_sparse_attention_batch_bf16(
+              d_batch, d_scores, d_probs, d_q, d_cache,
+              first_visible, query_count, heads, cache_dim, latent_dim,
+              scale, nullptr),
+          "batched causal sparse attention");
+    HIP_CHECK(hipDeviceSynchronize());
+
+    std::vector<hip_bfloat16> ref(out_elems), batch(out_elems);
+    HIP_CHECK(hipMemcpy(ref.data(), d_ref, out_elems * sizeof(hip_bfloat16), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(batch.data(), d_batch, out_elems * sizeof(hip_bfloat16), hipMemcpyDeviceToHost));
+    CHECK(std::memcmp(ref.data(), batch.data(), out_elems * sizeof(hip_bfloat16)) == 0,
+          "batched causal sparse attention differs bitwise from single-query");
+
+    HIP_CHECK(hipFree(d_probs));
+    HIP_CHECK(hipFree(d_scores));
+    HIP_CHECK(hipFree(d_batch));
+    HIP_CHECK(hipFree(d_ref));
+    HIP_CHECK(hipFree(d_cache));
+    HIP_CHECK(hipFree(d_q));
+    return 0;
+}
+
 int main(void) {
     if (test_topk() != 0 || test_indexer() != 0 ||
         test_sparse_attention() != 0 ||
-        test_decode_prefill_equivalence() != 0) return 1;
+        test_decode_prefill_equivalence() != 0 ||
+        test_causal_sparse_batch_equivalence() != 0) return 1;
     std::puts("PASS: K3.1 DSA top-k and sparse-attention ROCm primitives");
     return 0;
 }

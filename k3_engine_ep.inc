@@ -100,19 +100,15 @@ static void ep_destroy(k3_engine *engine)
     if (engine->ep_out_host) {
         (void)hipHostFree(engine->ep_out_host);
         engine->ep_out_host = NULL;
-    }
-    if (engine->ep_out_dev) {
-        (void)hipFree(engine->ep_out_dev);
         engine->ep_out_dev = NULL;
     }
-    if (engine->ep_out_ids_dev) {
-        (void)hipFree(engine->ep_out_ids_dev);
+    if (engine->ep_out_ids_host) {
+        (void)hipHostFree(engine->ep_out_ids_host);
+        engine->ep_out_ids_host = NULL;
         engine->ep_out_ids_dev = NULL;
     }
     free(engine->ep_row_ids_host);
     engine->ep_row_ids_host = NULL;
-    free(engine->ep_out_ids_host);
-    engine->ep_out_ids_host = NULL;
     if (engine->ep_demote_host) {
         (void)hipHostFree(engine->ep_demote_host);
         engine->ep_demote_host = NULL;
@@ -188,21 +184,22 @@ static bool ep_init_optional(k3_engine *engine,
         return false;
     }
 
-    const size_t max_rows = (size_t)512u * K3_ENGINE_TOP_K;
-    const size_t latent_bytes = (size_t)512u * K3_ENGINE_LATENT * sizeof(uint16_t);
+    const size_t max_tokens = 8192u;
+    const size_t max_rows = (size_t)1024u * K3_ENGINE_TOP_K; /* 16,384 rows per wave */
+    const size_t latent_bytes = max_tokens * K3_ENGINE_LATENT * sizeof(uint16_t);
     const size_t out_bytes = max_rows * K3_ENGINE_LATENT * sizeof(uint16_t);
     if (hipHostMalloc(&engine->ep_latent_host, latent_bytes, hipHostMallocMapped) != hipSuccess ||
         hipHostMalloc(&engine->ep_out_host, out_bytes, hipHostMallocMapped) != hipSuccess ||
-        hipMalloc(&engine->ep_out_dev, out_bytes) != hipSuccess ||
-        hipMalloc(&engine->ep_out_ids_dev, max_rows * sizeof(uint32_t)) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&engine->ep_out_dev, engine->ep_out_host, 0) != hipSuccess ||
+        hipHostMalloc(&engine->ep_out_ids_host, max_rows * sizeof(uint32_t), hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&engine->ep_out_ids_dev, engine->ep_out_ids_host, 0) != hipSuccess ||
         hipHostMalloc(&engine->ep_demote_host, K3_ENGINE_EXPERT_BYTES, hipHostMallocMapped) != hipSuccess) {
         engine_error(error, error_size, "EP=2 host/device staging allocation failed");
         ep_destroy(engine);
         return false;
     }
     engine->ep_row_ids_host = (uint32_t *)malloc(max_rows * sizeof(uint32_t));
-    engine->ep_out_ids_host = (uint32_t *)malloc(max_rows * sizeof(uint32_t));
-    if (!engine->ep_row_ids_host || !engine->ep_out_ids_host) {
+    if (!engine->ep_row_ids_host) {
         engine_error(error, error_size, "EP=2 row-index allocation failed");
         ep_destroy(engine);
         return false;

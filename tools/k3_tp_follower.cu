@@ -30,8 +30,9 @@ constexpr uint32_t kLatentDim        = 3584u;
 constexpr uint32_t kExpertHidden     = 3072u;
 constexpr uint32_t kExpertBytes      = K3_MZG2_EXPERT_BYTES; /* 17,547,264 B */
 constexpr uint32_t kStagingBytes     = 18u * 1024u * 1024u;
-constexpr uint32_t kMaxChunkTokens   = 512u;
-constexpr uint32_t kMaxPrefillRows   = kMaxChunkTokens * kTopK;
+constexpr uint32_t kMaxChunkTokens   = 8192u;
+constexpr uint32_t kMaxExpertBatch   = 1024u;
+constexpr uint32_t kMaxPrefillRows   = 16384u;
 constexpr uint32_t kR1IoSlots        = 8u;
 constexpr uint32_t kR1IoQd           = 4u;
 constexpr uint32_t kExpertsPerChunk  = 128u;
@@ -160,13 +161,10 @@ static void destroy_follower(K3Follower *f)
     if (f->h_row_ids) (void)hipHostFree(f->h_row_ids);
     if (f->h_out_buf) (void)hipHostFree(f->h_out_buf);
     if (f->h_latent_in) (void)hipHostFree(f->h_latent_in);
-    if (f->d_row_ids) (void)hipFree(f->d_row_ids);
-    if (f->d_out_buf) (void)hipFree(f->d_out_buf);
     if (f->d_act) (void)hipFree(f->d_act);
     if (f->d_up) (void)hipFree(f->d_up);
     if (f->d_gate) (void)hipFree(f->d_gate);
     if (f->d_gathered) (void)hipFree(f->d_gathered);
-    if (f->d_latent_in) (void)hipFree(f->d_latent_in);
     for (uint32_t c = 0u; c < f->chunk_count; ++c) {
         if (f->slot_chunks[c]) (void)hipFree(f->slot_chunks[c]);
     }
@@ -204,20 +202,30 @@ static bool launch_prefill_expert(K3Follower *f,
                                   char *error,
                                   size_t error_size)
 {
-    uint16_t *dst = f->d_out_buf + (uint64_t)row_off * kLatentDim;
-    const uint32_t *rows = f->d_row_ids + row_off;
-    if (!k3_rocm_gather_rows_bf16(f->d_gathered, f->d_latent_in, rows,
-                                  m_rows, kLatentDim, stream) ||
-        !k3_rocm_mxfp4_gemm_bf16(f->d_gate, base + kOffW1Packed, base + kOffW1Scale,
-                                 f->d_gathered, m_rows, kExpertHidden, kLatentDim, stream) ||
-        !k3_rocm_mxfp4_gemm_bf16(f->d_up, base + kOffW3Packed, base + kOffW3Scale,
-                                 f->d_gathered, m_rows, kExpertHidden, kLatentDim, stream) ||
-        !k3_rocm_situ_bf16(f->d_act, f->d_gate, f->d_up,
-                           (uint64_t)m_rows * kExpertHidden, 4.0f, 25.0f, stream) ||
-        !k3_rocm_mxfp4_gemm_bf16(dst, base + kOffW2Packed, base + kOffW2Scale,
-                                 f->d_act, m_rows, kLatentDim, kExpertHidden, stream)) {
-        snprintf(error, error_size, "R1 prefill expert kernel launch failed");
-        return false;
+    for (uint32_t done = 0u; done < m_rows; ) {
+        const uint32_t rem = m_rows - done;
+        uint32_t chunk = (rem > kMaxExpertBatch) ? kMaxExpertBatch : rem;
+        /* Keep every sub-slice > 32 rows when splitting so every slice
+         * dispatches the exact same WMMA 64x128 kernel as unsplit Rank 0. */
+        if (rem > kMaxExpertBatch && rem - kMaxExpertBatch <= 32u) {
+            chunk = kMaxExpertBatch - 64u;
+        }
+        uint16_t *dst = f->d_out_buf + (uint64_t)(row_off + done) * kLatentDim;
+        const uint32_t *rows = f->d_row_ids + row_off + done;
+        if (!k3_rocm_gather_rows_bf16(f->d_gathered, f->d_latent_in, rows,
+                                      chunk, kLatentDim, stream) ||
+            !k3_rocm_mxfp4_gemm_bf16(f->d_gate, base + kOffW1Packed, base + kOffW1Scale,
+                                     f->d_gathered, chunk, kExpertHidden, kLatentDim, stream) ||
+            !k3_rocm_mxfp4_gemm_bf16(f->d_up, base + kOffW3Packed, base + kOffW3Scale,
+                                     f->d_gathered, chunk, kExpertHidden, kLatentDim, stream) ||
+            !k3_rocm_situ_bf16(f->d_act, f->d_gate, f->d_up,
+                               (uint64_t)chunk * kExpertHidden, 4.0f, 25.0f, stream) ||
+            !k3_rocm_mxfp4_gemm_bf16(dst, base + kOffW2Packed, base + kOffW2Scale,
+                                     f->d_act, chunk, kLatentDim, kExpertHidden, stream)) {
+            snprintf(error, error_size, "R1 prefill expert kernel launch failed");
+            return false;
+        }
+        done += chunk;
     }
     return true;
 }
@@ -530,6 +538,8 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
 
     k3_tp_moe_task tasks[896];
     uint32_t row_offs[896];
+    uint32_t cached_latent_layer = 0u;
+    uint32_t cached_latent_tokens = 0u;
 
     while (!g_stop) {
         k3_tp_msg_hdr hdr;
@@ -546,6 +556,8 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
         }
         if (hdr.cmd == K3_TP_CMD_PING || hdr.cmd == K3_TP_CMD_RESET_CACHE) {
             (void)hipStreamSynchronize(f->compute_stream);
+            cached_latent_layer = 0u;
+            cached_latent_tokens = 0u;
             uint32_t ok = 1u;
             if (!k3_tp_send_all(conn->fd0, &ok, sizeof(ok), err, sizeof(err))) break;
             continue;
@@ -563,11 +575,9 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
                 fprintf(stderr, "[k3-r1] MOE_DECODE recv failed: %s\n", err);
                 break;
             }
-            if (hipMemcpyAsync(f->d_latent_in, f->h_latent_in, latent_bytes,
-                               hipMemcpyHostToDevice, f->compute_stream) != hipSuccess ||
-                !run_moe_tasks(f, false, layer, tasks, NULL, num_tasks, err, sizeof(err)) ||
-                hipMemcpyAsync(f->h_out_buf, f->d_out_buf, (size_t)num_tasks * latent_bytes,
-                               hipMemcpyDeviceToHost, f->compute_stream) != hipSuccess ||
+            cached_latent_layer = 0u;
+            cached_latent_tokens = 0u;
+            if (!run_moe_tasks(f, false, layer, tasks, NULL, num_tasks, err, sizeof(err)) ||
                 hipStreamSynchronize(f->compute_stream) != hipSuccess) {
                 fprintf(stderr, "[k3-r1] MOE_DECODE exec failed: %s\n", err);
                 break;
@@ -583,11 +593,19 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
             const uint32_t layer = (uint32_t)hdr.arg0;
             const uint32_t num_tasks = hdr.arg1;
             const uint32_t num_tokens = hdr.arg2;
+            const bool reuse_latent =
+                (hdr.flags & K3_TP_PREFILL_FLAG_REUSE_LATENT) != 0u;
             if (num_tasks == 0u || num_tasks > f->experts_per_layer ||
                 num_tokens == 0u || num_tokens > kMaxChunkTokens ||
                 layer == 0u || layer > kMoeLayers) {
                 fprintf(stderr, "[k3-r1] invalid MOE_PREFILL layer=%u tasks=%u tokens=%u\n",
                         layer, num_tasks, num_tokens);
+                break;
+            }
+            if (reuse_latent &&
+                (layer != cached_latent_layer || num_tokens != cached_latent_tokens)) {
+                fprintf(stderr, "[k3-r1] invalid REUSE_LATENT layer=%u/%u tokens=%u/%u\n",
+                        layer, cached_latent_layer, num_tokens, cached_latent_tokens);
                 break;
             }
             if (!k3_tp_recv_all(conn->fd0, tasks, num_tasks * sizeof(k3_tp_moe_task), err, sizeof(err))) {
@@ -606,18 +624,19 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
             const size_t latent_bytes = (size_t)num_tokens * kLatentDim * sizeof(uint16_t);
             const size_t row_id_bytes = (size_t)total_rows * sizeof(uint32_t);
             const size_t out_bytes = (size_t)total_rows * kLatentDim * sizeof(uint16_t);
-            if (!k3_tp_recv_all(conn->fd0, f->h_latent_in, latent_bytes, err, sizeof(err)) ||
-                !k3_tp_recv_all(conn->fd0, f->h_row_ids, row_id_bytes, err, sizeof(err))) {
-                fprintf(stderr, "[k3-r1] MOE_PREFILL recv payload failed: %s\n", err);
+            if (!reuse_latent) {
+                if (!k3_tp_recv_all(conn->fd0, f->h_latent_in, latent_bytes, err, sizeof(err))) {
+                    fprintf(stderr, "[k3-r1] MOE_PREFILL recv latent failed: %s\n", err);
+                    break;
+                }
+                cached_latent_layer = layer;
+                cached_latent_tokens = num_tokens;
+            }
+            if (!k3_tp_recv_all(conn->fd0, f->h_row_ids, row_id_bytes, err, sizeof(err))) {
+                fprintf(stderr, "[k3-r1] MOE_PREFILL recv row_ids failed: %s\n", err);
                 break;
             }
-            if (hipMemcpyAsync(f->d_latent_in, f->h_latent_in, latent_bytes,
-                               hipMemcpyHostToDevice, f->compute_stream) != hipSuccess ||
-                hipMemcpyAsync(f->d_row_ids, f->h_row_ids, row_id_bytes,
-                               hipMemcpyHostToDevice, f->compute_stream) != hipSuccess ||
-                !run_moe_tasks(f, true, layer, tasks, row_offs, num_tasks, err, sizeof(err)) ||
-                hipMemcpyAsync(f->h_out_buf, f->d_out_buf, out_bytes,
-                               hipMemcpyDeviceToHost, f->compute_stream) != hipSuccess ||
+            if (!run_moe_tasks(f, true, layer, tasks, row_offs, num_tasks, err, sizeof(err)) ||
                 hipStreamSynchronize(f->compute_stream) != hipSuccess) {
                 fprintf(stderr, "[k3-r1] MOE_PREFILL exec failed: %s\n", err);
                 break;
@@ -735,21 +754,22 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Allocate compute + wire scratch (~45 MiB total). */
+    /* Allocate compute + mapped zero-copy wire scratch (~125 MiB total). */
     const size_t latent_bytes = (size_t)kMaxChunkTokens * kLatentDim * sizeof(uint16_t);
-    const size_t inter_bytes = (size_t)kMaxChunkTokens * kExpertHidden * sizeof(uint16_t);
+    const size_t batch_latent_bytes = (size_t)kMaxExpertBatch * kLatentDim * sizeof(uint16_t);
+    const size_t inter_bytes = (size_t)kMaxExpertBatch * kExpertHidden * sizeof(uint16_t);
     const size_t out_bytes = (size_t)kMaxPrefillRows * kLatentDim * sizeof(uint16_t);
     const size_t row_bytes = (size_t)kMaxPrefillRows * sizeof(uint32_t);
-    if (hipMalloc(&f->d_latent_in, latent_bytes) != hipSuccess ||
-        hipMalloc(&f->d_gathered, latent_bytes) != hipSuccess ||
+    if (hipMalloc(&f->d_gathered, batch_latent_bytes) != hipSuccess ||
         hipMalloc(&f->d_gate, inter_bytes) != hipSuccess ||
         hipMalloc(&f->d_up, inter_bytes) != hipSuccess ||
         hipMalloc(&f->d_act, inter_bytes) != hipSuccess ||
-        hipMalloc(&f->d_out_buf, out_bytes) != hipSuccess ||
-        hipMalloc(&f->d_row_ids, row_bytes) != hipSuccess ||
         hipHostMalloc(&f->h_latent_in, latent_bytes, hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&f->d_latent_in, f->h_latent_in, 0) != hipSuccess ||
         hipHostMalloc(&f->h_out_buf, out_bytes, hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&f->d_out_buf, f->h_out_buf, 0) != hipSuccess ||
         hipHostMalloc(&f->h_row_ids, row_bytes, hipHostMallocMapped) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&f->d_row_ids, f->h_row_ids, 0) != hipSuccess ||
         hipHostMalloc(&f->fill_stage_host, kStagingBytes, hipHostMallocMapped) != hipSuccess ||
         hipHostGetDevicePointer(&f->fill_stage_dev, f->fill_stage_host, 0) != hipSuccess ||
         hipHostMalloc(&f->fill_err_host, sizeof(uint32_t), hipHostMallocMapped) != hipSuccess ||

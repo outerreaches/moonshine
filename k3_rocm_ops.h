@@ -265,6 +265,19 @@ bool k3_rocm_mla_decompress_v_bf16(
         uint32_t    head_count,
         void       *stream);
 
+/*
+ * Batched MLA cache write for prefill: RMSNorm on the first 512 elements of
+ * each 576-element KV row (matching k3_rocm_rms_norm_bf16) and verbatim copy
+ * of the 64-element RoPE tail, in one kernel launch.
+ */
+bool k3_rocm_mla_cache_write_batch_bf16(
+        void       *cache_rows,
+        const void *kv_rows,
+        const void *norm_weight,
+        uint32_t    token_count,
+        float       epsilon,
+        void       *stream);
+
 /* Query-major batched form with the same per-output reduction tree. */
 bool k3_rocm_mla_decompress_v_batch_bf16(
         void       *output,
@@ -339,6 +352,27 @@ bool k3_rocm_kda_recurrent_bf16_f32_state(
         const void *raw_beta,
         const void *A_log,
         const void *dt_bias,
+        uint32_t    head_count,
+        uint32_t    head_dim,
+        float       lower_bound,
+        void       *stream);
+
+/*
+ * Multi-token causal KDA recurrence holding the V-first FP32 state tile in
+ * registers across the full token sequence. Executes the exact same IEEE-754
+ * per-token arithmetic and reduction order as repeated single-token calls.
+ */
+bool k3_rocm_kda_recurrent_sequence_bf16_f32_state(
+        void       *output,
+        void       *state,
+        const void *q,
+        const void *k,
+        const void *v,
+        const void *raw_gate,
+        const void *raw_beta,
+        const void *A_log,
+        const void *dt_bias,
+        uint32_t    token_count,
         uint32_t    head_count,
         uint32_t    head_dim,
         float       lower_bound,

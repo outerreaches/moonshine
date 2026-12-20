@@ -94,6 +94,28 @@ bool k31_dsa_sparse_attention_bf16(
         float       attention_scale,
         void       *stream);
 
+/*
+ * Batched causal identity-window attention for consecutive prefill queries
+ * where query b sees keys [0, first_visible + b) (no top-k selection).
+ * Executes the exact same 256-thread reduction tree as repeated single-query
+ * k31_dsa_sparse_attention_bf16 calls. score_workspace is F32 and
+ * probability_workspace is BF16, both [query_count, attention_heads, max_visible]
+ * where max_visible = first_visible + query_count - 1.
+ */
+bool k31_dsa_causal_sparse_attention_batch_bf16(
+        void       *latent_output,
+        void       *score_workspace,
+        void       *probability_workspace,
+        const void *absorbed_q,
+        const void *cache,
+        uint32_t    first_visible,
+        uint32_t    query_count,
+        uint32_t    attention_heads,
+        uint32_t    cache_dim,
+        uint32_t    latent_dim,
+        float       attention_scale,
+        void       *stream);
+
 #ifdef __cplusplus
 }
 #endif

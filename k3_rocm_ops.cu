@@ -1484,6 +1484,41 @@ __global__ static void k3_rms_norm_kernel(
     }
 }
 
+__global__ static void k3_mla_cache_write_batch_kernel(
+        hip_bfloat16       *cache_rows,
+        const hip_bfloat16 *kv_rows,
+        const hip_bfloat16 *weight,
+        float               epsilon) {
+    const uint32_t token = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t base = (uint64_t)token * K3_MLA_CACHE_DIM;
+    __shared__ float reduction[K3_ROCM_THREADS];
+
+    float sum_squares = 0.0f;
+    for (uint32_t d = tid; d < K3_MLA_LATENT_DIM; d += blockDim.x) {
+        const float value = k3_bf16_to_float(kv_rows[base + d]);
+        sum_squares += value * value;
+    }
+    reduction[tid] = sum_squares;
+    __syncthreads();
+    for (uint32_t width = blockDim.x / 2u; width > 0; width /= 2u) {
+        if (tid < width) reduction[tid] += reduction[tid + width];
+        __syncthreads();
+    }
+    const float reciprocal_std =
+        rsqrtf(reduction[0] / (float)K3_MLA_LATENT_DIM + epsilon);
+    for (uint32_t d = tid; d < K3_MLA_LATENT_DIM; d += blockDim.x) {
+        const float value = k3_bf16_to_float(kv_rows[base + d]) *
+                            reciprocal_std *
+                            k3_bf16_to_float(weight[d]);
+        cache_rows[base + d] = k3_float_to_bf16(value);
+    }
+    if (tid < K3_MLA_PASS_DIM) {
+        cache_rows[base + K3_MLA_LATENT_DIM + tid] =
+            kv_rows[base + K3_MLA_LATENT_DIM + tid];
+    }
+}
+
 __global__ static void k3_mla_pack_k_weight_kernel(
         hip_bfloat16       *packed_k,
         const hip_bfloat16 *kv_b,
@@ -1578,36 +1613,108 @@ __global__ static void k3_mla_decompress_v_kernel(
     }
 }
 
+enum {
+    K3_MLA_BATCH_Q_TILE = 16,
+};
+
+__device__ static inline float k3_fadd_strict(float a, float b) {
+    float r = a + b;
+    asm volatile("" : "+v"(r));
+    return r;
+}
+
+__device__ static inline float k3_reduce_128_tree_w32(const float *sm, uint32_t lane) {
+    const float a0 = k3_fadd_strict(sm[lane], sm[lane + 64u]);
+    const float a1 = k3_fadd_strict(sm[lane + 32u], sm[lane + 96u]);
+    float v = k3_fadd_strict(a0, a1);
+    v = k3_fadd_strict(v, __shfl_down(v, 16));
+    v = k3_fadd_strict(v, __shfl_down(v, 8));
+    v = k3_fadd_strict(v, __shfl_down(v, 4));
+    v = k3_fadd_strict(v, __shfl_down(v, 2));
+    v = k3_fadd_strict(v, __shfl_down(v, 1));
+    return v;
+}
+
+__device__ static inline float k3_reduce_256_tree_w32(const float *sm, uint32_t lane) {
+    const float a0 = k3_fadd_strict(sm[lane], sm[lane + 128u]);
+    const float a1 = k3_fadd_strict(sm[lane + 64u], sm[lane + 192u]);
+    const float a2 = k3_fadd_strict(sm[lane + 32u], sm[lane + 160u]);
+    const float a3 = k3_fadd_strict(sm[lane + 96u], sm[lane + 224u]);
+    const float b0 = k3_fadd_strict(a0, a1);
+    const float b1 = k3_fadd_strict(a2, a3);
+    float v = k3_fadd_strict(b0, b1);
+    v = k3_fadd_strict(v, __shfl_down(v, 16));
+    v = k3_fadd_strict(v, __shfl_down(v, 8));
+    v = k3_fadd_strict(v, __shfl_down(v, 4));
+    v = k3_fadd_strict(v, __shfl_down(v, 2));
+    v = k3_fadd_strict(v, __shfl_down(v, 1));
+    return v;
+}
+
 __global__ static void k3_mla_absorb_q_batch_kernel(
         hip_bfloat16       *absorbed_q,
         const hip_bfloat16 *q,
         const hip_bfloat16 *packed_k,
-        uint32_t            head_count) {
+        uint32_t            head_count,
+        uint32_t            query_count) {
     const uint32_t head = blockIdx.x;
     const uint32_t latent = blockIdx.y;
-    const uint32_t query = blockIdx.z;
+    const uint32_t query_base = blockIdx.z * K3_MLA_BATCH_Q_TILE;
     const uint32_t tid = threadIdx.x;
     const uint64_t weight_base =
         ((uint64_t)head * K3_MLA_LATENT_DIM + latent) *
         K3_MLA_NOPE_DIM;
-    const uint64_t q_base =
-        ((uint64_t)query * head_count + head) * K3_MLA_Q_DIM;
-    const uint64_t output_base =
-        ((uint64_t)query * head_count + head) * K3_MLA_CACHE_DIM;
-    __shared__ float reduction[K3_MLA_NOPE_DIM];
-    reduction[tid] =
-        k3_bf16_to_float(packed_k[weight_base + tid]) *
-        k3_bf16_to_float(q[q_base + tid]);
-    __syncthreads();
-    for (uint32_t width = K3_MLA_NOPE_DIM / 2u;
-         width > 0;
-         width /= 2u) {
-        if (tid < width) reduction[tid] += reduction[tid + width];
-        __syncthreads();
+    const float w = k3_bf16_to_float(packed_k[weight_base + tid]);
+    const uint32_t query_end =
+        (query_base + K3_MLA_BATCH_Q_TILE < query_count) ?
+            (query_base + K3_MLA_BATCH_Q_TILE) : query_count;
+    if (warpSize == 32) {
+        __shared__ float sm[4][K3_MLA_NOPE_DIM];
+        const uint32_t wave = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        for (uint32_t qb = query_base; qb < query_end; qb += 4u) {
+            const uint32_t nq = (qb + 4u <= query_end) ? 4u : (query_end - qb);
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; j++) {
+                if (j < nq) {
+                    const uint64_t q_base =
+                        ((uint64_t)(qb + j) * head_count + head) * K3_MLA_Q_DIM;
+                    sm[j][tid] = w * k3_bf16_to_float(q[q_base + tid]);
+                }
+            }
+            __syncthreads();
+            if (wave < nq) {
+                const float total = k3_reduce_128_tree_w32(sm[wave], lane);
+                if (lane == 0u) {
+                    const uint64_t output_base =
+                        ((uint64_t)(qb + wave) * head_count + head) *
+                        K3_MLA_CACHE_DIM;
+                    absorbed_q[output_base + latent] = k3_float_to_bf16(total);
+                }
+            }
+            __syncthreads();
+        }
+        return;
     }
-    if (tid == 0) {
-        absorbed_q[output_base + latent] =
-            k3_float_to_bf16(reduction[0]);
+    __shared__ float reduction[K3_MLA_NOPE_DIM];
+    for (uint32_t query = query_base; query < query_end; query++) {
+        const uint64_t q_base =
+            ((uint64_t)query * head_count + head) * K3_MLA_Q_DIM;
+        const uint64_t output_base =
+            ((uint64_t)query * head_count + head) * K3_MLA_CACHE_DIM;
+        reduction[tid] = w * k3_bf16_to_float(q[q_base + tid]);
+        __syncthreads();
+        for (uint32_t width = K3_MLA_NOPE_DIM / 2u;
+             width > 0;
+             width /= 2u) {
+            if (tid < width) reduction[tid] += reduction[tid + width];
+            __syncthreads();
+        }
+        if (tid == 0) {
+            absorbed_q[output_base + latent] =
+                k3_float_to_bf16(reduction[0]);
+        }
+        __syncthreads();
     }
 }
 
@@ -1632,37 +1739,76 @@ __global__ static void k3_mla_decompress_v_batch_kernel(
         hip_bfloat16       *output,
         const hip_bfloat16 *latent,
         const hip_bfloat16 *kv_b,
-        uint32_t            head_count) {
+        uint32_t            head_count,
+        uint32_t            query_count) {
     const uint32_t head = blockIdx.x;
     const uint32_t value = blockIdx.y;
-    const uint32_t query = blockIdx.z;
+    const uint32_t query_base = blockIdx.z * K3_MLA_BATCH_Q_TILE;
     const uint32_t tid = threadIdx.x;
     const uint64_t weight_base =
         ((uint64_t)head * K3_MLA_KV_B_HEAD_STRIDE +
          K3_MLA_NOPE_DIM + value) * K3_MLA_LATENT_DIM;
-    const uint64_t latent_base =
-        ((uint64_t)query * head_count + head) * K3_MLA_LATENT_DIM;
-    const uint64_t output_base =
-        ((uint64_t)query * head_count + head) * K3_MLA_V_DIM;
     const uint32_t *weight_pairs =
         (const uint32_t *)(kv_b + weight_base);
-    const uint32_t *latent_pairs =
-        (const uint32_t *)(latent + latent_base);
-    __shared__ float reduction[K3_ROCM_THREADS];
     const uint32_t weight_value = weight_pairs[tid];
-    const uint32_t latent_value = latent_pairs[tid];
-    reduction[tid] =
-        k3_packed_bf16x2_dot(weight_value, latent_value);
-    __syncthreads();
-    for (uint32_t width = K3_ROCM_THREADS / 2u;
-         width > 0;
-         width /= 2u) {
-        if (tid < width) reduction[tid] += reduction[tid + width];
-        __syncthreads();
+    const uint32_t query_end =
+        (query_base + K3_MLA_BATCH_Q_TILE < query_count) ?
+            (query_base + K3_MLA_BATCH_Q_TILE) : query_count;
+    if (warpSize == 32) {
+        __shared__ float sm[8][K3_ROCM_THREADS];
+        const uint32_t wave = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        for (uint32_t qb = query_base; qb < query_end; qb += 8u) {
+            const uint32_t nq = (qb + 8u <= query_end) ? 8u : (query_end - qb);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; j++) {
+                if (j < nq) {
+                    const uint64_t latent_base =
+                        ((uint64_t)(qb + j) * head_count + head) *
+                        K3_MLA_LATENT_DIM;
+                    const uint32_t *latent_pairs =
+                        (const uint32_t *)(latent + latent_base);
+                    sm[j][tid] =
+                        k3_packed_bf16x2_dot(weight_value, latent_pairs[tid]);
+                }
+            }
+            __syncthreads();
+            if (wave < nq) {
+                const float total = k3_reduce_256_tree_w32(sm[wave], lane);
+                if (lane == 0u) {
+                    const uint64_t output_base =
+                        ((uint64_t)(qb + wave) * head_count + head) *
+                        K3_MLA_V_DIM;
+                    output[output_base + value] = k3_float_to_bf16(total);
+                }
+            }
+            __syncthreads();
+        }
+        return;
     }
-    if (tid == 0) {
-        output[output_base + value] =
-            k3_float_to_bf16(reduction[0]);
+    __shared__ float reduction[K3_ROCM_THREADS];
+    for (uint32_t query = query_base; query < query_end; query++) {
+        const uint64_t latent_base =
+            ((uint64_t)query * head_count + head) * K3_MLA_LATENT_DIM;
+        const uint64_t output_base =
+            ((uint64_t)query * head_count + head) * K3_MLA_V_DIM;
+        const uint32_t *latent_pairs =
+            (const uint32_t *)(latent + latent_base);
+        const uint32_t latent_value = latent_pairs[tid];
+        reduction[tid] =
+            k3_packed_bf16x2_dot(weight_value, latent_value);
+        __syncthreads();
+        for (uint32_t width = K3_ROCM_THREADS / 2u;
+             width > 0;
+             width /= 2u) {
+            if (tid < width) reduction[tid] += reduction[tid + width];
+            __syncthreads();
+        }
+        if (tid == 0) {
+            output[output_base + value] =
+                k3_float_to_bf16(reduction[0]);
+        }
+        __syncthreads();
     }
 }
 
@@ -1872,6 +2018,135 @@ __global__ static void k3_kda_recurrent_kernel(
             output[vector_base + value_index] =
                 k3_float_to_bf16(result);
         }
+    }
+}
+
+enum {
+    K3_KDA_SEQ_VALUE_TILE = 16,
+};
+
+__device__ static inline float k3_kda_wave_sum(float value) {
+    for (uint32_t offset = warpSize / 2u; offset > 0; offset /= 2u) {
+        value += __shfl_down(value, offset);
+    }
+    return value;
+}
+
+/*
+ * Multi-token causal KDA prefill kernel: loads 16 value rows of FP32 state per
+ * thread into VGPRs once, batches all wave reductions into 3 barriers/token
+ * (vs 68) with bit-identical IEEE-754 wave-sum order, and stores state once.
+ */
+__global__ static void k3_kda_recurrent_sequence_kernel(
+        hip_bfloat16       *output,
+        float              *state,
+        const hip_bfloat16 *q,
+        const hip_bfloat16 *k,
+        const hip_bfloat16 *v,
+        const hip_bfloat16 *raw_gate,
+        const hip_bfloat16 *raw_beta,
+        const float        *A_log,
+        const float        *dt_bias,
+        uint32_t            token_count,
+        uint32_t            head_count,
+        float               lower_bound) {
+    const uint32_t head = blockIdx.x;
+    const uint32_t value_base = blockIdx.y * K3_KDA_SEQ_VALUE_TILE;
+    const uint32_t key = threadIdx.x;
+    const uint32_t lane = key % warpSize;
+    const uint32_t wave = key / warpSize;
+    const uint32_t wave_count = (blockDim.x + warpSize - 1u) / warpSize;
+    const uint64_t vector_base = (uint64_t)head * K3_KDA_HEAD_DIM;
+    const uint64_t inner_stride = (uint64_t)head_count * K3_KDA_HEAD_DIM;
+    __shared__ float sm_qk[2][4];
+    __shared__ float sm_ws[K3_KDA_SEQ_VALUE_TILE][4];
+    __shared__ float sm_res[K3_KDA_SEQ_VALUE_TILE][4];
+
+    const float exp_a_log = expf(A_log[head]);
+    const float dt_b = dt_bias[vector_base + key];
+    const float inv_sqrt_d = rsqrtf((float)K3_KDA_HEAD_DIM);
+
+    float s[K3_KDA_SEQ_VALUE_TILE];
+#pragma unroll
+    for (uint32_t offset = 0; offset < K3_KDA_SEQ_VALUE_TILE; offset++) {
+        const uint32_t value_index = value_base + offset;
+        const uint64_t state_index =
+            ((uint64_t)head * K3_KDA_HEAD_DIM + value_index) *
+            K3_KDA_HEAD_DIM + key;
+        s[offset] = state[state_index];
+    }
+
+    for (uint32_t token = 0u; token < token_count; token++) {
+        const uint64_t tok_vec = (uint64_t)token * inner_stride + vector_base;
+        const float q_raw = k3_bf16_to_float(q[tok_vec + key]);
+        const float k_raw = k3_bf16_to_float(k[tok_vec + key]);
+        const float q_w = k3_kda_wave_sum(q_raw * q_raw);
+        const float k_w = k3_kda_wave_sum(k_raw * k_raw);
+        if (lane == 0u) {
+            sm_qk[0][wave] = q_w;
+            sm_qk[1][wave] = k_w;
+        }
+        __syncthreads();
+        float q_norm_sq = 0.0f;
+        float k_norm_sq = 0.0f;
+        for (uint32_t w = 0u; w < wave_count; w++) {
+            q_norm_sq += sm_qk[0][w];
+            k_norm_sq += sm_qk[1][w];
+        }
+        const float q_value =
+            q_raw * rsqrtf(q_norm_sq + 1e-6f) * inv_sqrt_d;
+        const float k_value = k_raw * rsqrtf(k_norm_sq + 1e-6f);
+
+        const float gate_input =
+            k3_bf16_to_float(raw_gate[tok_vec + key]) + dt_b;
+        const float gate =
+            lower_bound /
+            (1.0f + expf(-exp_a_log * gate_input));
+        const float decay = expf(gate);
+        const float beta =
+            1.0f /
+            (1.0f + expf(-k3_bf16_to_float(
+                raw_beta[(uint64_t)token * head_count + head])));
+
+#pragma unroll
+        for (uint32_t offset = 0; offset < K3_KDA_SEQ_VALUE_TILE; offset++) {
+            s[offset] *= decay;
+            const float pw = k3_kda_wave_sum(s[offset] * k_value);
+            if (lane == 0u) sm_ws[offset][wave] = pw;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (uint32_t offset = 0; offset < K3_KDA_SEQ_VALUE_TILE; offset++) {
+            float prediction = 0.0f;
+            for (uint32_t w = 0u; w < wave_count; w++) {
+                prediction += sm_ws[offset][w];
+            }
+            const float delta =
+                beta *
+                (k3_bf16_to_float(v[tok_vec + value_base + offset]) - prediction);
+            const float state_value = s[offset] + delta * k_value;
+            s[offset] = state_value;
+            const float rw = k3_kda_wave_sum(state_value * q_value);
+            if (lane == 0u) sm_res[offset][wave] = rw;
+        }
+        __syncthreads();
+        if (key < K3_KDA_SEQ_VALUE_TILE) {
+            float result = 0.0f;
+            for (uint32_t w = 0u; w < wave_count; w++) {
+                result += sm_res[key][w];
+            }
+            output[tok_vec + value_base + key] = k3_float_to_bf16(result);
+        }
+    }
+
+#pragma unroll
+    for (uint32_t offset = 0; offset < K3_KDA_SEQ_VALUE_TILE; offset++) {
+        const uint32_t value_index = value_base + offset;
+        const uint64_t state_index =
+            ((uint64_t)head * K3_KDA_HEAD_DIM + value_index) *
+            K3_KDA_HEAD_DIM + key;
+        state[state_index] = s[offset];
     }
 }
 
@@ -2937,6 +3212,27 @@ extern "C" bool k3_rocm_mla_decompress_v_bf16(
     return hipGetLastError() == hipSuccess;
 }
 
+extern "C" bool k3_rocm_mla_cache_write_batch_bf16(
+        void       *cache_rows,
+        const void *kv_rows,
+        const void *norm_weight,
+        uint32_t    token_count,
+        float       epsilon,
+        void       *stream_pointer) {
+    if (!cache_rows || !kv_rows || !norm_weight ||
+        token_count == 0u || epsilon <= 0.0f) {
+        return false;
+    }
+    hipStream_t stream = (hipStream_t)stream_pointer;
+    hipLaunchKernelGGL(k3_mla_cache_write_batch_kernel,
+                       dim3(token_count), dim3(K3_ROCM_THREADS), 0, stream,
+                       (hip_bfloat16 *)cache_rows,
+                       (const hip_bfloat16 *)kv_rows,
+                       (const hip_bfloat16 *)norm_weight,
+                       epsilon);
+    return hipGetLastError() == hipSuccess;
+}
+
 extern "C" bool k3_rocm_mla_absorb_q_batch_bf16(
         void       *absorbed_q,
         const void *q,
@@ -2949,13 +3245,15 @@ extern "C" bool k3_rocm_mla_absorb_q_batch_bf16(
         return false;
     }
     hipStream_t stream = (hipStream_t)stream_pointer;
+    const uint32_t query_tiles =
+        (query_count + K3_MLA_BATCH_Q_TILE - 1u) / K3_MLA_BATCH_Q_TILE;
     hipLaunchKernelGGL(k3_mla_absorb_q_batch_kernel,
-                       dim3(head_count, K3_MLA_LATENT_DIM, query_count),
+                       dim3(head_count, K3_MLA_LATENT_DIM, query_tiles),
                        dim3(K3_MLA_NOPE_DIM), 0, stream,
                        (hip_bfloat16 *)absorbed_q,
                        (const hip_bfloat16 *)q,
                        (const hip_bfloat16 *)packed_k,
-                       head_count);
+                       head_count, query_count);
     if (hipGetLastError() != hipSuccess) return false;
     const uint64_t count =
         (uint64_t)query_count * head_count * K3_MLA_PASS_DIM;
@@ -2983,13 +3281,15 @@ extern "C" bool k3_rocm_mla_decompress_v_batch_bf16(
         return false;
     }
     hipStream_t stream = (hipStream_t)stream_pointer;
+    const uint32_t query_tiles =
+        (query_count + K3_MLA_BATCH_Q_TILE - 1u) / K3_MLA_BATCH_Q_TILE;
     hipLaunchKernelGGL(k3_mla_decompress_v_batch_kernel,
-                       dim3(head_count, K3_MLA_V_DIM, query_count),
+                       dim3(head_count, K3_MLA_V_DIM, query_tiles),
                        dim3(K3_ROCM_THREADS), 0, stream,
                        (hip_bfloat16 *)output,
                        (const hip_bfloat16 *)latent,
                        (const hip_bfloat16 *)kv_b,
-                       head_count);
+                       head_count, query_count);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -3179,6 +3479,44 @@ extern "C" bool k3_rocm_kda_recurrent_bf16_f32_state(
                        (const float *)A_log,
                        (const float *)dt_bias,
                        lower_bound);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool k3_rocm_kda_recurrent_sequence_bf16_f32_state(
+        void       *output,
+        void       *state,
+        const void *q,
+        const void *k,
+        const void *v,
+        const void *raw_gate,
+        const void *raw_beta,
+        const void *A_log,
+        const void *dt_bias,
+        uint32_t    token_count,
+        uint32_t    head_count,
+        uint32_t    head_dim,
+        float       lower_bound,
+        void       *stream_pointer) {
+    if (!output || !state || !q || !k || !v || !raw_gate || !raw_beta ||
+        !A_log || !dt_bias || token_count == 0 || head_count == 0 ||
+        head_dim != K3_KDA_HEAD_DIM || lower_bound >= 0.0f) {
+        return false;
+    }
+    hipStream_t stream = (hipStream_t)stream_pointer;
+    hipLaunchKernelGGL(k3_kda_recurrent_sequence_kernel,
+                       dim3(head_count,
+                            K3_KDA_HEAD_DIM / K3_KDA_SEQ_VALUE_TILE),
+                       dim3(K3_KDA_HEAD_DIM), 0, stream,
+                       (hip_bfloat16 *)output,
+                       (float *)state,
+                       (const hip_bfloat16 *)q,
+                       (const hip_bfloat16 *)k,
+                       (const hip_bfloat16 *)v,
+                       (const hip_bfloat16 *)raw_gate,
+                       (const hip_bfloat16 *)raw_beta,
+                       (const float *)A_log,
+                       (const float *)dt_bias,
+                       token_count, head_count, lower_bound);
     return hipGetLastError() == hipSuccess;
 }
 

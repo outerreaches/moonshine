@@ -728,6 +728,25 @@ The experimental KDA BLAS backend passed the same 8K retrieval and reduced total
 prefill 1,068.850 → 809.570 seconds. It remains opt-in pending numerical/state
 qualification; use `MOONSHINE_RETRIEVAL_BACKEND=kda-blas` to reproduce it.
 
+### Bit-exact K3.1 prefill scaling (single-node and two-node `EP=2`)
+
+Layer-major prefill streams the unique expert union once per layer, so throughput
+scales strongly with prompt length as the bounded `<= 896`-expert/layer I/O cost
+amortizes across more tokens. With persistent-register 3-barrier KDA sequence
+scanning, strict-order Wave32 multi-wave MLA/DSA reductions, batched causal
+sparse attention, async 8-slot `io_uring` + mapped CSR route indexing, and
+wave-batched `EP=2` prefill (`<= 8,192` tokens, `16,384`-row waves, concurrent
+USB4 receive overlap, and `> 32`-row WMMA slice parity), live `gfx1151` sweeps
+(`ctx=8192`, `Q8`, `VmSwap = 0 kB`, 100% bit-exact across all 5 causal state
+digests and greedy logits) measure:
+
+| Prompt tokens | Unique/L | Sparky `1× 9100 PRO` (`30/L`) | Gorgon `1× 990 PRO` (`72/L`, perf) | Two-Node `EP=2` (`68/L` + `6,482` L2) |
+|---:|---:|---:|---:|---:|
+| `128` | `425.0` | `85.73s` (`1.49 t/s`) | `85.81s` (`1.49 t/s`) | `45.61s` (`2.81 t/s`) |
+| `512` | `694.6` | `146.06s` (`3.51 t/s`) | `146.69s` (`3.49 t/s`) | `81.98s` (`6.25 t/s`) |
+| `2,048` | `828.6` | `195.20s` (`10.49 t/s`, `+12.5%`) | `198.01s` (`10.34 t/s`, `+13.3%`) | `123.91s` (`16.53 t/s`, `+80.1%`) |
+| `4,096` | `866.2` | `234.60s` (`17.46 t/s`, `+18.9%`) | `240.27s` (`17.05 t/s`, `+19.7%`) | `168.07s` (`24.37 t/s`, `+71.1%`) |
+
 ## Remaining qualification gates
 
 1. Qualify and measure any context above 64K independently, including memory,

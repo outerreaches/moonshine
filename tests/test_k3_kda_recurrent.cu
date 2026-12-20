@@ -607,6 +607,111 @@ static int benchmark_model_shape(void) {
     return 0;
 }
 
+static int test_kda_sequence_equivalence(void) {
+    const uint32_t heads = 4u;
+    const uint32_t steps = 23u;
+    const size_t vec_elems = (size_t)heads * K3_HEAD_DIM;
+    const size_t seq_elems = (size_t)steps * vec_elems;
+    const size_t seq_bytes = seq_elems * sizeof(hip_bfloat16);
+    const size_t beta_bytes = (size_t)steps * heads * sizeof(hip_bfloat16);
+    const size_t state_elems = (size_t)heads * K3_HEAD_DIM * K3_HEAD_DIM;
+    const size_t state_bytes = state_elems * sizeof(float);
+    const float lower_bound = -5.0f;
+
+    hip_bfloat16 *q = (hip_bfloat16 *)malloc(seq_bytes);
+    hip_bfloat16 *k = (hip_bfloat16 *)malloc(seq_bytes);
+    hip_bfloat16 *v = (hip_bfloat16 *)malloc(seq_bytes);
+    hip_bfloat16 *gate = (hip_bfloat16 *)malloc(seq_bytes);
+    hip_bfloat16 *beta = (hip_bfloat16 *)malloc(beta_bytes);
+    hip_bfloat16 *ref_out = (hip_bfloat16 *)malloc(seq_bytes);
+    hip_bfloat16 *seq_out = (hip_bfloat16 *)malloc(seq_bytes);
+    float *A_log = (float *)malloc((size_t)heads * sizeof(float));
+    float *dt_bias = (float *)malloc(vec_elems * sizeof(float));
+    float *init_state = (float *)malloc(state_bytes);
+    float *ref_state = (float *)malloc(state_bytes);
+    float *seq_state = (float *)malloc(state_bytes);
+    CHECK(q && k && v && gate && beta && ref_out && seq_out &&
+          A_log && dt_bias && init_state && ref_state && seq_state,
+          "KDA sequence test host allocation");
+    for (uint32_t h = 0u; h < heads; h++) A_log[h] = -0.3f + 0.15f * (float)h;
+    for (size_t i = 0u; i < vec_elems; i++) dt_bias[i] = random_symmetric(0.5f);
+    for (size_t i = 0u; i < state_elems; i++) init_state[i] = random_symmetric(0.05f);
+    for (uint32_t s = 0u; s < steps; s++) {
+        fill_step_inputs(q + (size_t)s * vec_elems,
+                         k + (size_t)s * vec_elems,
+                         v + (size_t)s * vec_elems,
+                         gate + (size_t)s * vec_elems,
+                         beta + (size_t)s * heads, heads);
+    }
+
+    void *d_q = NULL, *d_k = NULL, *d_v = NULL, *d_gate = NULL, *d_beta = NULL;
+    void *d_A = NULL, *d_dt = NULL, *d_ref_out = NULL, *d_seq_out = NULL;
+    void *d_ref_st = NULL, *d_seq_st = NULL;
+    HIP_CHECK(hipMalloc(&d_q, seq_bytes));
+    HIP_CHECK(hipMalloc(&d_k, seq_bytes));
+    HIP_CHECK(hipMalloc(&d_v, seq_bytes));
+    HIP_CHECK(hipMalloc(&d_gate, seq_bytes));
+    HIP_CHECK(hipMalloc(&d_beta, beta_bytes));
+    HIP_CHECK(hipMalloc(&d_A, (size_t)heads * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_dt, vec_elems * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_ref_out, seq_bytes));
+    HIP_CHECK(hipMalloc(&d_seq_out, seq_bytes));
+    HIP_CHECK(hipMalloc(&d_ref_st, state_bytes));
+    HIP_CHECK(hipMalloc(&d_seq_st, state_bytes));
+    HIP_CHECK(hipMemcpy(d_q, q, seq_bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_k, k, seq_bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_v, v, seq_bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_gate, gate, seq_bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_beta, beta, beta_bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_A, A_log, (size_t)heads * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_dt, dt_bias, vec_elems * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_ref_st, init_state, state_bytes, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_seq_st, init_state, state_bytes, hipMemcpyHostToDevice));
+
+    for (uint32_t s = 0u; s < steps; s++) {
+        CHECK(k3_rocm_kda_recurrent_bf16_f32_state(
+                  (hip_bfloat16 *)d_ref_out + (size_t)s * vec_elems,
+                  d_ref_st,
+                  (const hip_bfloat16 *)d_q + (size_t)s * vec_elems,
+                  (const hip_bfloat16 *)d_k + (size_t)s * vec_elems,
+                  (const hip_bfloat16 *)d_v + (size_t)s * vec_elems,
+                  (const hip_bfloat16 *)d_gate + (size_t)s * vec_elems,
+                  (const hip_bfloat16 *)d_beta + (size_t)s * heads,
+                  d_A, d_dt, heads, K3_HEAD_DIM, lower_bound, NULL),
+              "KDA single-step reference launch");
+    }
+    CHECK(k3_rocm_kda_recurrent_sequence_bf16_f32_state(
+              d_seq_out, d_seq_st, d_q, d_k, d_v, d_gate, d_beta,
+              d_A, d_dt, steps, heads, K3_HEAD_DIM, lower_bound, NULL),
+          "KDA sequence launch");
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(ref_out, d_ref_out, seq_bytes, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(seq_out, d_seq_out, seq_bytes, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(ref_state, d_ref_st, state_bytes, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(seq_state, d_seq_st, state_bytes, hipMemcpyDeviceToHost));
+    CHECK(memcmp(ref_out, seq_out, seq_bytes) == 0,
+          "KDA sequence output differs bitwise from single-token launches");
+    CHECK(memcmp(ref_state, seq_state, state_bytes) == 0,
+          "KDA sequence state differs bitwise from single-token launches");
+    printf("  recurrent KDA sequence %u heads x %u steps: exact\n", heads, steps);
+
+    HIP_CHECK(hipFree(d_seq_st));
+    HIP_CHECK(hipFree(d_ref_st));
+    HIP_CHECK(hipFree(d_seq_out));
+    HIP_CHECK(hipFree(d_ref_out));
+    HIP_CHECK(hipFree(d_dt));
+    HIP_CHECK(hipFree(d_A));
+    HIP_CHECK(hipFree(d_beta));
+    HIP_CHECK(hipFree(d_gate));
+    HIP_CHECK(hipFree(d_v));
+    HIP_CHECK(hipFree(d_k));
+    HIP_CHECK(hipFree(d_q));
+    free(seq_state); free(ref_state); free(init_state);
+    free(dt_bias); free(A_log); free(seq_out); free(ref_out);
+    free(beta); free(gate); free(v); free(k); free(q);
+    return 0;
+}
+
 int main(void) {
     int device_count = 0;
     HIP_CHECK(hipGetDeviceCount(&device_count));
@@ -620,6 +725,7 @@ int main(void) {
     printf("K3 recurrent KDA on %s (%s)\n",
            properties.name, properties.gcnArchName);
     if (test_recurrent_correctness() != 0) return 1;
+    if (test_kda_sequence_equivalence() != 0) return 1;
     if (test_decode_support_ops() != 0) return 1;
     if (test_short_conv_sequence_equivalence() != 0) return 1;
     if (benchmark_model_shape() != 0) return 1;
