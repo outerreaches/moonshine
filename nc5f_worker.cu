@@ -646,9 +646,9 @@ struct nc5f_worker {
     uint8_t *expert_pool = nullptr;
 
     /* io_uring registered HIP-mapped staging buffers (16 slots, 32 iovecs). */
-    void     *stage_host[kStagingSlots]{};
-    void     *stage_dev[kStagingSlots]{};
-    uint64_t  stage_slot_bytes = 0u;
+    void      *stage_host[kStagingSlots]{};
+    void      *stage_dev[kStagingSlots]{};
+    uint64_t   stage_slot_bytes = 0u;
     uint32_t *mzg2_err_h = nullptr;
     uint32_t *mzg2_err_d = nullptr;
 
@@ -747,9 +747,11 @@ struct nc5f_worker {
     uint16_t *dsa_q_ln = nullptr;         /* [B, 5632] */
     uint16_t *dsa_idx_q = nullptr;        /* [B, 1024] */
     uint16_t *dsa_idx_k_raw = nullptr;    /* [B, 128] */
-    float    *dsa_idx_w = nullptr;        /* [B, 8] */
-    float    *dsa_idx_scores = nullptr;   /* [max_context] */
-    int32_t  *dsa_topk_idx = nullptr;     /* [2048] */
+    float    *dsa_idx_w = nullptr;        /* [kMaxChunk, H] */
+    float    *dsa_idx_scores = nullptr;   /* [dsa_idx_score_batch, max_context] */
+    uint32_t  dsa_idx_score_batch = 1u;
+    int32_t  *dsa_topk_idx = nullptr;     /* [kMaxChunk, 2048] */
+    float    *dsa_splitk_buf = nullptr;   /* [kMaxBatch * 8 * Q_HEADS * 258] */
 };
 
 extern "C" uint64_t nc5f_worker_vm_swap_kib(void) { return read_proc_status_kib("VmSwap:"); }
@@ -916,6 +918,7 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
     (void)hipFree(w->dsa_idx_w);
     (void)hipFree(w->dsa_idx_scores);
     (void)hipFree(w->dsa_topk_idx);
+    (void)hipFree(w->dsa_splitk_buf);
 
     if (w->router_ev) (void)hipEventDestroy(w->router_ev);
     if (w->stream) (void)hipStreamDestroy(w->stream);
@@ -1272,6 +1275,12 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         }
     }
 
+    uint32_t idx_sb = static_cast<uint32_t>(
+        (16ULL * 1024ULL * 1024ULL) / (static_cast<uint64_t>(w->max_context) * sizeof(float)));
+    if (idx_sb > 16u) idx_sb = 16u;
+    if (idx_sb < kMaxBatch) idx_sb = kMaxBatch;
+    w->dsa_idx_score_batch = idx_sb;
+
     const bool aok =
         hipMalloc(&w->streams_f32, kMaxChunk * NC5F_HC_STREAMS * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->x_bf16, kMaxChunk * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
@@ -1305,8 +1314,9 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         hipMalloc(&w->dsa_idx_q, kMaxChunk * NC5F_DSA_INDEXER_HEADS * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_idx_k_raw, kMaxChunk * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_idx_w, kMaxChunk * NC5F_DSA_INDEXER_HEADS * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->dsa_idx_scores, (size_t)w->max_context * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->dsa_topk_idx, kMaxChunk * NC5F_DSA_INDEXER_TOP_K * sizeof(int32_t)) == hipSuccess;
+        hipMalloc(&w->dsa_idx_scores, static_cast<size_t>(w->dsa_idx_score_batch) * w->max_context * sizeof(float)) == hipSuccess &&
+        hipMalloc(&w->dsa_topk_idx, kMaxChunk * NC5F_DSA_INDEXER_TOP_K * sizeof(int32_t)) == hipSuccess &&
+        hipMalloc(&w->dsa_splitk_buf, static_cast<size_t>(kMaxBatch) * 8u * NC5F_DSA_Q_HEADS * 258u * sizeof(float)) == hipSuccess;
     if (!aok) {
         set_err(error, error_size, "activation scratch alloc failed");
         nc5f_worker_destroy(w);
@@ -1498,7 +1508,6 @@ static bool run_attention_block_batch(nc5f_worker *w,
         }
         for (uint32_t b = 0u; b < B; ++b) {
             const uint32_t pos_b = w->seq_pos + b;
-            const uint32_t n_kv = pos_b + 1u;
             if (!nc5f_rocm_dsa_kv_append(w->dsa_k_cache[di], w->dsa_v_cache[di], w->dsa_idx_k[di],
                                          w->dsa_k + static_cast<uint64_t>(b) * NC5F_DSA_HEAD_DIM,
                                          w->dsa_v + static_cast<uint64_t>(b) * NC5F_DSA_HEAD_DIM,
@@ -1508,29 +1517,23 @@ static bool run_attention_block_batch(nc5f_worker *w,
                 set_err(error, error_size, "DSA kv_append failed L%u b=%u", layer, b);
                 return false;
             }
-            const int32_t *idx_ptr = nullptr;
-            uint32_t n_active = n_kv;
-            if (n_kv > NC5F_DSA_INDEXER_TOP_K) {
-                if (!nc5f_rocm_dsa_indexer_top_k(
-                        w->dsa_topk_idx, w->dsa_idx_scores,
-                        w->dsa_idx_q + static_cast<uint64_t>(b) * NC5F_DSA_INDEXER_HEADS * NC5F_DSA_INDEXER_HEAD_DIM,
-                        w->dsa_idx_k[di],
-                        w->dsa_idx_w + static_cast<uint64_t>(b) * NC5F_DSA_INDEXER_HEADS,
-                        n_kv, NC5F_DSA_INDEXER_TOP_K, s)) {
-                    set_err(error, error_size, "DSA indexer top_k failed L%u b=%u", layer, b);
-                    return false;
-                }
-                idx_ptr = w->dsa_topk_idx;
-                n_active = NC5F_DSA_INDEXER_TOP_K;
-            }
-            if (!nc5f_rocm_dsa_mqa_decode_bf16(
-                    w->dsa_attn_val + static_cast<uint64_t>(b) * NC5F_DSA_Q_DIM,
-                    w->dsa_q + static_cast<uint64_t>(b) * NC5F_DSA_Q_DIM,
-                    w->dsa_k_cache[di], w->dsa_v_cache[di],
-                    idx_ptr, n_active, s)) {
-                set_err(error, error_size, "DSA MQA decode failed L%u b=%u", layer, b);
+        }
+        if (need_indexer) {
+            if (!nc5f_rocm_dsa_indexer_top_k_batch(
+                    w->dsa_topk_idx, w->dsa_idx_scores, w->max_context, w->dsa_idx_score_batch,
+                    w->dsa_idx_q, w->dsa_idx_k[di], w->dsa_idx_w,
+                    w->seq_pos, B, NC5F_DSA_INDEXER_TOP_K, s)) {
+                set_err(error, error_size, "DSA indexer top_k_batch failed L%u", layer);
                 return false;
             }
+        }
+        if (!nc5f_rocm_dsa_mqa_decode_batch_bf16(
+                w->dsa_attn_val, w->dsa_splitk_buf, w->dsa_q,
+                w->dsa_k_cache[di], w->dsa_v_cache[di],
+                need_indexer ? w->dsa_topk_idx : nullptr,
+                w->seq_pos, B, NC5F_DSA_INDEXER_TOP_K, s)) {
+            set_err(error, error_size, "DSA MQA decode batch failed L%u", layer);
+            return false;
         }
         if (!static_gemm_bf16(lw.attn_output, w->attn_out_bf16, w->dsa_attn_val, B, s)) {
             set_err(error, error_size, "DSA attn_output failed L%u", layer);
@@ -1712,6 +1715,13 @@ static bool drain_miss_wave(nc5f_worker        *w,
         stats->io_wait_ms += elapsed_ms(io0, io1);
         done_sqes += got;
 
+        nc5f_mzg2_batch_item mzg2_batch[kStagingSlots];
+        uint32_t n_mzg2_batch = 0u;
+        uint32_t adm_wi[kStagingSlots];
+        uint32_t n_adm = 0u;
+        uint32_t seq_wi[kStagingSlots];
+        uint32_t n_seq = 0u;
+
         for (uint16_t c = 0u; c < got; ++c) {
             if (comps[c].result <= 0) {
                 set_err(error, error_size, "io_uring read failed L%u res=%d", layer, comps[c].result);
@@ -1722,30 +1732,87 @@ static bool drain_miss_wave(nc5f_worker        *w,
             pm.done_sqes++;
             if (pm.done_sqes == pm.expected_sqes && !pm.launched) {
                 pm.launched = true;
-                uint8_t *dst = w->expert_pool + static_cast<uint64_t>(pm.dst_slot) * NC5F_EXPERT_TOTAL_BYTES;
-                if (pm.is_mzg2) {
-                    if (!nc5f_mzg2_store_launch(w->mzg2, layer, pm.expert_id,
-                                                w->stage_host[pm.staging_idx],
-                                                w->stage_dev[pm.staging_idx],
-                                                pm.mzg2_bytes, dst,
-                                                w->mzg2_err_d + moe_idx * kMaxUnique + pm.miss_global_idx,
-                                                w->stream, error, error_size)) {
-                        return false;
+                if (pm.dst_slot != w->total_cache_slots) {
+                    if (pm.is_mzg2) {
+                        uint8_t *dst = w->expert_pool + static_cast<uint64_t>(pm.dst_slot) * NC5F_EXPERT_TOTAL_BYTES;
+                        nc5f_mzg2_batch_item &bi = mzg2_batch[n_mzg2_batch++];
+                        bi.layer = layer;
+                        bi.expert = pm.expert_id;
+                        bi.block_host = w->stage_host[pm.staging_idx];
+                        bi.block_device = w->stage_dev[pm.staging_idx];
+                        bi.block_bytes = pm.mzg2_bytes;
+                        bi.destination = dst;
+                        bi.error_device = w->mzg2_err_d + moe_idx * kMaxUnique + pm.miss_global_idx;
+                    } else {
+                        uint8_t *dst = w->expert_pool + static_cast<uint64_t>(pm.dst_slot) * NC5F_EXPERT_TOTAL_BYTES;
+                        const uint8_t *dev_base = static_cast<const uint8_t *>(w->stage_dev[pm.staging_idx]);
+                        if (!nc5f_rocm_gguf_mxfp4_unpack_ocp(dst, dev_base + pm.raw_up_pad,
+                                                             dev_base + kRawSubCap + pm.raw_dn_pad, w->stream)) {
+                            set_err(error, error_size, "raw GGUF unpack failed L%u E%u", layer, pm.expert_id);
+                            return false;
+                        }
                     }
+                    adm_wi[n_adm++] = wi;
                 } else {
-                    const uint8_t *dev_base = static_cast<const uint8_t *>(w->stage_dev[pm.staging_idx]);
-                    if (!nc5f_rocm_gguf_mxfp4_unpack_ocp(dst,
-                                                         dev_base + pm.raw_up_pad,
-                                                         dev_base + kRawSubCap + pm.raw_dn_pad,
-                                                         w->stream)) {
-                        set_err(error, error_size, "raw GGUF unpack failed L%u E%u", layer, pm.expert_id);
-                        return false;
-                    }
+                    seq_wi[n_seq++] = wi;
                 }
-                if (!run_unique_expert(w, pm.dst_slot, uniq[pm.uniq_idx])) {
-                    set_err(error, error_size, "pass-2 expert GEMM failed L%u E%u", layer, pm.expert_id);
+            }
+        }
+        if (n_mzg2_batch > 0u) {
+            if (!nc5f_mzg2_store_launch_batch(w->mzg2, mzg2_batch, n_mzg2_batch, w->stream, error, error_size)) {
+                return false;
+            }
+        }
+        if (n_adm > 0u) {
+            nc5f_hit_expert_desc mp[kStagingSlots];
+            for (uint32_t b_cnt = 1u; b_cnt <= kMaxBatch; ++b_cnt) {
+                uint32_t n_b = 0u, inter_off = 0u;
+                for (uint32_t r = 0u; r < n_adm; ++r) {
+                    const PendingMiss &pm = misses[adm_wi[r]];
+                    const UniqueExpert &ue = uniq[pm.uniq_idx];
+                    if (ue.grp.count != b_cnt) continue;
+                    nc5f_hit_expert_desc &hd = mp[n_b++];
+                    hd.slot = pm.dst_slot;
+                    hd.inter_offset = inter_off;
+                    hd.count = b_cnt;
+                    hd.pad0 = 0u;
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        hd.tok_idx[j]  = (j < b_cnt) ? ue.grp.tok_idx[j] : 0u;
+                        hd.dst_slot[j] = (j < b_cnt) ? (ue.grp.tok_idx[j] * NC5F_EXPERTS_PER_TOKEN + ue.grp.k_idx[j]) : 0u;
+                        hd.weight[j]   = (j < b_cnt) ? ue.grp.weight[j] : 0.0f;
+                    }
+                    inter_off += b_cnt;
+                }
+                if (n_b > 0u && !nc5f_rocm_mxfp4_multi_hit(w->exp_inter_bf16, w->latent_accum_f32, w->expert_pool,
+                                                           w->latent_in_bf16, mp, b_cnt, n_b, w->stream)) {
+                    set_err(error, error_size, "pass-2 multi-hit failed L%u Bexp=%u", layer, b_cnt);
                     return false;
                 }
+            }
+        }
+        /* Scratch-slot (un-admitted) misses must run sequentially to avoid aliasing w->total_cache_slots. */
+        for (uint32_t r = 0u; r < n_seq; ++r) {
+            const PendingMiss &pm = misses[seq_wi[r]];
+            uint8_t *dst = w->expert_pool + static_cast<uint64_t>(pm.dst_slot) * NC5F_EXPERT_TOTAL_BYTES;
+            if (pm.is_mzg2) {
+                if (!nc5f_mzg2_store_launch(w->mzg2, layer, pm.expert_id,
+                                            w->stage_host[pm.staging_idx], w->stage_dev[pm.staging_idx],
+                                            pm.mzg2_bytes, dst,
+                                            w->mzg2_err_d + moe_idx * kMaxUnique + pm.miss_global_idx,
+                                            w->stream, error, error_size)) {
+                    return false;
+                }
+            } else {
+                const uint8_t *dev_base = static_cast<const uint8_t *>(w->stage_dev[pm.staging_idx]);
+                if (!nc5f_rocm_gguf_mxfp4_unpack_ocp(dst, dev_base + pm.raw_up_pad,
+                                                     dev_base + kRawSubCap + pm.raw_dn_pad, w->stream)) {
+                    set_err(error, error_size, "raw GGUF unpack failed L%u E%u", layer, pm.expert_id);
+                    return false;
+                }
+            }
+            if (!run_unique_expert(w, pm.dst_slot, uniq[pm.uniq_idx])) {
+                set_err(error, error_size, "pass-2 expert GEMM failed L%u E%u", layer, pm.expert_id);
+                return false;
             }
         }
     }
@@ -2278,7 +2345,6 @@ static bool run_mtp_step_internal(nc5f_worker *w,
         return false;
     }
     const int32_t *idx_ptr = nullptr;
-    uint32_t n_active = n_kv;
     if (n_kv > NC5F_DSA_INDEXER_TOP_K) {
         if (!nc5f_rocm_layernorm_bf16_to_bf16(w->dsa_q_ln, w->x_bf16,
                                               m.indexer_q_norm_w, m.indexer_q_norm_b,
@@ -2293,11 +2359,11 @@ static bool run_mtp_step_internal(nc5f_worker *w,
             return false;
         }
         idx_ptr = w->dsa_topk_idx;
-        n_active = NC5F_DSA_INDEXER_TOP_K;
     }
 
-    if (!nc5f_rocm_dsa_mqa_decode_bf16(w->dsa_attn_val, w->dsa_q, m.k_cache, m.v_cache,
-                                       idx_ptr, n_active, s) ||
+    if (!nc5f_rocm_dsa_mqa_decode_batch_bf16(w->dsa_attn_val, w->dsa_splitk_buf, w->dsa_q,
+                                             m.k_cache, m.v_cache, idx_ptr, pos, 1u,
+                                             NC5F_DSA_INDEXER_TOP_K, s) ||
         !static_gemv_bf16(m.attn_output, w->attn_out_bf16, w->dsa_attn_val, s) ||
         !nc5f_rocm_add_f32_bf16(m.res_f32, m.x_f32, w->attn_out_bf16, NC5F_HIDDEN_SIZE, s) ||
         !nc5f_rocm_rmsnorm_f32_dual(w->x_bf16, nullptr, m.res_f32, m.ffn_norm,
@@ -2488,20 +2554,12 @@ static bool run_attention_block_chunk(nc5f_worker *w,
                 set_err(error, error_size, "prefill DSA indexer proj failed L%u", layer);
                 return false;
             }
-            for (uint32_t t = 0u; t < T; ++t) {
-                const uint32_t n_kv = w->seq_pos + t + 1u;
-                if (n_kv > NC5F_DSA_INDEXER_TOP_K) {
-                    if (!nc5f_rocm_dsa_indexer_top_k(
-                            w->dsa_topk_idx + static_cast<uint64_t>(t) * NC5F_DSA_INDEXER_TOP_K,
-                            w->dsa_idx_scores,
-                            w->dsa_idx_q + static_cast<uint64_t>(t) * NC5F_DSA_INDEXER_HEADS * NC5F_DSA_INDEXER_HEAD_DIM,
-                            w->dsa_idx_k[di],
-                            w->dsa_idx_w + static_cast<uint64_t>(t) * NC5F_DSA_INDEXER_HEADS,
-                            n_kv, NC5F_DSA_INDEXER_TOP_K, s)) {
-                        set_err(error, error_size, "prefill DSA indexer topk failed L%u t=%u", layer, t);
-                        return false;
-                    }
-                }
+            if (!nc5f_rocm_dsa_indexer_top_k_batch(
+                    w->dsa_topk_idx, w->dsa_idx_scores, w->max_context, w->dsa_idx_score_batch,
+                    w->dsa_idx_q, w->dsa_idx_k[di], w->dsa_idx_w,
+                    w->seq_pos, T, NC5F_DSA_INDEXER_TOP_K, s)) {
+                set_err(error, error_size, "prefill DSA indexer topk_batch failed L%u", layer);
+                return false;
             }
         }
         if (!nc5f_rocm_dsa_mqa_prefill_bf16(w->dsa_attn_val, w->dsa_q,
@@ -2550,7 +2608,7 @@ static bool run_chunk_expert(nc5f_worker *w, uint32_t slot, const ChunkExpert &c
                                     w->prefill_tok_idx_d + ce.offset, m, NC5F_MOE_LATENT_SIZE, s)) {
         return false;
     }
-    const bool up_ok = (m >= 16u)
+    const bool up_ok = (m >= 5u)
         ? ergo_rocm_mxfp4_gemm_wmma_bf16(w->exp_inter_bf16, up_pk, up_sc, w->exp_gather_in_bf16,
                                          m, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE, s)
         : k3_rocm_mxfp4_gemm_tiled_bf16(w->exp_inter_bf16, up_pk, up_sc, w->exp_gather_in_bf16,
@@ -2559,7 +2617,7 @@ static bool run_chunk_expert(nc5f_worker *w, uint32_t slot, const ChunkExpert &c
         !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, m * NC5F_MOE_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s)) {
         return false;
     }
-    const bool dn_ok = (m >= 16u)
+    const bool dn_ok = (m >= 5u)
         ? ergo_rocm_mxfp4_gemm_wmma_bf16(w->exp_gather_out_bf16, dn_pk, dn_sc, w->exp_inter_bf16,
                                          m, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE, s)
         : k3_rocm_mxfp4_gemm_tiled_bf16(w->exp_gather_out_bf16, dn_pk, dn_sc, w->exp_inter_bf16,
@@ -2615,32 +2673,34 @@ static uint32_t build_chunk_experts(nc5f_worker *w,
     return n_uniq;
 }
 
-static bool submit_chunk_miss_wave(nc5f_worker                    *w,
-                                   uint32_t                        layer,
-                                   const ChunkExpert              *uniq,
-                                   const ergo_expert_cache_access *acc,
-                                   const uint32_t                 *miss_uniq,
-                                   uint32_t                        wave_offset,
-                                   uint32_t                        wave_count,
-                                   PendingMiss                    *misses,
-                                   uint32_t                       *out_sqe_count,
-                                   nc5f_step_stats                *stats,
-                                   char                           *error,
-                                   size_t                          error_size)
+static bool submit_chunk_miss_slots(nc5f_worker                    *w,
+                                    uint32_t                        layer,
+                                    const ChunkExpert              *uniq,
+                                    const ergo_expert_cache_access *acc,
+                                    const uint32_t                 *miss_uniq,
+                                    uint32_t                        miss_offset,
+                                    const uint32_t                 *slots,
+                                    uint32_t                        count,
+                                    PendingMiss                    *misses,
+                                    uint32_t                       *out_sqe_count,
+                                    nc5f_step_stats                *stats,
+                                    char                           *error,
+                                    size_t                          error_size)
 {
     k3_io_request reqs[kStagingSlots * 2u];
     uint64_t boffs[kStagingSlots * 2u];
     uint16_t n_req = 0u;
 
-    for (uint32_t wi = 0u; wi < wave_count; ++wi) {
-        const uint32_t u = miss_uniq[wave_offset + wi];
-        PendingMiss &pm = misses[wi];
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t sl = slots[i];
+        const uint32_t u = miss_uniq[miss_offset + i];
+        PendingMiss &pm = misses[sl];
         pm = {};
         pm.uniq_idx = u;
-        pm.miss_global_idx = wave_offset + wi;
+        pm.miss_global_idx = miss_offset + i;
         pm.expert_id = uniq[u].expert_id;
         pm.dst_slot = acc[u].admit ? acc[u].destination_slot : w->total_cache_slots;
-        pm.staging_idx = wi;
+        pm.staging_idx = sl;
 
         nc5f_mzg2_span msp{};
         if (!w->force_raw_gguf && w->mzg2 &&
@@ -2650,13 +2710,13 @@ static bool submit_chunk_miss_wave(nc5f_worker                    *w,
             stats->mzg2_misses++;
             if (msp.mirror_fd >= 0 && msp.split_bytes > 0u) {
                 pm.expected_sqes = 2u;
-                reqs[n_req] = { msp.direct_fd, msp.offset, msp.split_bytes, static_cast<uint16_t>(wi * 2u), wi };
+                reqs[n_req] = { msp.direct_fd, msp.offset, msp.split_bytes, static_cast<uint16_t>(sl * 2u), sl };
                 boffs[n_req++] = 0u;
-                reqs[n_req] = { msp.mirror_fd, msp.offset + msp.split_bytes, msp.bytes - msp.split_bytes, static_cast<uint16_t>(wi * 2u + 1u), wi };
+                reqs[n_req] = { msp.mirror_fd, msp.offset + msp.split_bytes, msp.bytes - msp.split_bytes, static_cast<uint16_t>(sl * 2u + 1u), sl };
                 boffs[n_req++] = msp.split_bytes;
             } else {
                 pm.expected_sqes = 1u;
-                reqs[n_req] = { msp.direct_fd, msp.offset, msp.bytes, static_cast<uint16_t>(wi * 2u), wi };
+                reqs[n_req] = { msp.direct_fd, msp.offset, msp.bytes, static_cast<uint16_t>(sl * 2u), sl };
                 boffs[n_req++] = 0u;
             }
         } else {
@@ -2673,9 +2733,9 @@ static bool submit_chunk_miss_wave(nc5f_worker                    *w,
             pm.raw_dn_pad = esp.down_offset - dn_al;
             const uint64_t dn_len = align_up(pm.raw_dn_pad + esp.down_bytes, 4096u);
 
-            reqs[n_req] = { (esp.up_direct_fd >= 0) ? esp.up_direct_fd : esp.up_fd, up_al, static_cast<uint32_t>(up_len), static_cast<uint16_t>(wi * 2u), wi };
+            reqs[n_req] = { (esp.up_direct_fd >= 0) ? esp.up_direct_fd : esp.up_fd, up_al, static_cast<uint32_t>(up_len), static_cast<uint16_t>(sl * 2u), sl };
             boffs[n_req++] = 0u;
-            reqs[n_req] = { (esp.down_direct_fd >= 0) ? esp.down_direct_fd : esp.down_fd, dn_al, static_cast<uint32_t>(dn_len), static_cast<uint16_t>(wi * 2u + 1u), wi };
+            reqs[n_req] = { (esp.down_direct_fd >= 0) ? esp.down_direct_fd : esp.down_fd, dn_al, static_cast<uint32_t>(dn_len), static_cast<uint16_t>(sl * 2u + 1u), sl };
             boffs[n_req++] = kRawSubCap;
         }
     }
@@ -2683,6 +2743,126 @@ static bool submit_chunk_miss_wave(nc5f_worker                    *w,
         if (!k3_io_uring_submit_batch_at(w->ring, reqs, boffs, n_req, error, error_size)) return false;
     }
     *out_sqe_count = n_req;
+    return true;
+}
+
+static bool launch_chunk_miss_slots_gpu(nc5f_worker       *w,
+                                        uint32_t           layer,
+                                        const ChunkExpert *uniq,
+                                        const PendingMiss *misses,
+                                        const uint32_t    *slots,
+                                        uint32_t           count,
+                                        char              *error,
+                                        size_t             error_size)
+{
+    const uint32_t moe_idx = static_cast<uint32_t>(nc5f_layer_moe_index(layer));
+    nc5f_mzg2_batch_item mzg2_batch[kStagingSlots];
+    uint32_t n_mzg2 = 0u;
+    uint32_t adm_slots[kStagingSlots];
+    uint32_t n_adm = 0u;
+    uint32_t seq_slots[kStagingSlots];
+    uint32_t n_seq = 0u;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t sl = slots[i];
+        const PendingMiss &pm = misses[sl];
+        if (pm.dst_slot != w->total_cache_slots) {
+            if (pm.is_mzg2) {
+                uint8_t *dst = w->expert_pool + static_cast<uint64_t>(pm.dst_slot) * NC5F_EXPERT_TOTAL_BYTES;
+                nc5f_mzg2_batch_item &bi = mzg2_batch[n_mzg2++];
+                bi.layer = layer;
+                bi.expert = pm.expert_id;
+                bi.block_host = w->stage_host[sl];
+                bi.block_device = w->stage_dev[sl];
+                bi.block_bytes = pm.mzg2_bytes;
+                bi.destination = dst;
+                bi.error_device = w->mzg2_err_d + moe_idx * NC5F_ROUTED_EXPERTS_PER_LAYER + pm.miss_global_idx;
+            } else {
+                uint8_t *dst = w->expert_pool + static_cast<uint64_t>(pm.dst_slot) * NC5F_EXPERT_TOTAL_BYTES;
+                const uint8_t *dev_base = static_cast<const uint8_t *>(w->stage_dev[sl]);
+                if (!nc5f_rocm_gguf_mxfp4_unpack_ocp(dst, dev_base + pm.raw_up_pad,
+                                                     dev_base + kRawSubCap + pm.raw_dn_pad, w->stream)) {
+                    set_err(error, error_size, "prefill raw unpack failed L%u E%u", layer, pm.expert_id);
+                    return false;
+                }
+            }
+            adm_slots[n_adm++] = sl;
+        } else {
+            seq_slots[n_seq++] = sl;
+        }
+    }
+
+    if (n_mzg2 > 0u) {
+        if (!nc5f_mzg2_store_launch_batch(w->mzg2, mzg2_batch, n_mzg2, w->stream, error, error_size)) {
+            return false;
+        }
+    }
+
+    if (n_adm > 0u) {
+        nc5f_hit_expert_desc mp[kStagingSlots];
+        for (uint32_t b_cnt = 1u; b_cnt <= kMaxBatch; ++b_cnt) {
+            uint32_t n_b = 0u, inter_off = 0u;
+            for (uint32_t r = 0u; r < n_adm; ++r) {
+                const PendingMiss &pm = misses[adm_slots[r]];
+                const ChunkExpert &ce = uniq[pm.uniq_idx];
+                if (ce.count != b_cnt) continue;
+                nc5f_hit_expert_desc &hd = mp[n_b++];
+                hd.slot = pm.dst_slot;
+                hd.inter_offset = inter_off;
+                hd.count = b_cnt;
+                hd.pad0 = 0u;
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    if (j < b_cnt) {
+                        const uint32_t sf = w->prefill_dst_slot_h[ce.offset + j];
+                        hd.tok_idx[j]  = sf / NC5F_EXPERTS_PER_TOKEN;
+                        hd.dst_slot[j] = sf;
+                        hd.weight[j]   = w->prefill_wt_h[ce.offset + j];
+                    } else {
+                        hd.tok_idx[j] = 0u; hd.dst_slot[j] = 0u; hd.weight[j] = 0.0f;
+                    }
+                }
+                inter_off += b_cnt;
+            }
+            if (n_b > 0u && !nc5f_rocm_mxfp4_multi_hit(w->exp_inter_bf16, w->latent_accum_f32, w->expert_pool,
+                                                       w->latent_in_bf16, mp, b_cnt, n_b, w->stream)) {
+                set_err(error, error_size, "prefill pass-2 multi-hit failed L%u Bexp=%u", layer, b_cnt);
+                return false;
+            }
+        }
+        for (uint32_t r = 0u; r < n_adm; ++r) {
+            const PendingMiss &pm = misses[adm_slots[r]];
+            if (uniq[pm.uniq_idx].count > kMaxBatch) {
+                if (!run_chunk_expert(w, pm.dst_slot, uniq[pm.uniq_idx])) {
+                    set_err(error, error_size, "prefill pass-2 expert failed L%u E%u", layer, pm.expert_id);
+                    return false;
+                }
+            }
+        }
+    }
+
+    for (uint32_t r = 0u; r < n_seq; ++r) {
+        const uint32_t sl = seq_slots[r];
+        const PendingMiss &pm = misses[sl];
+        uint8_t *dst = w->expert_pool + static_cast<uint64_t>(pm.dst_slot) * NC5F_EXPERT_TOTAL_BYTES;
+        if (pm.is_mzg2) {
+            if (!nc5f_mzg2_store_launch(w->mzg2, layer, pm.expert_id,
+                                        w->stage_host[sl], w->stage_dev[sl],
+                                        pm.mzg2_bytes, dst,
+                                        w->mzg2_err_d + moe_idx * NC5F_ROUTED_EXPERTS_PER_LAYER + pm.miss_global_idx,
+                                        w->stream, error, error_size)) return false;
+        } else {
+            const uint8_t *dev_base = static_cast<const uint8_t *>(w->stage_dev[sl]);
+            if (!nc5f_rocm_gguf_mxfp4_unpack_ocp(dst, dev_base + pm.raw_up_pad,
+                                                 dev_base + kRawSubCap + pm.raw_dn_pad, w->stream)) {
+                set_err(error, error_size, "prefill raw unpack failed L%u E%u", layer, pm.expert_id);
+                return false;
+            }
+        }
+        if (!run_chunk_expert(w, pm.dst_slot, uniq[pm.uniq_idx])) {
+            set_err(error, error_size, "prefill pass-2 seq expert failed L%u E%u", layer, pm.expert_id);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -2696,7 +2876,6 @@ static bool drain_chunk_miss_wave(nc5f_worker       *w,
                                   size_t             error_size)
 {
     uint32_t done_sqes = 0u;
-    const uint32_t moe_idx = static_cast<uint32_t>(nc5f_layer_moe_index(layer));
     while (done_sqes < total_sqes) {
         k3_io_completion comps[kStagingSlots * 2u];
         uint16_t got = 0u;
@@ -2707,34 +2886,23 @@ static bool drain_chunk_miss_wave(nc5f_worker       *w,
         stats->io_wait_ms += elapsed_ms(io0, io1);
         done_sqes += got;
 
+        uint32_t ready_slots[kStagingSlots];
+        uint32_t n_ready = 0u;
         for (uint16_t c = 0u; c < got; ++c) {
             if (comps[c].result <= 0) {
                 set_err(error, error_size, "prefill io_uring read failed L%u res=%d", layer, comps[c].result);
                 return false;
             }
-            const uint32_t wi = static_cast<uint32_t>(comps[c].user_data);
-            PendingMiss &pm = misses[wi];
+            const uint32_t sl = static_cast<uint32_t>(comps[c].user_data);
+            PendingMiss &pm = misses[sl];
             if (++pm.done_sqes == pm.expected_sqes && !pm.launched) {
                 pm.launched = true;
-                uint8_t *dst = w->expert_pool + static_cast<uint64_t>(pm.dst_slot) * NC5F_EXPERT_TOTAL_BYTES;
-                if (pm.is_mzg2) {
-                    if (!nc5f_mzg2_store_launch(w->mzg2, layer, pm.expert_id,
-                                                w->stage_host[pm.staging_idx], w->stage_dev[pm.staging_idx],
-                                                pm.mzg2_bytes, dst,
-                                                w->mzg2_err_d + moe_idx * NC5F_ROUTED_EXPERTS_PER_LAYER + pm.miss_global_idx,
-                                                w->stream, error, error_size)) return false;
-                } else {
-                    const uint8_t *dev_base = static_cast<const uint8_t *>(w->stage_dev[pm.staging_idx]);
-                    if (!nc5f_rocm_gguf_mxfp4_unpack_ocp(dst, dev_base + pm.raw_up_pad,
-                                                         dev_base + kRawSubCap + pm.raw_dn_pad, w->stream)) {
-                        set_err(error, error_size, "prefill raw unpack failed L%u E%u", layer, pm.expert_id);
-                        return false;
-                    }
-                }
-                if (!run_chunk_expert(w, pm.dst_slot, uniq[pm.uniq_idx])) {
-                    set_err(error, error_size, "prefill pass-2 expert failed L%u E%u", layer, pm.expert_id);
-                    return false;
-                }
+                ready_slots[n_ready++] = sl;
+            }
+        }
+        if (n_ready > 0u) {
+            if (!launch_chunk_miss_slots_gpu(w, layer, uniq, misses, ready_slots, n_ready, error, error_size)) {
+                return false;
             }
         }
     }
@@ -2935,8 +3103,10 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
         if (wave0_count > 0u) {
             memset(w->mzg2_err_h + static_cast<size_t>(moe_idx) * NC5F_ROUTED_EXPERTS_PER_LAYER, 0,
                    static_cast<size_t>(n_miss) * sizeof(uint32_t));
-            if (!submit_chunk_miss_wave(w, l, uniq, acc, miss_uniq, 0u, wave0_count,
-                                        misses, &wave0_sqes, &st, error, error_size)) {
+            uint32_t init_slots[kStagingSlots];
+            for (uint32_t i = 0u; i < wave0_count; ++i) init_slots[i] = i;
+            if (!submit_chunk_miss_slots(w, l, uniq, acc, miss_uniq, 0u, init_slots, wave0_count,
+                                         misses, &wave0_sqes, &st, error, error_size)) {
                 ergo_expert_cache_abort(w->cache);
                 return false;
             }
@@ -2953,12 +3123,56 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
             set_err(error, error_size, "prefill overlap work failed L%u", l);
             return false;
         }
-        for (uint32_t u = 0u; u < n_uniq; ++u) {
-            if (acc[u].hit) {
-                if (!run_chunk_expert(w, acc[u].source_slot, uniq[u])) {
-                    ergo_expert_cache_abort(w->cache);
-                    set_err(error, error_size, "prefill pass-1 hit failed L%u", l);
-                    return false;
+        /* Batch all count=1..4 hit experts into fused mxfp4_multi_hit launches (cuts ~200 launches/L -> ~6!). */
+        {
+            nc5f_hit_expert_desc hp[kMaxUnique];
+            for (uint32_t b_cnt = 1u; b_cnt <= kMaxBatch; ++b_cnt) {
+                uint32_t n_b = 0u, inter_off = 0u;
+                for (uint32_t u = 0u; u < n_uniq; ++u) {
+                    if (!acc[u].hit || uniq[u].count != b_cnt) continue;
+                    if (n_b == kMaxUnique || inter_off + b_cnt > kMaxChunk) {
+                        if (!nc5f_rocm_mxfp4_multi_hit(w->exp_inter_bf16, w->latent_accum_f32, w->expert_pool,
+                                                       w->latent_in_bf16, hp, b_cnt, n_b, s)) {
+                            ergo_expert_cache_abort(w->cache);
+                            set_err(error, error_size, "prefill pass-1 multi-hit failed L%u Bexp=%u", l, b_cnt);
+                            return false;
+                        }
+                        n_b = 0u;
+                        inter_off = 0u;
+                    }
+                    nc5f_hit_expert_desc &hd = hp[n_b++];
+                    hd.slot = acc[u].source_slot;
+                    hd.inter_offset = inter_off;
+                    hd.count = b_cnt;
+                    hd.pad0 = 0u;
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        if (j < b_cnt) {
+                            const uint32_t sf = w->prefill_dst_slot_h[uniq[u].offset + j];
+                            hd.tok_idx[j]  = sf / NC5F_EXPERTS_PER_TOKEN;
+                            hd.dst_slot[j] = sf;
+                            hd.weight[j]   = w->prefill_wt_h[uniq[u].offset + j];
+                        } else {
+                            hd.tok_idx[j] = 0u; hd.dst_slot[j] = 0u; hd.weight[j] = 0.0f;
+                        }
+                    }
+                    inter_off += b_cnt;
+                }
+                if (n_b > 0u) {
+                    if (!nc5f_rocm_mxfp4_multi_hit(w->exp_inter_bf16, w->latent_accum_f32, w->expert_pool,
+                                                   w->latent_in_bf16, hp, b_cnt, n_b, s)) {
+                        ergo_expert_cache_abort(w->cache);
+                        set_err(error, error_size, "prefill pass-1 multi-hit failed L%u Bexp=%u", l, b_cnt);
+                        return false;
+                    }
+                }
+            }
+            for (uint32_t u = 0u; u < n_uniq; ++u) {
+                if (acc[u].hit && uniq[u].count > kMaxBatch) {
+                    if (!run_chunk_expert(w, acc[u].source_slot, uniq[u])) {
+                        ergo_expert_cache_abort(w->cache);
+                        set_err(error, error_size, "prefill pass-1 hit failed L%u", l);
+                        return false;
+                    }
                 }
             }
         }
@@ -2975,8 +3189,10 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
                 return false;
             }
             const uint32_t wcnt = (n_miss - off > kStagingSlots) ? kStagingSlots : (n_miss - off);
+            uint32_t wslots[kStagingSlots];
+            for (uint32_t i = 0u; i < wcnt; ++i) wslots[i] = i;
             uint32_t wsqes = 0u;
-            if (!submit_chunk_miss_wave(w, l, uniq, acc, miss_uniq, off, wcnt, misses, &wsqes, &st, error, error_size) ||
+            if (!submit_chunk_miss_slots(w, l, uniq, acc, miss_uniq, off, wslots, wcnt, misses, &wsqes, &st, error, error_size) ||
                 !drain_chunk_miss_wave(w, l, uniq, misses, wsqes, &st, error, error_size)) {
                 ergo_expert_cache_abort(w->cache);
                 return false;
@@ -2987,9 +3203,8 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
         if (!nc5f_rocm_sum10_rmsnorm_batch(w->latent_norm_bf16, w->latent_accum_f32, lw.ffn_routed_norm,
                                            T, NC5F_MOE_LATENT_SIZE, NC5F_EXPERTS_PER_TOKEN, NC5F_RMS_NORM_EPS, s) ||
             !static_gemm_chunk_bf16(w, lw.ffn_latent_up, w->ffn_out_bf16, w->latent_norm_bf16, T, s) ||
-            !nc5f_rocm_add_bf16(w->ffn_out_bf16, w->ffn_out_bf16, w->shared_out_bf16, T * NC5F_HIDDEN_SIZE, s) ||
-            !nc5f_rocm_hc_write_bf16_batch(w->streams_f32, lw.hc_ffn_mix, lw.hc_ffn_write,
-                                           w->ffn_out_bf16, T, NC5F_HIDDEN_SIZE, s)) {
+            !nc5f_rocm_hc_write_add2_bf16_batch(w->streams_f32, lw.hc_ffn_mix, lw.hc_ffn_write,
+                                                w->ffn_out_bf16, w->shared_out_bf16, T, NC5F_HIDDEN_SIZE, s)) {
             set_err(error, error_size, "prefill MoE merge failed L%u", l);
             return false;
         }
@@ -3711,4 +3926,60 @@ extern "C" bool nc5f_worker_prepare_prefix(nc5f_worker    *w,
     }
 
     return nc5f_worker_reset_state(w, false, error, error_size);
+}
+
+extern "C" bool nc5f_worker_tile_kv_to_pos(nc5f_worker *w,
+                                           uint32_t     target_pos,
+                                           char        *error,
+                                           size_t       error_size)
+{
+    if (!w || w->seq_pos == 0u || target_pos <= w->seq_pos || target_pos > w->max_context) {
+        set_err(error, error_size, "invalid tile_kv_to_pos (seq_pos=%u target=%u max_ctx=%u)",
+                w ? w->seq_pos : 0u, target_pos, w ? w->max_context : 0u);
+        return false;
+    }
+    const uint32_t src_len = w->seq_pos;
+    auto tile_layer = [&](uint16_t *k_cache, uint16_t *v_cache, uint16_t *idx_k) -> bool {
+        uint32_t dst = src_len;
+        while (dst < target_pos) {
+            uint32_t n = target_pos - dst;
+            if (n > src_len) n = src_len;
+            const size_t kv_bytes  = static_cast<size_t>(n) * NC5F_DSA_HEAD_DIM * sizeof(uint16_t);
+            const size_t idx_bytes = static_cast<size_t>(n) * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t);
+            if (hipMemcpyAsync(k_cache + static_cast<uint64_t>(dst) * NC5F_DSA_HEAD_DIM,
+                               k_cache, kv_bytes, hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+                hipMemcpyAsync(v_cache + static_cast<uint64_t>(dst) * NC5F_DSA_HEAD_DIM,
+                               v_cache, kv_bytes, hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+                hipMemcpyAsync(idx_k + static_cast<uint64_t>(dst) * NC5F_DSA_INDEXER_HEAD_DIM,
+                               idx_k, idx_bytes, hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+                return false;
+            }
+            dst += n;
+        }
+        return true;
+    };
+    for (uint32_t di = 0u; di < NC5F_DSA_LAYER_COUNT; ++di) {
+        if (!tile_layer(w->dsa_k_cache[di], w->dsa_v_cache[di], w->dsa_idx_k[di])) {
+            set_err(error, error_size, "tile_kv_to_pos D2D copy failed DSA L%u", di);
+            return false;
+        }
+    }
+    if (w->mtp.loaded) {
+        if (!tile_layer(w->mtp.k_cache, w->mtp.v_cache, w->mtp.idx_k)) {
+            set_err(error, error_size, "tile_kv_to_pos D2D copy failed MTP");
+            return false;
+        }
+        w->mtp.kv_pos = target_pos;
+    }
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "tile_kv_to_pos sync failed");
+        return false;
+    }
+    w->seq_pos = target_pos;
+    w->last_batch_B = 0u;
+    w->prefix_snap_valid = false;
+    w->prefix_snap_tokens.clear();
+    w->live_tokens.clear();
+    w->live_has_vision = false;
+    return true;
 }

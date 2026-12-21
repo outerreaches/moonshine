@@ -884,10 +884,70 @@ void f32_gemm_small_kernel(float          *out,
     }
 }
 
+/* Wave32 4-rows/block FP32-weight GEMM (ZERO LDS, ZERO __syncthreads, high MLP for 512x3072 router!). */
+template <uint32_t B>
+__global__ __launch_bounds__(128)
+void f32_gemm_w32_kernel(float          *out,
+                         const float    *weights,
+                         const uint16_t *input,
+                         uint32_t        rows,
+                         uint32_t        cols)
+{
+    const uint32_t wid = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + wid;
+    if (row >= rows) return;
+
+    const float4 *w4_row = reinterpret_cast<const float4 *>(weights + static_cast<uint64_t>(row) * cols);
+    const uint32_t quads = cols >> 2;
+    float acc[B];
+#pragma unroll
+    for (uint32_t b = 0u; b < B; ++b) acc[b] = 0.0f;
+
+    uint32_t q = lane;
+    for (; q + 32u < quads; q += 64u) {
+        const float4 wa = w4_row[q];
+        const float4 wb = w4_row[q + 32u];
+#pragma unroll
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint2 *in2 = reinterpret_cast<const uint2 *>(input + static_cast<uint64_t>(b) * cols);
+            const uint2 ia = in2[q];
+            const uint2 ib = in2[q + 32u];
+            float a = acc[b];
+            a = fmaf(wa.x, __uint_as_float((ia.x & 0xffffu) << 16u), a);
+            a = fmaf(wa.y, __uint_as_float( ia.x & 0xffff0000u),     a);
+            a = fmaf(wa.z, __uint_as_float((ia.y & 0xffffu) << 16u), a);
+            a = fmaf(wa.w, __uint_as_float( ia.y & 0xffff0000u),     a);
+            a = fmaf(wb.x, __uint_as_float((ib.x & 0xffffu) << 16u), a);
+            a = fmaf(wb.y, __uint_as_float( ib.x & 0xffff0000u),     a);
+            a = fmaf(wb.z, __uint_as_float((ib.y & 0xffffu) << 16u), a);
+            a = fmaf(wb.w, __uint_as_float( ib.y & 0xffff0000u),     a);
+            acc[b] = a;
+        }
+    }
+    if (q < quads) {
+        const float4 w4 = w4_row[q];
+#pragma unroll
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint2 i2 = reinterpret_cast<const uint2 *>(input + static_cast<uint64_t>(b) * cols)[q];
+            float a = acc[b];
+            a = fmaf(w4.x, __uint_as_float((i2.x & 0xffffu) << 16u), a);
+            a = fmaf(w4.y, __uint_as_float( i2.x & 0xffff0000u),     a);
+            a = fmaf(w4.z, __uint_as_float((i2.y & 0xffffu) << 16u), a);
+            a = fmaf(w4.w, __uint_as_float( i2.y & 0xffff0000u),     a);
+            acc[b] = a;
+        }
+    }
+#pragma unroll
+    for (uint32_t b = 0u; b < B; ++b) {
+        const float ws = warp_sum32(acc[b]);
+        if (lane == 0u) out[static_cast<uint64_t>(b) * rows + row] = ws;
+    }
+}
+
 struct Fp4LutLds {
 #if NC5F_USE_DOT2_BF16
-    uint32_t lo[16];
-    uint32_t hi[16];
+    uint32_t pair[256]; /* 1 KiB LDS: 1 byte (2 FP4 nibbles) -> packed bf16x2 in 1 ds_read_b32! */
 #else
     float f32[16];
 #endif
@@ -895,15 +955,17 @@ struct Fp4LutLds {
 
 __device__ __forceinline__ void fp4_lut_init(Fp4LutLds &lut)
 {
-    if (threadIdx.x < 16u) {
 #if NC5F_USE_DOT2_BF16
-        const uint32_t v = kBatchFp4Bf16Lut[threadIdx.x];
-        lut.lo[threadIdx.x] = v;
-        lut.hi[threadIdx.x] = v << 16u;
-#else
-        lut.f32[threadIdx.x] = kBatchFp4Lut[threadIdx.x];
-#endif
+    for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) {
+        const uint32_t lo = kBatchFp4Bf16Lut[i & 0xfu];
+        const uint32_t hi = kBatchFp4Bf16Lut[i >> 4u];
+        lut.pair[i] = lo | (hi << 16u);
     }
+#else
+    if (threadIdx.x < 16u) {
+        lut.f32[threadIdx.x] = kBatchFp4Lut[threadIdx.x];
+    }
+#endif
     __syncthreads();
 }
 
@@ -918,10 +980,10 @@ __device__ __forceinline__ void acc8_fp4_tids_hoisted(float           gs[Bexp],
                                                       uint32_t        ib4)
 {
 #if NC5F_USE_DOT2_BF16
-    const uint32_t p0 = lut.lo[pk & 0xfu]           | lut.hi[(pk >>  4u) & 0xfu];
-    const uint32_t p1 = lut.lo[(pk >>  8u) & 0xfu]  | lut.hi[(pk >> 12u) & 0xfu];
-    const uint32_t p2 = lut.lo[(pk >> 16u) & 0xfu]  | lut.hi[(pk >> 20u) & 0xfu];
-    const uint32_t p3 = lut.lo[(pk >> 24u) & 0xfu]  | lut.hi[pk >> 28u];
+    const uint32_t p0 = lut.pair[ pk        & 0xffu];
+    const uint32_t p1 = lut.pair[(pk >>  8u) & 0xffu];
+    const uint32_t p2 = lut.pair[(pk >> 16u) & 0xffu];
+    const uint32_t p3 = lut.pair[ pk >> 24u];
 #pragma unroll
     for (uint32_t b = 0u; b < Bexp; ++b) {
         const uint4 x = reinterpret_cast<const uint4 *>(in_all + static_cast<uint64_t>(tids[b]) * cols)[ib4];
@@ -964,10 +1026,10 @@ __device__ __forceinline__ void acc8_fp4_1row(float           gs[Bexp],
                                               uint32_t        ib4)
 {
 #if NC5F_USE_DOT2_BF16
-    const uint32_t p0 = lut.lo[pk & 0xfu]           | lut.hi[(pk >>  4u) & 0xfu];
-    const uint32_t p1 = lut.lo[(pk >>  8u) & 0xfu]  | lut.hi[(pk >> 12u) & 0xfu];
-    const uint32_t p2 = lut.lo[(pk >> 16u) & 0xfu]  | lut.hi[(pk >> 20u) & 0xfu];
-    const uint32_t p3 = lut.lo[(pk >> 24u) & 0xfu]  | lut.hi[pk >> 28u];
+    const uint32_t p0 = lut.pair[ pk        & 0xffu];
+    const uint32_t p1 = lut.pair[(pk >>  8u) & 0xffu];
+    const uint32_t p2 = lut.pair[(pk >> 16u) & 0xffu];
+    const uint32_t p3 = lut.pair[ pk >> 24u];
 #pragma unroll
     for (uint32_t b = 0u; b < Bexp; ++b) {
         const uint4 x = reinterpret_cast<const uint4 *>(in_b + static_cast<uint64_t>(b) * cols)[ib4];
@@ -1012,14 +1074,14 @@ __device__ __forceinline__ void acc8_fp4_2row(float           g0[Bexp],
                                               uint32_t        ib4)
 {
 #if NC5F_USE_DOT2_BF16
-    const uint32_t p00 = lut.lo[u0 & 0xfu]          | lut.hi[(u0 >>  4u) & 0xfu];
-    const uint32_t p01 = lut.lo[(u0 >>  8u) & 0xfu] | lut.hi[(u0 >> 12u) & 0xfu];
-    const uint32_t p02 = lut.lo[(u0 >> 16u) & 0xfu] | lut.hi[(u0 >> 20u) & 0xfu];
-    const uint32_t p03 = lut.lo[(u0 >> 24u) & 0xfu] | lut.hi[u0 >> 28u];
-    const uint32_t p10 = lut.lo[u1 & 0xfu]          | lut.hi[(u1 >>  4u) & 0xfu];
-    const uint32_t p11 = lut.lo[(u1 >>  8u) & 0xfu] | lut.hi[(u1 >> 12u) & 0xfu];
-    const uint32_t p12 = lut.lo[(u1 >> 16u) & 0xfu] | lut.hi[(u1 >> 20u) & 0xfu];
-    const uint32_t p13 = lut.lo[(u1 >> 24u) & 0xfu] | lut.hi[u1 >> 28u];
+    const uint32_t p00 = lut.pair[ u0        & 0xffu];
+    const uint32_t p01 = lut.pair[(u0 >>  8u) & 0xffu];
+    const uint32_t p02 = lut.pair[(u0 >> 16u) & 0xffu];
+    const uint32_t p03 = lut.pair[ u0 >> 24u];
+    const uint32_t p10 = lut.pair[ u1        & 0xffu];
+    const uint32_t p11 = lut.pair[(u1 >>  8u) & 0xffu];
+    const uint32_t p12 = lut.pair[(u1 >> 16u) & 0xffu];
+    const uint32_t p13 = lut.pair[ u1 >> 24u];
 #pragma unroll
     for (uint32_t b = 0u; b < Bexp; ++b) {
         const uint4 x = reinterpret_cast<const uint4 *>(in_b + static_cast<uint64_t>(b) * cols)[ib4];
@@ -1114,19 +1176,65 @@ __device__ __forceinline__ void mxfp4_up_body(uint16_t       *out_inter,
 #pragma unroll
     for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = 0.0f;
 
-    for (uint32_t g = sub_lane; g < groups; g += Lanes) {
-        const uint4 pk = pk_row[g];
-        const float sc = e8m0_to_f32(sc_row[g]);
-        const uint32_t ib = g * 4u;
-        float gs[Bexp];
+    if (Lanes == 8u && groups == 24u) {
+        /* Nano cols=768 (24 groups = 3x8): issue all 3 uint4 + scale loads upfront (3x DRAM MLP), bit-exact order! */
+        const uint4 pk0 = pk_row[sub_lane +  0u];
+        const uint4 pk1 = pk_row[sub_lane +  8u];
+        const uint4 pk2 = pk_row[sub_lane + 16u];
+        const float sc0 = e8m0_to_f32(sc_row[sub_lane +  0u]);
+        const float sc1 = e8m0_to_f32(sc_row[sub_lane +  8u]);
+        const float sc2 = e8m0_to_f32(sc_row[sub_lane + 16u]);
+        const uint32_t ib0 = (sub_lane +  0u) * 4u;
+        const uint32_t ib1 = (sub_lane +  8u) * 4u;
+        const uint32_t ib2 = (sub_lane + 16u) * 4u;
+        {
+            float gs[Bexp];
 #pragma unroll
-        for (uint32_t b = 0u; b < Bexp; ++b) gs[b] = 0.0f;
-        acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk.x, latent_all, tids, cols, ib + 0u);
-        acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk.y, latent_all, tids, cols, ib + 1u);
-        acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk.z, latent_all, tids, cols, ib + 2u);
-        acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk.w, latent_all, tids, cols, ib + 3u);
+            for (uint32_t b = 0u; b < Bexp; ++b) gs[b] = 0.0f;
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk0.x, latent_all, tids, cols, ib0 + 0u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk0.y, latent_all, tids, cols, ib0 + 1u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk0.z, latent_all, tids, cols, ib0 + 2u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk0.w, latent_all, tids, cols, ib0 + 3u);
 #pragma unroll
-        for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = fmaf(gs[b], sc, acc[b]);
+            for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = fmaf(gs[b], sc0, acc[b]);
+        }
+        {
+            float gs[Bexp];
+#pragma unroll
+            for (uint32_t b = 0u; b < Bexp; ++b) gs[b] = 0.0f;
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk1.x, latent_all, tids, cols, ib1 + 0u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk1.y, latent_all, tids, cols, ib1 + 1u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk1.z, latent_all, tids, cols, ib1 + 2u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk1.w, latent_all, tids, cols, ib1 + 3u);
+#pragma unroll
+            for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = fmaf(gs[b], sc1, acc[b]);
+        }
+        {
+            float gs[Bexp];
+#pragma unroll
+            for (uint32_t b = 0u; b < Bexp; ++b) gs[b] = 0.0f;
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk2.x, latent_all, tids, cols, ib2 + 0u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk2.y, latent_all, tids, cols, ib2 + 1u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk2.z, latent_all, tids, cols, ib2 + 2u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk2.w, latent_all, tids, cols, ib2 + 3u);
+#pragma unroll
+            for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = fmaf(gs[b], sc2, acc[b]);
+        }
+    } else {
+        for (uint32_t g = sub_lane; g < groups; g += Lanes) {
+            const uint4 pk = pk_row[g];
+            const float sc = e8m0_to_f32(sc_row[g]);
+            const uint32_t ib = g * 4u;
+            float gs[Bexp];
+#pragma unroll
+            for (uint32_t b = 0u; b < Bexp; ++b) gs[b] = 0.0f;
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk.x, latent_all, tids, cols, ib + 0u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk.y, latent_all, tids, cols, ib + 1u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk.z, latent_all, tids, cols, ib + 2u);
+            acc8_fp4_tids_hoisted<Bexp>(gs, lut, pk.w, latent_all, tids, cols, ib + 3u);
+#pragma unroll
+            for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = fmaf(gs[b], sc, acc[b]);
+        }
     }
 #pragma unroll
     for (uint32_t b = 0u; b < Bexp; ++b) {
@@ -1164,7 +1272,38 @@ __device__ __forceinline__ void mxfp4_down_w32_body(float          *latent_slots
         float acc[Bexp];
 #pragma unroll
         for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = 0.0f;
-        for (uint32_t g = lane; g < groups; g += 32u) {
+        uint32_t g = lane;
+        for (; g + 32u < groups; g += 64u) {
+            const uint4 pa = pk[g];
+            const uint4 pb = pk[g + 32u];
+            const float sa = e8m0_to_f32(sc[g]);
+            const float sb = e8m0_to_f32(sc[g + 32u]);
+            const uint32_t iba = g * 4u;
+            const uint32_t ibb = (g + 32u) * 4u;
+            {
+                float gs[Bexp];
+#pragma unroll
+                for (uint32_t b = 0u; b < Bexp; ++b) gs[b] = 0.0f;
+                acc8_fp4_1row<Bexp>(gs, lut, pa.x, inter_b, cols, iba + 0u);
+                acc8_fp4_1row<Bexp>(gs, lut, pa.y, inter_b, cols, iba + 1u);
+                acc8_fp4_1row<Bexp>(gs, lut, pa.z, inter_b, cols, iba + 2u);
+                acc8_fp4_1row<Bexp>(gs, lut, pa.w, inter_b, cols, iba + 3u);
+#pragma unroll
+                for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = fmaf(gs[b], sa, acc[b]);
+            }
+            {
+                float gs[Bexp];
+#pragma unroll
+                for (uint32_t b = 0u; b < Bexp; ++b) gs[b] = 0.0f;
+                acc8_fp4_1row<Bexp>(gs, lut, pb.x, inter_b, cols, ibb + 0u);
+                acc8_fp4_1row<Bexp>(gs, lut, pb.y, inter_b, cols, ibb + 1u);
+                acc8_fp4_1row<Bexp>(gs, lut, pb.z, inter_b, cols, ibb + 2u);
+                acc8_fp4_1row<Bexp>(gs, lut, pb.w, inter_b, cols, ibb + 3u);
+#pragma unroll
+                for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = fmaf(gs[b], sb, acc[b]);
+            }
+        }
+        if (g < groups) {
             const uint4 p = pk[g];
             const float s = e8m0_to_f32(sc[g]);
             const uint32_t ib = g * 4u;
@@ -1353,7 +1492,7 @@ template <uint32_t Bexp>
 struct MultiHitDownArgs {
     uint16_t slot[kMultiHitMax];
     uint8_t  inter_off[kMultiHitMax];
-    uint32_t dst_packed[kMultiHitMax]; /* byte j = dst_slot[j] */
+    uint16_t dst_slot[kMultiHitMax][Bexp]; /* supports decode (0..39) AND prefill T<=128 (0..1279) */
     float    weight[kMultiHitMax][Bexp];
 };
 
@@ -1397,11 +1536,13 @@ void mxfp4_multi_hit_down_w32_kernel(float                 *latent_slots_all,
     const uint32_t idx = blockIdx.y;
     const uint32_t slot      = args.slot[idx];
     const uint32_t inter_off = args.inter_off[idx];
-    const uint32_t dp        = args.dst_packed[idx];
-    const uint32_t dst_slots[4] = { dp & 0xffu, (dp >> 8u) & 0xffu, (dp >> 16u) & 0xffu, dp >> 24u };
+    uint32_t dst_slots[4] = { 0u, 0u, 0u, 0u };
     float ws[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
-    for (uint32_t j = 0u; j < Bexp; ++j) ws[j] = args.weight[idx][j];
+    for (uint32_t j = 0u; j < Bexp; ++j) {
+        dst_slots[j] = args.dst_slot[idx][j];
+        ws[j] = args.weight[idx][j];
+    }
     const uint8_t *base = expert_pool + static_cast<uint64_t>(slot) * NC5F_EXPERT_TOTAL_BYTES;
     const uint8_t *dn_pk = base + NC5F_EXPERT_UP_PACKED_BYTES + NC5F_EXPERT_UP_SCALE_BYTES;
     const uint8_t *dn_sc = dn_pk + NC5F_EXPERT_DOWN_PACKED_BYTES;
@@ -1425,11 +1566,13 @@ void mxfp4_multi_hit_down_kernel(float                 *latent_slots_all,
     const uint32_t idx = blockIdx.y;
     const uint32_t slot      = args.slot[idx];
     const uint32_t inter_off = args.inter_off[idx];
-    const uint32_t dp        = args.dst_packed[idx];
-    const uint32_t dst_slots[4] = { dp & 0xffu, (dp >> 8u) & 0xffu, (dp >> 16u) & 0xffu, dp >> 24u };
+    uint32_t dst_slots[4] = { 0u, 0u, 0u, 0u };
     float ws[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
-    for (uint32_t j = 0u; j < Bexp; ++j) ws[j] = args.weight[idx][j];
+    for (uint32_t j = 0u; j < Bexp; ++j) {
+        dst_slots[j] = args.dst_slot[idx][j];
+        ws[j] = args.weight[idx][j];
+    }
     const uint8_t *base = expert_pool + static_cast<uint64_t>(slot) * NC5F_EXPERT_TOTAL_BYTES;
     const uint8_t *dn_pk = base + NC5F_EXPERT_UP_PACKED_BYTES + NC5F_EXPERT_UP_SCALE_BYTES;
     const uint8_t *dn_sc = dn_pk + NC5F_EXPERT_DOWN_PACKED_BYTES;
@@ -2351,7 +2494,7 @@ extern "C" bool nc5f_rocm_q8_128_gemm_b_bf16(uint16_t *out, const int8_t *q8, co
                                              const uint16_t *in, uint32_t B, uint32_t rows, uint32_t cols, void *stream)
 {
     hipStream_t s = static_cast<hipStream_t>(stream);
-    if (cols == 3072u) {
+    if (cols == 3072u || cols == 4096u) {
         if (B == 1u) {
             const uint32_t blks = (rows + 1u) / 2u;
             hipLaunchKernelGGL((q8_128_gemm_w64_kernel<1u, false, false, false>), dim3(blks), dim3(128u), 0, s, out, q8, scales, in, rows, cols);
@@ -2397,7 +2540,7 @@ extern "C" bool nc5f_rocm_q8_128_gemm_b_bf16_relu2(uint16_t *out, const int8_t *
                                                    const uint16_t *in, uint32_t B, uint32_t rows, uint32_t cols, void *stream)
 {
     hipStream_t s = static_cast<hipStream_t>(stream);
-    if (cols == 3072u) {
+    if (cols == 3072u || cols == 4096u) {
         if (B == 1u) {
             const uint32_t blks = (rows + 1u) / 2u;
             hipLaunchKernelGGL((q8_128_gemm_w64_kernel<1u, false, true, false>), dim3(blks), dim3(128u), 0, s, out, q8, scales, in, rows, cols);
@@ -2576,6 +2719,17 @@ extern "C" bool nc5f_rocm_f32_gemm_b_bf16_in(float *out, const float *w, const u
                                              uint32_t B, uint32_t rows, uint32_t cols, void *stream)
 {
     hipStream_t s = static_cast<hipStream_t>(stream);
+    if (rows >= 32u) {
+        const uint32_t blks = (rows + 3u) / 4u;
+        switch (B) {
+        case 1u: hipLaunchKernelGGL((f32_gemm_w32_kernel<1u>), dim3(blks), dim3(128u), 0, s, out, w, in, rows, cols); break;
+        case 2u: hipLaunchKernelGGL((f32_gemm_w32_kernel<2u>), dim3(blks), dim3(128u), 0, s, out, w, in, rows, cols); break;
+        case 3u: hipLaunchKernelGGL((f32_gemm_w32_kernel<3u>), dim3(blks), dim3(128u), 0, s, out, w, in, rows, cols); break;
+        case 4u: hipLaunchKernelGGL((f32_gemm_w32_kernel<4u>), dim3(blks), dim3(128u), 0, s, out, w, in, rows, cols); break;
+        default: return false;
+        }
+        return hipGetLastError() == hipSuccess;
+    }
     switch (B) {
     case 1u: hipLaunchKernelGGL((f32_gemm_small_kernel<1u>), dim3(rows), dim3(128u), 0, s, out, w, in, rows, cols); break;
     case 2u: hipLaunchKernelGGL((f32_gemm_small_kernel<2u>), dim3(rows), dim3(128u), 0, s, out, w, in, rows, cols); break;
@@ -2607,6 +2761,7 @@ extern "C" bool nc5f_rocm_mxfp4_expert_grouped(uint16_t               *inter_Bx7
                                         : ((NC5F_MOE_INTERMEDIATE_SIZE + 7u) / 8u));
     const bool use_dn_w32 = (NC5F_MOE_INTERMEDIATE_SIZE <= 4096u) && ((NC5F_MOE_INTERMEDIATE_SIZE & 1023u) == 0u);
     const uint32_t dn_blks_w32_1r = (NC5F_MOE_LATENT_SIZE + 3u) / 4u;
+    const uint32_t dn_blks_w32_2r = (NC5F_MOE_LATENT_SIZE + 7u) / 8u;
     const uint32_t dn_blks_2r = (NC5F_MOE_LATENT_SIZE + 1u) / 2u;
 
     const uint32_t t0 = grp->tok_idx[0], t1 = grp->count > 1 ? grp->tok_idx[1] : 0u;
@@ -2630,21 +2785,21 @@ extern "C" bool nc5f_rocm_mxfp4_expert_grouped(uint16_t               *inter_Bx7
         if (use_up_w4)      hipLaunchKernelGGL((mxfp4_grouped_up_unified_kernel<2u, 4u>), dim3(up_blks), dim3(128u), 0, s, inter_Bx7168, up_pk, up_sc, latent_in_Bx1536, t0, t1, t2, t3, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
         else if (use_up_w8) hipLaunchKernelGGL((mxfp4_grouped_up_unified_kernel<2u, 8u>), dim3(up_blks), dim3(128u), 0, s, inter_Bx7168, up_pk, up_sc, latent_in_Bx1536, t0, t1, t2, t3, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
         else                hipLaunchKernelGGL((mxfp4_grouped_up_unified_kernel<2u, 16u>), dim3(up_blks), dim3(128u), 0, s, inter_Bx7168, up_pk, up_sc, latent_in_Bx1536, t0, t1, t2, t3, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
-        if (use_dn_w32) hipLaunchKernelGGL((mxfp4_grouped_down_w32_kernel<2u, false>), dim3(dn_blks_w32_1r), dim3(128u), 0, s, latent_slots_Bx10x1536, dn_pk, dn_sc, inter_Bx7168, d0, d1, d2, d3, w0, w1, w2, w3, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
+        if (use_dn_w32) hipLaunchKernelGGL((mxfp4_grouped_down_w32_kernel<2u, true>), dim3(dn_blks_w32_2r), dim3(128u), 0, s, latent_slots_Bx10x1536, dn_pk, dn_sc, inter_Bx7168, d0, d1, d2, d3, w0, w1, w2, w3, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
         else            hipLaunchKernelGGL((mxfp4_grouped_down_128_2row_kernel<2u>), dim3(dn_blks_2r), dim3(128u), 0, s, latent_slots_Bx10x1536, dn_pk, dn_sc, inter_Bx7168, d0, d1, d2, d3, w0, w1, w2, w3, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
         break;
     case 3u:
         if (use_up_w4)      hipLaunchKernelGGL((mxfp4_grouped_up_unified_kernel<3u, 4u>), dim3(up_blks), dim3(128u), 0, s, inter_Bx7168, up_pk, up_sc, latent_in_Bx1536, t0, t1, t2, t3, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
         else if (use_up_w8) hipLaunchKernelGGL((mxfp4_grouped_up_unified_kernel<3u, 8u>), dim3(up_blks), dim3(128u), 0, s, inter_Bx7168, up_pk, up_sc, latent_in_Bx1536, t0, t1, t2, t3, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
         else                hipLaunchKernelGGL((mxfp4_grouped_up_unified_kernel<3u, 16u>), dim3(up_blks), dim3(128u), 0, s, inter_Bx7168, up_pk, up_sc, latent_in_Bx1536, t0, t1, t2, t3, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
-        if (use_dn_w32) hipLaunchKernelGGL((mxfp4_grouped_down_w32_kernel<3u, false>), dim3(dn_blks_w32_1r), dim3(128u), 0, s, latent_slots_Bx10x1536, dn_pk, dn_sc, inter_Bx7168, d0, d1, d2, d3, w0, w1, w2, w3, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
+        if (use_dn_w32) hipLaunchKernelGGL((mxfp4_grouped_down_w32_kernel<3u, true>), dim3(dn_blks_w32_2r), dim3(128u), 0, s, latent_slots_Bx10x1536, dn_pk, dn_sc, inter_Bx7168, d0, d1, d2, d3, w0, w1, w2, w3, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
         else            hipLaunchKernelGGL((mxfp4_grouped_down_128_2row_kernel<3u>), dim3(dn_blks_2r), dim3(128u), 0, s, latent_slots_Bx10x1536, dn_pk, dn_sc, inter_Bx7168, d0, d1, d2, d3, w0, w1, w2, w3, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
         break;
     case 4u:
         if (use_up_w4)      hipLaunchKernelGGL((mxfp4_grouped_up_unified_kernel<4u, 4u>), dim3(up_blks), dim3(128u), 0, s, inter_Bx7168, up_pk, up_sc, latent_in_Bx1536, t0, t1, t2, t3, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
         else if (use_up_w8) hipLaunchKernelGGL((mxfp4_grouped_up_unified_kernel<4u, 8u>), dim3(up_blks), dim3(128u), 0, s, inter_Bx7168, up_pk, up_sc, latent_in_Bx1536, t0, t1, t2, t3, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
         else                hipLaunchKernelGGL((mxfp4_grouped_up_unified_kernel<4u, 16u>), dim3(up_blks), dim3(128u), 0, s, inter_Bx7168, up_pk, up_sc, latent_in_Bx1536, t0, t1, t2, t3, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
-        if (use_dn_w32) hipLaunchKernelGGL((mxfp4_grouped_down_w32_kernel<4u, false>), dim3(dn_blks_w32_1r), dim3(128u), 0, s, latent_slots_Bx10x1536, dn_pk, dn_sc, inter_Bx7168, d0, d1, d2, d3, w0, w1, w2, w3, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
+        if (use_dn_w32) hipLaunchKernelGGL((mxfp4_grouped_down_w32_kernel<4u, true>), dim3(dn_blks_w32_2r), dim3(128u), 0, s, latent_slots_Bx10x1536, dn_pk, dn_sc, inter_Bx7168, d0, d1, d2, d3, w0, w1, w2, w3, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
         else            hipLaunchKernelGGL((mxfp4_grouped_down_128_2row_kernel<4u>), dim3(dn_blks_2r), dim3(128u), 0, s, latent_slots_Bx10x1536, dn_pk, dn_sc, inter_Bx7168, d0, d1, d2, d3, w0, w1, w2, w3, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
         break;
     }
@@ -2673,15 +2828,20 @@ void launch_multi_hit_bucket(uint16_t                   *inter_multi,
         const nc5f_hit_expert_desc &d = descs_host[i];
         da.slot[i] = static_cast<uint16_t>(d.slot);
         da.inter_off[i] = static_cast<uint8_t>(d.inter_offset);
-        da.dst_packed[i] = (d.dst_slot[0] & 0xffu) | ((d.dst_slot[1] & 0xffu) << 8u) |
-                           ((d.dst_slot[2] & 0xffu) << 16u) | ((d.dst_slot[3] & 0xffu) << 24u);
-        for (uint32_t j = 0u; j < Bv; ++j) da.weight[i][j] = d.weight[j];
+        for (uint32_t j = 0u; j < Bv; ++j) {
+            da.dst_slot[i][j] = static_cast<uint16_t>(d.dst_slot[j]);
+            da.weight[i][j] = d.weight[j];
+        }
     }
     if (use_up_w4)      hipLaunchKernelGGL((mxfp4_multi_hit_up_kernel<Bv, 4u>), dim3(up_blks, n_hits), dim3(128u), 0, s, inter_multi, expert_pool, latent_in_BxD, ua, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
     else if (use_up_w8) hipLaunchKernelGGL((mxfp4_multi_hit_up_kernel<Bv, 8u>), dim3(up_blks, n_hits), dim3(128u), 0, s, inter_multi, expert_pool, latent_in_BxD, ua, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
     else                hipLaunchKernelGGL((mxfp4_multi_hit_up_kernel<Bv, 16u>), dim3(up_blks, n_hits), dim3(128u), 0, s, inter_multi, expert_pool, latent_in_BxD, ua, NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE);
-    if (use_dn_w32) hipLaunchKernelGGL((mxfp4_multi_hit_down_w32_kernel<Bv, false>), dim3(dn_blks_w32, n_hits), dim3(128u), 0, s, latent_slots_Bx10xD, expert_pool, inter_multi, da, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
-    else            hipLaunchKernelGGL((mxfp4_multi_hit_down_kernel<Bv>), dim3(dn_blks, n_hits), dim3(128u), 0, s, latent_slots_Bx10xD, expert_pool, inter_multi, da, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
+    if (use_dn_w32) {
+        if constexpr (Bv == 1u) hipLaunchKernelGGL((mxfp4_multi_hit_down_w32_kernel<Bv, false>), dim3(dn_blks_w32, n_hits), dim3(128u), 0, s, latent_slots_Bx10xD, expert_pool, inter_multi, da, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
+        else                    hipLaunchKernelGGL((mxfp4_multi_hit_down_w32_kernel<Bv, true>),  dim3(dn_blks_w32, n_hits), dim3(128u), 0, s, latent_slots_Bx10xD, expert_pool, inter_multi, da, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
+    } else {
+        hipLaunchKernelGGL((mxfp4_multi_hit_down_kernel<Bv>), dim3(dn_blks, n_hits), dim3(128u), 0, s, latent_slots_Bx10xD, expert_pool, inter_multi, da, NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE);
+    }
 }
 } /* namespace */
 
@@ -2705,6 +2865,7 @@ extern "C" bool nc5f_rocm_mxfp4_multi_hit(uint16_t                   *inter_mult
                                         : ((NC5F_MOE_INTERMEDIATE_SIZE + 7u) / 8u));
     const bool use_dn_w32 = (NC5F_MOE_INTERMEDIATE_SIZE <= 4096u) && ((NC5F_MOE_INTERMEDIATE_SIZE & 1023u) == 0u);
     const uint32_t dn_blks_w32_1r = (NC5F_MOE_LATENT_SIZE + 3u) / 4u;
+    const uint32_t dn_blks_w32_2r = (NC5F_MOE_LATENT_SIZE + 7u) / 8u;
     const uint32_t dn_blks = (NC5F_MOE_LATENT_SIZE + 1u) / 2u;
 
     MultiHitUpArgs ua{};
@@ -2718,9 +2879,9 @@ extern "C" bool nc5f_rocm_mxfp4_multi_hit(uint16_t                   *inter_mult
 
     switch (Bexp) {
     case 1u: launch_multi_hit_bucket<1u>(inter_multi, latent_slots_Bx10xD, expert_pool, latent_in_BxD, descs_host, ua, n_hits, use_up_w4, use_up_w8, up_blks, use_dn_w32, dn_blks_w32_1r, dn_blks, s); break;
-    case 2u: launch_multi_hit_bucket<2u>(inter_multi, latent_slots_Bx10xD, expert_pool, latent_in_BxD, descs_host, ua, n_hits, use_up_w4, use_up_w8, up_blks, use_dn_w32, dn_blks_w32_1r, dn_blks, s); break;
-    case 3u: launch_multi_hit_bucket<3u>(inter_multi, latent_slots_Bx10xD, expert_pool, latent_in_BxD, descs_host, ua, n_hits, use_up_w4, use_up_w8, up_blks, use_dn_w32, dn_blks_w32_1r, dn_blks, s); break;
-    case 4u: launch_multi_hit_bucket<4u>(inter_multi, latent_slots_Bx10xD, expert_pool, latent_in_BxD, descs_host, ua, n_hits, use_up_w4, use_up_w8, up_blks, use_dn_w32, dn_blks_w32_1r, dn_blks, s); break;
+    case 2u: launch_multi_hit_bucket<2u>(inter_multi, latent_slots_Bx10xD, expert_pool, latent_in_BxD, descs_host, ua, n_hits, use_up_w4, use_up_w8, up_blks, use_dn_w32, dn_blks_w32_2r, dn_blks, s); break;
+    case 3u: launch_multi_hit_bucket<3u>(inter_multi, latent_slots_Bx10xD, expert_pool, latent_in_BxD, descs_host, ua, n_hits, use_up_w4, use_up_w8, up_blks, use_dn_w32, dn_blks_w32_2r, dn_blks, s); break;
+    case 4u: launch_multi_hit_bucket<4u>(inter_multi, latent_slots_Bx10xD, expert_pool, latent_in_BxD, descs_host, ua, n_hits, use_up_w4, use_up_w8, up_blks, use_dn_w32, dn_blks_w32_2r, dn_blks, s); break;
     default: return false;
     }
     return hipGetLastError() == hipSuccess;

@@ -1365,8 +1365,8 @@ void q8_128_wmma_64x64_k64_kernel(uint16_t       *out,
                                   uint32_t        K)
 {
 #ifdef ERGO_HAVE_GFX11_WMMA
-    __shared__ ergo_bf16_t smA[64][72];
-    __shared__ ergo_bf16_t smB[64][72];
+    __shared__ __align__(16) ergo_bf16_t smA[64][72];
+    __shared__ __align__(16) ergo_bf16_t smB[64][72];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
@@ -1432,11 +1432,11 @@ void q8_128_wmma_64x64_k64_kernel(uint16_t       *out,
                 ergo_bf16x16_t a_f[2], b_f[2];
                 #pragma unroll
                 for (int im = 0; im < 2; ++im) {
-                    a_f[im] = ergo_load_bf16x16_lds(&smA[wy * 32u + im * 16u + sub][kk]);
+                    a_f[im] = ergo_load_bf16x16_lds_vec(&smA[wy * 32u + im * 16u + sub][kk]);
                 }
                 #pragma unroll
                 for (int in = 0; in < 2; ++in) {
-                    b_f[in] = ergo_load_bf16x16_lds(&smB[wx * 32u + in * 16u + sub][kk]);
+                    b_f[in] = ergo_load_bf16x16_lds_vec(&smB[wx * 32u + in * 16u + sub][kk]);
                 }
                 #pragma unroll
                 for (int im = 0; im < 2; ++im) {

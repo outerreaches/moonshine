@@ -137,7 +137,7 @@ bool quick_check_model_entry(const nc5f_mzg2_model_entry &entry)
            quick_check_model(entry.model[NC5F_MZG2_MODEL_DOWN_SCALE], false);
 }
 
-__global__ void nc5f_mzg2_decode_tiles_kernel(
+__device__ __forceinline__ void nc5f_mzg2_decode_block_body(
     const uint8_t                   *block,
     uint32_t                         block_bytes,
     const nc5f_mzg2_tile_descriptor *descriptors,
@@ -385,6 +385,35 @@ __global__ void nc5f_mzg2_decode_tiles_kernel(
     if (lane == 0u && checksum != static_cast<uint32_t>(desc.checksum)) {
         atomicOr(error_flags, NC5F_MZG2_ERROR_CHECKSUM);
     }
+}
+
+__global__ void nc5f_mzg2_decode_tiles_kernel(
+    const uint8_t                   *block,
+    uint32_t                         block_bytes,
+    const nc5f_mzg2_tile_descriptor *descriptors,
+    uint32_t                         tile_count,
+    const nc5f_mzg2_model_entry     *entry,
+    uint8_t                         *output,
+    uint32_t                        *error_flags)
+{
+    nc5f_mzg2_decode_block_body(block, block_bytes, descriptors, tile_count, entry, output, error_flags);
+}
+
+struct Mzg2BatchArgs {
+    const uint8_t                   *block[NC5F_MZG2_MAX_BATCH];
+    const nc5f_mzg2_tile_descriptor *descs[NC5F_MZG2_MAX_BATCH];
+    const nc5f_mzg2_model_entry     *entry[NC5F_MZG2_MAX_BATCH];
+    uint8_t                         *output[NC5F_MZG2_MAX_BATCH];
+    uint32_t                        *err[NC5F_MZG2_MAX_BATCH];
+    uint32_t                         block_bytes[NC5F_MZG2_MAX_BATCH];
+};
+
+__global__ void nc5f_mzg2_decode_tiles_batch_kernel(Mzg2BatchArgs args)
+{
+    const uint32_t b = blockIdx.y;
+    nc5f_mzg2_decode_block_body(args.block[b], args.block_bytes[b],
+                                args.descs[b], NC5F_MZG2_TILE_COUNT,
+                                args.entry[b], args.output[b], args.err[b]);
 }
 
 bool load_file(StoreImpl     *store,
@@ -818,6 +847,80 @@ extern "C" bool nc5f_mzg2_store_launch(nc5f_mzg2_store *store,
     return nc5f_mzg2_decode_block_launch(layer, expert, block_host, block_device,
                                          block_bytes, destination, error_device,
                                          stream_opaque, error, error_size);
+}
+
+extern "C" bool nc5f_mzg2_store_launch_batch(nc5f_mzg2_store            *store,
+                                             const nc5f_mzg2_batch_item *items,
+                                             uint32_t                    count,
+                                             void                       *stream_opaque,
+                                             char                       *error,
+                                             size_t                      error_size)
+{
+    if (error && error_size) error[0] = '\0';
+    if (!store || !items || count == 0u || count > NC5F_MZG2_MAX_BATCH) {
+        set_error(error, error_size, "invalid NC5F MZG2 batch launch arguments");
+        return false;
+    }
+    Mzg2BatchArgs args{};
+    for (uint32_t i = 0u; i < count; ++i) {
+        const nc5f_mzg2_batch_item &it = items[i];
+        if (nc5f_layer_moe_index(it.layer) < 0 || it.expert >= kExperts ||
+            !it.block_host || !it.block_device || !it.destination || !it.error_device ||
+            it.block_bytes < sizeof(nc5f_mzg2_block_header)) {
+            set_error(error, error_size, "invalid NC5F MZG2 batch item %u", i);
+            return false;
+        }
+        const auto *hdr = static_cast<const nc5f_mzg2_block_header *>(it.block_host);
+        if (memcmp(hdr->magic, "N5M2BLK\0", 8u) != 0 ||
+            hdr->version != NC5F_MZG2_VERSION ||
+            hdr->header_bytes != sizeof(*hdr) ||
+            hdr->layer != it.layer ||
+            hdr->expert != it.expert ||
+            hdr->tile_bytes != NC5F_MZG2_TILE_BYTES ||
+            hdr->tile_count != NC5F_MZG2_TILE_COUNT ||
+            hdr->output_bytes != NC5F_MZG2_EXPERT_BYTES ||
+            hdr->flags != 0u ||
+            hdr->block_bytes != it.block_bytes ||
+            hdr->model_offset < hdr->header_bytes ||
+            hdr->model_offset % alignof(nc5f_mzg2_model_entry) != 0u ||
+            hdr->model_bytes != sizeof(nc5f_mzg2_model_entry) ||
+            hdr->model_offset > it.block_bytes ||
+            hdr->model_bytes > it.block_bytes - hdr->model_offset ||
+            hdr->descriptor_offset < hdr->model_offset + hdr->model_bytes ||
+            hdr->descriptor_offset % alignof(nc5f_mzg2_tile_descriptor) != 0u ||
+            hdr->descriptor_bytes != hdr->tile_count * sizeof(nc5f_mzg2_tile_descriptor) ||
+            hdr->descriptor_offset > it.block_bytes ||
+            hdr->descriptor_bytes > it.block_bytes - hdr->descriptor_offset ||
+            hdr->payload_offset < hdr->descriptor_offset + hdr->descriptor_bytes ||
+            hdr->payload_offset % 4u != 0u ||
+            hdr->payload_offset > it.block_bytes) {
+            set_error(error, error_size, "NC5F MZG2 batch header mismatch L%u E%u", it.layer, it.expert);
+            return false;
+        }
+        const auto *host_models = reinterpret_cast<const nc5f_mzg2_model_entry *>(
+            static_cast<const uint8_t *>(it.block_host) + hdr->model_offset);
+        if (!quick_check_model_entry(*host_models)) {
+            set_error(error, error_size, "NC5F MZG2 batch model check failed L%u E%u", it.layer, it.expert);
+            return false;
+        }
+        const auto *dev_bytes = static_cast<const uint8_t *>(it.block_device);
+        args.block[i] = dev_bytes;
+        args.block_bytes[i] = it.block_bytes;
+        args.descs[i] = reinterpret_cast<const nc5f_mzg2_tile_descriptor *>(dev_bytes + hdr->descriptor_offset);
+        args.entry[i] = reinterpret_cast<const nc5f_mzg2_model_entry *>(dev_bytes + hdr->model_offset);
+        args.output[i] = static_cast<uint8_t *>(it.destination);
+        args.err[i] = it.error_device;
+    }
+
+    hipStream_t stream = static_cast<hipStream_t>(stream_opaque);
+    hipLaunchKernelGGL(nc5f_mzg2_decode_tiles_batch_kernel,
+                       dim3(NC5F_MZG2_GRID_BLOCKS, count), dim3(kThreads), 0, stream, args);
+    const hipError_t status = hipGetLastError();
+    if (status != hipSuccess) {
+        set_error(error, error_size, "launch NC5F MZG2 batch decode: %s", hipGetErrorString(status));
+        return false;
+    }
+    return true;
 }
 
 static_assert(sizeof(nc5f_mzg2_file_header) == 108u, "NC5F MZG2 file header ABI");

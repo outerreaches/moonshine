@@ -179,8 +179,8 @@ bool nc5f_rocm_dsa_kv_append(uint16_t       *k_cache_bf16,
                              void           *stream);
 
 /*
- * DSA Lightning Indexer score computation (8 heads x 128 dim, ReLU(q . k) weighted by proj/sqrt(1024))
- * followed by exact top-K selection (top_k=2048) when n_kv > top_k.
+ * DSA Lightning Indexer score computation (4/8 heads x 128 dim, ReLU(q . k) weighted by proj/sqrt(H*128))
+ * followed by exact 4-pass 8-bit radix top-K selection (top_k=2048) when n_kv > top_k.
  */
 bool nc5f_rocm_dsa_indexer_top_k(int32_t        *out_indices,
                                  float          *scratch_scores_f32,
@@ -192,7 +192,24 @@ bool nc5f_rocm_dsa_indexer_top_k(int32_t        *out_indices,
                                  void           *stream);
 
 /*
- * DSA NoPE MQA decode (32 Q heads, 1 KV head, D=256, scale=1/16).
+ * Batched DSA Lightning Indexer + parallel radix top-K across T tokens [pos0 .. pos0+T-1].
+ * Reads k_idx_cache ONCE per tile (up to 16 tokens on Nano / 8 on Flash) and runs top-K
+ * in parallel across all CUs. Tokens with (pos0 + t + 1) <= top_k are skipped (dense path).
+ */
+bool nc5f_rocm_dsa_indexer_top_k_batch(int32_t        *out_indices_TxTopK,
+                                       float          *scratch_scores_BxCtx,
+                                       uint32_t        score_stride,
+                                       uint32_t        score_batch_cap,
+                                       const uint16_t *q_idx_TxHx128,
+                                       const uint16_t *k_idx_cache_bf16,
+                                       const float    *w_idx_TxH,
+                                       uint32_t        pos0,
+                                       uint32_t        T,
+                                       uint32_t        top_k,
+                                       void           *stream);
+
+/*
+ * DSA NoPE MQA decode (16/32 Q heads, 1 KV head, D=256, scale=1/16).
  * If indices_or_null == NULL, attends densely over [0, n_kv).
  * Otherwise attends over `n_active` positions listed in indices_or_null[0..n_active-1].
  */
@@ -203,6 +220,23 @@ bool nc5f_rocm_dsa_mqa_decode_bf16(uint16_t       *out_bf16,
                                    const int32_t  *indices_or_null,
                                    uint32_t        n_active,
                                    void           *stream);
+
+/*
+ * 16-head-grouped Split-K DSA NoPE MQA decode for B=1..4 tokens (16x less KV DRAM traffic!).
+ * splitk_scratch needs at least B * 8 * NC5F_DSA_Q_HEADS * 258 floats (~516 KiB Nano / ~1 MiB Flash).
+ * indices_TxTopK_or_null may be NULL (dense), or point to [B, top_k] where per-token b uses
+ * indices + b * top_k whenever (pos0 + b + 1) > top_k.
+ */
+bool nc5f_rocm_dsa_mqa_decode_batch_bf16(uint16_t       *out_BxQdim,
+                                         float          *splitk_scratch_f32,
+                                         const uint16_t *q_BxQdim,
+                                         const uint16_t *k_cache_bf16,
+                                         const uint16_t *v_cache_bf16,
+                                         const int32_t  *indices_BxTopK_or_null,
+                                         uint32_t        pos0,
+                                         uint32_t        B,
+                                         uint32_t        top_k_limit,
+                                         void           *stream);
 
 #ifdef __cplusplus
 }

@@ -198,6 +198,26 @@ bool nc5f_mzg2_store_launch(nc5f_mzg2_store *store,
                             char            *error,
                             size_t           error_size);
 
+#define NC5F_MZG2_MAX_BATCH 16u
+
+typedef struct {
+    uint32_t    layer;
+    uint32_t    expert;
+    const void *block_host;
+    const void *block_device;
+    uint32_t    block_bytes;
+    void       *destination;
+    uint32_t   *error_device; /* caller must zero before launch */
+} nc5f_mzg2_batch_item;
+
+/* Launch up to NC5F_MZG2_MAX_BATCH MZG2 decodes in ONE 2D grid (eliminates 26-block tail on 12 CUs). */
+bool nc5f_mzg2_store_launch_batch(nc5f_mzg2_store            *store,
+                                  const nc5f_mzg2_batch_item *items,
+                                  uint32_t                    count,
+                                  void                       *stream,
+                                  char                       *error,
+                                  size_t                      error_size);
+
 #ifdef __cplusplus
 }
 #endif

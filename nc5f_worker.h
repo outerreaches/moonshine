@@ -244,6 +244,9 @@ uint64_t nc5f_worker_vm_swap_kib(void);
 uint64_t nc5f_worker_vm_rss_kib(void);
 void     nc5f_worker_cache_stats(const nc5f_worker *w, ergo_expert_cache_stats *out);
 
+/* Benchmark-only helper: tile existing real prefilled DSA KV/idx rows [0..seq_pos) up to target_pos. */
+bool nc5f_worker_tile_kv_to_pos(nc5f_worker *w, uint32_t target_pos, char *error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

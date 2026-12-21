@@ -744,12 +744,11 @@ void fast_q4_32_gemv_w32_2row_f32_kernel(float          *out,
                                          uint32_t        cols)
 {
 #if NC5F_FAST_USE_DOT2_BF16
-    __shared__ uint32_t s_lo[16];
-    __shared__ uint32_t s_hi[16];
-    if (threadIdx.x < 16u) {
-        const uint32_t v = __float_as_uint(static_cast<float>(static_cast<int32_t>(threadIdx.x) - 8)) >> 16u;
-        s_lo[threadIdx.x] = v;
-        s_hi[threadIdx.x] = v << 16u;
+    __shared__ uint32_t s_pair[256];
+    for (uint32_t i = threadIdx.x; i < 256u; i += 128u) {
+        const uint32_t lo = __float_as_uint(static_cast<float>(static_cast<int32_t>(i & 0xfu) - 8)) >> 16u;
+        const uint32_t hi = __float_as_uint(static_cast<float>(static_cast<int32_t>(i >> 4u)  - 8)) >> 16u;
+        s_pair[i] = lo | (hi << 16u);
     }
 #else
     __shared__ float s_lut[16];
@@ -770,47 +769,73 @@ void fast_q4_32_gemv_w32_2row_f32_kernel(float          *out,
     const uint16_t *sc1 = scales_bf16 + static_cast<uint64_t>(r1) * groups;
     const uint4    *in4 = reinterpret_cast<const uint4 *>(input);
 
-    float a0 = 0.0f, a1 = 0.0f;
-    for (uint32_t g = lane; g < groups; g += 32u) {
-        const uint4 p0 = pk0[g], p1 = pk1[g];
-        const float s0 = __uint_as_float(static_cast<uint32_t>(sc0[g]) << 16u);
-        const float s1 = __uint_as_float(static_cast<uint32_t>(sc1[g]) << 16u);
-        const uint32_t ib = g * 4u;
-        const uint4 x0 = in4[ib + 0u], x1 = in4[ib + 1u], x2 = in4[ib + 2u], x3 = in4[ib + 3u];
-        float g0 = 0.0f, g1 = 0.0f;
 #if NC5F_FAST_USE_DOT2_BF16
-        auto acc8 = [&](uint32_t u0, uint32_t u1, uint4 xv) {
-            g0 = fast_dot2_bf16(s_lo[ u0        & 0xfu] | s_hi[(u0 >>  4u) & 0xfu], xv.x, g0);
-            g1 = fast_dot2_bf16(s_lo[ u1        & 0xfu] | s_hi[(u1 >>  4u) & 0xfu], xv.x, g1);
-            g0 = fast_dot2_bf16(s_lo[(u0 >>  8u) & 0xfu] | s_hi[(u0 >> 12u) & 0xfu], xv.y, g0);
-            g1 = fast_dot2_bf16(s_lo[(u1 >>  8u) & 0xfu] | s_hi[(u1 >> 12u) & 0xfu], xv.y, g1);
-            g0 = fast_dot2_bf16(s_lo[(u0 >> 16u) & 0xfu] | s_hi[(u0 >> 20u) & 0xfu], xv.z, g0);
-            g1 = fast_dot2_bf16(s_lo[(u1 >> 16u) & 0xfu] | s_hi[(u1 >> 20u) & 0xfu], xv.z, g1);
-            g0 = fast_dot2_bf16(s_lo[(u0 >> 24u) & 0xfu] | s_hi[(u0 >> 28u) & 0xfu], xv.w, g0);
-            g1 = fast_dot2_bf16(s_lo[(u1 >> 24u) & 0xfu] | s_hi[(u1 >> 28u) & 0xfu], xv.w, g1);
-        };
+    auto acc8 = [&](float &g0, float &g1, uint32_t u0, uint32_t u1, uint4 xv) {
+        g0 = fast_dot2_bf16(s_pair[ u0        & 0xffu], xv.x, g0);
+        g1 = fast_dot2_bf16(s_pair[ u1        & 0xffu], xv.x, g1);
+        g0 = fast_dot2_bf16(s_pair[(u0 >>  8u) & 0xffu], xv.y, g0);
+        g1 = fast_dot2_bf16(s_pair[(u1 >>  8u) & 0xffu], xv.y, g1);
+        g0 = fast_dot2_bf16(s_pair[(u0 >> 16u) & 0xffu], xv.z, g0);
+        g1 = fast_dot2_bf16(s_pair[(u1 >> 16u) & 0xffu], xv.z, g1);
+        g0 = fast_dot2_bf16(s_pair[ u0 >> 24u],         xv.w, g0);
+        g1 = fast_dot2_bf16(s_pair[ u1 >> 24u],         xv.w, g1);
+    };
 #else
-        auto acc8 = [&](uint32_t u0, uint32_t u1, uint4 xv) {
-            const float f0 = __uint_as_float((xv.x & 0xffffu) << 16u), f1 = __uint_as_float(xv.x & 0xffff0000u);
-            const float f2 = __uint_as_float((xv.y & 0xffffu) << 16u), f3 = __uint_as_float(xv.y & 0xffff0000u);
-            const float f4 = __uint_as_float((xv.z & 0xffffu) << 16u), f5 = __uint_as_float(xv.z & 0xffff0000u);
-            const float f6 = __uint_as_float((xv.w & 0xffffu) << 16u), f7 = __uint_as_float(xv.w & 0xffff0000u);
-            g0 = fmaf(s_lut[ u0        & 0xfu], f0, g0); g0 = fmaf(s_lut[(u0 >>  4u) & 0xfu], f1, g0);
-            g0 = fmaf(s_lut[(u0 >>  8u) & 0xfu], f2, g0); g0 = fmaf(s_lut[(u0 >> 12u) & 0xfu], f3, g0);
-            g0 = fmaf(s_lut[(u0 >> 16u) & 0xfu], f4, g0); g0 = fmaf(s_lut[(u0 >> 20u) & 0xfu], f5, g0);
-            g0 = fmaf(s_lut[(u0 >> 24u) & 0xfu], f6, g0); g0 = fmaf(s_lut[(u0 >> 28u) & 0xfu], f7, g0);
-            g1 = fmaf(s_lut[ u1        & 0xfu], f0, g1); g1 = fmaf(s_lut[(u1 >>  4u) & 0xfu], f1, g1);
-            g1 = fmaf(s_lut[(u1 >>  8u) & 0xfu], f2, g1); g1 = fmaf(s_lut[(u1 >> 12u) & 0xfu], f3, g1);
-            g1 = fmaf(s_lut[(u1 >> 16u) & 0xfu], f4, g1); g1 = fmaf(s_lut[(u1 >> 20u) & 0xfu], f5, g1);
-            g1 = fmaf(s_lut[(u1 >> 24u) & 0xfu], f6, g1); g1 = fmaf(s_lut[(u1 >> 28u) & 0xfu], f7, g1);
-        };
+    auto acc8 = [&](float &g0, float &g1, uint32_t u0, uint32_t u1, uint4 xv) {
+        const float f0 = __uint_as_float((xv.x & 0xffffu) << 16u), f1 = __uint_as_float(xv.x & 0xffff0000u);
+        const float f2 = __uint_as_float((xv.y & 0xffffu) << 16u), f3 = __uint_as_float(xv.y & 0xffff0000u);
+        const float f4 = __uint_as_float((xv.z & 0xffffu) << 16u), f5 = __uint_as_float(xv.z & 0xffff0000u);
+        const float f6 = __uint_as_float((xv.w & 0xffffu) << 16u), f7 = __uint_as_float(xv.w & 0xffff0000u);
+        g0 = fmaf(s_lut[ u0        & 0xfu], f0, g0); g0 = fmaf(s_lut[(u0 >>  4u) & 0xfu], f1, g0);
+        g0 = fmaf(s_lut[(u0 >>  8u) & 0xfu], f2, g0); g0 = fmaf(s_lut[(u0 >> 12u) & 0xfu], f3, g0);
+        g0 = fmaf(s_lut[(u0 >> 16u) & 0xfu], f4, g0); g0 = fmaf(s_lut[(u0 >> 20u) & 0xfu], f5, g0);
+        g0 = fmaf(s_lut[(u0 >> 24u) & 0xfu], f6, g0); g0 = fmaf(s_lut[(u0 >> 28u) & 0xfu], f7, g0);
+        g1 = fmaf(s_lut[ u1        & 0xfu], f0, g1); g1 = fmaf(s_lut[(u1 >>  4u) & 0xfu], f1, g1);
+        g1 = fmaf(s_lut[(u1 >>  8u) & 0xfu], f2, g1); g1 = fmaf(s_lut[(u1 >> 12u) & 0xfu], f3, g1);
+        g1 = fmaf(s_lut[(u1 >> 16u) & 0xfu], f4, g1); g1 = fmaf(s_lut[(u1 >> 20u) & 0xfu], f5, g1);
+        g1 = fmaf(s_lut[(u1 >> 24u) & 0xfu], f6, g1); g1 = fmaf(s_lut[(u1 >> 28u) & 0xfu], f7, g1);
+    };
 #endif
-        acc8(p0.x, p1.x, x0);
-        acc8(p0.y, p1.y, x1);
-        acc8(p0.z, p1.z, x2);
-        acc8(p0.w, p1.w, x3);
-        a0 = fmaf(g0, s0, a0);
-        a1 = fmaf(g1, s1, a1);
+
+    float a0 = 0.0f, a1 = 0.0f;
+    if (groups == 96u) {
+        /* Nano lm_head (cols=3072 -> 3x32 exact): issue all 3 group loads upfront for 3x DRAM MLP! */
+        const uint4 p0a = pk0[lane],       p1a = pk1[lane];
+        const uint4 p0b = pk0[lane + 32u], p1b = pk1[lane + 32u];
+        const uint4 p0c = pk0[lane + 64u], p1c = pk1[lane + 64u];
+        const float s0a = __uint_as_float(static_cast<uint32_t>(sc0[lane])       << 16u);
+        const float s1a = __uint_as_float(static_cast<uint32_t>(sc1[lane])       << 16u);
+        const float s0b = __uint_as_float(static_cast<uint32_t>(sc0[lane + 32u]) << 16u);
+        const float s1b = __uint_as_float(static_cast<uint32_t>(sc1[lane + 32u]) << 16u);
+        const float s0c = __uint_as_float(static_cast<uint32_t>(sc0[lane + 64u]) << 16u);
+        const float s1c = __uint_as_float(static_cast<uint32_t>(sc1[lane + 64u]) << 16u);
+        auto do_grp = [&](uint32_t g, uint4 p0, uint4 p1, float s0, float s1) {
+            const uint32_t ib = g * 4u;
+            float g0 = 0.0f, g1 = 0.0f;
+            acc8(g0, g1, p0.x, p1.x, in4[ib + 0u]);
+            acc8(g0, g1, p0.y, p1.y, in4[ib + 1u]);
+            acc8(g0, g1, p0.z, p1.z, in4[ib + 2u]);
+            acc8(g0, g1, p0.w, p1.w, in4[ib + 3u]);
+            a0 = fmaf(g0, s0, a0);
+            a1 = fmaf(g1, s1, a1);
+        };
+        do_grp(lane,       p0a, p1a, s0a, s1a);
+        do_grp(lane + 32u, p0b, p1b, s0b, s1b);
+        do_grp(lane + 64u, p0c, p1c, s0c, s1c);
+    } else {
+        for (uint32_t g = lane; g < groups; g += 32u) {
+            const uint4 p0 = pk0[g], p1 = pk1[g];
+            const float s0 = __uint_as_float(static_cast<uint32_t>(sc0[g]) << 16u);
+            const float s1 = __uint_as_float(static_cast<uint32_t>(sc1[g]) << 16u);
+            const uint32_t ib = g * 4u;
+            float g0 = 0.0f, g1 = 0.0f;
+            acc8(g0, g1, p0.x, p1.x, in4[ib + 0u]);
+            acc8(g0, g1, p0.y, p1.y, in4[ib + 1u]);
+            acc8(g0, g1, p0.z, p1.z, in4[ib + 2u]);
+            acc8(g0, g1, p0.w, p1.w, in4[ib + 3u]);
+            a0 = fmaf(g0, s0, a0);
+            a1 = fmaf(g1, s1, a1);
+        }
     }
 
     a0 = warp_sum32(a0);

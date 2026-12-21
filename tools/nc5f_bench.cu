@@ -518,6 +518,7 @@ int main(int argc, char **argv)
     nc5f_sample_params sparams{ 0.0f, 1.0f, 0u, UINT64_C(42) };
     bool test_prefix_reuse = false;
     bool ab_shortcut = false, batch_prefill = false, mtp_sweep = false, test_batch_exact = false;
+    uint32_t tile_kv_pos = 0u;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) cfg.model_dir = argv[++i];
@@ -528,6 +529,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--mtp-sweep") == 0) mtp_sweep = true;
         else if (strcmp(argv[i], "--batch-prefill") == 0) batch_prefill = true;
         else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.prefill_chunk_size = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        else if (strcmp(argv[i], "--tile-kv-pos") == 0 && i + 1 < argc) tile_kv_pos = (uint32_t)strtoul(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--test-batch-exact") == 0) { test_batch_exact = true; cfg.enable_rollback = true; }
         else if (strcmp(argv[i], "--mirror") == 0) cfg.mzg2_dir2_is_mirror = true;
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) cfg.slots_per_layer = (uint32_t)strtoul(argv[++i], nullptr, 10);
@@ -560,14 +562,15 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    uint32_t *prompt = static_cast<uint32_t *>(malloc(32768u * sizeof(uint32_t)));
-    uint32_t *warm_p = static_cast<uint32_t *>(malloc(32768u * sizeof(uint32_t)));
+    const size_t prompt_cap = (cfg.max_context > 32768u) ? static_cast<size_t>(cfg.max_context) : 32768u;
+    uint32_t *prompt = static_cast<uint32_t *>(malloc(prompt_cap * sizeof(uint32_t)));
+    uint32_t *warm_p = static_cast<uint32_t *>(malloc(prompt_cap * sizeof(uint32_t)));
     uint32_t ref_ids[1024], warm_ref[1024];
-    size_t n_prompt = prompt_file ? load_csv_file(prompt_file, prompt, 32768u)
-                                  : parse_u32_csv(prompt_csv, prompt, 32768u);
+    size_t n_prompt = prompt_file ? load_csv_file(prompt_file, prompt, prompt_cap)
+                                  : parse_u32_csv(prompt_csv, prompt, prompt_cap);
     size_t n_ref = ref_file ? load_csv_file(ref_file, ref_ids, 1024u)
                             : (ref_csv ? parse_u32_csv(ref_csv, ref_ids, 1024u) : 0u);
-    size_t n_warm = warm_file ? load_csv_file(warm_file, warm_p, 32768u) : 0u;
+    size_t n_warm = warm_file ? load_csv_file(warm_file, warm_p, prompt_cap) : 0u;
     size_t n_wref = warm_ref_file ? load_csv_file(warm_ref_file, warm_ref, 1024u) : 0u;
 
     char err[512];
@@ -631,6 +634,90 @@ int main(int argc, char **argv)
             nc5f_worker_set_shortcut_prefetch(w, true);
             ok = run_trial(w, "SHORTCUT_ON_WARM", prompt, n_prompt, n_gen, ref_ids, n_ref, false, batch_prefill, mtp_k);
         }
+    } else if (ok && tile_kv_pos > 0u) {
+        /* 1. Prefill seed prompt [0..n_prompt) to populate real model KV/idx tensors & warm expert cache. */
+        uint32_t first_tok = 0u;
+        float first_logit = 0.0f;
+        nc5f_step_stats seed_st{};
+        printf("\n=== LONG-CTX PROBE: seed=%zu tok -> tile_kv_pos=%u, probe_pf=512 tok, gen=%u tok (chunk=%u, mtp_k=%u) ===\n",
+               n_prompt, tile_kv_pos, n_gen, cfg.prefill_chunk_size ? cfg.prefill_chunk_size : 64u, mtp_k);
+        if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+            !nc5f_worker_prefill(w, prompt, n_prompt, true, &first_tok, &first_logit, &seed_st, err, sizeof err)) {
+            fprintf(stderr, "seed prefill failed: %s\n", err);
+            ok = false;
+        } else {
+            printf("  seed prefill (%zu tok): %.2fs (%.2f t/s) | hits=%u misses=%u\n",
+                   n_prompt, seed_st.total_ms / 1000.0, 1000.0 * (double)n_prompt / seed_st.total_ms,
+                   seed_st.cache_hits, seed_st.cache_misses);
+            if (!nc5f_worker_tile_kv_to_pos(w, tile_kv_pos, err, sizeof err)) {
+                fprintf(stderr, "tile_kv_to_pos failed: %s\n", err);
+                ok = false;
+            }
+        }
+        if (ok) {
+            const size_t probe_pf = (n_prompt >= 512u) ? 512u : n_prompt;
+            nc5f_step_stats pf_st{};
+            if (!nc5f_worker_prefill(w, prompt, probe_pf, true, &first_tok, &first_logit, &pf_st, err, sizeof err)) {
+                fprintf(stderr, "probe prefill at pos=%u failed: %s\n", tile_kv_pos, err);
+                ok = false;
+            } else {
+                printf("  prefill@%u (%zu tok): %.2fs (%.2f t/s) | hits=%u misses=%u (%.1f%%) io_wait=%.1fms | tok0=%u (logit=%.3f)\n",
+                       tile_kv_pos, probe_pf, pf_st.total_ms / 1000.0,
+                       1000.0 * (double)probe_pf / pf_st.total_ms,
+                       pf_st.cache_hits, pf_st.cache_misses,
+                       100.0 * (double)pf_st.cache_hits / (double)(pf_st.cache_hits + pf_st.cache_misses + 1u),
+                       pf_st.io_wait_ms, first_tok, first_logit);
+                uint32_t cur = first_tok;
+                uint32_t produced = 1u;
+                double tot_ms = 0.0, dft_ms = 0.0, ver_ms = 0.0, io_ms = 0.0, cu_ms = 0.0;
+                uint64_t acc_d = 0u, tot_d = 0u, hits = 0u, misses = 0u;
+                uint32_t steps = 0u;
+                while (produced < n_gen && ok) {
+                    if (mtp_k > 0u && nc5f_worker_has_mtp(w)) {
+                        nc5f_spec_stats ss{};
+                        if (!nc5f_worker_speculate_step(w, cur, mtp_k, &ss, err, sizeof err)) {
+                            fprintf(stderr, "decode@%u failed: %s\n", nc5f_worker_seq_pos(w), err);
+                            ok = false;
+                            break;
+                        }
+                        tot_ms += ss.total_ms; dft_ms += ss.draft_ms; ver_ms += ss.verify_ms;
+                        io_ms += ss.verify_io_wait_ms; cu_ms += ss.mtp_catchup_ms;
+                        acc_d += ss.accepted_drafts; tot_d += ss.k_drafted;
+                        hits += ss.cache_hits; misses += ss.cache_misses;
+                        steps++;
+                        for (uint32_t e = 0u; e < ss.emitted_tokens && produced < n_gen; ++e) {
+                            cur = ss.emitted_ids[e];
+                            produced++;
+                        }
+                    } else {
+                        nc5f_step_stats st{};
+                        if (!nc5f_worker_step_token(w, cur, true, nullptr, &st, err, sizeof err)) {
+                            fprintf(stderr, "step@%u failed: %s\n", nc5f_worker_seq_pos(w), err);
+                            ok = false;
+                            break;
+                        }
+                        tot_ms += st.total_ms; ver_ms += st.total_ms; io_ms += st.io_wait_ms;
+                        hits += st.cache_hits; misses += st.cache_misses;
+                        steps++;
+                        cur = st.next_token_id;
+                        produced++;
+                    }
+                }
+                if (ok && produced > 1u && tot_ms > 0.0) {
+                    const uint32_t dec_toks = produced - 1u;
+                    printf("  decode@%u (%u steps, %u tok, K=%u): %.2f t/s (%.1f ms/tok | %.1f ms/step: dft=%.1f ver=%.1f io=%.1f cu=%.2f) | acc=%.1f%% hit=%.2f%% | VmRSS=%.2f GiB VmSwap=%llu KiB\n",
+                           tile_kv_pos, steps, dec_toks, mtp_k,
+                           1000.0 * (double)dec_toks / tot_ms, tot_ms / (double)dec_toks,
+                           tot_ms / (double)steps, dft_ms / (double)steps, ver_ms / (double)steps,
+                           io_ms / (double)steps, cu_ms / (double)steps,
+                           tot_d ? (100.0 * (double)acc_d / (double)tot_d) : 0.0,
+                           100.0 * (double)hits / (double)(hits + misses + 1u),
+                           (double)nc5f_worker_vm_rss_kib() / (1024.0 * 1024.0),
+                           (unsigned long long)nc5f_worker_vm_swap_kib());
+                }
+            }
+        }
+        fflush(stdout);
     } else if (ok) {
         ok = run_trial(w, cfg.shortcut_prefetch ? "SHORTCUT_ON" : "SHORTCUT_OFF",
                        prompt, n_prompt, n_gen, sp_arg ? nullptr : ref_ids, sp_arg ? 0u : n_ref, false, batch_prefill, mtp_k, sp_arg);

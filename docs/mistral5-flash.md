@@ -103,7 +103,7 @@ python3 tools/nc5f_extract_static.py \
 - **128 GiB Strix Halo profile:** set `--slots 204` (`--static-q8`, with MTP) or `--slots 228` (without MTP).
 - **Native BF16 profile (192 GiB):** omit `--static-q8` and set `--slots 328` (or `320` with `--mmproj`).
 - **Dual-NVMe mirror (optional):** add `--mzg2-dir2 /path/to/mirror --mirror --drive0-pct 50`.
-- **Memory & cache tuning flags:** `--disk-embed` keeps `token_embd.weight` file-backed via `pread()` (`-1.50 GiB` GTT on Nano / `-2.50 GiB` on Flash); `--half-life <N>` tunes Global DLFU decay half-life (default `32`, `16` recommended on tight caches); `--per-layer-dlfu` switches to per-layer DLFU; `--mtp-draft-q4` enables an opt-in draft-only symmetric `Q4_32` shadow of `output_head` (`~432 MiB` on Nano, `-30%` MTP draft latency, strictly quality-neutral since trunk verification still uses `Q8_128`).
+- **Memory & cache tuning flags:** `--disk-embed` keeps `token_embd.weight` file-backed via `pread()` (`-1.50 GiB` GTT on Nano / `-2.50 GiB` on Flash); `--half-life <N>` tunes Global DLFU decay half-life (default `32`, `16` recommended on tight caches); `--per-layer-dlfu` switches to per-layer DLFU; `--mtp-draft-q4` enables a draft-only symmetric `Q4_32` shadow of `output_head` (`~432 MiB` on Nano, `s_pair[256]` 1-lookup LDS LUT + 3-way prefetch cuts `K=2` draft `18.9 → 11.4 ms`, strictly quality-neutral since trunk verification still uses `Q8_128`).
 - **Lossless speculative rejection sampling (`temperature > 0`):** enabled automatically whenever `--mtp` and `--mtp-k > 0` are active; preserves the exact `(temperature, top_k, top_p)` target distribution via Leviathan/Chen rejection sampling with GPU threshold logit compaction (`< 0.3 ms`/step).
 - **Multi-turn GDP + DSA KV prefix reuse:** enabled by default (disable with `--no-prefix-reuse`), using `62.89 MiB` VRAM for a rolling prompt-boundary checkpoint across all 40 GDP layers + MTP state. Reuses the full conversation prefix with `0` copy when live state matches, or restores the prompt-boundary checkpoint in `~0.3 ms` even when the client strips prior `reasoning_content`, reporting `usage.prompt_tokens_details.cached_tokens`.
 - **Native Pixtral vision (`--mmproj <path>`):** accepts OpenAI `image_url` content parts with `data:image/...;base64,...` payloads (fail-closed: remote HTTP/file URLs are rejected with HTTP 400).
@@ -166,16 +166,17 @@ Key exactness gates:
 # Build for default gfx1151, or cross-compile for native gfx1103 (e.g., Legion Go S):
 make HIPCC=/opt/rocm/bin/hipcc ROCM_ARCH=gfx1103 NC5N_CPUFLAGS="-march=znver4" -j$(nproc) nc5n
 
-# Recommended 24 GiB GTT handheld serving profile (1.72 GiB GTT headroom with Steam Gaming Mode):
-./tools/nc5n_server \
+# Recommended 24 GiB GTT handheld 128K serving profile (2.25 GiB GTT headroom with Steam Gaming Mode):
+HSA_ENABLE_SDMA=0 GPU_MAX_HW_QUEUES=1 HSA_XNACK=0 ./tools/nc5n_server \
   --model-dir /path/to/mistral5-nano-static \
   --mzg2-dir /path/to/nc5n-mzg2 \
   --mtp /path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf \
   --mtp-k 2 \
+  --mtp-draft-q4 \
   --static-q8 \
   --disk-embed \
-  --slots 176 \
-  --ctx 16384 \
+  --slots 151 \
+  --ctx 131072 \
   --prefill-chunk 64 \
   --half-life 16 \
   --reasoning-effort high \
@@ -184,16 +185,18 @@ make HIPCC=/opt/rocm/bin/hipcc ROCM_ARCH=gfx1103 NC5N_CPUFLAGS="-march=znver4" -
   --port 8113
 ```
 
-- **Important `gfx1103` notes:** Do **not** set `HSA_OVERRIDE_GFX_VERSION`; cap `--prefill-chunk` at `64` (`128` can trigger Phoenix1 `MES REMOVE_QUEUE` timeouts); use `--slots 176` (`~22.28 GiB` peak GTT) alongside a compositor/Steam UI, or `--slots 184` (`~22.93 GiB` GTT) when running headless.
+- **Important `gfx1103` notes:** Do **not** set `HSA_OVERRIDE_GFX_VERSION`; export `HSA_ENABLE_SDMA=0 GPU_MAX_HW_QUEUES=1 HSA_XNACK=0`; cap `--prefill-chunk` at `64`; use `--slots 151 --ctx 131072 --mtp-draft-q4` (`~21.75 GiB` peak GTT, `2.25 GiB` headroom) alongside a compositor/Steam UI (or `--slots 156` without `--mtp-draft-q4`, or `--slots 176 --ctx 16384` for `16K`-only high-cache mode). For sustained multi-minute prefills under an active compositor on Phoenix `gfx1103`, adding kernel parameter `amdgpu.cwsr_enable=0` is recommended to prevent `MES REMOVE_QUEUE` preemption timeouts.
 
 ### 6.3 Lenovo Legion Go S Qualification (`gfx1103`, 12 CUs, `24 GiB` GTT, `40 W` PPT, `VmSwap = 0 KiB`)
 
-Includes RDNA3 `v_dot2_f32_bf16` MXFP4 LUT kernels (`w8` UP + `w32` 1-row DOWN), `w64` pure-FP32 `Q8_128` GEMV (`cols==3072`), bucketed `readfirstlane` multi-hit dispatch with by-value kernargs, fused `gdp6` / `relu2_clamp16`, and unified `B=1..4` coalesced `float4` `gdp_delta_batch_snap` (`40/40` exact vs `llama.cpp`; `B=4 vs B=1`, rollback, and prefix-reuse max logit diff = `0.000000`):
+Includes RDNA3 `v_dot2_f32_bf16` MXFP4 1-lookup `pair[256]` LDS LUT kernels (`w8` 3-way prefetched UP + `w32` `TwoRow` DOWN), `s_pair[256]` `Q4_32` draft head (`K=2` draft `18.9 → 11.4 ms`), `w64` pure-FP32 `Q8_128` GEMV (`cols == 3072 || 4096`), tiled `128K` batched DSA Lightning Indexer + exact 4-pass LDS radix top-K + 16-head-grouped Split-K=8 MQA decode/prefill, 2D batched MZG2 decode, `m >= 5` WMMA prefill experts, 16-tok tiled FP32 router, and fused `hc_write_add2` (`40/40` exact vs `llama.cpp`; `B=4 vs B=1`, rollback, and prefix-reuse max logit diff = `0.000000`):
 
 | Profile / Workload | Prefill | Decode | Cache Hit / Accept | Telemetry |
 |---|---:|---:|---|---|
-| `nc5n_bench` (`slots=184`, `K=0` warm) | — | **`15.30 t/s`** (`17.0` 2-miss) | `95.9%` of `102.9 GB/s` roofline | `22.93 GiB` GTT, `40/40` exact |
-| `nc5n_bench` (`slots=184`, `K=1` / `K=2` / `K=3` warm) | `62.71 t/s` (`46t`) | **`17.93` / `17.54` (`17.81` steady) / `14.92 t/s`** | `B=4` gate `116.1 → 88.5 ms` (`-23.8%`) | `0.000000` logit diff |
-| `nc5n_bench` (`slots=184`, `K=2` unseen prose) | — | **`14.50` / `14.81 t/s`** steady (`+29.5%` vs base) | `85.56%` hit, `1.95/2.00` tok/step | `VmSwap = 0 KiB` |
-| `nc5n_bench` (`slots=184`, `4,096`-tok `>2K` DSA, `chunk=64`) | **`54.66 t/s`** | **`23.96 t/s`** (`24.43` at `chunk=32`) | `97.25%` hit, `95.5%` acc | `36.4 W` avg / `39.4 W` peak, `73.0 °C` |
-| **`nc5n_server` (`slots=176`, live 5/5 SSE E2E)** | **`48.4 t/s`** (`483t`); **`15.3×` TTFT** (`10.11→0.66s` prefix reuse) | **`16.6–18.2 t/s`** prose & `T=0.6` sampling; **`21.3 t/s`** tool calls | `83.7–93.9%` hit, `54.8–87.5%` acc | `5.81 s` load, `22.28 GiB` GTT, `32.0 W` avg / `39.8 W` peak, `76.9 °C`, `VmSwap = 0` |
+| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, `K=0/1/2/3` warm) | `34.3–36.6 t/s` (`27t`) | **`14.54` / `16.68` / `16.47` (`16.81` steady) / `15.00` (`15.61` steady) t/s`** | `B=4` gate `116.1 →` **`84.2 ms`** (`-27.5%`), `K=2` dft `11.4 ms` | `21.74 GiB` GTT, `40/40` exact, `0.000000` diff |
+| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, `K=2` unseen prose) | `23.52 t/s` (`27t`) | **`13.51` / `13.86 t/s`** steady | `78.9%` hit, `47.5%` / `50.0%` acc | `40/40` exact, `VmSwap = 0 KiB` |
+| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`4K` real**) | **`64.67 t/s`** (`68.28` @ `156` base) | **`28.23 t/s`** (**`28.08`** steady) | `94.55%` hit, `100.0%` acc (`dft=11.8 ms`) | `21.74 GiB` GTT, `KERNEL_LOG = CLEAN` |
+| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`16K` real**) | **`68.31 t/s`** (`239.86 s`) | **`25.07 t/s`** (**`24.90`** steady) | `95.09%` hit, `95.5%` acc (`dft=13.3 ms`) | `21.74 GiB` GTT, `40 W`, `KERNEL_LOG = CLEAN` |
+| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`64K` / `128K` probes**) | **`59.10` / `55.83 t/s`** (`512t`) | **`18.70` / `17.86 t/s`** (`ver-io = 65.2 / 69.0 ms`) | `87.1%` / `88.1%` hit, `73.1%` / `68.5%` acc | `21.72 GiB` GTT, `VmSwap = 0`, `KERNEL_LOG = CLEAN` |
+| **`nc5n_server` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, live 6/6 SSE E2E)** | **`59.6 t/s`** (`3,101t` `>2K` DSA); **`24.5×` TTFT** (`18.35→0.75s` prefix reuse) | **`21.07 t/s`** math, **`17.51 t/s`** `T=0.6`, **`19.74 t/s`** tools, **`20.72 t/s`** reuse | `81.7–91.3%` hit, `55.3–82.6%` acc; exact `'ORION-7741'` `>2K` needle | `5.69 s` load, **`21.75 GiB` GTT**, `64.0 °C`, `VmSwap = 0`, `KERNEL_LOG = CLEAN` |
+| `nc5n_bench` (`ctx=16384`, `slots=184` headless ceiling, ref) | `62.71 t/s` (`46t`) | `15.30` / `17.93` / `17.54` (`17.81` steady) t/s (`K=0/1/2`) | `95.9%` of `102.9 GB/s` roofline | `22.93 GiB` GTT, `40/40` exact |
