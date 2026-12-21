@@ -52,6 +52,33 @@ static const char *finish_reason_str(k3_chat_finish_reason fr) {
     }
 }
 
+static const char *rlens_mode_str(k3_rlens_mode mode) {
+    switch (mode) {
+        case K3_RLENS_OFF:      return "off";
+        case K3_RLENS_CALIB_R0: return "calib_r0";
+        case K3_RLENS_B1A_D05:  return "b1a_d05";
+        case K3_RLENS_R0_D05:   return "r0_d05";
+        case K3_RLENS_R0_D1:    return "r0_d1";
+        case K3_RLENS_B1B_D1:   return "b1b_d1";
+        default:                return "unknown";
+    }
+}
+
+typedef enum {
+    ARM_OFF        = 0,
+    ARM_1P1_R0     = 1,
+    ARM_1P1_R1     = 2,
+} qual_arm_kind;
+
+static const char *arm_kind_name(qual_arm_kind k) {
+    switch (k) {
+        case ARM_OFF:    return "OFF";
+        case ARM_1P1_R0: return "1+1_tau0.03_r0first";
+        case ARM_1P1_R1: return "1+1_tau0.03_r1first";
+        default:         return "unknown";
+    }
+}
+
 typedef struct {
     const char *name;
     const char *sys;
@@ -64,9 +91,10 @@ typedef struct {
     const char *t2_effort;
     uint32_t    t2_max_tokens;
     bool        expect_t1_length_limit;
+    bool        expect_t2_length_limit;
 } chat_scenario;
 
-static const chat_scenario kScenarios[3] = {
+static const chat_scenario kShortScenarios[3] = {
     {
         .name = "no_think_short",
         .sys = "You are a concise, precise systems engineer.",
@@ -79,6 +107,7 @@ static const chat_scenario kScenarios[3] = {
         .t2_effort = NULL,
         .t2_max_tokens = 256u,
         .expect_t1_length_limit = false,
+        .expect_t2_length_limit = false,
     },
     {
         .name = "think_natural",
@@ -92,6 +121,7 @@ static const chat_scenario kScenarios[3] = {
         .t2_effort = "low",
         .t2_max_tokens = 1536u,
         .expect_t1_length_limit = false,
+        .expect_t2_length_limit = false,
     },
     {
         .name = "think_length_limit",
@@ -105,8 +135,108 @@ static const chat_scenario kScenarios[3] = {
         .t2_effort = "low",
         .t2_max_tokens = 1536u,
         .expect_t1_length_limit = true,
+        .expect_t2_length_limit = false,
     },
 };
+
+typedef struct {
+    const char *name;
+    const char *doc_file;
+    uint32_t    target_prompt_tokens;
+    bool        thinking;
+    const char *effort;
+    uint32_t    t1_max_tokens;
+    uint32_t    t2_max_tokens;
+    int         order[3]; /* All 6 permutations of {0=OFF, 1=R0first, 2=R1first} */
+} long_chat_spec;
+
+static const long_chat_spec kLongSpecs[6] = {
+    { "s0_4k_nothink_arch",    "doc0_4k_arch.txt",    4096u, false, NULL,  384u,  384u, { 0, 1, 2 } },
+    { "s1_4k_think_ergo",      "doc1_4k_ergo.txt",    4096u, true,  "low", 1536u, 1536u, { 1, 2, 0 } },
+    { "s2_4k_nothink_flash",   "doc2_4k_flash.txt",   4096u, false, NULL,  384u,  384u, { 2, 0, 1 } },
+    { "s3_8k_nothink_mimo",    "doc3_8k_mimo.txt",    8192u, false, NULL,  384u,  384u, { 0, 2, 1 } },
+    { "s4_8k_think_readme",    "doc4_8k_readme.txt",  8192u, true,  "low", 1536u, 1536u, { 2, 1, 0 } },
+    { "s5_8k_think_qualdocs",  "doc5_8k_qual.txt",    8192u, true,  "low", 1536u, 1536u, { 1, 0, 2 } },
+};
+
+static char *read_text_file(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz <= 0) { fclose(fp); return NULL; }
+    rewind(fp);
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1u, (size_t)sz, fp);
+    fclose(fp);
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+/* Binary-search UTF-8 document slice length so rendered chat prompt hits target_tokens. */
+static char *fit_doc_prompt(const k3_tokenizer *tok,
+                            const char *sys,
+                            const char *doc_text,
+                            size_t doc_len,
+                            const char *tail_prompt,
+                            bool thinking,
+                            const char *effort,
+                            uint32_t target_tokens,
+                            uint32_t *out_actual_tokens,
+                            char *err,
+                            size_t err_sz) {
+    const size_t tail_len = strlen(tail_prompt);
+    char *buf = (char *)malloc(doc_len + tail_len + 64u);
+    if (!buf) { snprintf(err, err_sz, "OOM"); return NULL; }
+
+    k3_chat_options opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.add_generation_prompt = true;
+    opt.thinking = thinking;
+    opt.thinking_effort = effort;
+
+    size_t lo = 0u, hi = doc_len;
+    size_t best_len = 0u;
+    uint32_t best_cnt = 0u;
+    for (int it = 0; it < 22 && lo <= hi; ++it) {
+        size_t mid = lo + (hi - lo) / 2u;
+        while (mid > lo && ((unsigned char)doc_text[mid] & 0xc0u) == 0x80u) {
+            mid--;
+        }
+        memcpy(buf, doc_text, mid);
+        memcpy(buf + mid, "\n\n", 2u);
+        memcpy(buf + mid + 2u, tail_prompt, tail_len + 1u);
+
+        k3_chat_message msgs[2];
+        memset(msgs, 0, sizeof(msgs));
+        msgs[0].role = K3_CHAT_ROLE_SYSTEM; msgs[0].content = sys;
+        msgs[1].role = K3_CHAT_ROLE_USER;   msgs[1].content = buf;
+
+        k3_token_buffer tmp = {0};
+        if (!k3_tokenizer_encode_chat((k3_tokenizer *)tok, msgs, 2u, &opt, &tmp, err, err_sz)) {
+            free(buf);
+            return NULL;
+        }
+        const uint32_t cnt = (uint32_t)tmp.count;
+        k3_token_buffer_free(&tmp);
+        if (cnt <= target_tokens) {
+            best_len = mid;
+            best_cnt = cnt;
+            if (cnt == target_tokens) break;
+            lo = mid + 1u;
+        } else {
+            if (mid == 0u) break;
+            hi = mid - 1u;
+        }
+    }
+    memcpy(buf, doc_text, best_len);
+    memcpy(buf + best_len, "\n\n", 2u);
+    memcpy(buf + best_len + 2u, tail_prompt, tail_len + 1u);
+    if (out_actual_tokens) *out_actual_tokens = best_cnt;
+    return buf;
+}
 
 typedef struct {
     k3_engine *engine;
@@ -126,8 +256,6 @@ static void on_lifecycle(k3_chat_lifecycle_event event,
     turn_cb_ctx *ctx = (turn_cb_ctx *)user_data;
     if (!ctx) return;
     if (event == K3_CHAT_LIFECYCLE_PREFILL_COMPLETE) {
-        /* Reset R-Lens & follower delta counters right after prefill finishes
-         * and before decode_start clock begins so decode byte accounting is pure. */
         k3_engine_rlens_reset_stats(ctx->engine);
     } else if (event == K3_CHAT_LIFECYCLE_RESPONSE_START) {
         if (!ctx->seen_resp_start) {
@@ -151,11 +279,15 @@ static void on_visible_text(const char *bytes, size_t size, void *user_data) {
 
 typedef struct {
     char                   arm_name[64];
-    bool                   is_split;
+    qual_arm_kind          arm_kind;
     uint32_t               turn;
     bool                   thinking;
     const char            *effort;
     uint32_t               max_tokens;
+    bool                   expect_length_limit;
+    size_t                 expected_reuse_tokens; /* T1 retained_count for T2, 0 for T1 */
+    k3_rlens_config        eff_cfg;
+    char                   env_mode_saved[32];
     k3_chat_finish_reason  finish_reason;
     uint32_t               forced_trailer_tokens;
     uint32_t               prompt_tokens;
@@ -165,6 +297,8 @@ typedef struct {
     uint32_t               prompt_reuse_matched;
     bool                   prompt_reuse_declined;
     bool                   canonical_prefix_ok;
+    bool                   behavior_ok;
+    bool                   reuse_ok;
     uint32_t               generated_tokens;
     size_t                 reasoning_bytes;
     size_t                 response_bytes;
@@ -232,9 +366,8 @@ static bool verify_canonical_retained_transcript(
                                   &opt, &canon, err, err_sz)) {
         return false;
     }
-    bool exact_canon = (canon.count == retained_count &&
-                        memcmp(canon.data, retained, retained_count * sizeof(uint32_t)) == 0);
-    /* Also check that a length-limited turn ends with the official trailer + END_OF_MSG. */
+    const bool exact_canon = (canon.count == retained_count &&
+                              memcmp(canon.data, retained, retained_count * sizeof(uint32_t)) == 0);
     bool trailer_ok = (retained_count > 0u && retained[retained_count - 1u] == K3_TOKEN_END_OF_MSG);
     if (fr == K3_CHAT_FINISH_LENGTH) {
         trailer_ok = trailer_ok && (forced_trailer_tokens > 0u);
@@ -245,27 +378,35 @@ static bool verify_canonical_retained_transcript(
 
 static bool run_chat_turn(k3_chat_session *session,
                           const char *arm_name,
-                          bool is_split,
+                          qual_arm_kind arm_kind,
                           uint32_t turn_idx,
                           const k3_chat_message *msgs,
                           size_t n_msgs,
                           bool reuse_prefix,
+                          size_t expected_reuse_tokens,
                           bool thinking,
                           const char *effort,
                           uint32_t max_tokens,
+                          bool expect_length_limit,
                           bool capture_digest,
                           turn_record *rec,
                           char *err,
                           size_t err_sz) {
     memset(rec, 0, sizeof(*rec));
     snprintf(rec->arm_name, sizeof(rec->arm_name), "%s", arm_name);
-    rec->is_split = is_split;
+    rec->arm_kind = arm_kind;
     rec->turn = turn_idx;
     rec->thinking = thinking;
     rec->effort = effort ? effort : "";
     rec->max_tokens = max_tokens;
+    rec->expect_length_limit = expect_length_limit;
+    rec->expected_reuse_tokens = expected_reuse_tokens;
 
     k3_engine *engine = k3_chat_session_engine(session);
+    k3_engine_rlens_get_config(engine, &rec->eff_cfg);
+    snprintf(rec->env_mode_saved, sizeof(rec->env_mode_saved), "%s",
+             k3_engine_rlens_get_env_mode(engine));
+
     turn_cb_ctx cb;
     memset(&cb, 0, sizeof(cb));
     cb.engine = engine;
@@ -342,6 +483,27 @@ static bool run_chat_turn(k3_chat_session *session,
         rec->digest = tr.state_digest;
     }
 
+    /* Enforce requested turn behavior (natural stop + visible text vs deliberate truncation). */
+    if (expect_length_limit) {
+        rec->behavior_ok = (tr.finish_reason == K3_CHAT_FINISH_LENGTH &&
+                            tr.forced_trailer_tokens > 0u);
+    } else {
+        rec->behavior_ok = (tr.finish_reason == K3_CHAT_FINISH_END_OF_MESSAGE &&
+                            tr.forced_trailer_tokens == 0u &&
+                            tr.response.size > 0u &&
+                            cb.seen_visible &&
+                            rec->ttfv_s >= 0.0);
+    }
+
+    /* Enforce exact prefix reuse on Turn 2 (and accounting invariant on all turns). */
+    if (reuse_prefix && expected_reuse_tokens > 0u) {
+        rec->reuse_ok = (!tr.prompt_reuse_declined &&
+                         (size_t)tr.prompt_reused_tokens == expected_reuse_tokens &&
+                         tr.prompt_evaluated_tokens + tr.prompt_reused_tokens == tr.prompt_tokens);
+    } else {
+        rec->reuse_ok = (tr.prompt_evaluated_tokens + tr.prompt_reused_tokens == tr.prompt_tokens);
+    }
+
     /* Verify canonical transcript retention against retained_tokens (including forced trailer). */
     k3_chat_message full_msgs[8];
     if (n_msgs + 1u <= 8u) {
@@ -363,26 +525,31 @@ static bool run_chat_turn(k3_chat_session *session,
 }
 
 typedef struct {
-    bool   parity_ok;
-    bool   telemetry_ok;
-    bool   budget_ok;
-    bool   state5_ok;
-    bool   r_id_ok;
-    bool   w_ok;
-    bool   l_ok;
+    bool    parity_ok;
+    bool    telemetry_ok;
+    bool    budget_ok;
+    bool    state5_checked;
+    bool    step_hash_checked;
+    int     state5_ok;  /* 1=pass, 0=fail, -1=skipped */
+    int     r_id_ok;    /* 1=pass, 0=fail, -1=skipped */
+    int     w_ok;       /* 1=pass, 0=fail, -1=skipped */
+    int     l_ok;       /* 1=pass, 0=fail, -1=skipped */
     int64_t r1_drift;
-    double amp_self;
-    double amp_vs_off;
-    double r0_amp;
-    double r1_amp;
+    double  amp_self;
+    double  amp_vs_off;
+    double  r0_amp;
+    double  r1_amp;
 } eval_out;
 
 static void evaluate_pair(const turn_record *ref,
                           const turn_record *cand,
-                          bool check_parity_hashes,
+                          bool check_state5,
+                          bool check_step_hashes,
                           double budget_cap,
                           eval_out *out) {
     memset(out, 0, sizeof(*out));
+    out->state5_checked = check_state5;
+    out->step_hash_checked = check_step_hashes;
     const char *ep_env = getenv("MOONSHINE_EP_PEER0");
     const bool ep_mode = (ep_env && ep_env[0] != '\0' && strcmp(ep_env, "off") != 0);
 
@@ -394,23 +561,31 @@ static void evaluate_pair(const turn_record *ref,
                          ref->response_bytes == cand->response_bytes &&
                          ref->reasoning_fnv64 == cand->reasoning_fnv64 &&
                          ref->response_fnv64 == cand->response_fnv64);
-    out->state5_ok = !check_parity_hashes || (
-        ref->digest_valid && cand->digest_valid &&
-        ref->digest.kda_state_hash == cand->digest.kda_state_hash &&
-        ref->digest.kda_conv_hash == cand->digest.kda_conv_hash &&
-        ref->digest.mla_cache_hash == cand->digest.mla_cache_hash &&
-        ref->digest.dsa_index_cache_hash == cand->digest.dsa_index_cache_hash &&
-        ref->digest.attn_res_hash == cand->digest.attn_res_hash);
-    out->r_id_ok = !check_parity_hashes ||
-                   (ref->stats.route_ids_fnv64 == cand->stats.route_ids_fnv64);
-    out->w_ok = !check_parity_hashes ||
-                (ref->stats.weight_fnv64 == cand->stats.weight_fnv64);
+    if (check_state5) {
+        out->state5_ok = (ref->digest_valid && cand->digest_valid &&
+                          ref->digest.kda_state_hash == cand->digest.kda_state_hash &&
+                          ref->digest.kda_conv_hash == cand->digest.kda_conv_hash &&
+                          ref->digest.mla_cache_hash == cand->digest.mla_cache_hash &&
+                          ref->digest.dsa_index_cache_hash == cand->digest.dsa_index_cache_hash &&
+                          ref->digest.attn_res_hash == cand->digest.attn_res_hash) ? 1 : 0;
+    } else {
+        out->state5_ok = -1;
+    }
     const uint32_t expected_steps = cand->generated_tokens + cand->forced_trailer_tokens;
-    out->l_ok = !check_parity_hashes || (
-        ref->stats.logit_hash_count == expected_steps &&
-        cand->stats.logit_hash_count == expected_steps &&
-        ref->stats.logit_fnv64 == cand->stats.logit_fnv64);
-    out->parity_ok = tok_eq && out->state5_ok && out->r_id_ok && out->w_ok && out->l_ok;
+    if (check_step_hashes) {
+        out->r_id_ok = (ref->stats.route_ids_fnv64 == cand->stats.route_ids_fnv64) ? 1 : 0;
+        out->w_ok = (ref->stats.weight_fnv64 == cand->stats.weight_fnv64) ? 1 : 0;
+        out->l_ok = (ref->stats.logit_hash_count == expected_steps &&
+                     cand->stats.logit_hash_count == expected_steps &&
+                     ref->stats.logit_fnv64 == cand->stats.logit_fnv64) ? 1 : 0;
+    } else {
+        out->r_id_ok = -1;
+        out->w_ok = -1;
+        out->l_ok = -1;
+    }
+    out->parity_ok = tok_eq &&
+                     (!check_state5 || out->state5_ok == 1) &&
+                     (!check_step_hashes || (out->r_id_ok == 1 && out->w_ok == 1 && out->l_ok == 1));
 
     const k3_rlens_stats *cs = &cand->stats;
     const uint64_t r1_est = cs->r1_demand_read_bytes + cs->r1_pf_false_bytes;
@@ -423,8 +598,15 @@ static void evaluate_pair(const turn_record *ref,
             cs->r1_flw_pf_read_bytes != cs->r1_flw_pf_matched_bytes + cs->r1_flw_pf_false_bytes) {
             telem = false;
         }
-        if (cand->is_split && expected_steps >= 8u) {
+        if (cand->arm_kind == ARM_OFF) {
+            if (cs->r0_pf_submitted != 0u || cs->r1_pf_submitted != 0u ||
+                cs->r1_flw_pf_submitted != 0u) {
+                telem = false;
+            }
+        } else if (expected_steps >= 8u) {
+            /* Split arms MUST show live prefetch activity on BOTH Rank 0 and Rank 1. */
             if (cs->r1_pf_negotiated != 1u ||
+                cs->r0_pf_submitted == 0u ||
                 cs->r1_pf_submitted == 0u ||
                 cs->r1_flw_pf_submitted != cs->r1_pf_submitted) {
                 telem = false;
@@ -448,12 +630,14 @@ static void write_csv_header(FILE *fp) {
     if (!fp) return;
     fprintf(fp,
         "mode,build_tag,scenario,turn,arm,order_idx,thinking,effort,max_tokens,"
+        "eff_mode,eff_qd,eff_r1_qd,eff_tau_kda,eff_tau_dsa,eff_r1_first,env_mode_saved,"
         "finish_reason,forced_trailer_tokens,prompt_tokens,prompt_eval_tokens,"
-        "prompt_reused_tokens,prompt_reuse_retained,prompt_reuse_matched,prompt_reuse_declined,"
-        "canonical_prefix_ok,generated_tokens,reasoning_bytes,response_bytes,response_empty,"
+        "prompt_reused_tokens,expected_reuse_tokens,prompt_reuse_declined,"
+        "behavior_ok,reuse_ok,canonical_prefix_ok,generated_tokens,reasoning_bytes,response_bytes,response_empty,"
         "visible_chunks,retained_tokens,retained_fnv64,reasoning_fnv64,response_fnv64,"
         "prompt_s,decode_s,total_s,ttfv_s,response_phase_s,decode_tps,response_chunk_tps,"
-        "parity_ok,telemetry_ok,budget_ok,r1_drift_bytes,state5_ok,r_id_ok,w_ok,l_ok,l_cnt,"
+        "parity_ok,telemetry_ok,budget_ok,r1_drift_bytes,state5_checked,step_hash_checked,"
+        "state5_ok,r_id_ok,w_ok,l_ok,l_cnt,"
         "kda_state_hash,kda_conv_hash,mla_cache_hash,dsa_index_cache_hash,attn_res_hash,"
         "route_ids_fnv64,weight_fnv64,logit_fnv64,"
         "r0_dem_bytes,r0_pf_false_bytes,r0_tot_bytes,"
@@ -484,12 +668,14 @@ static void write_csv_row(FILE *fp,
     const double skew = r1_t ? (double)r0_t / (double)r1_t : 0.0;
     fprintf(fp,
         "%s,%s,%s,%u,%s,%d,%d,%s,%u,"
+        "%s,%u,%u,%.3f,%.3f,%d,%s,"
         "%s,%u,%u,%u,"
-        "%u,%u,%u,%d,"
-        "%d,%u,%zu,%zu,%d,"
+        "%u,%zu,%d,"
+        "%d,%d,%d,%u,%zu,%zu,%d,"
         "%u,%zu,%016" PRIx64 ",%016" PRIx64 ",%016" PRIx64 ","
         "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
-        "%d,%d,%d,%" PRId64 ",%d,%d,%d,%d,%llu,"
+        "%d,%d,%d,%" PRId64 ",%d,%d,"
+        "%d,%d,%d,%d,%llu,"
         "%016" PRIx64 ",%016" PRIx64 ",%016" PRIx64 ",%016" PRIx64 ",%016" PRIx64 ","
         "%016" PRIx64 ",%016" PRIx64 ",%016" PRIx64 ","
         "%llu,%llu,%llu,"
@@ -501,18 +687,20 @@ static void write_csv_row(FILE *fp,
         "%.6f,%.6f,%llu,%llu,%ld\n",
         mode_str, build_tag, scenario, r->turn, r->arm_name, order_idx,
         (int)r->thinking, r->effort, r->max_tokens,
+        rlens_mode_str(r->eff_cfg.mode), r->eff_cfg.qd, r->eff_cfg.r1_qd,
+        r->eff_cfg.tau_kda, r->eff_cfg.tau_dsa, (int)r->eff_cfg.r1_first, r->env_mode_saved,
         finish_reason_str(r->finish_reason), r->forced_trailer_tokens,
         r->prompt_tokens, r->prompt_evaluated_tokens,
-        r->prompt_reused_tokens, r->prompt_reuse_retained, r->prompt_reuse_matched,
-        (int)r->prompt_reuse_declined,
-        (int)r->canonical_prefix_ok, r->generated_tokens, r->reasoning_bytes,
-        r->response_bytes, (int)r->response_empty,
+        r->prompt_reused_tokens, r->expected_reuse_tokens, (int)r->prompt_reuse_declined,
+        (int)r->behavior_ok, (int)r->reuse_ok, (int)r->canonical_prefix_ok,
+        r->generated_tokens, r->reasoning_bytes, r->response_bytes, (int)r->response_empty,
         r->visible_chunks, r->retained_count, r->retained_fnv64,
         r->reasoning_fnv64, r->response_fnv64,
         r->prompt_s, r->decode_s, r->total_s, r->ttfv_s, r->response_phase_s,
         r->decode_tps, r->response_chunk_tps,
         (int)ev->parity_ok, (int)ev->telemetry_ok, (int)ev->budget_ok, ev->r1_drift,
-        (int)ev->state5_ok, (int)ev->r_id_ok, (int)ev->w_ok, (int)ev->l_ok,
+        (int)ev->state5_checked, (int)ev->step_hash_checked,
+        ev->state5_ok, ev->r_id_ok, ev->w_ok, ev->l_ok,
         (unsigned long long)s->logit_hash_count,
         r->digest.kda_state_hash, r->digest.kda_conv_hash, r->digest.mla_cache_hash,
         r->digest.dsa_index_cache_hash, r->digest.attn_res_hash,
@@ -534,7 +722,7 @@ static void write_csv_row(FILE *fp,
     fflush(fp);
 }
 
-static bool configure_arm(k3_engine *engine, bool is_split, bool parity_hash,
+static bool configure_arm(k3_engine *engine, qual_arm_kind kind, bool parity_hash,
                           char *err, size_t err_sz) {
     k3_rlens_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -542,7 +730,7 @@ static bool configure_arm(k3_engine *engine, bool is_split, bool parity_hash,
     cfg.d05_boundary_tau = 100.0f;
     cfg.fire_at_inflight = 1u;
     cfg.parity_hash = parity_hash;
-    if (!is_split) {
+    if (kind == ARM_OFF) {
         cfg.mode = K3_RLENS_OFF;
         cfg.qd = 1u;
         cfg.r1_qd = 0u;
@@ -552,6 +740,7 @@ static bool configure_arm(k3_engine *engine, bool is_split, bool parity_hash,
         cfg.r1_qd = 1u;
         cfg.tau_kda = 0.03f;
         cfg.tau_dsa = 0.03f;
+        cfg.r1_first = (kind == ARM_1P1_R1);
     }
     return k3_engine_rlens_configure(engine, &cfg, err, err_sz);
 }
@@ -559,24 +748,31 @@ static bool configure_arm(k3_engine *engine, bool is_split, bool parity_hash,
 int main(int argc, char **argv) {
     const char *model_root = getenv("MOONSHINE_MODEL");
     const char *calib_path = NULL;
-    const char *mode_str = "parity"; /* parity | timing | cap_loss */
+    const char *mode_str = "parity"; /* parity | timing | cap_loss | long_chat */
+    const char *doc_dir = NULL;
+    const char *sessions_arg = NULL;
     const char *summary_csv = NULL;
     const char *build_tag = "local";
     uint16_t slots = 64u;
     uint32_t context = 10240u;
     double budget_cap = 1.02;
+    bool no_parity_hash = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_root = argv[++i];
         else if (strcmp(argv[i], "--calib") == 0 && i + 1 < argc) calib_path = argv[++i];
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode_str = argv[++i];
+        else if (strcmp(argv[i], "--doc-dir") == 0 && i + 1 < argc) doc_dir = argv[++i];
+        else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) sessions_arg = argv[++i];
         else if (strcmp(argv[i], "--summary-csv") == 0 && i + 1 < argc) summary_csv = argv[++i];
         else if (strcmp(argv[i], "--build-tag") == 0 && i + 1 < argc) build_tag = argv[++i];
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) slots = (uint16_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--context") == 0 && i + 1 < argc) context = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--budget-cap") == 0 && i + 1 < argc) budget_cap = strtod(argv[++i], NULL);
+        else if (strcmp(argv[i], "--no-parity-hash") == 0) no_parity_hash = true;
         else {
-            fprintf(stderr, "Usage: %s --model DIR [--calib BIN] [--mode parity|timing|cap_loss] "
+            fprintf(stderr, "Usage: %s --model DIR [--calib BIN] [--mode parity|timing|cap_loss|long_chat] "
+                            "[--doc-dir DIR] [--sessions 0,1,...] [--no-parity-hash] "
                             "[--slots N] [--context N] [--budget-cap 1.02] [--summary-csv OUT] [--build-tag SHA]\n",
                     argv[0]);
             return 2;
@@ -589,10 +785,14 @@ int main(int argc, char **argv) {
     const bool is_parity = (strcmp(mode_str, "parity") == 0);
     const bool is_timing = (strcmp(mode_str, "timing") == 0);
     const bool is_cap_loss = (strcmp(mode_str, "cap_loss") == 0);
-    if (!is_parity && !is_timing && !is_cap_loss) {
-        fprintf(stderr, "Unknown --mode '%s' (expected parity|timing|cap_loss)\n", mode_str);
+    const bool is_long_chat = (strcmp(mode_str, "long_chat") == 0);
+    if (!is_parity && !is_timing && !is_cap_loss && !is_long_chat) {
+        fprintf(stderr, "Unknown --mode '%s'\n", mode_str);
         return 2;
     }
+
+    const bool check_state5 = is_parity || is_cap_loss || (is_long_chat && !no_parity_hash);
+    const bool check_step_hashes = is_parity || (is_long_chat && !no_parity_hash);
 
     char err[512] = {0};
     k3_chat_session_config scfg;
@@ -602,7 +802,7 @@ int main(int argc, char **argv) {
     scfg.experts_per_layer = slots;
     scfg.staging_slots = 16u;
     scfg.q8_projections = true;
-    scfg.capture_state_digest = (is_parity || is_cap_loss);
+    scfg.capture_state_digest = check_state5;
 
     k3_chat_session *session = NULL;
     k3_engine_stats estats;
@@ -611,10 +811,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     k3_engine *engine = k3_chat_session_engine(session);
-    printf("[CHAT-QUAL %s] ready in %.2fs | ctx=%u slots=%u/L | r1_pf_neg=%d r1_stats_neg=%d | swap=%ldkB\n",
+    printf("[CHAT-QUAL %s] ready in %.2fs | ctx=%u slots=%u/L | r1_pf_neg=%d r1_stats_neg=%d | env_mode='%s' | swap=%ldkB\n",
            mode_str, estats.startup_seconds, context, slots,
            (int)k3_engine_ep_r1_has_prefetch(engine),
            (int)k3_engine_ep_r1_has_stats(engine),
+           k3_engine_rlens_get_env_mode(engine),
            read_proc_kb("VmSwap:"));
     fflush(stdout);
 
@@ -641,126 +842,274 @@ int main(int argc, char **argv) {
     bool all_budget_ok = true;
 
     if (is_cap_loss) {
-        /* Capability-loss reconnect test:
-         *  - Session starts under env MOONSHINE_RLENS_PREFETCH=r0_d1 on capable follower (r1_pf=1).
-         *  - Turn 1 verifies 1+1 tau=0.03 is active and issuing R1 prefetches.
-         *  - Force link desync + k3_chat_session_reset -> reconnects to session 2 where
-         *    follower dropped K3_TP_CAP_R1_PREFETCH (--drop-r1-prefetch-after 1).
-         *  - Verify engine automatically downgraded to OFF (r1_pf_neg=0, mode=OFF, r1_qd=0).
-         *  - Re-run Turn 1 on downgraded peer and verify 0 R0/R1 prefetches + bit-exact match! */
-        k3_rlens_config c1;
-        k3_engine_rlens_get_config(engine, &c1);
-        const bool pre_ok = k3_engine_ep_r1_has_prefetch(engine) &&
-                            c1.mode == K3_RLENS_R0_D1 && c1.qd == 1u && c1.r1_qd == 1u &&
-                            fabsf(c1.tau_kda - 0.03f) < 1e-5f;
-        printf("[CAP-LOSS STEP 1] initial peer: r1_pf_neg=%d mode=%d qd=%u r1_qd=%u tau=%.3f -> %s\n",
-               (int)k3_engine_ep_r1_has_prefetch(engine), (int)c1.mode, c1.qd, c1.r1_qd, c1.tau_kda,
-               pre_ok ? "PASS" : "FAIL");
-        if (!pre_ok) all_ok = false;
-
-        const chat_scenario *sc = &kScenarios[0];
+        /* 4-phase live reconnect cycle: capable -> incapable -> capable -> incapable
+         * (follower started with --r1-prefetch-pattern 1010).
+         * Unset MOONSHINE_RLENS_PREFETCH right after startup so restoration on
+         * phase 2 cryptographically proves env_mode_str survived self-copy fix! */
+        unsetenv("MOONSHINE_RLENS_PREFETCH");
+        const chat_scenario *sc = &kShortScenarios[0];
         k3_chat_message msgs1[2];
         memset(msgs1, 0, sizeof(msgs1));
         msgs1[0].role = K3_CHAT_ROLE_SYSTEM; msgs1[0].content = sc->sys;
         msgs1[1].role = K3_CHAT_ROLE_USER;   msgs1[1].content = sc->u1;
 
-        turn_record rec_cap, rec_deg;
-        if (!k3_chat_session_reset(session, true, err, sizeof(err)) ||
-            !run_chat_turn(session, "env_capable_1+1", true, 1u, msgs1, 2u, false,
-                           sc->t1_thinking, sc->t1_effort, 128u, true, &rec_cap, err, sizeof(err))) {
-            fprintf(stderr, "cap_loss Turn 1 failed: %s\n", err);
-            k3_chat_session_destroy(session);
-            return 1;
-        }
-        const bool step1_pf_ok = (rec_cap.stats.r1_pf_negotiated == 1u &&
-                                  rec_cap.stats.r0_pf_submitted > 0u &&
-                                  rec_cap.stats.r1_pf_submitted > 0u &&
-                                  rec_cap.stats.r1_flw_pf_submitted == rec_cap.stats.r1_pf_submitted);
-        printf("[CAP-LOSS STEP 2] capable turn: finish=%s gen=%u r0pf=%llu/%llu r1pf=%llu/%llu[flw=%llu/%llu] swap=%ldkB -> %s\n",
-               finish_reason_str(rec_cap.finish_reason), rec_cap.generated_tokens,
-               (unsigned long long)rec_cap.stats.r0_pf_matched, (unsigned long long)rec_cap.stats.r0_pf_submitted,
-               (unsigned long long)rec_cap.stats.r1_pf_matched, (unsigned long long)rec_cap.stats.r1_pf_submitted,
-               (unsigned long long)rec_cap.stats.r1_flw_pf_matched, (unsigned long long)rec_cap.stats.r1_flw_pf_submitted,
-               rec_cap.vmswap_kb, step1_pf_ok ? "PASS" : "FAIL");
-        if (!step1_pf_ok) all_ok = false;
+        const bool expect_cap[4] = { true, false, true, false };
+        const char *phase_names[4] = {
+            "p0_capable_1+1", "p1_incapable_OFF", "p2_restored_1+1", "p3_incapable_OFF"
+        };
+        turn_record recs[4];
+        memset(recs, 0, sizeof(recs));
 
-        /* Trigger link desync & reconnect to degraded follower (session 2 drops R1_PREFETCH). */
-        k3_engine_ep_force_desync_for_test(engine);
-        if (!k3_chat_session_reset(session, true, err, sizeof(err))) {
-            fprintf(stderr, "cap_loss reconnect reset failed: %s\n", err);
-            turn_record_free(&rec_cap);
-            k3_chat_session_destroy(session);
-            return 1;
-        }
-        k3_rlens_config c2;
-        k3_engine_rlens_get_config(engine, &c2);
-        const bool deg_cfg_ok = !k3_engine_ep_r1_has_prefetch(engine) &&
-                                c2.mode == K3_RLENS_OFF && c2.r1_qd == 0u;
-        printf("[CAP-LOSS STEP 3] after reconnect: r1_pf_neg=%d mode=%d qd=%u r1_qd=%u -> %s\n",
-               (int)k3_engine_ep_r1_has_prefetch(engine), (int)c2.mode, c2.qd, c2.r1_qd,
-               deg_cfg_ok ? "PASS" : "FAIL");
-        if (!deg_cfg_ok) all_ok = false;
+        for (int ph = 0; ph < 4; ph++) {
+            if (ph > 0) {
+                k3_engine_ep_force_desync_for_test(engine);
+            }
+            if (!k3_chat_session_reset(session, true, err, sizeof(err))) {
+                fprintf(stderr, "cap_loss phase %d reset failed: %s\n", ph, err);
+                for (int k = 0; k < ph; k++) turn_record_free(&recs[k]);
+                k3_chat_session_destroy(session);
+                return 1;
+            }
+            k3_rlens_config c;
+            k3_engine_rlens_get_config(engine, &c);
+            const char *saved = k3_engine_rlens_get_env_mode(engine);
+            const bool neg = k3_engine_ep_r1_has_prefetch(engine);
+            const bool saved_ok = (strcmp(saved, "r0_d1") == 0);
+            const bool cfg_ok = expect_cap[ph]
+                ? (neg && c.mode == K3_RLENS_R0_D1 && c.qd == 1u && c.r1_qd == 1u &&
+                   fabsf(c.tau_kda - 0.03f) < 1e-5f)
+                : (!neg && c.mode == K3_RLENS_OFF && c.r1_qd == 0u);
+            printf("[CAP-LOSS PHASE %d/4: %s] neg=%d saved='%s' mode=%s qd=%u r1_qd=%u tau=%.3f -> %s\n",
+                   ph + 1, phase_names[ph], (int)neg, saved, rlens_mode_str(c.mode),
+                   c.qd, c.r1_qd, c.tau_kda, (saved_ok && cfg_ok) ? "PASS" : "FAIL");
+            fflush(stdout);
+            if (!saved_ok || !cfg_ok) all_ok = false;
 
-        if (!run_chat_turn(session, "env_downgraded_OFF", false, 1u, msgs1, 2u, false,
-                           sc->t1_thinking, sc->t1_effort, 128u, true, &rec_deg, err, sizeof(err))) {
-            fprintf(stderr, "cap_loss downgraded turn failed: %s\n", err);
-            turn_record_free(&rec_cap);
-            k3_chat_session_destroy(session);
-            return 1;
+            if (!run_chat_turn(session, phase_names[ph],
+                               expect_cap[ph] ? ARM_1P1_R0 : ARM_OFF,
+                               (uint32_t)(ph + 1), msgs1, 2u, false, 0u,
+                               sc->t1_thinking, sc->t1_effort, 256u, false, true,
+                               &recs[ph], err, sizeof(err))) {
+                fprintf(stderr, "cap_loss phase %d turn failed: %s\n", ph, err);
+                for (int k = 0; k <= ph; k++) turn_record_free(&recs[k]);
+                k3_chat_session_destroy(session);
+                return 1;
+            }
+            printf("  -> fin=%s gen=%u resp=%zuB canon=%d beh=%d r0pf=%llu/%llu r1pf=%llu/%llu[flw=%llu/%llu] swap=%ldkB\n",
+                   finish_reason_str(recs[ph].finish_reason), recs[ph].generated_tokens,
+                   recs[ph].response_bytes, (int)recs[ph].canonical_prefix_ok, (int)recs[ph].behavior_ok,
+                   (unsigned long long)recs[ph].stats.r0_pf_matched,
+                   (unsigned long long)recs[ph].stats.r0_pf_submitted,
+                   (unsigned long long)recs[ph].stats.r1_pf_matched,
+                   (unsigned long long)recs[ph].stats.r1_pf_submitted,
+                   (unsigned long long)recs[ph].stats.r1_flw_pf_matched,
+                   (unsigned long long)recs[ph].stats.r1_flw_pf_submitted,
+                   recs[ph].vmswap_kb);
+            fflush(stdout);
         }
-        const bool deg_zero_pf = (rec_deg.stats.r1_pf_negotiated == 0u &&
-                                  rec_deg.stats.r0_pf_submitted == 0u &&
-                                  rec_deg.stats.r1_pf_submitted == 0u &&
-                                  rec_deg.stats.r1_flw_pf_submitted == 0u);
-        eval_out ev_deg, ev_cap;
-        evaluate_pair(&rec_deg, &rec_deg, false, budget_cap, &ev_deg);
-        evaluate_pair(&rec_deg, &rec_cap, false, budget_cap, &ev_cap);
-        /* Verify exact state5 + retained token + text match across capability loss! */
-        const bool exact_s5 = rec_cap.digest_valid && rec_deg.digest_valid &&
-                              rec_cap.digest.kda_state_hash == rec_deg.digest.kda_state_hash &&
-                              rec_cap.digest.kda_conv_hash == rec_deg.digest.kda_conv_hash &&
-                              rec_cap.digest.mla_cache_hash == rec_deg.digest.mla_cache_hash &&
-                              rec_cap.digest.dsa_index_cache_hash == rec_deg.digest.dsa_index_cache_hash &&
-                              rec_cap.digest.attn_res_hash == rec_deg.digest.attn_res_hash;
-        const bool step4_ok = deg_zero_pf && ev_cap.parity_ok && exact_s5 &&
-                              ev_deg.telemetry_ok && ev_cap.telemetry_ok &&
-                              rec_deg.vmswap_kb == 0 && rec_cap.vmswap_kb == 0;
-        printf("[CAP-LOSS STEP 4] downgraded turn: finish=%s gen=%u r0pf=%llu r1pf=%llu parity=%s state5=%s telem=%s amp_cap_vs_deg=%.4fx swap=%ldkB -> %s\n",
-               finish_reason_str(rec_deg.finish_reason), rec_deg.generated_tokens,
-               (unsigned long long)rec_deg.stats.r0_pf_submitted,
-               (unsigned long long)rec_deg.stats.r1_pf_submitted,
-               ev_cap.parity_ok ? "OK" : "DIFF", exact_s5 ? "OK" : "DIFF",
-               (ev_deg.telemetry_ok && ev_cap.telemetry_ok) ? "OK" : "FAIL",
-               ev_cap.amp_vs_off, rec_deg.vmswap_kb, step4_ok ? "PASS" : "FAIL");
-        if (!step4_ok) all_ok = false;
-        write_csv_row(sf, mode_str, build_tag, "cap_loss_reconnect", 0, &rec_cap, &ev_cap);
-        write_csv_row(sf, mode_str, build_tag, "cap_loss_reconnect", 1, &rec_deg, &ev_deg);
-        turn_record_free(&rec_cap);
-        turn_record_free(&rec_deg);
-    } else {
-        /* Paired 3-scenario x 2-turn chat qualification (alternating arm order per scenario). */
-        for (int si = 0; si < 3; si++) {
-            const chat_scenario *sc = &kScenarios[si];
-            const int order[2] = { (si % 2 == 0) ? 0 : 1, (si % 2 == 0) ? 1 : 0 };
-            printf("\n==================== CHAT SCENARIO [%d/3: %s] (mode=%s, ord=[%s -> %s]) ====================\n",
-                   si + 1, sc->name, mode_str,
-                   order[0] == 0 ? "OFF" : "1+1_tau0.03",
-                   order[1] == 0 ? "OFF" : "1+1_tau0.03");
+
+        /* Compare all 4 phases against phase 1 (incapable OFF reference). */
+        const turn_record *ref = &recs[1];
+        for (int ph = 0; ph < 4; ph++) {
+            eval_out ev;
+            evaluate_pair(ref, &recs[ph], true, false, budget_cap, &ev);
+            const bool ph_ok = ev.parity_ok && ev.telemetry_ok &&
+                               recs[ph].behavior_ok && recs[ph].reuse_ok &&
+                               recs[ph].canonical_prefix_ok && recs[ph].vmswap_kb == 0;
+            if (!ph_ok) all_ok = false;
+            if (!ev.budget_ok) all_budget_ok = false;
+            printf("  [VERIFY %s vs %s] parity=%s state5=%d telem=%s budget=%s(%.4fx) beh=%d canon=%d drift=%" PRId64 "B\n",
+                   phase_names[ph], phase_names[1],
+                   ev.parity_ok ? "OK" : "FAIL", ev.state5_ok,
+                   ev.telemetry_ok ? "OK" : "FAIL",
+                   ev.budget_ok ? "OK" : "OVER", ev.amp_vs_off,
+                   (int)recs[ph].behavior_ok, (int)recs[ph].canonical_prefix_ok, ev.r1_drift);
+            write_csv_row(sf, mode_str, build_tag, "cap_loss_4phase", ph, &recs[ph], &ev);
+        }
+        for (int ph = 0; ph < 4; ph++) turn_record_free(&recs[ph]);
+    } else if (is_long_chat) {
+        if (!doc_dir || !doc_dir[0]) {
+            fprintf(stderr, "Error: --mode long_chat requires --doc-dir <DIR>\n");
+            k3_chat_session_destroy(session);
+            return 2;
+        }
+        bool run_sess[6] = { true, true, true, true, true, true };
+        if (sessions_arg && sessions_arg[0]) {
+            for (int i = 0; i < 6; i++) run_sess[i] = false;
+            char *sc = strdup(sessions_arg);
+            char *sp = NULL;
+            for (char *p = strtok_r(sc, ",", &sp); p; p = strtok_r(NULL, ",", &sp)) {
+                int idx = atoi(p);
+                if (idx >= 0 && idx < 6) run_sess[idx] = true;
+            }
+            free(sc);
+        }
+
+        static const char *kLongSys =
+            "You are a concise principal systems engineer. Keep any reasoning very brief and give short, direct final answers.";
+        static const char *kLongT1Tail =
+            "Read the technical documentation above carefully. In at most 4 concise bullet points, "
+            "summarize its main architecture, hard constraints, and key trade-offs.";
+        static const char *kLongT2User =
+            "In two concise sentences, identify the single highest-risk operational failure mode "
+            "described or implied in the document and its primary mitigation.";
+
+        for (int si = 0; si < 6; si++) {
+            if (!run_sess[si]) continue;
+            const long_chat_spec *sp = &kLongSpecs[si];
+            char dpath[512];
+            snprintf(dpath, sizeof(dpath), "%s/%s", doc_dir, sp->doc_file);
+            size_t dlen = 0u;
+            char *dtext = read_text_file(dpath, &dlen);
+            if (!dtext) {
+                fprintf(stderr, "cannot read %s\n", dpath);
+                k3_chat_session_destroy(session);
+                return 1;
+            }
+            uint32_t actual_pp = 0u;
+            char *u1_fitted = fit_doc_prompt(k3_chat_session_tokenizer(session),
+                                             kLongSys, dtext, dlen, kLongT1Tail,
+                                             sp->thinking, sp->effort,
+                                             sp->target_prompt_tokens, &actual_pp,
+                                             err, sizeof(err));
+            free(dtext);
+            if (!u1_fitted) {
+                fprintf(stderr, "fit_doc_prompt %s failed: %s\n", sp->name, err);
+                k3_chat_session_destroy(session);
+                return 1;
+            }
+
+            printf("\n==================== LONG-CHAT SESSION [%d/6: %s] (pp=%u/%u, think=%d, ord=[%s -> %s -> %s]) ====================\n",
+                   si + 1, sp->name, actual_pp, sp->target_prompt_tokens, (int)sp->thinking,
+                   arm_kind_name((qual_arm_kind)sp->order[0]),
+                   arm_kind_name((qual_arm_kind)sp->order[1]),
+                   arm_kind_name((qual_arm_kind)sp->order[2]));
             fflush(stdout);
 
-            turn_record t1[2], t2[2];
-            int arm_ord[2] = {0, 0};
+            turn_record t1[3], t2[3];
+            int arm_ord[3] = { 0, 0, 0 };
             memset(t1, 0, sizeof(t1));
             memset(t2, 0, sizeof(t2));
 
-            for (int oi = 0; oi < 2; oi++) {
-                const int ai = order[oi];
-                arm_ord[ai] = oi;
-                const bool is_split = (ai == 1);
-                const char *aname = is_split ? "1+1_tau0.03" : "OFF";
-
+            for (int oi = 0; oi < 3; oi++) {
+                const qual_arm_kind ak = (qual_arm_kind)sp->order[oi];
+                arm_ord[ak] = oi;
+                const char *aname = arm_kind_name(ak);
                 if (!k3_chat_session_reset(session, true, err, sizeof(err)) ||
-                    !configure_arm(engine, is_split, is_parity, err, sizeof(err))) {
+                    !configure_arm(engine, ak, check_step_hashes, err, sizeof(err))) {
+                    fprintf(stderr, "%s arm %s setup failed: %s\n", sp->name, aname, err);
+                    free(u1_fitted);
+                    return 1;
+                }
+
+                k3_chat_message m1[2];
+                memset(m1, 0, sizeof(m1));
+                m1[0].role = K3_CHAT_ROLE_SYSTEM; m1[0].content = kLongSys;
+                m1[1].role = K3_CHAT_ROLE_USER;   m1[1].content = u1_fitted;
+
+                if (!run_chat_turn(session, aname, ak, 1u, m1, 2u, false, 0u,
+                                   sp->thinking, sp->effort, sp->t1_max_tokens,
+                                   false, check_state5, &t1[ak], err, sizeof(err))) {
+                    fprintf(stderr, "%s %s T1 failed: %s\n", sp->name, aname, err);
+                    free(u1_fitted);
+                    return 1;
+                }
+                printf("  [T1] %-20s (ord=%d) | fin=%-14s trail=%u gen=%4u ret=%4zu canon=%d beh=%d | "
+                       "reas=%4zuB resp=%4zuB | ttft=%6.2fs ttfv=%6.2fs dec=%6.2fs tot=%6.2fs (%.3f t/s) | swap=%ldkB\n",
+                       aname, oi, finish_reason_str(t1[ak].finish_reason), t1[ak].forced_trailer_tokens,
+                       t1[ak].generated_tokens, t1[ak].retained_count,
+                       (int)t1[ak].canonical_prefix_ok, (int)t1[ak].behavior_ok,
+                       t1[ak].reasoning_bytes, t1[ak].response_bytes,
+                       t1[ak].prompt_s, t1[ak].ttfv_s, t1[ak].decode_s, t1[ak].total_s,
+                       t1[ak].decode_tps, t1[ak].vmswap_kb);
+                fflush(stdout);
+
+                k3_chat_message m2[4];
+                memset(m2, 0, sizeof(m2));
+                m2[0].role = K3_CHAT_ROLE_SYSTEM;    m2[0].content = kLongSys;
+                m2[1].role = K3_CHAT_ROLE_USER;      m2[1].content = u1_fitted;
+                m2[2].role = K3_CHAT_ROLE_ASSISTANT; m2[2].reasoning_content = t1[ak].reasoning_str;
+                                                     m2[2].content = t1[ak].response_str;
+                m2[3].role = K3_CHAT_ROLE_USER;      m2[3].content = kLongT2User;
+
+                if (!run_chat_turn(session, aname, ak, 2u, m2, 4u, true, t1[ak].retained_count,
+                                   sp->thinking, sp->effort, sp->t2_max_tokens,
+                                   false, check_state5, &t2[ak], err, sizeof(err))) {
+                    fprintf(stderr, "%s %s T2 failed: %s\n", sp->name, aname, err);
+                    free(u1_fitted);
+                    return 1;
+                }
+                printf("  [T2] %-20s (ord=%d) | fin=%-14s trail=%u gen=%4u reused=%u/%zu(ok=%d) canon=%d beh=%d | "
+                       "reas=%4zuB resp=%4zuB | ttft=%6.2fs ttfv=%6.2fs dec=%6.2fs tot=%6.2fs (%.3f t/s) | swap=%ldkB\n",
+                       aname, oi, finish_reason_str(t2[ak].finish_reason), t2[ak].forced_trailer_tokens,
+                       t2[ak].generated_tokens, t2[ak].prompt_reused_tokens, t1[ak].retained_count,
+                       (int)t2[ak].reuse_ok, (int)t2[ak].canonical_prefix_ok, (int)t2[ak].behavior_ok,
+                       t2[ak].reasoning_bytes, t2[ak].response_bytes,
+                       t2[ak].prompt_s, t2[ak].ttfv_s, t2[ak].decode_s, t2[ak].total_s,
+                       t2[ak].decode_tps, t2[ak].vmswap_kb);
+                fflush(stdout);
+            }
+
+            for (int ti = 0; ti < 2; ti++) {
+                const turn_record *ref = (ti == 0) ? &t1[ARM_OFF] : &t2[ARM_OFF];
+                eval_out evs[3];
+                for (int ak = 0; ak < 3; ak++) {
+                    const turn_record *cand = (ti == 0) ? &t1[ak] : &t2[ak];
+                    evaluate_pair(ref, cand, check_state5, check_step_hashes, budget_cap, &evs[ak]);
+                    const bool ok = evs[ak].parity_ok && evs[ak].telemetry_ok &&
+                                    cand->behavior_ok && cand->reuse_ok &&
+                                    cand->canonical_prefix_ok && cand->vmswap_kb == 0;
+                    if (!ok) all_ok = false;
+                    if (!evs[ak].budget_ok) all_budget_ok = false;
+                    if (ak != ARM_OFF) {
+                        const double dec_gain = cand->decode_s > 0.0 ? ((ref->decode_s / cand->decode_s) - 1.0) * 100.0 : 0.0;
+                        const double tot_red = ref->total_s > 0.0 ? (1.0 - cand->total_s / ref->total_s) * 100.0 : 0.0;
+                        printf("  -> [%s T%d %-20s] parity=%s telem=%s budget=%s(%.4fx r0=%.4fx r1=%.4fx) | "
+                               "dec=%+6.2f%% (%+.2fs) tot_red=%+5.2f%% (%+.2fs) dTTFV=%+.2fs | beh=%d reuse=%d canon=%d drift=%" PRId64 "B\n",
+                               sp->name, ti + 1, cand->arm_name,
+                               evs[ak].parity_ok ? "OK" : "FAIL",
+                               evs[ak].telemetry_ok ? "OK" : "FAIL",
+                               evs[ak].budget_ok ? "OK" : "OVER",
+                               evs[ak].amp_vs_off, evs[ak].r0_amp, evs[ak].r1_amp,
+                               dec_gain, ref->decode_s - cand->decode_s,
+                               tot_red, ref->total_s - cand->total_s,
+                               (ref->ttfv_s >= 0.0 && cand->ttfv_s >= 0.0) ? (cand->ttfv_s - ref->ttfv_s) : 0.0,
+                               (int)cand->behavior_ok, (int)cand->reuse_ok,
+                               (int)cand->canonical_prefix_ok, evs[ak].r1_drift);
+                        fflush(stdout);
+                    }
+                    write_csv_row(sf, mode_str, build_tag, sp->name, arm_ord[ak], cand, &evs[ak]);
+                }
+            }
+            for (int ak = 0; ak < 3; ak++) {
+                turn_record_free(&t1[ak]);
+                turn_record_free(&t2[ak]);
+            }
+            free(u1_fitted);
+        }
+    } else {
+        /* Short 3-scenario x 2-turn chat qualification (parity or timing, 3 arms). */
+        const int short_orders[3][3] = { { 0, 1, 2 }, { 1, 2, 0 }, { 2, 0, 1 } };
+        for (int si = 0; si < 3; si++) {
+            const chat_scenario *sc = &kShortScenarios[si];
+            printf("\n==================== CHAT SCENARIO [%d/3: %s] (mode=%s, ord=[%s -> %s -> %s]) ====================\n",
+                   si + 1, sc->name, mode_str,
+                   arm_kind_name((qual_arm_kind)short_orders[si][0]),
+                   arm_kind_name((qual_arm_kind)short_orders[si][1]),
+                   arm_kind_name((qual_arm_kind)short_orders[si][2]));
+            fflush(stdout);
+
+            turn_record t1[3], t2[3];
+            int arm_ord[3] = { 0, 0, 0 };
+            memset(t1, 0, sizeof(t1));
+            memset(t2, 0, sizeof(t2));
+
+            for (int oi = 0; oi < 3; oi++) {
+                const qual_arm_kind ak = (qual_arm_kind)short_orders[si][oi];
+                arm_ord[ak] = oi;
+                const char *aname = arm_kind_name(ak);
+                if (!k3_chat_session_reset(session, true, err, sizeof(err)) ||
+                    !configure_arm(engine, ak, check_step_hashes, err, sizeof(err))) {
                     fprintf(stderr, "arm %s setup failed: %s\n", aname, err);
                     return 1;
                 }
@@ -770,79 +1119,56 @@ int main(int argc, char **argv) {
                 m1[0].role = K3_CHAT_ROLE_SYSTEM; m1[0].content = sc->sys;
                 m1[1].role = K3_CHAT_ROLE_USER;   m1[1].content = sc->u1;
 
-                if (!run_chat_turn(session, aname, is_split, 1u, m1, 2u, false,
+                if (!run_chat_turn(session, aname, ak, 1u, m1, 2u, false, 0u,
                                    sc->t1_thinking, sc->t1_effort, sc->t1_max_tokens,
-                                   is_parity, &t1[ai], err, sizeof(err))) {
+                                   sc->expect_t1_length_limit, check_state5, &t1[ak], err, sizeof(err))) {
                     fprintf(stderr, "%s T1 failed: %s\n", aname, err);
                     return 1;
                 }
-                printf("  [T1] %-12s (ord=%d) | fin=%-14s trail=%u gen=%4u ret=%4zu canon=%d | "
-                       "reas=%4zuB resp=%4zuB(empty=%d) | ttft=%5.2fs ttfv=%6.2fs dec=%6.2fs tot=%6.2fs (%.3f t/s) | swap=%ldkB\n",
-                       aname, oi, finish_reason_str(t1[ai].finish_reason), t1[ai].forced_trailer_tokens,
-                       t1[ai].generated_tokens, t1[ai].retained_count, (int)t1[ai].canonical_prefix_ok,
-                       t1[ai].reasoning_bytes, t1[ai].response_bytes, (int)t1[ai].response_empty,
-                       t1[ai].prompt_s, t1[ai].ttfv_s, t1[ai].decode_s, t1[ai].total_s,
-                       t1[ai].decode_tps, t1[ai].vmswap_kb);
-                fflush(stdout);
-
-                /* Turn 2 via real k3_chat_session API with reuse_prefix=true! */
                 k3_chat_message m2[4];
                 memset(m2, 0, sizeof(m2));
                 m2[0].role = K3_CHAT_ROLE_SYSTEM;    m2[0].content = sc->sys;
                 m2[1].role = K3_CHAT_ROLE_USER;      m2[1].content = sc->u1;
-                m2[2].role = K3_CHAT_ROLE_ASSISTANT; m2[2].reasoning_content = t1[ai].reasoning_str;
-                                                     m2[2].content = t1[ai].response_str;
+                m2[2].role = K3_CHAT_ROLE_ASSISTANT; m2[2].reasoning_content = t1[ak].reasoning_str;
+                                                     m2[2].content = t1[ak].response_str;
                 m2[3].role = K3_CHAT_ROLE_USER;      m2[3].content = sc->u2;
 
-                if (!run_chat_turn(session, aname, is_split, 2u, m2, 4u, true,
+                if (!run_chat_turn(session, aname, ak, 2u, m2, 4u, true, t1[ak].retained_count,
                                    sc->t2_thinking, sc->t2_effort, sc->t2_max_tokens,
-                                   is_parity, &t2[ai], err, sizeof(err))) {
+                                   sc->expect_t2_length_limit, check_state5, &t2[ak], err, sizeof(err))) {
                     fprintf(stderr, "%s T2 failed: %s\n", aname, err);
                     return 1;
                 }
-                printf("  [T2] %-12s (ord=%d) | fin=%-14s trail=%u gen=%4u reused=%u/%u(decl=%d) canon=%d | "
-                       "reas=%4zuB resp=%4zuB(empty=%d) | ttft=%5.2fs ttfv=%6.2fs dec=%6.2fs tot=%6.2fs (%.3f t/s) | swap=%ldkB\n",
-                       aname, oi, finish_reason_str(t2[ai].finish_reason), t2[ai].forced_trailer_tokens,
-                       t2[ai].generated_tokens, t2[ai].prompt_reused_tokens, t2[ai].prompt_reuse_retained,
-                       (int)t2[ai].prompt_reuse_declined, (int)t2[ai].canonical_prefix_ok,
-                       t2[ai].reasoning_bytes, t2[ai].response_bytes, (int)t2[ai].response_empty,
-                       t2[ai].prompt_s, t2[ai].ttfv_s, t2[ai].decode_s, t2[ai].total_s,
-                       t2[ai].decode_tps, t2[ai].vmswap_kb);
+                printf("  [T1] %-20s | fin=%-14s trail=%u gen=%3u ret=%3zu canon=%d beh=%d | dec=%6.2fs tot=%6.2fs ttfv=%6.2fs\n",
+                       aname, finish_reason_str(t1[ak].finish_reason), t1[ak].forced_trailer_tokens,
+                       t1[ak].generated_tokens, t1[ak].retained_count,
+                       (int)t1[ak].canonical_prefix_ok, (int)t1[ak].behavior_ok,
+                       t1[ak].decode_s, t1[ak].total_s, t1[ak].ttfv_s);
+                printf("  [T2] %-20s | fin=%-14s trail=%u gen=%3u reused=%u/%zu(ok=%d) canon=%d beh=%d | dec=%6.2fs tot=%6.2fs ttfv=%6.2fs\n",
+                       aname, finish_reason_str(t2[ak].finish_reason), t2[ak].forced_trailer_tokens,
+                       t2[ak].generated_tokens, t2[ak].prompt_reused_tokens, t1[ak].retained_count,
+                       (int)t2[ak].reuse_ok, (int)t2[ak].canonical_prefix_ok, (int)t2[ak].behavior_ok,
+                       t2[ak].decode_s, t2[ak].total_s, t2[ak].ttfv_s);
                 fflush(stdout);
             }
 
-            /* Evaluate Turn 1 & Turn 2 */
             for (int ti = 0; ti < 2; ti++) {
-                const turn_record *ref = (ti == 0) ? &t1[0] : &t2[0];
-                const turn_record *spl = (ti == 0) ? &t1[1] : &t2[1];
-                eval_out ev_ref, ev_spl;
-                evaluate_pair(ref, ref, is_parity, budget_cap, &ev_ref);
-                evaluate_pair(ref, spl, is_parity, budget_cap, &ev_spl);
-                const bool t_ok = ev_ref.telemetry_ok && ev_spl.parity_ok && ev_spl.telemetry_ok &&
-                                  ref->canonical_prefix_ok && spl->canonical_prefix_ok &&
-                                  ref->vmswap_kb == 0 && spl->vmswap_kb == 0;
-                if (!t_ok) all_ok = false;
-                if (!ev_spl.budget_ok) all_budget_ok = false;
-                const double dec_gain = spl->decode_s > 0.0 ? ((ref->decode_s / spl->decode_s) - 1.0) * 100.0 : 0.0;
-                const double tot_gain = spl->total_s > 0.0 ? ((ref->total_s / spl->total_s) - 1.0) * 100.0 : 0.0;
-                printf("  -> [COMPARE %s T%d] parity=%s telem=%s budget=%s(%.4fx r0=%.4fx r1=%.4fx) | "
-                       "dec_gain=%+6.2f%% (%+.2fs) tot_gain=%+6.2f%% (%+.2fs) ttfv_delta=%+.2fs | r1_drift=%" PRId64 "B\n",
-                       sc->name, ti + 1,
-                       ev_spl.parity_ok ? "OK" : "FAIL",
-                       (ev_ref.telemetry_ok && ev_spl.telemetry_ok) ? "OK" : "FAIL",
-                       ev_spl.budget_ok ? "OK" : "OVER",
-                       ev_spl.amp_vs_off, ev_spl.r0_amp, ev_spl.r1_amp,
-                       dec_gain, ref->decode_s - spl->decode_s,
-                       tot_gain, ref->total_s - spl->total_s,
-                       (ref->ttfv_s >= 0.0 && spl->ttfv_s >= 0.0) ? (spl->ttfv_s - ref->ttfv_s) : 0.0,
-                       ev_spl.r1_drift);
-                fflush(stdout);
-                write_csv_row(sf, mode_str, build_tag, sc->name, arm_ord[0], ref, &ev_ref);
-                write_csv_row(sf, mode_str, build_tag, sc->name, arm_ord[1], spl, &ev_spl);
+                const turn_record *ref = (ti == 0) ? &t1[ARM_OFF] : &t2[ARM_OFF];
+                for (int ak = 0; ak < 3; ak++) {
+                    const turn_record *cand = (ti == 0) ? &t1[ak] : &t2[ak];
+                    eval_out ev;
+                    evaluate_pair(ref, cand, check_state5, check_step_hashes, budget_cap, &ev);
+                    const bool ok = ev.parity_ok && ev.telemetry_ok &&
+                                    cand->behavior_ok && cand->reuse_ok &&
+                                    cand->canonical_prefix_ok && cand->vmswap_kb == 0;
+                    if (!ok) all_ok = false;
+                    if (!ev.budget_ok) all_budget_ok = false;
+                    write_csv_row(sf, mode_str, build_tag, sc->name, arm_ord[ak], cand, &ev);
+                }
             }
-            for (int ai = 0; ai < 2; ai++) {
-                turn_record_free(&t1[ai]);
-                turn_record_free(&t2[ai]);
+            for (int ak = 0; ak < 3; ak++) {
+                turn_record_free(&t1[ak]);
+                turn_record_free(&t2[ak]);
             }
         }
     }
@@ -851,7 +1177,7 @@ int main(int argc, char **argv) {
         fclose(sf);
         printf("[SUMMARY CSV] wrote %s\n", summary_csv);
     }
-    printf("\n==================== CHAT-QUAL [%s]: parity_telem=%s budget=%s ====================\n",
+    printf("\n==================== CHAT-QUAL [%s]: parity_telem_beh=%s budget=%s ====================\n",
            mode_str, all_ok ? "ALL PASS" : "FAIL", all_budget_ok ? "ALL <=CAP" : "OVER CAP");
     k3_chat_session_destroy(session);
     if (!all_ok) return 3;

@@ -160,6 +160,33 @@ static void test_env_policy_resolution(void) {
     in.mode_env = "bogus_mode";
     assert(!k3_rlens_resolve_env_policy(&in, &sel, err, sizeof(err)));
     assert(strstr(err, "unknown MOONSHINE_RLENS_PREFETCH") != NULL);
+
+    /* 7. 4-phase reconnect cycle (capable -> incapable -> capable -> incapable)
+     *    with saved requested mode preserved independently of getenv(). */
+    char saved_mode[32] = "r0_d1";
+    const bool caps[4] = { true, false, true, false };
+    for (int phase = 0; phase < 4; phase++) {
+        char req_copy[32];
+        snprintf(req_copy, sizeof(req_copy), "%s", saved_mode);
+        memset(&in, 0, sizeof(in));
+        in.mode_env = req_copy;
+        in.ep_enabled = true;
+        in.ep_r1_has_mzg2 = true;
+        in.ep_r1_has_prefetch = caps[phase];
+        assert(k3_rlens_resolve_env_policy(&in, &sel, err, sizeof(err)));
+        snprintf(saved_mode, sizeof(saved_mode), "%s", req_copy);
+        assert(strcmp(saved_mode, "r0_d1") == 0);
+        if (caps[phase]) {
+            assert(sel.enabled && sel.mode_id == 4u && sel.qd == 1u &&
+                   sel.r1_qd == 1u && sel.eff_r1_qd == 1u &&
+                   fabsf(sel.tau_kda - 0.03f) < 1e-6f &&
+                   strcmp(sel.reason, "ok") == 0);
+        } else {
+            assert(!sel.enabled && sel.mode_id == 0u && sel.r1_qd == 0u &&
+                   sel.eff_r1_qd == 0u &&
+                   strcmp(sel.reason, "peer_lacks_r1_prefetch") == 0);
+        }
+    }
 }
 
 int main(void) {

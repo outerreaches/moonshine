@@ -604,6 +604,7 @@ void k3_engine_rlens_reset_stats(k3_engine *engine);
 bool k3_engine_rlens_sync_ep_stats(k3_engine *engine, char *error, size_t error_size);
 void k3_engine_rlens_get_stats(const k3_engine *engine, k3_rlens_stats *stats);
 void k3_engine_rlens_get_config(const k3_engine *engine, k3_rlens_config *out);
+const char *k3_engine_rlens_get_env_mode(const k3_engine *engine);
 bool k3_engine_ep_r1_has_prefetch(const k3_engine *engine);
 bool k3_engine_ep_r1_has_stats(const k3_engine *engine);
 void k3_engine_ep_force_desync_for_test(k3_engine *engine);

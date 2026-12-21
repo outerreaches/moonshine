@@ -165,6 +165,7 @@ struct K3Follower {
 
     bool     disable_r1_prefetch;
     uint32_t drop_r1_pf_after_sessions;
+    char     r1_pf_pattern[64];
     uint32_t sessions_served;
 };
 
@@ -784,11 +785,15 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
     local_hs.r1_has_mzg2 = (f->mzg2_store != NULL) ? 1u : 0u;
     local_hs.max_prefill_tokens = kMaxChunkTokens;
     local_hs.max_prefill_rows = kMaxPrefillRows;
-    const bool advertise_r1_pf =
+    bool advertise_r1_pf =
         (f->pf_ring != NULL) &&
         !f->disable_r1_prefetch &&
         (f->drop_r1_pf_after_sessions == 0u ||
          f->sessions_served < f->drop_r1_pf_after_sessions);
+    if (f->r1_pf_pattern[0] != '\0' && f->pf_ring != NULL && !f->disable_r1_prefetch) {
+        const size_t plen = strlen(f->r1_pf_pattern);
+        advertise_r1_pf = (f->r1_pf_pattern[f->sessions_served % plen] == '1');
+    }
     f->sessions_served++;
     local_hs.capabilities =
         K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT |
@@ -1047,7 +1052,8 @@ static void print_usage(const char *prog)
             "  --experts-per-layer <N>     896 (K3 / K3.1 Pro, default) or 384\n"
             "  --guard-gib <N>             Host RAM headroom guard in GiB (default 14)\n"
             "  --disable-r1-prefetch       Omit K3_TP_CAP_R1_PREFETCH from handshake\n"
-            "  --drop-r1-prefetch-after N  Omit K3_TP_CAP_R1_PREFETCH after N sessions\n",
+            "  --drop-r1-prefetch-after N  Omit K3_TP_CAP_R1_PREFETCH after N sessions\n"
+            "  --r1-prefetch-pattern STR   Per-session 0/1 R1-prefetch pattern (e.g. 1010)\n",
             prog, K3_TP_DEFAULT_PORT0, K3_TP_DEFAULT_PORT1);
 }
 
@@ -1067,6 +1073,7 @@ int main(int argc, char **argv)
     uint32_t guard_gib = 14u;
     bool disable_r1_prefetch = false;
     uint32_t drop_r1_pf_after = 0u;
+    const char *r1_pf_pattern = NULL;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--bind0") == 0 && i + 1 < argc) bind0 = argv[++i];
@@ -1081,6 +1088,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--guard-gib") == 0 && i + 1 < argc) guard_gib = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--disable-r1-prefetch") == 0) disable_r1_prefetch = true;
         else if (strcmp(argv[i], "--drop-r1-prefetch-after") == 0 && i + 1 < argc) drop_r1_pf_after = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--r1-prefetch-pattern") == 0 && i + 1 < argc) r1_pf_pattern = argv[++i];
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -1114,6 +1122,9 @@ int main(int argc, char **argv)
     f->experts_per_layer = experts_per_layer;
     f->disable_r1_prefetch = disable_r1_prefetch;
     f->drop_r1_pf_after_sessions = drop_r1_pf_after;
+    if (r1_pf_pattern) {
+        snprintf(f->r1_pf_pattern, sizeof(f->r1_pf_pattern), "%s", r1_pf_pattern);
+    }
 
     char err[512] = {0};
     k3_bundle bundle;

@@ -789,20 +789,25 @@ digests at all `128/128` steps) measures:
 - **Paired real chat-session qualification (`tools/k3_chat_qual` via `k3_chat_session`, 3 independent 2-turn scenarios = 6 turns, alternating arm order, `slots=64/L`, `ctx=10240`, `VmSwap = 0 kB`, `0`-byte follower drift):** covers thinking-disabled visible answers (`end_of_message`), thinking-enabled natural completion through `</think><response>` (`end_of_message`), and deliberate length-limited thinking (`finish=length`, `13`-token forced XTML closing trailer, empty visible response recorded explicitly) with canonical Turn-2 `reuse_prefix` verification (`canon=1`, exact `100%` retained-token reuse on all 3 Turn-2 follow-ups).
   - Instrumented parity (`--mode parity`, `12/12` arm-turns): **6/6 `EXACT PASS`** (identical retained tokens, text, finish reason, trailers, 5 state digests, ordered route/weight/logit hashes), **`6/6 <= 1.02×`** (`1.0127×–1.0143×`).
   - Separate uninstrumented serving timing (`--mode timing`, no per-step logit copy/hash or state digest; `759` generated + forced trailer tokens/arm): **`1.1756 t/s` vs `1.1023 t/s` (`+6.65%` decode, `+42.91s` saved; `-4.71%` total wall time, `+42.00s` saved)**, cutting time to first visible answer by **`-2.18s` to `-5.83s`** across all 3 thinking turns.
-  - **Live capability-loss reconnect (`--mode cap_loss`):** started under `MOONSHINE_RLENS_PREFETCH=r0_d1` on a capable peer (`1+1 τ=0.03` active), reconnected to a peer omitting `K3_TP_CAP_R1_PREFETCH`, automatically logged `[k3-rlens] effective (reconnect): mode=off ... reason=peer_lacks_r1_prefetch`, executed with `0` R0/R1 prefetches, and matched Session 1 bit-exact (`parity=OK`, `state5=OK`, `swap=0kB`).
-- **Clean `τ=0.03` placement isolation (`1,920@45k`, `512` tok, fixed `slots=64/L`, `dlfu=16`, 128-step cumulative deltas, `6/6 EXACT PASS`):** holding `τ=0.03` and `QD=2` constant (`amp_self = 1.0125×` across all three), `2+0` breaches `1.02×` (`1.0225×`, `+2,444` admissions, `6,401` R0 waits, `+5.12%`), **`1+1` (R0-first, default)** wins on speed (`+6.16%`, `1.0150×`, `+610` admissions, `1.32×` skew), and opt-in **`1+1` (`MOONSHINE_RLENS_R1_FIRST=1`)** cuts Rank-0 reads below `OFF` (`0.9693×`), drops skew to `1.10×`, and reduces cache admissions below `OFF` (`-323` admits, `1.0111×`, `+6.00%`, `dp95 = -78.2 ms`). Across all **28** short, long-context, real-chat, and isolation requests/turns, **`1+1 τ=0.03` passes `28/28 <= 1.02×`** (worst `1.0164×`).
+  - **Live 4-phase capability-loss reconnect (`--mode cap_loss`, follower `--r1-prefetch-pattern 1010`, `MOONSHINE_RLENS_PREFETCH` unset after startup):** verified `capable (1+1 τ=0.03) → incapable (OFF) → restored capable (1+1 τ=0.03, identical 7,192/7,855 R0 & 3,327/3,725 R1 counts) → incapable (OFF)`, preserving saved requested mode `"r0_d1"` across all 4 phases with exact parity (`state5=1`, `0 B` drift, `1.0132×`, `swap=0kB`).
+- **Completed long-context (`4K` & `8K`) 3-arm chat comparison (`--mode long_chat`, 6 completely disjoint natural technical documents — 3 at `4,096` tok, 3 at `8,192` tok — rotating through all 6 permutations of `{OFF, 1+1_r0first, 1+1_r1first}`, `36/36` arm-turns `EXACT PASS` across all 8 64-bit digests, `36/36 <= 1.02×`, `100%` Turn-2 `reuse_prefix` on `18/18` follow-ups, `0 B` drift, `VmSwap = 0 kB`; `11/12` natural `end_of_message`, `1/12` `s3` T1 `length` `trail=3` with `1,569 B` visible):**
+  - Pooled across all 6 disjoint sessions (`3,345` generated + forced trailer tokens/arm):
+    - `OFF`: `1.0739 t/s` (`4,474.00s` total elapsed, `skew 1.22×`).
+    - **`1+1 τ=0.03` (R0-first, default):** **`1.1420 t/s` (`+6.34%` decode, `+185.61s`; `-4.10%` total elapsed, `+183.39s` saved; `amp=1.0151×`, `max 1.0165×`, `12/12 <= 1.02×`, `r0=1.0558×`, `r1=0.9654×`, `skew 1.33×`)** — faster on pure decode on **6/6** sessions (`+0.928s/session`, `95% CI [+0.174, +1.682]`).
+    - **`1+1 τ=0.03` (`MOONSHINE_RLENS_R1_FIRST=1`, read-balance option):** **`1.1398 t/s` (`+6.13%` decode, `+180.04s`; `-4.06%` total elapsed, `+181.76s` saved; `amp=1.0110×`, `max 1.0138×`, `12/12 <= 1.02×`, `r0=0.9672×`, `r1=1.0643×`, `skew 1.11×`, `-2,870` fewer cache admissions than `OFF`)** — **faster on Turn-2 retained-cache prefill on 6/6 sessions (`-0.657s/session`, `95% CI [-0.717, -0.598]`)** and slightly faster start-to-first-visible (`+53.25s` vs `+50.91s`), leaving total elapsed time statistically tied (`+0.271s/session`, `95% CI [-0.524, +1.066]`, `3/6` each). A 50/50 session mix averages `1.0130×` combined (`1.0115×` R0, `1.0149×` R1).
+- **Clean `τ=0.03` placement isolation (`1,920@45k`, `512` tok, fixed `slots=64/L`, `dlfu=16`, 128-step cumulative deltas, `6/6 EXACT PASS`):** holding `τ=0.03` and `QD=2` constant (`amp_self = 1.0125×` across all three), `2+0` breaches `1.02×` (`1.0225×`, `+2,444` admissions, `6,401` R0 waits, `+5.12%`), **`1+1` (R0-first, default)** delivers `+6.16%` (`1.0150×`, `+610` admissions, `1.32×` skew), and **`1+1` (`r1first=1`)** cuts Rank-0 reads below `OFF` (`0.9693×`), drops skew to `1.10×`, and reduces admissions below `OFF` (`-323` admits, `1.0111×`, `+6.00%`). Across all **40** short, long-context, real-chat, placement-isolation, and 4K/8K completed-chat cases, **`1+1 τ=0.03` (R0-first) passes `40/40 <= 1.02×`** (worst `1.0165×`; `R1-first` passes `13/13`, worst `1.0138×`).
 - **Opt-in higher-traffic 3-prompt screen (`prompts 1,2,3`, `hl=16.0`):** `2+2 τ=0.02` reaches `1.2554 t/s` (`+9.14%`, `amp_vs_off = 1.0329×`), and opt-in peak `2+2 τ=0.00` reaches `1.3447 t/s` pooled (`+16.90%`, peak `1.4053 t/s` on Go WAL, `amp_vs_off = 1.3049×`).
 
 Runtime tuning knobs (all default-safe and bit-exact): `MOONSHINE_DSA_BATCH=1|0`
 (default `1`), `MOONSHINE_EP_SPLIT_MODE=byte_row|legacy` (default `byte_row`),
 `MOONSHINE_EP_DLFU_HL=<float>` (default `16.0`), and `MOONSHINE_RLENS_PREFETCH=r0_d1`
 (auto-selects `qd=1, r1_qd=1, tau=0.03, fire=1` when `EP=2` negotiates
-`K3_TP_CAP_R1_PREFETCH`, fails safe to `OFF` on unsupported peers or after
-capability-loss reconnect unless explicitly overridden, and logs
-`[k3-rlens] effective: ...` on startup and reconnect; override with
-`MOONSHINE_RLENS_QD`, `MOONSHINE_RLENS_R1_QD`, `MOONSHINE_RLENS_TAU`,
-`MOONSHINE_RLENS_TAU_KDA`, `MOONSHINE_RLENS_TAU_DSA`, and
-`MOONSHINE_RLENS_R1_FIRST=1`).
+`K3_TP_CAP_R1_PREFETCH`; for automatic fail-safe `OFF` on unsupported peers or
+capability-loss reconnect, leave `MOONSHINE_RLENS_QD` and `MOONSHINE_RLENS_R1_QD`
+unset and supply `MOONSHINE_RLENS_CALIB=<path>`, checking `[k3-rlens] effective:`
+startup/reconnect logs; override with `MOONSHINE_RLENS_QD`,
+`MOONSHINE_RLENS_R1_QD`, `MOONSHINE_RLENS_TAU`, `MOONSHINE_RLENS_TAU_KDA`,
+`MOONSHINE_RLENS_TAU_DSA`, and `MOONSHINE_RLENS_R1_FIRST=1`).
 
 ## Remaining qualification gates
 

@@ -679,6 +679,11 @@ extern "C" void k3_engine_rlens_get_config(const k3_engine *engine, k3_rlens_con
     *out = engine->rlens->cfg;
 }
 
+extern "C" const char *k3_engine_rlens_get_env_mode(const k3_engine *engine) {
+    if (!engine || !engine->rlens || !engine->rlens->env_managed) return "";
+    return engine->rlens->env_mode_str;
+}
+
 extern "C" bool k3_engine_ep_r1_has_prefetch(const k3_engine *engine) {
     return engine != NULL && engine->ep_enabled && engine->ep_r1_has_prefetch;
 }
@@ -736,9 +741,18 @@ static bool rlens_apply_env_policy(k3_engine  *engine,
                                    bool        is_reconnect,
                                    char       *error,
                                    size_t      error_size) {
+    /* Copy requested mode into an independent stack buffer so reconnect calls
+     * passing rl->env_mode_str never alias the snprintf destination (C99 UB). */
+    char req_mode[32];
+    req_mode[0] = '\0';
+    const char *raw_mode = mode_override ? mode_override : getenv("MOONSHINE_RLENS_PREFETCH");
+    if (raw_mode && raw_mode[0]) {
+        snprintf(req_mode, sizeof(req_mode), "%s", raw_mode);
+    }
+
     k3_rlens_env_inputs in;
     memset(&in, 0, sizeof(in));
-    in.mode_env = mode_override ? mode_override : getenv("MOONSHINE_RLENS_PREFETCH");
+    in.mode_env = req_mode[0] ? req_mode : NULL;
     in.qd_env = getenv("MOONSHINE_RLENS_QD");
     in.r1_qd_env = getenv("MOONSHINE_RLENS_R1_QD");
     in.tau_env = getenv("MOONSHINE_RLENS_TAU");
@@ -802,7 +816,7 @@ static bool rlens_apply_env_policy(k3_engine  *engine,
     }
     engine->rlens->env_managed = true;
     snprintf(engine->rlens->env_mode_str, sizeof(engine->rlens->env_mode_str),
-             "%s", in.mode_env);
+             "%s", req_mode);
     rlens_log_effective(engine, is_reconnect ? " (reconnect)" : "", sel.reason);
     return true;
 }
@@ -814,8 +828,13 @@ static void rlens_on_ep_reconnect(k3_engine *engine) {
     rl->flw_base_valid = false;
     if (rl->env_managed) {
         char err[256] = {0};
-        const char *mode_s = rl->env_mode_str[0] ? rl->env_mode_str : NULL;
-        if (!rlens_apply_env_policy(engine, mode_s, true, err, sizeof(err))) {
+        char saved_mode[32];
+        saved_mode[0] = '\0';
+        if (rl->env_mode_str[0]) {
+            snprintf(saved_mode, sizeof(saved_mode), "%s", rl->env_mode_str);
+        }
+        if (!rlens_apply_env_policy(engine, saved_mode[0] ? saved_mode : NULL,
+                                    true, err, sizeof(err))) {
             rl->cfg.mode = K3_RLENS_OFF;
             rl->cfg.r1_qd = 0u;
             rlens_log_effective(engine, " (reconnect)", "reselect_failed_off");
