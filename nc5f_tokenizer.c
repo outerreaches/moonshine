@@ -3,6 +3,8 @@
 #endif
 #include "nc5f_tokenizer.h"
 
+#include "nc5f_architecture.h"
+
 #include "k3_json.h"
 
 #include <unicode/uregex.h>
@@ -1033,7 +1035,7 @@ static bool encode_content_with_sep(const nc5f_tokenizer    *tok,
         const uint16_t *base = options->image_embds ? options->image_embds[idx] : NULL;
         for (uint32_t j = 0u; j < n_vis; ++j) {
             if (!ergo_token_buffer_push(out, NC5F_TOKEN_IMG) ||
-                !embd_ovr_push(ob, base ? (base + (size_t)j * 5632u) : NULL)) {
+                !embd_ovr_push(ob, base ? (base + (size_t)j * (size_t)NC5F_HIDDEN_SIZE) : NULL)) {
                 return fail(error, error_size, "OOM pushing vision tokens");
             }
         }

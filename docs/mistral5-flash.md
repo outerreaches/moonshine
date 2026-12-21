@@ -106,8 +106,8 @@ python3 tools/nc5f_extract_static.py \
 - **Memory & cache tuning flags:** `--disk-embed` keeps `token_embd.weight` file-backed via `pread()` (`-1.50 GiB` GTT on Nano / `-2.50 GiB` on Flash); `--half-life <N>` tunes Global DLFU decay half-life (default `32`, `16` recommended on tight caches); `--per-layer-dlfu` switches to per-layer DLFU; `--mtp-draft-q4` enables a draft-only symmetric `Q4_32` shadow of `output_head` (`~432 MiB` on Nano, `s_pair[256]` 1-lookup LDS LUT + 3-way prefetch cuts `K=2` draft `18.9 → 11.4 ms`, strictly quality-neutral since trunk verification still uses `Q8_128`).
 - **Lossless speculative rejection sampling (`temperature > 0`):** enabled automatically whenever `--mtp` and `--mtp-k > 0` are active; preserves the exact `(temperature, top_k, top_p)` target distribution via Leviathan/Chen rejection sampling with GPU threshold logit compaction (`< 0.3 ms`/step).
 - **Multi-turn GDP + DSA KV prefix reuse:** enabled by default (disable with `--no-prefix-reuse`), using `62.89 MiB` VRAM for a rolling prompt-boundary checkpoint across all 40 GDP layers + MTP state. Reuses the full conversation prefix with `0` copy when live state matches, or restores the prompt-boundary checkpoint in `~0.3 ms` even when the client strips prior `reasoning_content`, reporting `usage.prompt_tokens_details.cached_tokens`.
-- **Native Pixtral vision (`--mmproj <path>`):** accepts OpenAI `image_url` content parts with `data:image/...;base64,...` payloads (fail-closed: remote HTTP/file URLs are rejected with HTTP 400).
-- **Endpoints:** `GET /health` (ready, phase, `vision`, `prefix_reuse`, `total_cached_tokens`, cache hit%, `vm_rss_gib`, `vm_swap_kib`), `GET /v1/models`, `OPTIONS *` (CORS), `POST /v1/chat/completions` (streaming SSE with `: keepalive` & client-disconnect cancellation, non-streaming JSON, `reasoning_content`, native `tool_calls`, multimodal `image_url`, `reasoning_effort` = `low`/`high`/`max`, optional `response_format` `json_schema`, stop sequences, Bearer auth via `--api-key`).
+- **Native Pixtral vision (`--mmproj <path>` + optional `--mmproj-stream`):** accepts OpenAI `image_url` content parts with `data:image/...;base64,...` payloads (fail-closed: remote HTTP/file URLs are rejected with HTTP 400). Adding `--mmproj-stream` validates all 277 tensors at startup with `0 B` permanent GPU memory, streams the 30 BF16 ViT blocks on demand through a single `104 MiB` GPU slab overlapped with background `pread()` (`memcmp == 0` bit-exact vs resident `--mmproj`), and frees all temporary weight/scratch allocations before returning — preserving 100% of expert cache slots on memory-constrained nodes.
+- **Endpoints:** `GET /health` (ready, phase, `vision`, `vision_stream`, `prefix_reuse`, `total_cached_tokens`, cache hit%, `vm_rss_gib`, `vm_swap_kib`), `GET /v1/models`, `OPTIONS *` (CORS), `POST /v1/chat/completions` (streaming SSE with `: keepalive` & client-disconnect cancellation, non-streaming JSON, `reasoning_content`, native `tool_calls`, multimodal `image_url`, `reasoning_effort` = `low`/`high`/`max`, optional `response_format` `json_schema`, stop sequences, Bearer auth via `--api-key`).
 - See [moonshine-nc5f.service.example](moonshine-nc5f.service.example) for a guarded `systemd` unit template (`MemorySwapMax=0`, `LimitMEMLOCK=infinity`, `KillSignal=SIGINT`).
 
 ---
@@ -152,14 +152,14 @@ Key exactness gates:
 
 ## 6. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) — Summary & Handheld Guide
 
-`make nc5n` compiles the same engine with `-DNC5F_VARIANT_NANO=1`, producing `tools/nc5n_server`, `tools/nc5n_bench`, `tools/transcode_nc5n_mzg2_layer`, and `tests/test_nc5n_architecture` for **Mistral 5 Nano (95B total / 7B active)**.
+`make nc5n` compiles the same engine with `-DNC5F_VARIANT_NANO=1`, producing `tools/nc5n_server`, `tools/nc5n_bench`, `tools/transcode_nc5n_mzg2_layer`, `tests/test_nc5n_architecture`, and `tests/test_nc5n_vision` for **Mistral 5 Nano (95B total / 7B active)**.
 
 > For the complete **Lenovo Legion Go S and compatible 32 GB / 24 GiB GTT `gfx1103` handheld setup** — including Linux/SteamOS `24 GiB` GTT + `amdgpu.cwsr_enable=0` GRUB tuning, memory ledger, `systemd --user` template, and operational gotchas — see the dedicated **[docs/handheld-gfx1103.md](handheld-gfx1103.md)** guide.
 
 ### 6.1 Pinned Nano Model Contract
 - **Source checkpoint:** `1,048` tensors (`54.022 GiB` payload: `992` static tensors `9.397 GiB` + `56` routed MXFP4 tensors `44.625 GiB`).
 - **Topology (`40` layers):** `32` GDP layers (`4` dense at `0, 1, 38, 39`, `8` no-FFN at `2, 6, 11, 16, 21, 26, 31, 35`, `20` GDP+MoE; `24` heads, `state=128`, `d_v=64`, `r=3`, no `decay_min` clamp) + `8` DSA+MoE layers (`3, 7, 12, 17, 22, 27, 32, 36`; `16` Q / `1` KV, `head_dim=256`, `4`-head Lightning Indexer `top_k=2048`), `d_model=3072`, `3` HC streams.
-- **MoE (`28` layers × `512` routed experts = `14,336` total):** `top_k=10`, `768 → 4096 → 768` (`ReLU²` clamp `16`, `router_bias_space="score"`), **`3.1875 MiB`/expert** (`204` exact `16 KiB` tiles, `26` MZG2 grid blocks). Verified MZG2 store occupies `40.626 GiB` (`-8.96%`, `0` raw tiles); combined with static-only GGUF (`9.415 GiB`) and companion `blk.40` MTP (`4.762 GiB`, with `ffn_pre_exp_norm`), the complete deployed store fits in **`54.803 GiB`**.
+- **MoE (`28` layers × `512` routed experts = `14,336` total):** `top_k=10`, `768 → 4096 → 768` (`ReLU²` clamp `16`, `router_bias_space="score"`), **`3.1875 MiB`/expert** (`204` exact `16 KiB` tiles, `26` MZG2 grid blocks). Verified MZG2 store occupies `40.626 GiB` (`-8.96%`, `0` raw tiles); combined with static-only GGUF (`9.415 GiB`), companion `blk.40` MTP (`4.762 GiB`, with `ffn_pre_exp_norm`), and optional Pixtral BF16 `mmproj` (`3.144 GiB`, `2048 → 3072 → 3072` projector), the complete deployed store fits in **`57.947 GiB`** (`54.803 GiB` text-only).
 - **SteamOS / tight `RLIMIT_MEMLOCK` compatibility:** `k3_io_uring.c` automatically falls back from `IORING_OP_READ_FIXED` to `IORING_OP_READ` when `IORING_REGISTER_BUFFERS` returns `ENOMEM`/`EPERM` (e.g., SteamOS `8 MiB` memlock limit).
 
 ### 6.2 Build & Serve on `gfx1103` (32 GB / 24 GiB GTT Handheld)
@@ -175,6 +175,8 @@ HSA_ENABLE_SDMA=0 GPU_MAX_HW_QUEUES=1 HSA_XNACK=0 ./tools/nc5n_server \
   --mtp /path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf \
   --mtp-k 2 \
   --mtp-draft-q4 \
+  --mmproj /path/to/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf \
+  --mmproj-stream \
   --static-q8 \
   --disk-embed \
   --slots 151 \
@@ -201,4 +203,5 @@ Includes RDNA3 `v_dot2_f32_bf16` MXFP4 1-lookup `pair[256]` LDS LUT kernels (`w8
 | `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`16K` real**) | **`68.31 t/s`** (`239.86 s`) | **`25.07 t/s`** (**`24.90`** steady) | `95.09%` hit, `95.5%` acc (`dft=13.3 ms`) | `21.74 GiB` GTT, `40 W`, `KERNEL_LOG = CLEAN` |
 | `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`64K` / `128K` probes**) | **`59.10` / `55.83 t/s`** (`512t`) | **`18.70` / `17.86 t/s`** (`ver-io = 65.2 / 69.0 ms`) | `87.1%` / `88.1%` hit, `73.1%` / `68.5%` acc | `21.72 GiB` GTT, `VmSwap = 0`, `KERNEL_LOG = CLEAN` |
 | **`nc5n_server` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, live 6/6 SSE E2E)** | **`59.6 t/s`** (`3,101t` `>2K` DSA); **`24.5×` TTFT** (`18.35→0.75s` prefix reuse) | **`21.07 t/s`** math, **`17.51 t/s`** `T=0.6`, **`19.74 t/s`** tools, **`20.72 t/s`** reuse | `81.7–91.3%` hit, `55.3–82.6%` acc; exact `'ORION-7741'` `>2K` needle | `5.69 s` load, **`21.75 GiB` GTT**, `64.0 °C`, `VmSwap = 0`, `KERNEL_LOG = CLEAN` |
+| **`nc5n_server` + `--mmproj-stream` (live BF16 Pixtral vision, `0 B` idle VRAM)** | `1.59 s` ViT + `48.8 t/s` (`640×320`); `11.43 s` ViT + **`70.2 t/s`** (`1280×800`) | **`20.46 t/s`** (`640×320`), **`16.87 t/s`** (`1280×800`), **`19.59 t/s`** post-vision reuse | `bit_exact=YES` (`memcmp == 0` vs resident), `60.4–84.1%` acc | `0.000 s` vis init, **`22.25–22.52 GiB` peak → `22.02 GiB` idle**, `VmSwap = 0`, `BOOT_KLOG = CLEAN` |
 | `nc5n_bench` (`ctx=16384`, `slots=184` headless ceiling, ref) | `62.71 t/s` (`46t`) | `15.30` / `17.93` / `17.54` (`17.81` steady) t/s (`K=0/1/2`) | `95.9%` of `102.9 GB/s` roofline | `22.93 GiB` GTT, `40/40` exact |

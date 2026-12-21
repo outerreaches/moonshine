@@ -60,6 +60,7 @@ double elapsed_s(struct timespec a, struct timespec b)
 struct ServerConfig {
     nc5f_worker_config worker;
     const char        *mmproj_path;
+    bool               mmproj_stream;
     const char        *host;
     const char        *api_key;
     const char        *model_id;
@@ -863,6 +864,7 @@ void handle_health(int fd, ServerState *st)
         "\"mtp\":%s,"
         "\"mtp_k\":%u,"
         "\"vision\":%s,"
+        "\"vision_stream\":%s,"
         "\"prefix_reuse\":%s,"
         "\"shortcut_prefetch\":%s,"
         "\"requests_served\":%llu,"
@@ -890,6 +892,7 @@ void handle_health(int fd, ServerState *st)
         nc5f_worker_has_mtp(st->worker) ? "true" : "false",
         st->cfg.mtp_k,
         st->vision ? "true" : "false",
+        (st->vision && nc5f_vision_is_streamed(st->vision)) ? "true" : "false",
         st->cfg.prefix_reuse ? "true" : "false",
         st->cfg.worker.shortcut_prefetch ? "true" : "false",
         (unsigned long long)reqs,
@@ -1378,6 +1381,7 @@ void print_usage(const char *prog)
             "  --mtp <path>               blk.52 MTP GGUF path\n"
             "  --mtp-k <0..3>             MTP draft length for greedy & lossless sampling (default 2 with --mtp)\n"
             "  --mmproj <path>            Optional Pixtral mmproj BF16 GGUF for native image_url vision\n"
+            "  --mmproj-stream            Stream ViT layers on-demand from disk/page-cache (0 GiB idle VRAM, bit-exact BF16)\n"
             "  --no-prefix-reuse          Disable multi-turn GDP + DSA KV prefix reuse\n"
             "  --slots <N>                Expert cache slots per layer (default %u)\n"
             "  --ctx <N>                  DSA context window (default 16384)\n"
@@ -1426,6 +1430,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--drive0-pct") == 0 && i + 1 < argc) cfg.worker.drive0_pct = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) cfg.worker.mtp_gguf_path = argv[++i];
         else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) cfg.mmproj_path = argv[++i];
+        else if (strcmp(argv[i], "--mmproj-stream") == 0) cfg.mmproj_stream = true;
         else if (strcmp(argv[i], "--no-prefix-reuse") == 0) cfg.prefix_reuse = false;
         else if (strcmp(argv[i], "--mtp-k") == 0 && i + 1 < argc) { cfg.mtp_k = (uint32_t)strtoul(argv[++i], NULL, 10); cfg.mtp_k_set = true; }
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) cfg.worker.slots_per_layer = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -1500,14 +1505,17 @@ int main(int argc, char **argv)
     if (cfg.mmproj_path && cfg.mmproj_path[0]) {
         struct timespec vt0, vt1;
         clock_gettime(CLOCK_MONOTONIC, &vt0);
-        if (!nc5f_vision_create(&st.vision, cfg.mmproj_path, err, sizeof err)) {
+        if (!nc5f_vision_create_ex(&st.vision, cfg.mmproj_path, cfg.mmproj_stream, err, sizeof err)) {
             fprintf(stderr, "[ERROR] vision encoder load failed: %s\n", err);
             nc5f_worker_destroy(st.worker);
             nc5f_tokenizer_destroy(st.tok);
             return 1;
         }
         clock_gettime(CLOCK_MONOTONIC, &vt1);
-        fprintf(stderr, "[INIT] loaded Pixtral vision encoder in %.2fs\n", elapsed_s(vt0, vt1));
+        fprintf(stderr, "[INIT] %s Pixtral vision encoder in %.2fs%s\n",
+                cfg.mmproj_stream ? "indexed layer-streamed" : "loaded",
+                elapsed_s(vt0, vt1),
+                cfg.mmproj_stream ? " (0 B permanent VRAM)" : "");
     }
 
     snprintf(st.system_fingerprint, sizeof st.system_fingerprint,
@@ -1522,6 +1530,7 @@ int main(int argc, char **argv)
     if (lfd < 0) {
         fprintf(stderr, "[ERROR] bind/listen %s:%u failed: %s\n",
                 cfg.host, (unsigned)cfg.port, strerror(errno));
+        nc5f_vision_destroy(st.vision);
         nc5f_worker_destroy(st.worker);
         nc5f_tokenizer_destroy(st.tok);
         return 1;
@@ -1536,6 +1545,7 @@ int main(int argc, char **argv)
     if (pthread_create(&worker_tid, NULL, inference_worker_thread, &st) != 0) {
         fprintf(stderr, "[ERROR] pthread_create failed\n");
         close(lfd);
+        nc5f_vision_destroy(st.vision);
         nc5f_worker_destroy(st.worker);
         nc5f_tokenizer_destroy(st.tok);
         return 1;
@@ -1551,7 +1561,7 @@ int main(int argc, char **argv)
             cfg.worker.prefill_chunk_size,
             nc5f_worker_using_mzg2(st.worker) ? "ON" : "OFF",
             nc5f_worker_has_mtp(st.worker) ? "ON" : "OFF", cfg.mtp_k,
-            st.vision ? "ON" : "OFF",
+            st.vision ? (nc5f_vision_is_streamed(st.vision) ? "STREAM" : "ON") : "OFF",
             cfg.prefix_reuse ? "ON" : "OFF",
             cfg.worker.shortcut_prefetch ? "ON" : "OFF",
             (double)nc5f_worker_vm_rss_kib() / (1024.0 * 1024.0),

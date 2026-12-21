@@ -1955,7 +1955,7 @@ $(NC5N_DIR)/nc5f_architecture.o: nc5f_architecture.c nc5f_architecture.h nc5f_gg
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
 $(NC5N_DIR)/nc5f_spec_sample.o: nc5f_spec_sample.c nc5f_spec_sample.h | $(NC5N_DIR)
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
-$(NC5N_DIR)/nc5f_tokenizer.o: nc5f_tokenizer.c nc5f_tokenizer.h ergo_tokenizer.h k3_json.h | $(NC5N_DIR)
+$(NC5N_DIR)/nc5f_tokenizer.o: nc5f_tokenizer.c nc5f_tokenizer.h nc5f_architecture.h ergo_tokenizer.h k3_json.h | $(NC5N_DIR)
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
 $(NC5N_DIR)/ergo_openai.o: ergo_openai.c ergo_openai.h k3_json.h | $(NC5N_DIR)
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
@@ -2000,6 +2000,8 @@ $(NC5N_DIR)/transcode_nc5f_mzg2_layer.o: tools/transcode_nc5f_mzg2_layer.cu nc5f
 	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
 $(NC5N_DIR)/test_nc5f_architecture.o: tests/test_nc5f_architecture.c nc5f_architecture.h nc5f_gguf.h | $(NC5N_DIR)
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/test_nc5f_vision.o: tests/test_nc5f_vision.cu nc5f_vision.h nc5f_architecture.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
 
 tools/nc5n_bench: $(NC5N_DIR)/nc5f_bench.o $(NC5N_CORE_OBJS)
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas -lpthread -lm
@@ -2016,5 +2018,8 @@ tools/transcode_nc5n_mzg2_layer: $(NC5N_DIR)/transcode_nc5f_mzg2_layer.o $(NC5N_
 tests/test_nc5n_architecture: $(NC5N_DIR)/test_nc5f_architecture.o $(NC5N_DIR)/nc5f_architecture.o $(NC5N_DIR)/nc5f_gguf.o
 	$(CC) $(NC5N_CFLAGS) -o $@ $^ -lm
 
+tests/test_nc5n_vision: $(NC5N_DIR)/test_nc5f_vision.o $(NC5N_VISION_OBJS) $(NC5N_DIR)/nc5f_gguf.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas -lpthread -lm
+
 .PHONY: nc5n
-nc5n: tools/nc5n_server tools/nc5n_bench tools/transcode_nc5n_mzg2_layer tests/test_nc5n_architecture
+nc5n: tools/nc5n_server tools/nc5n_bench tools/transcode_nc5n_mzg2_layer tests/test_nc5n_architecture tests/test_nc5n_vision

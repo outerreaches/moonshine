@@ -16,6 +16,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -307,18 +308,59 @@ struct VisBlockWeights {
 
 } /* namespace */
 
+/* Contiguous 8 KiB-aligned GPU/host slab layout for one streamed ViT block (~104.02 MiB). */
+constexpr size_t kVisLnBytes     = kVisDim * sizeof(float);                  /* 8,192 B */
+constexpr size_t kVisAttnBytes   = kVisDim * kVisDim * sizeof(uint16_t);     /* 8,388,608 B */
+constexpr size_t kVisFfnBytes    = kVisFfnDim * kVisDim * sizeof(uint16_t);  /* 25,165,824 B */
+constexpr size_t kOffLn1         = 0u;
+constexpr size_t kOffLn2         = kOffLn1  + kVisLnBytes;
+constexpr size_t kOffQ           = kOffLn2  + kVisLnBytes;
+constexpr size_t kOffK           = kOffQ    + kVisAttnBytes;
+constexpr size_t kOffV           = kOffK    + kVisAttnBytes;
+constexpr size_t kOffOut         = kOffV    + kVisAttnBytes;
+constexpr size_t kOffGate        = kOffOut  + kVisAttnBytes;
+constexpr size_t kOffUp          = kOffGate + kVisFfnBytes;
+constexpr size_t kOffDown        = kOffUp   + kVisFfnBytes;
+constexpr size_t kBlkSlabBytes   = kOffDown + kVisFfnBytes;                  /* 109,068,288 B */
+
+struct VisBlockTensors {
+    const nc5f_gguf_tensor *ln1 = nullptr;
+    const nc5f_gguf_tensor *ln2 = nullptr;
+    const nc5f_gguf_tensor *attn_q = nullptr;
+    const nc5f_gguf_tensor *attn_k = nullptr;
+    const nc5f_gguf_tensor *attn_v = nullptr;
+    const nc5f_gguf_tensor *attn_out = nullptr;
+    const nc5f_gguf_tensor *ffn_gate = nullptr;
+    const nc5f_gguf_tensor *ffn_up = nullptr;
+    const nc5f_gguf_tensor *ffn_down = nullptr;
+};
+
 struct nc5f_vision {
+    bool            stream_layers = false;
+    bool            gm_open       = false;
+    nc5f_gguf_model gm{};
+
     hipStream_t     stream = nullptr;
     hipblasHandle_t blas   = nullptr;
 
+    /* Resident mode GPU weight pointers (NULL when stream_layers == true). */
     float          *patch_embd_w    = nullptr; /* [2048, 588] F32 */
     float          *pre_ln_w        = nullptr; /* [2048] F32 */
     float          *mm_input_norm_w = nullptr; /* [2048] F32 */
     float          *mm_patch_merger = nullptr; /* [2048, 8192] F32 */
-    uint16_t       *mm_1_w          = nullptr; /* [5632, 2048] BF16 */
-    uint16_t       *mm_2_w          = nullptr; /* [5632, 5632] BF16 */
+    uint16_t       *mm_1_w          = nullptr; /* [H, 2048] BF16 */
+    uint16_t       *mm_2_w          = nullptr; /* [H, H] BF16 */
     uint16_t        img_break_bf16[kVisProjDim]{};
     VisBlockWeights blk[kVisLayers];
+
+    /* Streamed mode GGUF tensor descriptors (validated fail-closed at create). */
+    const nc5f_gguf_tensor *t_patch_embd    = nullptr;
+    const nc5f_gguf_tensor *t_pre_ln        = nullptr;
+    const nc5f_gguf_tensor *t_mm_input_norm = nullptr;
+    const nc5f_gguf_tensor *t_mm_merger     = nullptr;
+    const nc5f_gguf_tensor *t_mm_1          = nullptr;
+    const nc5f_gguf_tensor *t_mm_2          = nullptr;
+    VisBlockTensors         blk_t[kVisLayers];
 
     /* Dynamic GPU scratch sized up to max_patches seen so far. */
     uint32_t  scratch_cap_patches = 0u;
@@ -333,8 +375,8 @@ struct nc5f_vision {
     uint16_t *d_up        = nullptr; /* [N, 6144] BF16 */
     float    *d_merge_in  = nullptr; /* [N/4, 8192] F32 */
     float    *d_merge_out = nullptr; /* [N/4, 2048] F32 */
-    uint16_t *d_proj_a    = nullptr; /* [N/4, 5632] BF16 */
-    uint16_t *d_proj_b    = nullptr; /* [N/4, 5632] BF16 */
+    uint16_t *d_proj_a    = nullptr; /* [N/4, H] BF16 */
+    uint16_t *d_proj_b    = nullptr; /* [N/4, H] BF16 */
     float    *d_scores_f32 = nullptr;
     uint16_t *d_probs_bf16 = nullptr;
     uint32_t  attn_q_chunk = 0u;
@@ -400,6 +442,86 @@ static bool ensure_scratch(nc5f_vision *v, uint32_t n_patches, char *error, size
     return true;
 }
 
+static bool find_checked_tensor(const nc5f_gguf_model   *gm,
+                                const char              *name,
+                                uint32_t                 expected_type,
+                                size_t                   expected_bytes,
+                                const nc5f_gguf_tensor **out_t,
+                                char                    *error,
+                                size_t                   error_size)
+{
+    const nc5f_gguf_tensor *t = nc5f_gguf_find_tensor(gm, name);
+    if (!t) {
+        set_err(error, error_size, "mmproj missing tensor: %s", name);
+        return false;
+    }
+    if (t->ggml_type != expected_type || t->byte_length != expected_bytes) {
+        set_err(error, error_size, "mmproj tensor %s mismatch (type=%u exp %u, bytes=%llu exp %zu)",
+                name, t->ggml_type, expected_type, (unsigned long long)t->byte_length, expected_bytes);
+        return false;
+    }
+    *out_t = t;
+    return true;
+}
+
+static bool read_block_to_host(const nc5f_gguf_model *gm,
+                               const VisBlockTensors &bt,
+                               uint8_t               *dst,
+                               char                  *error,
+                               size_t                 error_size)
+{
+    return nc5f_gguf_read_tensor(gm, bt.ln1,      dst + kOffLn1,  kVisLnBytes,   error, error_size) &&
+           nc5f_gguf_read_tensor(gm, bt.ln2,      dst + kOffLn2,  kVisLnBytes,   error, error_size) &&
+           nc5f_gguf_read_tensor(gm, bt.attn_q,   dst + kOffQ,    kVisAttnBytes, error, error_size) &&
+           nc5f_gguf_read_tensor(gm, bt.attn_k,   dst + kOffK,    kVisAttnBytes, error, error_size) &&
+           nc5f_gguf_read_tensor(gm, bt.attn_v,   dst + kOffV,    kVisAttnBytes, error, error_size) &&
+           nc5f_gguf_read_tensor(gm, bt.attn_out, dst + kOffOut,  kVisAttnBytes, error, error_size) &&
+           nc5f_gguf_read_tensor(gm, bt.ffn_gate, dst + kOffGate, kVisFfnBytes,  error, error_size) &&
+           nc5f_gguf_read_tensor(gm, bt.ffn_up,   dst + kOffUp,   kVisFfnBytes,  error, error_size) &&
+           nc5f_gguf_read_tensor(gm, bt.ffn_down, dst + kOffDown, kVisFfnBytes,  error, error_size);
+}
+
+static void bind_block_slab(VisBlockWeights &bw, uint8_t *base)
+{
+    bw.ln1      = reinterpret_cast<float *>(base + kOffLn1);
+    bw.ln2      = reinterpret_cast<float *>(base + kOffLn2);
+    bw.attn_q   = reinterpret_cast<uint16_t *>(base + kOffQ);
+    bw.attn_k   = reinterpret_cast<uint16_t *>(base + kOffK);
+    bw.attn_v   = reinterpret_cast<uint16_t *>(base + kOffV);
+    bw.attn_out = reinterpret_cast<uint16_t *>(base + kOffOut);
+    bw.ffn_gate = reinterpret_cast<uint16_t *>(base + kOffGate);
+    bw.ffn_up   = reinterpret_cast<uint16_t *>(base + kOffUp);
+    bw.ffn_down = reinterpret_cast<uint16_t *>(base + kOffDown);
+}
+
+static bool load_stream_gpu_tensor(const nc5f_gguf_model  *gm,
+                                   const nc5f_gguf_tensor *t,
+                                   void                  **out_dev,
+                                   void                   *host_scratch,
+                                   size_t                  scratch_cap,
+                                   hipStream_t             stream,
+                                   char                   *error,
+                                   size_t                  error_size)
+{
+    const size_t bytes = static_cast<size_t>(t->byte_length);
+    if (bytes > scratch_cap) {
+        set_err(error, error_size, "mmproj tensor %s exceeds scratch", t->name);
+        return false;
+    }
+    if (!nc5f_gguf_read_tensor(gm, t, host_scratch, bytes, error, error_size)) {
+        return false;
+    }
+    void *d = nullptr;
+    if (hipMalloc(&d, bytes) != hipSuccess ||
+        hipMemcpyAsync(d, host_scratch, bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
+        if (d) (void)hipFree(d);
+        set_err(error, error_size, "GPU alloc/copy failed for mmproj %s", t->name);
+        return false;
+    }
+    *out_dev = d;
+    return true;
+}
+
 static bool load_gpu_tensor(const nc5f_gguf_model *gm,
                             const char            *name,
                             uint32_t               expected_type,
@@ -410,14 +532,8 @@ static bool load_gpu_tensor(const nc5f_gguf_model *gm,
                             char                  *error,
                             size_t                 error_size)
 {
-    const nc5f_gguf_tensor *t = nc5f_gguf_find_tensor(gm, name);
-    if (!t) {
-        set_err(error, error_size, "mmproj missing tensor: %s", name);
-        return false;
-    }
-    if (t->ggml_type != expected_type || t->byte_length != expected_bytes) {
-        set_err(error, error_size, "mmproj tensor %s mismatch (type=%u exp %u, bytes=%llu exp %zu)",
-                name, t->ggml_type, expected_type, (unsigned long long)t->byte_length, expected_bytes);
+    const nc5f_gguf_tensor *t = nullptr;
+    if (!find_checked_tensor(gm, name, expected_type, expected_bytes, &t, error, error_size)) {
         return false;
     }
     if (expected_bytes > scratch_cap) {
@@ -479,10 +595,11 @@ static bool gemm_f32_tn(hipblasHandle_t blas,
                         C, static_cast<int>(N)) == HIPBLAS_STATUS_SUCCESS;
 }
 
-extern "C" bool nc5f_vision_create(nc5f_vision **out,
-                                   const char   *mmproj_gguf_path,
-                                   char         *error,
-                                   size_t        error_size)
+extern "C" bool nc5f_vision_create_ex(nc5f_vision **out,
+                                      const char   *mmproj_gguf_path,
+                                      bool          stream_layers,
+                                      char         *error,
+                                      size_t        error_size)
 {
     if (!out || !mmproj_gguf_path) {
         set_err(error, error_size, "invalid nc5f_vision_create args");
@@ -490,24 +607,84 @@ extern "C" bool nc5f_vision_create(nc5f_vision **out,
     }
     *out = nullptr;
 
-    nc5f_gguf_model gm;
-    memset(&gm, 0, sizeof gm);
-    const char *paths[1] = { mmproj_gguf_path };
-    if (!nc5f_gguf_open_files(&gm, paths, 1u, error, error_size)) {
-        return false;
-    }
-
     nc5f_vision *v = new (std::nothrow) nc5f_vision();
     if (!v) {
-        nc5f_gguf_close(&gm);
         set_err(error, error_size, "OOM allocating nc5f_vision");
         return false;
+    }
+    v->stream_layers = stream_layers;
+
+    const char *paths[1] = { mmproj_gguf_path };
+    if (!nc5f_gguf_open_files(&v->gm, paths, 1u, error, error_size)) {
+        delete v;
+        return false;
+    }
+    v->gm_open = true;
+
+    /* Validate & load tiny host img_break_bf16 [H] in both modes. */
+    {
+        const nc5f_gguf_tensor *tb = nullptr;
+        float h_break[kVisProjDim];
+        if (!find_checked_tensor(&v->gm, "v.token_embd.img_break", NC5F_GGML_TYPE_F32,
+                                 kVisProjDim * sizeof(float), &tb, error, error_size) ||
+            !nc5f_gguf_read_tensor(&v->gm, tb, h_break, sizeof h_break, error, error_size)) {
+            nc5f_vision_destroy(v);
+            return false;
+        }
+        for (uint32_t i = 0u; i < kVisProjDim; ++i) {
+            v->img_break_bf16[i] = host_f32_to_bf16_rne(h_break[i]);
+        }
+    }
+
+    if (stream_layers) {
+        /* Fail-closed validate all 277 tensors up front with ZERO GPU allocation! */
+        bool ok =
+            find_checked_tensor(&v->gm, "v.patch_embd.weight", NC5F_GGML_TYPE_F32,
+                                kVisDim * kVisPatchIn * sizeof(float), &v->t_patch_embd, error, error_size) &&
+            find_checked_tensor(&v->gm, "v.pre_ln.weight", NC5F_GGML_TYPE_F32,
+                                kVisDim * sizeof(float), &v->t_pre_ln, error, error_size) &&
+            find_checked_tensor(&v->gm, "mm.input_norm.weight", NC5F_GGML_TYPE_F32,
+                                kVisDim * sizeof(float), &v->t_mm_input_norm, error, error_size) &&
+            find_checked_tensor(&v->gm, "mm.patch_merger.weight", NC5F_GGML_TYPE_F32,
+                                kVisDim * kVisMergeIn * sizeof(float), &v->t_mm_merger, error, error_size) &&
+            find_checked_tensor(&v->gm, "mm.1.weight", NC5F_GGML_TYPE_BF16,
+                                kVisProjDim * kVisDim * sizeof(uint16_t), &v->t_mm_1, error, error_size) &&
+            find_checked_tensor(&v->gm, "mm.2.weight", NC5F_GGML_TYPE_BF16,
+                                kVisProjDim * kVisProjDim * sizeof(uint16_t), &v->t_mm_2, error, error_size);
+
+        for (uint32_t l = 0u; ok && l < kVisLayers; ++l) {
+            char n[64];
+            VisBlockTensors &bt = v->blk_t[l];
+            snprintf(n, sizeof n, "v.blk.%u.ln1.weight", l);
+            ok = ok && find_checked_tensor(&v->gm, n, NC5F_GGML_TYPE_F32, kVisLnBytes, &bt.ln1, error, error_size);
+            snprintf(n, sizeof n, "v.blk.%u.ln2.weight", l);
+            ok = ok && find_checked_tensor(&v->gm, n, NC5F_GGML_TYPE_F32, kVisLnBytes, &bt.ln2, error, error_size);
+            snprintf(n, sizeof n, "v.blk.%u.attn_q.weight", l);
+            ok = ok && find_checked_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisAttnBytes, &bt.attn_q, error, error_size);
+            snprintf(n, sizeof n, "v.blk.%u.attn_k.weight", l);
+            ok = ok && find_checked_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisAttnBytes, &bt.attn_k, error, error_size);
+            snprintf(n, sizeof n, "v.blk.%u.attn_v.weight", l);
+            ok = ok && find_checked_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisAttnBytes, &bt.attn_v, error, error_size);
+            snprintf(n, sizeof n, "v.blk.%u.attn_out.weight", l);
+            ok = ok && find_checked_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisAttnBytes, &bt.attn_out, error, error_size);
+            snprintf(n, sizeof n, "v.blk.%u.ffn_gate.weight", l);
+            ok = ok && find_checked_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisFfnBytes, &bt.ffn_gate, error, error_size);
+            snprintf(n, sizeof n, "v.blk.%u.ffn_up.weight", l);
+            ok = ok && find_checked_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisFfnBytes, &bt.ffn_up, error, error_size);
+            snprintf(n, sizeof n, "v.blk.%u.ffn_down.weight", l);
+            ok = ok && find_checked_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisFfnBytes, &bt.ffn_down, error, error_size);
+        }
+        if (!ok) {
+            nc5f_vision_destroy(v);
+            return false;
+        }
+        *out = v;
+        return true;
     }
 
     if (hipStreamCreate(&v->stream) != hipSuccess ||
         hipblasCreate(&v->blas) != HIPBLAS_STATUS_SUCCESS ||
         hipblasSetStream(v->blas, v->stream) != HIPBLAS_STATUS_SUCCESS) {
-        nc5f_gguf_close(&gm);
         nc5f_vision_destroy(v);
         set_err(error, error_size, "hipStream/hipBLAS create failed for vision");
         return false;
@@ -516,66 +693,51 @@ extern "C" bool nc5f_vision_create(nc5f_vision **out,
     const size_t kScratch = 80u * 1024u * 1024u;
     void *hbuf = malloc(kScratch);
     if (!hbuf) {
-        nc5f_gguf_close(&gm);
         nc5f_vision_destroy(v);
         set_err(error, error_size, "OOM allocating mmproj load scratch");
         return false;
     }
 
     bool ok =
-        load_gpu_tensor(&gm, "v.patch_embd.weight", NC5F_GGML_TYPE_F32,
+        load_gpu_tensor(&v->gm, "v.patch_embd.weight", NC5F_GGML_TYPE_F32,
                         kVisDim * kVisPatchIn * sizeof(float), (void **)&v->patch_embd_w, hbuf, kScratch, error, error_size) &&
-        load_gpu_tensor(&gm, "v.pre_ln.weight", NC5F_GGML_TYPE_F32,
+        load_gpu_tensor(&v->gm, "v.pre_ln.weight", NC5F_GGML_TYPE_F32,
                         kVisDim * sizeof(float), (void **)&v->pre_ln_w, hbuf, kScratch, error, error_size) &&
-        load_gpu_tensor(&gm, "mm.input_norm.weight", NC5F_GGML_TYPE_F32,
+        load_gpu_tensor(&v->gm, "mm.input_norm.weight", NC5F_GGML_TYPE_F32,
                         kVisDim * sizeof(float), (void **)&v->mm_input_norm_w, hbuf, kScratch, error, error_size) &&
-        load_gpu_tensor(&gm, "mm.patch_merger.weight", NC5F_GGML_TYPE_F32,
+        load_gpu_tensor(&v->gm, "mm.patch_merger.weight", NC5F_GGML_TYPE_F32,
                         kVisDim * kVisMergeIn * sizeof(float), (void **)&v->mm_patch_merger, hbuf, kScratch, error, error_size) &&
-        load_gpu_tensor(&gm, "mm.1.weight", NC5F_GGML_TYPE_BF16,
+        load_gpu_tensor(&v->gm, "mm.1.weight", NC5F_GGML_TYPE_BF16,
                         kVisProjDim * kVisDim * sizeof(uint16_t), (void **)&v->mm_1_w, hbuf, kScratch, error, error_size) &&
-        load_gpu_tensor(&gm, "mm.2.weight", NC5F_GGML_TYPE_BF16,
+        load_gpu_tensor(&v->gm, "mm.2.weight", NC5F_GGML_TYPE_BF16,
                         kVisProjDim * kVisProjDim * sizeof(uint16_t), (void **)&v->mm_2_w, hbuf, kScratch, error, error_size);
-
-    /* Load v.token_embd.img_break [5632] F32 -> host BF16 */
-    if (ok) {
-        const nc5f_gguf_tensor *tb = nc5f_gguf_find_tensor(&gm, "v.token_embd.img_break");
-        if (!tb || tb->ggml_type != NC5F_GGML_TYPE_F32 || tb->byte_length != kVisProjDim * sizeof(float) ||
-            !nc5f_gguf_read_tensor(&gm, tb, hbuf, tb->byte_length, error, error_size)) {
-            if (!error[0]) set_err(error, error_size, "mmproj missing/invalid v.token_embd.img_break");
-            ok = false;
-        } else {
-            const float *f = static_cast<const float *>(hbuf);
-            for (uint32_t i = 0u; i < kVisProjDim; ++i) {
-                v->img_break_bf16[i] = host_f32_to_bf16_rne(f[i]);
-            }
-        }
-    }
 
     for (uint32_t l = 0u; ok && l < kVisLayers; ++l) {
         char n[64];
         VisBlockWeights &b = v->blk[l];
         snprintf(n, sizeof n, "v.blk.%u.ln1.weight", l);
-        ok = ok && load_gpu_tensor(&gm, n, NC5F_GGML_TYPE_F32, kVisDim * sizeof(float), (void **)&b.ln1, hbuf, kScratch, error, error_size);
+        ok = ok && load_gpu_tensor(&v->gm, n, NC5F_GGML_TYPE_F32, kVisLnBytes, (void **)&b.ln1, hbuf, kScratch, error, error_size);
         snprintf(n, sizeof n, "v.blk.%u.ln2.weight", l);
-        ok = ok && load_gpu_tensor(&gm, n, NC5F_GGML_TYPE_F32, kVisDim * sizeof(float), (void **)&b.ln2, hbuf, kScratch, error, error_size);
+        ok = ok && load_gpu_tensor(&v->gm, n, NC5F_GGML_TYPE_F32, kVisLnBytes, (void **)&b.ln2, hbuf, kScratch, error, error_size);
         snprintf(n, sizeof n, "v.blk.%u.attn_q.weight", l);
-        ok = ok && load_gpu_tensor(&gm, n, NC5F_GGML_TYPE_BF16, kVisDim * kVisDim * sizeof(uint16_t), (void **)&b.attn_q, hbuf, kScratch, error, error_size);
+        ok = ok && load_gpu_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisAttnBytes, (void **)&b.attn_q, hbuf, kScratch, error, error_size);
         snprintf(n, sizeof n, "v.blk.%u.attn_k.weight", l);
-        ok = ok && load_gpu_tensor(&gm, n, NC5F_GGML_TYPE_BF16, kVisDim * kVisDim * sizeof(uint16_t), (void **)&b.attn_k, hbuf, kScratch, error, error_size);
+        ok = ok && load_gpu_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisAttnBytes, (void **)&b.attn_k, hbuf, kScratch, error, error_size);
         snprintf(n, sizeof n, "v.blk.%u.attn_v.weight", l);
-        ok = ok && load_gpu_tensor(&gm, n, NC5F_GGML_TYPE_BF16, kVisDim * kVisDim * sizeof(uint16_t), (void **)&b.attn_v, hbuf, kScratch, error, error_size);
+        ok = ok && load_gpu_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisAttnBytes, (void **)&b.attn_v, hbuf, kScratch, error, error_size);
         snprintf(n, sizeof n, "v.blk.%u.attn_out.weight", l);
-        ok = ok && load_gpu_tensor(&gm, n, NC5F_GGML_TYPE_BF16, kVisDim * kVisDim * sizeof(uint16_t), (void **)&b.attn_out, hbuf, kScratch, error, error_size);
+        ok = ok && load_gpu_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisAttnBytes, (void **)&b.attn_out, hbuf, kScratch, error, error_size);
         snprintf(n, sizeof n, "v.blk.%u.ffn_gate.weight", l);
-        ok = ok && load_gpu_tensor(&gm, n, NC5F_GGML_TYPE_BF16, kVisFfnDim * kVisDim * sizeof(uint16_t), (void **)&b.ffn_gate, hbuf, kScratch, error, error_size);
+        ok = ok && load_gpu_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisFfnBytes, (void **)&b.ffn_gate, hbuf, kScratch, error, error_size);
         snprintf(n, sizeof n, "v.blk.%u.ffn_up.weight", l);
-        ok = ok && load_gpu_tensor(&gm, n, NC5F_GGML_TYPE_BF16, kVisFfnDim * kVisDim * sizeof(uint16_t), (void **)&b.ffn_up, hbuf, kScratch, error, error_size);
+        ok = ok && load_gpu_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisFfnBytes, (void **)&b.ffn_up, hbuf, kScratch, error, error_size);
         snprintf(n, sizeof n, "v.blk.%u.ffn_down.weight", l);
-        ok = ok && load_gpu_tensor(&gm, n, NC5F_GGML_TYPE_BF16, kVisDim * kVisFfnDim * sizeof(uint16_t), (void **)&b.ffn_down, hbuf, kScratch, error, error_size);
+        ok = ok && load_gpu_tensor(&v->gm, n, NC5F_GGML_TYPE_BF16, kVisFfnBytes, (void **)&b.ffn_down, hbuf, kScratch, error, error_size);
     }
 
     free(hbuf);
-    nc5f_gguf_close(&gm);
+    nc5f_gguf_close(&v->gm);
+    v->gm_open = false;
 
     if (!ok) {
         nc5f_vision_destroy(v);
@@ -583,6 +745,19 @@ extern "C" bool nc5f_vision_create(nc5f_vision **out,
     }
     *out = v;
     return true;
+}
+
+extern "C" bool nc5f_vision_create(nc5f_vision **out,
+                                   const char   *mmproj_gguf_path,
+                                   char         *error,
+                                   size_t        error_size)
+{
+    return nc5f_vision_create_ex(out, mmproj_gguf_path, false, error, error_size);
+}
+
+extern "C" bool nc5f_vision_is_streamed(const nc5f_vision *v)
+{
+    return v ? v->stream_layers : false;
 }
 
 extern "C" void nc5f_vision_destroy(nc5f_vision *v)
@@ -609,6 +784,10 @@ extern "C" void nc5f_vision_destroy(nc5f_vision *v)
     }
     if (v->blas) (void)hipblasDestroy(v->blas);
     if (v->stream) (void)hipStreamDestroy(v->stream);
+    if (v->gm_open) {
+        nc5f_gguf_close(&v->gm);
+        v->gm_open = false;
+    }
     delete v;
 }
 
@@ -714,6 +893,86 @@ static void pixtral_preprocess_rgb(const uint8_t     *rgb,
     }
 }
 
+static bool run_vit_block(nc5f_vision           *v,
+                          uint32_t               l,
+                          const VisBlockWeights &b,
+                          uint32_t               n_patches,
+                          uint32_t               n_px,
+                          char                  *error,
+                          size_t                 error_size)
+{
+    hipStream_t s = v->stream;
+    const uint64_t n_dim_elems = static_cast<uint64_t>(n_patches) * kVisDim;
+    const uint64_t n_ffn_elems = static_cast<uint64_t>(n_patches) * kVisFfnDim;
+
+    vis_rmsnorm_f32_to_bf16_kernel<<<n_patches, 256, 0, s>>>(v->d_norm_bf16, v->d_x_f32, b.ln1, kVisDim, kVisEps);
+    if (!gemm_bf16_tn(v->blas, v->d_q, v->d_norm_bf16, b.attn_q, n_patches, kVisDim, kVisDim) ||
+        !gemm_bf16_tn(v->blas, v->d_k, v->d_norm_bf16, b.attn_k, n_patches, kVisDim, kVisDim) ||
+        !gemm_bf16_tn(v->blas, v->d_v, v->d_norm_bf16, b.attn_v, n_patches, kVisDim, kVisDim)) {
+        set_err(error, error_size, "vision QKV GEMM failed L%u", l);
+        return false;
+    }
+    vis_rope_2d_bf16_kernel<<<dim3(n_patches, kVisHeads), kVisHeadDim / 2u, 0, s>>>(v->d_q, n_patches, n_px, kVisRopeTheta);
+    vis_rope_2d_bf16_kernel<<<dim3(n_patches, kVisHeads), kVisHeadDim / 2u, 0, s>>>(v->d_k, n_patches, n_px, kVisRopeTheta);
+    {
+        const float attn_scale = 0.08838834764831845f; /* 1 / sqrt(128) */
+        const float one = 1.0f, zero = 0.0f;
+        const uint32_t q_step = v->attn_q_chunk;
+        for (uint32_t q0 = 0u; q0 < n_patches; q0 += q_step) {
+            const uint32_t qc = ((n_patches - q0) < q_step) ? (n_patches - q0) : q_step;
+            const uint16_t *q_ptr = v->d_q + static_cast<size_t>(q0) * kVisDim;
+            uint16_t       *o_ptr = v->d_attn_out + static_cast<size_t>(q0) * kVisDim;
+            const long long stride_s = static_cast<long long>(qc) * n_patches;
+            if (hipblasGemmStridedBatchedEx(
+                    v->blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                    static_cast<int>(n_patches), static_cast<int>(qc), static_cast<int>(kVisHeadDim),
+                    &attn_scale,
+                    v->d_k, HIP_R_16BF, static_cast<int>(kVisDim), static_cast<long long>(kVisHeadDim),
+                    q_ptr,  HIP_R_16BF, static_cast<int>(kVisDim), static_cast<long long>(kVisHeadDim),
+                    &zero,
+                    v->d_scores_f32, HIP_R_32F, static_cast<int>(n_patches), stride_s,
+                    static_cast<int>(kVisHeads),
+                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) {
+                set_err(error, error_size, "vision attn QK GEMM failed L%u", l);
+                return false;
+            }
+            vis_softmax_f32_to_bf16_kernel<<<kVisHeads * qc, 256, 0, s>>>(v->d_probs_bf16, v->d_scores_f32, n_patches);
+            if (hipblasGemmStridedBatchedEx(
+                    v->blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                    static_cast<int>(kVisHeadDim), static_cast<int>(qc), static_cast<int>(n_patches),
+                    &one,
+                    v->d_v,          HIP_R_16BF, static_cast<int>(kVisDim),    static_cast<long long>(kVisHeadDim),
+                    v->d_probs_bf16, HIP_R_16BF, static_cast<int>(n_patches),  stride_s,
+                    &zero,
+                    o_ptr,           HIP_R_16BF, static_cast<int>(kVisDim),    static_cast<long long>(kVisHeadDim),
+                    static_cast<int>(kVisHeads),
+                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) {
+                set_err(error, error_size, "vision attn PV GEMM failed L%u", l);
+                return false;
+            }
+        }
+    }
+    if (!gemm_bf16_tn(v->blas, v->d_norm_bf16, v->d_attn_out, b.attn_out, n_patches, kVisDim, kVisDim)) {
+        set_err(error, error_size, "vision attn_out GEMM failed L%u", l);
+        return false;
+    }
+    vis_add_f32_bf16_kernel<<<static_cast<uint32_t>((n_dim_elems + 255u) / 256u), 256, 0, s>>>(v->d_x_f32, v->d_norm_bf16, n_dim_elems);
+
+    vis_rmsnorm_f32_to_bf16_kernel<<<n_patches, 256, 0, s>>>(v->d_norm_bf16, v->d_x_f32, b.ln2, kVisDim, kVisEps);
+    if (!gemm_bf16_tn(v->blas, v->d_gate, v->d_norm_bf16, b.ffn_gate, n_patches, kVisFfnDim, kVisDim) ||
+        !gemm_bf16_tn(v->blas, v->d_up,   v->d_norm_bf16, b.ffn_up,   n_patches, kVisFfnDim, kVisDim)) {
+        set_err(error, error_size, "vision FFN gate/up GEMM failed L%u", l);
+        return false;
+    }
+    vis_swiglu_bf16_kernel<<<static_cast<uint32_t>((n_ffn_elems + 255u) / 256u), 256, 0, s>>>(v->d_gate, v->d_gate, v->d_up, n_ffn_elems);
+    if (!gemm_bf16_tn(v->blas, v->d_norm_bf16, v->d_gate, b.ffn_down, n_patches, kVisDim, kVisFfnDim)) {
+        set_err(error, error_size, "vision FFN down GEMM failed L%u", l);
+        return false;
+    }
+    vis_add_f32_bf16_kernel<<<static_cast<uint32_t>((n_dim_elems + 255u) / 256u), 256, 0, s>>>(v->d_x_f32, v->d_norm_bf16, n_dim_elems);
+    return true;
+}
+
 extern "C" bool nc5f_vision_encode_rgb(nc5f_vision        *v,
                                        const uint8_t      *rgb,
                                        int                 width,
@@ -743,124 +1002,187 @@ extern "C" bool nc5f_vision_encode_rgb(nc5f_vision        *v,
     const uint32_t p_y = n_py / kVisMerge;
     const uint32_t m_cells = p_x * p_y;
 
+    if (v->stream_layers && (!v->stream || !v->blas)) {
+        if ((!v->stream && hipStreamCreate(&v->stream) != hipSuccess) ||
+            (!v->blas && hipblasCreate(&v->blas) != HIPBLAS_STATUS_SUCCESS) ||
+            hipblasSetStream(v->blas, v->stream) != HIPBLAS_STATUS_SUCCESS) {
+            set_err(error, error_size, "lazy hipStream/hipBLAS create failed for vision");
+            return false;
+        }
+    }
+
     if (!ensure_scratch(v, n_patches, error, error_size)) return false;
 
     hipStream_t s = v->stream;
-    if (hipMemcpyAsync(v->d_patch_in, h_patches.data(), h_patches.size() * sizeof(float),
-                       hipMemcpyHostToDevice, s) != hipSuccess ||
-        !gemm_f32_tn(v->blas, v->d_x_f32, v->d_patch_in, v->patch_embd_w,
-                     n_patches, kVisDim, kVisPatchIn)) {
-        set_err(error, error_size, "vision patch_embd failed");
-        return false;
-    }
+    const uint64_t proj_elems = static_cast<uint64_t>(m_cells) * kVisProjDim;
+    std::vector<uint16_t> h_proj(proj_elems);
 
-    /* Pre-RMSNorm */
-    vis_rmsnorm_f32_inplace_kernel<<<n_patches, 256, 0, s>>>(v->d_x_f32, v->pre_ln_w, kVisDim, kVisEps);
-
-    /* 30 ViT blocks */
-    const uint64_t n_dim_elems = static_cast<uint64_t>(n_patches) * kVisDim;
-    const uint64_t n_ffn_elems = static_cast<uint64_t>(n_patches) * kVisFfnDim;
-    for (uint32_t l = 0u; l < kVisLayers; ++l) {
-        const VisBlockWeights &b = v->blk[l];
-        vis_rmsnorm_f32_to_bf16_kernel<<<n_patches, 256, 0, s>>>(v->d_norm_bf16, v->d_x_f32, b.ln1, kVisDim, kVisEps);
-        if (!gemm_bf16_tn(v->blas, v->d_q, v->d_norm_bf16, b.attn_q, n_patches, kVisDim, kVisDim) ||
-            !gemm_bf16_tn(v->blas, v->d_k, v->d_norm_bf16, b.attn_k, n_patches, kVisDim, kVisDim) ||
-            !gemm_bf16_tn(v->blas, v->d_v, v->d_norm_bf16, b.attn_v, n_patches, kVisDim, kVisDim)) {
-            set_err(error, error_size, "vision QKV GEMM failed L%u", l);
+    if (!v->stream_layers) {
+        if (hipMemcpyAsync(v->d_patch_in, h_patches.data(), h_patches.size() * sizeof(float),
+                           hipMemcpyHostToDevice, s) != hipSuccess ||
+            !gemm_f32_tn(v->blas, v->d_x_f32, v->d_patch_in, v->patch_embd_w,
+                         n_patches, kVisDim, kVisPatchIn)) {
+            set_err(error, error_size, "vision patch_embd failed");
             return false;
         }
-        vis_rope_2d_bf16_kernel<<<dim3(n_patches, kVisHeads), kVisHeadDim / 2u, 0, s>>>(v->d_q, n_patches, n_px, kVisRopeTheta);
-        vis_rope_2d_bf16_kernel<<<dim3(n_patches, kVisHeads), kVisHeadDim / 2u, 0, s>>>(v->d_k, n_patches, n_px, kVisRopeTheta);
-        {
-            const float attn_scale = 0.08838834764831845f; /* 1 / sqrt(128) */
-            const float one = 1.0f, zero = 0.0f;
-            const uint32_t q_step = v->attn_q_chunk;
-            for (uint32_t q0 = 0u; q0 < n_patches; q0 += q_step) {
-                const uint32_t qc = ((n_patches - q0) < q_step) ? (n_patches - q0) : q_step;
-                const uint16_t *q_ptr = v->d_q + static_cast<size_t>(q0) * kVisDim;
-                uint16_t       *o_ptr = v->d_attn_out + static_cast<size_t>(q0) * kVisDim;
-                const long long stride_s = static_cast<long long>(qc) * n_patches;
-                /* Row-major S[h, qc, N] = scale * Q[q0..q0+qc, h, D] @ K[0..N, h, D]^T
-                 * Col-major: S^T[N, qc] = K[D, N]^T @ Q[D, qc] */
-                if (hipblasGemmStridedBatchedEx(
-                        v->blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                        static_cast<int>(n_patches), static_cast<int>(qc), static_cast<int>(kVisHeadDim),
-                        &attn_scale,
-                        v->d_k, HIP_R_16BF, static_cast<int>(kVisDim), static_cast<long long>(kVisHeadDim),
-                        q_ptr,  HIP_R_16BF, static_cast<int>(kVisDim), static_cast<long long>(kVisHeadDim),
-                        &zero,
-                        v->d_scores_f32, HIP_R_32F, static_cast<int>(n_patches), stride_s,
-                        static_cast<int>(kVisHeads),
-                        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) {
-                    set_err(error, error_size, "vision attn QK GEMM failed L%u", l);
-                    return false;
-                }
-                vis_softmax_f32_to_bf16_kernel<<<kVisHeads * qc, 256, 0, s>>>(v->d_probs_bf16, v->d_scores_f32, n_patches);
-                /* Row-major O[q0..q0+qc, h, D] = P[h, qc, N] @ V[0..N, h, D]
-                 * Col-major: O^T[D, qc] = V^T[D, N] @ P^T[N, qc] */
-                if (hipblasGemmStridedBatchedEx(
-                        v->blas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                        static_cast<int>(kVisHeadDim), static_cast<int>(qc), static_cast<int>(n_patches),
-                        &one,
-                        v->d_v,          HIP_R_16BF, static_cast<int>(kVisDim),    static_cast<long long>(kVisHeadDim),
-                        v->d_probs_bf16, HIP_R_16BF, static_cast<int>(n_patches),  stride_s,
-                        &zero,
-                        o_ptr,           HIP_R_16BF, static_cast<int>(kVisDim),    static_cast<long long>(kVisHeadDim),
-                        static_cast<int>(kVisHeads),
-                        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) {
-                    set_err(error, error_size, "vision attn PV GEMM failed L%u", l);
-                    return false;
-                }
+        vis_rmsnorm_f32_inplace_kernel<<<n_patches, 256, 0, s>>>(v->d_x_f32, v->pre_ln_w, kVisDim, kVisEps);
+
+        for (uint32_t l = 0u; l < kVisLayers; ++l) {
+            if (!run_vit_block(v, l, v->blk[l], n_patches, n_px, error, error_size)) return false;
+        }
+
+        vis_rmsnorm_f32_inplace_kernel<<<n_patches, 256, 0, s>>>(v->d_x_f32, v->mm_input_norm_w, kVisDim, kVisEps);
+        vis_patch_merge_pack_f32_kernel<<<m_cells, 256, 0, s>>>(v->d_merge_in, v->d_x_f32, n_px, p_x, p_y);
+        if (!gemm_f32_tn(v->blas, v->d_merge_out, v->d_merge_in, v->mm_patch_merger,
+                         m_cells, kVisDim, kVisMergeIn)) {
+            set_err(error, error_size, "vision patch_merger GEMM failed");
+            return false;
+        }
+        const uint64_t merge_elems = static_cast<uint64_t>(m_cells) * kVisDim;
+        vis_f32_to_bf16_kernel<<<static_cast<uint32_t>((merge_elems + 255u) / 256u), 256, 0, s>>>(v->d_norm_bf16, v->d_merge_out, merge_elems);
+        if (!gemm_bf16_tn(v->blas, v->d_proj_a, v->d_norm_bf16, v->mm_1_w, m_cells, kVisProjDim, kVisDim)) {
+            set_err(error, error_size, "vision mm.1 GEMM failed");
+            return false;
+        }
+        vis_gelu_bf16_inplace_kernel<<<static_cast<uint32_t>((proj_elems + 255u) / 256u), 256, 0, s>>>(v->d_proj_a, proj_elems);
+        if (!gemm_bf16_tn(v->blas, v->d_proj_b, v->d_proj_a, v->mm_2_w, m_cells, kVisProjDim, kVisProjDim) ||
+            hipGetLastError() != hipSuccess) {
+            set_err(error, error_size, "vision mm.2 GEMM failed");
+            return false;
+        }
+        if (hipMemcpyAsync(h_proj.data(), v->d_proj_b, proj_elems * sizeof(uint16_t),
+                           hipMemcpyDeviceToHost, s) != hipSuccess ||
+            hipStreamSynchronize(s) != hipSuccess) {
+            set_err(error, error_size, "vision output D2H failed");
+            return false;
+        }
+    } else {
+        /* Layer-streamed BF16 path: 0 B permanent GPU weights, ~104 MiB peak weight slab,
+         * CPU background thread overlaps layer l+1 pread() with GPU compute on layer l,
+         * and frees all temporary GPU weights + scratch before returning. */
+        uint8_t *h_blk[2] = { nullptr, nullptr };
+        uint8_t *d_blk    = nullptr;
+        float   *d_pe = nullptr, *d_pln = nullptr;
+        float   *d_min = nullptr, *d_mrg = nullptr;
+        uint16_t *d_m1 = nullptr, *d_m2 = nullptr;
+
+        auto cleanup_stream = [&]() {
+            if (d_pe)  (void)hipFree(d_pe);
+            if (d_pln) (void)hipFree(d_pln);
+            if (d_blk) (void)hipFree(d_blk);
+            if (d_min) (void)hipFree(d_min);
+            if (d_mrg) (void)hipFree(d_mrg);
+            if (d_m1)  (void)hipFree(d_m1);
+            if (d_m2)  (void)hipFree(d_m2);
+            free(h_blk[0]);
+            free(h_blk[1]);
+            free_scratch(v);
+        };
+
+        h_blk[0] = static_cast<uint8_t *>(malloc(kBlkSlabBytes));
+        h_blk[1] = static_cast<uint8_t *>(malloc(kBlkSlabBytes));
+        if (!h_blk[0] || !h_blk[1]) {
+            cleanup_stream();
+            set_err(error, error_size, "OOM allocating vision host stream buffers");
+            return false;
+        }
+
+        /* Phase 1: Patch embed + pre_ln (~4.6 MiB temporary GPU weights). */
+        if (!load_stream_gpu_tensor(&v->gm, v->t_patch_embd, (void **)&d_pe, h_blk[0], kBlkSlabBytes, s, error, error_size) ||
+            !load_stream_gpu_tensor(&v->gm, v->t_pre_ln, (void **)&d_pln, h_blk[0], kBlkSlabBytes, s, error, error_size) ||
+            hipMemcpyAsync(v->d_patch_in, h_patches.data(), h_patches.size() * sizeof(float),
+                           hipMemcpyHostToDevice, s) != hipSuccess ||
+            !gemm_f32_tn(v->blas, v->d_x_f32, v->d_patch_in, d_pe, n_patches, kVisDim, kVisPatchIn)) {
+            cleanup_stream();
+            if (!error[0]) set_err(error, error_size, "streamed vision patch_embd failed");
+            return false;
+        }
+        vis_rmsnorm_f32_inplace_kernel<<<n_patches, 256, 0, s>>>(v->d_x_f32, d_pln, kVisDim, kVisEps);
+        if (hipStreamSynchronize(s) != hipSuccess) {
+            cleanup_stream();
+            set_err(error, error_size, "streamed vision patch_embd sync failed");
+            return false;
+        }
+        (void)hipFree(d_pe);  d_pe  = nullptr;
+        (void)hipFree(d_pln); d_pln = nullptr;
+
+        /* Phase 2: Stream 30 ViT blocks through 1x 104 MiB GPU slab with overlapped CPU pread(). */
+        if (hipMalloc(&d_blk, kBlkSlabBytes) != hipSuccess) {
+            cleanup_stream();
+            set_err(error, error_size, "OOM allocating 104 MiB vision GPU block slab");
+            return false;
+        }
+        if (!read_block_to_host(&v->gm, v->blk_t[0], h_blk[0], error, error_size)) {
+            cleanup_stream();
+            return false;
+        }
+        VisBlockWeights bw{};
+        bind_block_slab(bw, d_blk);
+
+        for (uint32_t l = 0u; l < kVisLayers; ++l) {
+            if (hipMemcpyAsync(d_blk, h_blk[l & 1u], kBlkSlabBytes, hipMemcpyHostToDevice, s) != hipSuccess) {
+                cleanup_stream();
+                set_err(error, error_size, "streamed vision H2D failed L%u", l);
+                return false;
+            }
+            bool next_ok = true;
+            char next_err[256] = {};
+            std::thread prefetch_thr;
+            if (l + 1u < kVisLayers) {
+                prefetch_thr = std::thread([&, l]() {
+                    next_ok = read_block_to_host(&v->gm, v->blk_t[l + 1u], h_blk[(l + 1u) & 1u],
+                                                 next_err, sizeof next_err);
+                });
+            }
+            const bool gpu_ok = run_vit_block(v, l, bw, n_patches, n_px, error, error_size) &&
+                                (hipStreamSynchronize(s) == hipSuccess);
+            if (prefetch_thr.joinable()) prefetch_thr.join();
+            if (!gpu_ok) {
+                cleanup_stream();
+                if (!error[0]) set_err(error, error_size, "streamed vision block failed L%u", l);
+                return false;
+            }
+            if (!next_ok) {
+                cleanup_stream();
+                set_err(error, error_size, "%s", next_err[0] ? next_err : "streamed vision prefetch failed");
+                return false;
             }
         }
-        if (!gemm_bf16_tn(v->blas, v->d_norm_bf16, v->d_attn_out, b.attn_out, n_patches, kVisDim, kVisDim)) {
-            set_err(error, error_size, "vision attn_out GEMM failed L%u", l);
+        (void)hipFree(d_blk); d_blk = nullptr;
+
+        /* Phase 3: Patch merger + 2-layer GELU MLP projector (~94 MiB Nano / ~146 MiB Flash). */
+        if (!load_stream_gpu_tensor(&v->gm, v->t_mm_input_norm, (void **)&d_min, h_blk[0], kBlkSlabBytes, s, error, error_size) ||
+            !load_stream_gpu_tensor(&v->gm, v->t_mm_merger,     (void **)&d_mrg, h_blk[0], kBlkSlabBytes, s, error, error_size) ||
+            !load_stream_gpu_tensor(&v->gm, v->t_mm_1,          (void **)&d_m1,  h_blk[0], kBlkSlabBytes, s, error, error_size) ||
+            !load_stream_gpu_tensor(&v->gm, v->t_mm_2,          (void **)&d_m2,  h_blk[0], kBlkSlabBytes, s, error, error_size)) {
+            cleanup_stream();
             return false;
         }
-        vis_add_f32_bf16_kernel<<<static_cast<uint32_t>((n_dim_elems + 255u) / 256u), 256, 0, s>>>(v->d_x_f32, v->d_norm_bf16, n_dim_elems);
-
-        vis_rmsnorm_f32_to_bf16_kernel<<<n_patches, 256, 0, s>>>(v->d_norm_bf16, v->d_x_f32, b.ln2, kVisDim, kVisEps);
-        if (!gemm_bf16_tn(v->blas, v->d_gate, v->d_norm_bf16, b.ffn_gate, n_patches, kVisFfnDim, kVisDim) ||
-            !gemm_bf16_tn(v->blas, v->d_up,   v->d_norm_bf16, b.ffn_up,   n_patches, kVisFfnDim, kVisDim)) {
-            set_err(error, error_size, "vision FFN gate/up GEMM failed L%u", l);
+        vis_rmsnorm_f32_inplace_kernel<<<n_patches, 256, 0, s>>>(v->d_x_f32, d_min, kVisDim, kVisEps);
+        vis_patch_merge_pack_f32_kernel<<<m_cells, 256, 0, s>>>(v->d_merge_in, v->d_x_f32, n_px, p_x, p_y);
+        if (!gemm_f32_tn(v->blas, v->d_merge_out, v->d_merge_in, d_mrg, m_cells, kVisDim, kVisMergeIn)) {
+            cleanup_stream();
+            set_err(error, error_size, "streamed vision patch_merger GEMM failed");
             return false;
         }
-        vis_swiglu_bf16_kernel<<<static_cast<uint32_t>((n_ffn_elems + 255u) / 256u), 256, 0, s>>>(v->d_gate, v->d_gate, v->d_up, n_ffn_elems);
-        if (!gemm_bf16_tn(v->blas, v->d_norm_bf16, v->d_gate, b.ffn_down, n_patches, kVisDim, kVisFfnDim)) {
-            set_err(error, error_size, "vision FFN down GEMM failed L%u", l);
+        const uint64_t merge_elems = static_cast<uint64_t>(m_cells) * kVisDim;
+        vis_f32_to_bf16_kernel<<<static_cast<uint32_t>((merge_elems + 255u) / 256u), 256, 0, s>>>(v->d_norm_bf16, v->d_merge_out, merge_elems);
+        if (!gemm_bf16_tn(v->blas, v->d_proj_a, v->d_norm_bf16, d_m1, m_cells, kVisProjDim, kVisDim)) {
+            cleanup_stream();
+            set_err(error, error_size, "streamed vision mm.1 GEMM failed");
             return false;
         }
-        vis_add_f32_bf16_kernel<<<static_cast<uint32_t>((n_dim_elems + 255u) / 256u), 256, 0, s>>>(v->d_x_f32, v->d_norm_bf16, n_dim_elems);
-    }
-
-    /* Spatial 2x2 patch merger + 2-layer GELU MLP projector */
-    vis_rmsnorm_f32_inplace_kernel<<<n_patches, 256, 0, s>>>(v->d_x_f32, v->mm_input_norm_w, kVisDim, kVisEps);
-    vis_patch_merge_pack_f32_kernel<<<m_cells, 256, 0, s>>>(v->d_merge_in, v->d_x_f32, n_px, p_x, p_y);
-    if (!gemm_f32_tn(v->blas, v->d_merge_out, v->d_merge_in, v->mm_patch_merger,
-                     m_cells, kVisDim, kVisMergeIn)) {
-        set_err(error, error_size, "vision patch_merger GEMM failed");
-        return false;
-    }
-    const uint64_t merge_elems = static_cast<uint64_t>(m_cells) * kVisDim;
-    vis_f32_to_bf16_kernel<<<static_cast<uint32_t>((merge_elems + 255u) / 256u), 256, 0, s>>>(v->d_norm_bf16, v->d_merge_out, merge_elems);
-    if (!gemm_bf16_tn(v->blas, v->d_proj_a, v->d_norm_bf16, v->mm_1_w, m_cells, kVisProjDim, kVisDim)) {
-        set_err(error, error_size, "vision mm.1 GEMM failed");
-        return false;
-    }
-    const uint64_t proj_elems = static_cast<uint64_t>(m_cells) * kVisProjDim;
-    vis_gelu_bf16_inplace_kernel<<<static_cast<uint32_t>((proj_elems + 255u) / 256u), 256, 0, s>>>(v->d_proj_a, proj_elems);
-    if (!gemm_bf16_tn(v->blas, v->d_proj_b, v->d_proj_a, v->mm_2_w, m_cells, kVisProjDim, kVisProjDim) ||
-        hipGetLastError() != hipSuccess) {
-        set_err(error, error_size, "vision mm.2 GEMM failed");
-        return false;
-    }
-
-    std::vector<uint16_t> h_proj(proj_elems);
-    if (hipMemcpyAsync(h_proj.data(), v->d_proj_b, proj_elems * sizeof(uint16_t),
-                       hipMemcpyDeviceToHost, s) != hipSuccess ||
-        hipStreamSynchronize(s) != hipSuccess) {
-        set_err(error, error_size, "vision output D2H failed");
-        return false;
+        vis_gelu_bf16_inplace_kernel<<<static_cast<uint32_t>((proj_elems + 255u) / 256u), 256, 0, s>>>(v->d_proj_a, proj_elems);
+        if (!gemm_bf16_tn(v->blas, v->d_proj_b, v->d_proj_a, d_m2, m_cells, kVisProjDim, kVisProjDim) ||
+            hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_proj.data(), v->d_proj_b, proj_elems * sizeof(uint16_t),
+                           hipMemcpyDeviceToHost, s) != hipSuccess ||
+            hipStreamSynchronize(s) != hipSuccess) {
+            cleanup_stream();
+            set_err(error, error_size, "streamed vision projector/D2H failed");
+            return false;
+        }
+        cleanup_stream();
     }
     clock_gettime(CLOCK_MONOTONIC, &t2);
 

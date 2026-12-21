@@ -4,7 +4,7 @@
 
 **Qualified reference hardware:** **Lenovo Legion Go S** (AMD Ryzen Z1 Extreme, Radeon 780M `gfx1103`, 12 CU RDNA3, 32 GB LPDDR5X-7500 @ 120 GB/s peak / ~102.9 GB/s practical roofline, **24.00 GiB GTT**, 1× Gen4 NVMe `WD PC SN7100S`, SteamOS `7.2.7` / `3.9.8`, **40 W** sustained PPT).
 
-**Compatible devices (same `gfx1103` architecture & memory class):** Any x86-64 Linux handheld, mini-PC, or laptop with an AMD **Phoenix / Hawk Point `gfx1103` Radeon 780M APU** (Ryzen Z1 Extreme, 7840U/HS, 8840U/HS), **`>= 32 GB` system RAM** (configured with a `>= 24 GiB` GTT aperture), a **Gen4 NVMe SSD** (`>= 55 GiB` free), and native `gfx1103` ROCm libraries. Devices with only `16 GB` RAM do not have enough GTT headroom for the 95B model.
+**Compatible devices (same `gfx1103` architecture & memory class):** Any x86-64 Linux handheld, mini-PC, or laptop with an AMD **Phoenix / Hawk Point `gfx1103` Radeon 780M APU** (Ryzen Z1 Extreme, 7840U/HS, 8840U/HS), **`>= 32 GB` system RAM** (configured with a `>= 24 GiB` GTT aperture), a **Gen4 NVMe SSD** (`>= 58 GiB` free with vision, or `>= 55 GiB` text-only), and native `gfx1103` ROCm libraries. Devices with only `16 GB` RAM do not have enough GTT headroom for the 95B model.
 
 ---
 
@@ -50,7 +50,7 @@ cat /sys/module/amdgpu/parameters/cwsr_enable        # expected: 0
 
 ---
 
-## 2. Building `make nc5n` & Preparing the `54.8 GiB` Store
+## 2. Building `make nc5n` & Preparing the `57.95 GiB` Store
 
 ### 2.1 Build (Native or Cross-Compiled from a Host Box)
 
@@ -68,7 +68,7 @@ make HIPCC=/opt/rocm/bin/hipcc \
 ./tests/test_nc5n_architecture
 ```
 
-This produces `tools/nc5n_server`, `tools/nc5n_bench`, `tools/transcode_nc5n_mzg2_layer`, and `tests/test_nc5n_architecture`. If deploying from an Ubuntu build host onto SteamOS (which may ship a different ICU soname), bundle the build host's `libicui18n.so.*`, `libicuuc.so.*`, and `libicudata.so.*` into a local `lib/` directory alongside the binaries and add it to `LD_LIBRARY_PATH`.
+This produces `tools/nc5n_server`, `tools/nc5n_bench`, `tools/transcode_nc5n_mzg2_layer`, `tests/test_nc5n_architecture`, and `tests/test_nc5n_vision`. If deploying from an Ubuntu build host onto SteamOS (which may ship a different ICU soname), bundle the build host's `libicui18n.so.*`, `libicuuc.so.*`, and `libicudata.so.*` into a local `lib/` directory alongside the binaries and add it to `LD_LIBRARY_PATH`.
 
 ### 2.2 Building the Verified MZG2 Store & Static-Only Compaction
 
@@ -96,7 +96,9 @@ Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) has `1,048` tensors (`54.022 G
 
 3. **Include the companion `blk.40` native MTP checkpoint** (`mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`, `4.762 GiB`).
 
-Total deployed store on the handheld's NVMe: **`54.803 GiB`**.
+4. **Include the optional companion Pixtral BF16 vision encoder** (`mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`, `3.144 GiB`, 30-layer ViT + `2048 → 3072 → 3072` projector) for bit-exact layer-streamed multimodal `image_url` support (`--mmproj ... --mmproj-stream`).
+
+Total deployed store on the handheld's NVMe: **`57.947 GiB`** with vision (**`54.803 GiB`** text-only).
 
 ---
 
@@ -112,8 +114,9 @@ On a 32 GB handheld running a live Wayland/Steam compositor (`gamescope-wl` + `s
 | Companion `blk.40` MTP + `Q4_32` draft head (`--mtp-draft-q4`) | `~2.7 GiB` | Shares trunk `Q8_128` `output_head` for verification; `432 MiB` draft-only `Q4_32` shadow cuts `K=2` draft `18.9 → 11.4 ms` (strictly quality-neutral) |
 | `128K` BF16 DSA KV + Indexer cache (`8` trunk + `1` MTP) | `1.41 GiB` | Strictly lossless BF16 KV & indexer keys (`131,072` tokens) |
 | Resident MXFP4 expert cache (`151 slots/L × 28 L`) | `13.16 GiB` | `4,228 / 14,336` experts (`29.5%`) resident in GTT; remaining streamed via `O_DIRECT` + `io_uring` MZG2 |
-| Workspace, staging, `--prefix-reuse` checkpoints & compositor | `~0.5 GiB` | `VmRSS ~0.30 GiB`, **`VmSwap = 0 KiB`** |
-| **Total Peak GTT (`nc5n_server` live)** | **`21.75 GiB`** | **`2.25 GiB` safety margin** below `24.00 GiB` |
+| Companion Pixtral vision (`--mmproj --mmproj-stream`) | **`0 B` idle** (`+0.28–0.50 GiB` peak) | Streams all 30 ViT layers (`104 MiB` GPU slab + overlapped background `pread()`) on demand in 100% bit-exact BF16, then frees slab & scratch (`~47 MiB` one-time lazy `hipblasHandle_t`); **zero expert cache slots lost** |
+| Workspace, staging, `--prefix-reuse` checkpoints & compositor | `~0.5 GiB` | `VmRSS ~0.29–0.37 GiB`, **`VmSwap = 0 KiB`** |
+| **Total GTT (`nc5n_server` live)** | **`21.75–22.02 GiB` idle** (`22.25–22.52 GiB` image peak) | **`1.48–2.25 GiB` safety margin** below `24.00 GiB` |
 
 ### Recommended `128K` Serving Command (`nc5n_server`)
 
@@ -129,6 +132,8 @@ export HSA_XNACK=0
   --mtp /path/to/mistral5-nano-moonshine/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf \
   --mtp-k 2 \
   --mtp-draft-q4 \
+  --mmproj /path/to/mistral5-nano-moonshine/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf \
+  --mmproj-stream \
   --static-q8 \
   --disk-embed \
   --slots 151 \
@@ -213,6 +218,18 @@ All numbers below are strictly quality-neutral: **`40/40` exact token parity vs 
 | `4_TURN1_COLD` (`894`-tok dossier) | `894` (`0`) | `121` | `18.35 s` (`49.2 t/s`) | **`16.10 t/s`** | `55.3%` / `81.7%` | `'Receipt acknowledged.'` |
 | `5_TURN2_PREFIX_REUSE` (stripped reasoning) | `918` (**`894`**) | `118` | **`0.75 s`** (**`24.5×`**) | **`20.72 t/s`** | `60.4%` / **`91.3%`** | Exact `'ALPHA-9482'`, `prefix_reuse_hits=1` |
 | `6_DSA_LIVE_GT2K` (`3,101`-tok `>2K` DSA) | `3,101` (`0`) | `61` | `52.24 s` (**`59.6 t/s`**) | **`14.79 t/s`** | `82.6%` / `66.7%` | Exact `'ORION-7741'` needle recall |
+
+### 4.4 Native Layer-Streamed BF16 Vision (`--mmproj --mmproj-stream`, `0 B` Idle VRAM)
+
+Instead of pinning the `3.144 GiB` Pixtral ViT permanently in GTT (which would cost `~36` expert cache slots/layer on a `24 GiB` handheld), `--mmproj-stream` fail-closed validates all `277` GGUF tensors at startup in **`0.000 s`** with **`0 B` GPU memory**, then on each `image_url` request double-buffers a single `104.0 MiB` GPU block slab with an overlapped background `pread()` thread across the 30 ViT layers and immediately frees all temporary GPU weights and scratch buffers before returning.
+
+- **Bit-exactness gate (`./tests/test_nc5n_vision <mmproj> <img> --compare-stream` on `gfx1103`):**
+  - `640×320` (`287` vision tok): resident `0.95 s` load / `1,141 ms` warm vs streamed **`0.000 s` load / `1,379 ms` cold / `1,382 ms` warm** (`+241 ms`), **`bit_exact=YES`** (`memcmp == 0`), `0` NaNs.
+  - `1280×800` full handheld screenshot (`1,362` vision tok): resident `0.54 s` load / `10,401 ms` warm vs streamed **`0.000 s` load / `11,157 ms` cold / `11,178 ms` warm** (`+7.5%`), **`bit_exact=YES`** (`memcmp == 0`), `0` NaNs.
+- **Live `nc5n_server` Multimodal + Post-Vision Prefix-Reuse E2E (`:8113`, `slots=151`, `ctx=131072`, `VmSwap = 0 KiB`, `BOOT_KLOG = CLEAN`):**
+  - `640×320` banner (`324` prompt tok): `1.59 s` streamed ViT + `48.8 t/s` prefill → **`20.46 t/s` SSE** (`84.1%` MTP accept), exact OCR + colored shape/position answer; GTT `21.97 →` **`22.25 GiB` peak** → `22.02 GiB` after (`+47 MiB` one-time lazy `hipblasHandle_t`).
+  - `1280×800` screenshot (`1,396` prompt tok): `11.43 s` streamed ViT + **`70.2 t/s` prefill** → **`16.87 t/s` SSE** (`60.4%` accept); GTT `22.02 →` **`22.52 GiB` peak** → **`22.02 GiB` after** (`0.000 GiB` retained).
+  - Post-vision 2-turn text prefix reuse (`245` tok, `233` cached): **`0.58 s` TTFT**, **`19.59 t/s` SSE**, `prefix_reuse_hits=1`, `vision_images_encoded=2`.
 
 ---
 

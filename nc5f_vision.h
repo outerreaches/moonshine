@@ -22,7 +22,7 @@ extern "C" {
  *     (head_dim=128) with 2D interleaved-frequency RoPE (theta=10000) and
  *     exact FP32-accumulated online softmax, SiLU SwiGLU FFN (2048->6144->2048).
  *   - Projector: mm.input_norm RMSNorm -> 2x2 spatial patch_merger (8192->2048)
- *     -> GELU MLP (2048->5632->5632) -> row-end v.token_embd.img_break interleave.
+ *     -> GELU MLP (2048->H->H, H=5632 Flash / 3072 Nano) -> row-end v.token_embd.img_break interleave.
  */
 
 #define NC5F_TOKEN_IMG_BREAK 12u
@@ -31,7 +31,7 @@ extern "C" {
 typedef struct nc5f_vision nc5f_vision;
 
 typedef struct {
-    uint16_t *embd_bf16; /* malloc'd [n_tokens, 5632] host BF16 embeddings */
+    uint16_t *embd_bf16; /* malloc'd [n_tokens, NC5F_HIDDEN_SIZE] host BF16 embeddings */
     uint32_t  n_tokens;  /* p_x * p_y + (p_y - 1) (excludes trailing [IMG_END]) */
     uint32_t  grid_x;    /* merged patches wide */
     uint32_t  grid_y;    /* merged patches tall */
@@ -46,12 +46,23 @@ bool nc5f_vision_create(nc5f_vision **out,
                         char         *error,
                         size_t        error_size);
 
+/* Extended create: when stream_layers=true, validates all 277 tensors up front with
+ * 0 B permanent GPU weight footprint and streams each ViT block (104 MiB) + projector
+ * on demand during image encoding (100% bit-exact BF16 output). */
+bool nc5f_vision_create_ex(nc5f_vision **out,
+                           const char   *mmproj_gguf_path,
+                           bool          stream_layers,
+                           char         *error,
+                           size_t        error_size);
+
+bool nc5f_vision_is_streamed(const nc5f_vision *v);
+
 void nc5f_vision_destroy(nc5f_vision *v);
 
 void nc5f_vision_output_free(nc5f_vision_output *out);
 
 /* Decode encoded image bytes (JPEG/PNG/GIF/BMP/TGA) via Wuffs and run the
- * Pixtral ViT + projector on GPU. Returns host BF16 [n_tokens, 5632] rows. */
+ * Pixtral ViT + projector on GPU. Returns host BF16 [n_tokens, NC5F_HIDDEN_SIZE] rows. */
 bool nc5f_vision_encode_memory(nc5f_vision        *v,
                                const uint8_t      *img_bytes,
                                size_t              img_len,
