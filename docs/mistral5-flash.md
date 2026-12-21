@@ -150,9 +150,11 @@ Key exactness gates:
 
 ---
 
-## 6. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) — Handheld `gfx1103` Guide
+## 6. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) — Summary & Handheld Guide
 
 `make nc5n` compiles the same engine with `-DNC5F_VARIANT_NANO=1`, producing `tools/nc5n_server`, `tools/nc5n_bench`, `tools/transcode_nc5n_mzg2_layer`, and `tests/test_nc5n_architecture` for **Mistral 5 Nano (95B total / 7B active)**.
+
+> For the complete **Lenovo Legion Go S and compatible 32 GB / 24 GiB GTT `gfx1103` handheld setup** — including Linux/SteamOS `24 GiB` GTT + `amdgpu.cwsr_enable=0` GRUB tuning, memory ledger, `systemd --user` template, and operational gotchas — see the dedicated **[docs/handheld-gfx1103.md](handheld-gfx1103.md)** guide.
 
 ### 6.1 Pinned Nano Model Contract
 - **Source checkpoint:** `1,048` tensors (`54.022 GiB` payload: `992` static tensors `9.397 GiB` + `56` routed MXFP4 tensors `44.625 GiB`).

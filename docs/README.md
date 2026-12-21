@@ -40,7 +40,8 @@ documentation; where one disagrees with the code, the code is newer.
 
 | Doc | What it covers |
 |---|---|
-| [mistral5-flash.md](mistral5-flash.md) | 1,348-tensor Flash & 1,048-tensor Nano GGUF contracts, 4-plane 256-symbol MZG2 store, Shortcut-MoE prefetch, WMMA chunked prefill + GDP rollback, resident `blk.52`/`blk.40` MTP, static-only GGUF compaction, single-node 128/192 GiB Flash serving, and 24 GiB GTT `gfx1103` handheld Nano serving (`make nc5n`) |
+| [mistral5-flash.md](mistral5-flash.md) | 1,348-tensor Flash & 1,048-tensor Nano GGUF contracts, 4-plane 256-symbol MZG2 store, Shortcut-MoE prefetch, WMMA chunked prefill + GDP rollback, resident `blk.52`/`blk.40` MTP, static-only GGUF compaction, and single-node 128/192 GiB `gfx1151` serving |
+| [handheld-gfx1103.md](handheld-gfx1103.md) | Dedicated guide for Lenovo Legion Go S and compatible 32 GB / 24 GiB GTT `gfx1103` handhelds & APUs running Mistral 5 Nano (`make nc5n`, `128K` context, SteamOS/Linux GTT & `cwsr_enable=0` tuning, scaling benchmarks) |
 | [moonshine-nc5f.service.example](moonshine-nc5f.service.example) | Example `systemd` unit with zero-swap and `SIGINT` shutdown guardrails |
 
 ## MiMo V2.6 Flash
