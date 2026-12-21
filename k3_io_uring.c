@@ -183,11 +183,18 @@ bool k3_io_uring_create(k3_io_uring **out,
                               IORING_REGISTER_BUFFERS,
                               ring->buffers, buffer_count);
     if (result < 0) {
-        k3_io_errno(error, error_size, "register fixed buffers");
-        k3_io_uring_destroy(ring);
-        return false;
+        if (errno == ENOMEM || errno == EPERM) {
+            /* Graceful fallback for tight RLIMIT_MEMLOCK environments (e.g., SteamOS 8 MiB):
+             * issue IORING_OP_READ directly into the caller-aligned buffers. */
+            ring->buffers_registered = false;
+        } else {
+            k3_io_errno(error, error_size, "register fixed buffers");
+            k3_io_uring_destroy(ring);
+            return false;
+        }
+    } else {
+        ring->buffers_registered = true;
     }
-    ring->buffers_registered = true;
     *out = ring;
     return true;
 }
@@ -234,13 +241,15 @@ bool k3_io_uring_submit(k3_io_uring *ring,
         unsigned index = tail & *ring->sq_mask;
         struct io_uring_sqe *sqe = &ring->sqes[index];
         memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = IORING_OP_READ_FIXED;
+        sqe->opcode = ring->buffers_registered ? IORING_OP_READ_FIXED : IORING_OP_READ;
         sqe->fd = request->fd;
         sqe->off = request->offset;
         sqe->addr = (uint64_t)(uintptr_t)
             ring->buffers[request->buffer_index].iov_base;
         sqe->len = request->bytes;
-        sqe->buf_index = request->buffer_index;
+        if (ring->buffers_registered) {
+            sqe->buf_index = request->buffer_index;
+        }
         sqe->user_data = request->buffer_index;
         ring->sq_array[index] = index;
         ring->buffer_state[request->buffer_index].busy = true;
@@ -320,13 +329,15 @@ bool k3_io_uring_submit_batch_at(k3_io_uring *ring,
         unsigned index = tail & *ring->sq_mask;
         struct io_uring_sqe *sqe = &ring->sqes[index];
         memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = IORING_OP_READ_FIXED;
+        sqe->opcode = ring->buffers_registered ? IORING_OP_READ_FIXED : IORING_OP_READ;
         sqe->fd = request->fd;
         sqe->off = request->offset;
         sqe->addr = (uint64_t)(uintptr_t)
             ring->buffers[request->buffer_index].iov_base + boff;
         sqe->len = request->bytes;
-        sqe->buf_index = request->buffer_index;
+        if (ring->buffers_registered) {
+            sqe->buf_index = request->buffer_index;
+        }
         sqe->user_data = request->buffer_index;
         ring->sq_array[index] = index;
         ring->buffer_state[request->buffer_index].busy = true;

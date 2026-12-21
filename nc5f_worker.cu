@@ -132,8 +132,9 @@ struct MtpLayer {
     float    *indexer_k_norm_w = nullptr;
     float    *indexer_k_norm_b = nullptr;
 
-    /* blk.52 MoE (512 resident OCP MXFP4 experts + shared FFN) */
+    /* MTP MoE (512 resident OCP MXFP4 experts + shared FFN) */
     float    *ffn_norm = nullptr;
+    float    *ffn_pre_exp_norm = nullptr; /* Optional (present in Nano blk.40, absent in Flash blk.52) */
     float    *ffn_routed_norm = nullptr;
     float    *ffn_gate_inp = nullptr;     /* F32 [512, 5632] */
     float    *exp_probs_b = nullptr;      /* F32 [512] */
@@ -202,10 +203,11 @@ static bool static_gemv_bf16(const StaticMat &m,
                              hipStream_t      stream)
 {
     if (m.is_q8) {
-        return k3_rocm_q8_128_gemv_bf16(out_bf16, m.data, m.scales, in_bf16,
-                                        m.rows, m.cols, stream);
+        return nc5f_rocm_fast_q8_128_gemv_bf16(out_bf16, static_cast<const int8_t *>(m.data),
+                                               m.scales, in_bf16, m.rows, m.cols, stream);
     }
-    return k3_rocm_bf16_gemv_bf16(out_bf16, m.data, in_bf16, m.rows, m.cols, stream);
+    return nc5f_rocm_fast_bf16_gemv_bf16(out_bf16, static_cast<const uint16_t *>(m.data),
+                                         in_bf16, m.rows, m.cols, stream);
 }
 
 static bool static_gemv_f32(const StaticMat &m,
@@ -233,6 +235,21 @@ static bool static_gemm_bf16(const StaticMat &m,
     }
     return nc5f_rocm_bf16_gemm_b_bf16(out_bf16, static_cast<const uint16_t *>(m.data),
                                       in_bf16, B, m.rows, m.cols, stream);
+}
+
+static bool static_gemm_bf16_relu2(const StaticMat &m,
+                                   uint16_t        *out_bf16,
+                                   const uint16_t  *in_bf16,
+                                   uint32_t         B,
+                                   hipStream_t      stream)
+{
+    if (m.is_q8) {
+        return nc5f_rocm_q8_128_gemm_b_bf16_relu2(out_bf16, static_cast<const int8_t *>(m.data),
+                                                  m.scales, in_bf16, B, m.rows, m.cols, stream);
+    }
+    return nc5f_rocm_bf16_gemm_b_bf16(out_bf16, static_cast<const uint16_t *>(m.data),
+                                      in_bf16, B, m.rows, m.cols, stream) &&
+           nc5f_rocm_relu2_clamp16_bf16(out_bf16, B * m.rows, NC5F_RELU_CLAMP, stream);
 }
 
 static bool static_gemm_f32(const StaticMat &m,
@@ -414,6 +431,7 @@ static void free_mtp_layer(MtpLayer &m)
     if (m.indexer_k_norm_w) (void)hipFree(m.indexer_k_norm_w);
     if (m.indexer_k_norm_b) (void)hipFree(m.indexer_k_norm_b);
     if (m.ffn_norm) (void)hipFree(m.ffn_norm);
+    if (m.ffn_pre_exp_norm) (void)hipFree(m.ffn_pre_exp_norm);
     if (m.ffn_routed_norm) (void)hipFree(m.ffn_routed_norm);
     if (m.ffn_gate_inp) (void)hipFree(m.ffn_gate_inp);
     if (m.exp_probs_b) (void)hipFree(m.exp_probs_b);
@@ -451,45 +469,56 @@ static bool load_mtp_layer(MtpLayer    &m,
         return false;
     }
 
+    auto mtp_tn = [](char *buf, size_t sz, const char *sub) -> const char * {
+        snprintf(buf, sz, "blk.%u.%s", NC5F_LAYER_COUNT, sub);
+        return buf;
+    };
+    char tn[128];
     bool ok =
-        load_f32_tensor(&mg, "blk.52.nextn.enorm.weight", &m.enorm, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.nextn.hnorm.weight", &m.hnorm, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.nextn.shared_head_norm.weight", &m.shared_head_norm, host_scratch, scratch_cap, error, error_size) &&
-        load_static_mat(&mg, "blk.52.nextn.eh_proj.weight", static_q8, &m.eh_proj, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.attn_norm.weight", &m.attn_norm, host_scratch, scratch_cap, error, error_size) &&
-        load_static_mat(&mg, "blk.52.attn_q.weight", static_q8, &m.attn_q, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_static_mat(&mg, "blk.52.attn_k.weight", static_q8, &m.attn_k, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_static_mat(&mg, "blk.52.attn_v.weight", static_q8, &m.attn_v, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_static_mat(&mg, "blk.52.attn_output.weight", static_q8, &m.attn_output, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_static_mat(&mg, "blk.52.indexer.attn_q_b.weight", static_q8, &m.indexer_q_b, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_static_mat(&mg, "blk.52.indexer.attn_k.weight", static_q8, &m.indexer_k, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.indexer.proj.weight", &m.indexer_proj, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.indexer.q_norm.weight", &m.indexer_q_norm_w, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.indexer.q_norm.bias", &m.indexer_q_norm_b, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.indexer.k_norm.weight", &m.indexer_k_norm_w, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.indexer.k_norm.bias", &m.indexer_k_norm_b, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.ffn_norm.weight", &m.ffn_norm, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.ffn_routed_norm.weight", &m.ffn_routed_norm, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.ffn_gate_inp.weight", &m.ffn_gate_inp, host_scratch, scratch_cap, error, error_size) &&
-        load_f32_tensor(&mg, "blk.52.exp_probs_b.bias", &m.exp_probs_b, host_scratch, scratch_cap, error, error_size) &&
-        load_static_mat(&mg, "blk.52.ffn_latent_down.weight", static_q8, &m.ffn_latent_down, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_static_mat(&mg, "blk.52.ffn_latent_up.weight", static_q8, &m.ffn_latent_up, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_static_mat(&mg, "blk.52.ffn_up_shexp.weight", static_q8, &m.ffn_up_shexp, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
-        load_static_mat(&mg, "blk.52.ffn_down_shexp.weight", static_q8, &m.ffn_down_shexp, host_scratch, dev_scratch, scratch_cap, stream, error, error_size);
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "nextn.enorm.weight"), &m.enorm, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "nextn.hnorm.weight"), &m.hnorm, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "nextn.shared_head_norm.weight"), &m.shared_head_norm, host_scratch, scratch_cap, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "nextn.eh_proj.weight"), static_q8, &m.eh_proj, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "attn_norm.weight"), &m.attn_norm, host_scratch, scratch_cap, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "attn_q.weight"), static_q8, &m.attn_q, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "attn_k.weight"), static_q8, &m.attn_k, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "attn_v.weight"), static_q8, &m.attn_v, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "attn_output.weight"), static_q8, &m.attn_output, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "indexer.attn_q_b.weight"), static_q8, &m.indexer_q_b, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "indexer.attn_k.weight"), static_q8, &m.indexer_k, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "indexer.proj.weight"), &m.indexer_proj, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "indexer.q_norm.weight"), &m.indexer_q_norm_w, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "indexer.q_norm.bias"), &m.indexer_q_norm_b, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "indexer.k_norm.weight"), &m.indexer_k_norm_w, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "indexer.k_norm.bias"), &m.indexer_k_norm_b, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "ffn_norm.weight"), &m.ffn_norm, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "ffn_routed_norm.weight"), &m.ffn_routed_norm, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "ffn_gate_inp.weight"), &m.ffn_gate_inp, host_scratch, scratch_cap, error, error_size) &&
+        load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "exp_probs_b.bias"), &m.exp_probs_b, host_scratch, scratch_cap, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "ffn_latent_down.weight"), static_q8, &m.ffn_latent_down, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "ffn_latent_up.weight"), static_q8, &m.ffn_latent_up, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "ffn_up_shexp.weight"), static_q8, &m.ffn_up_shexp, host_scratch, dev_scratch, scratch_cap, stream, error, error_size) &&
+        load_static_mat(&mg, mtp_tn(tn, sizeof tn, "ffn_down_shexp.weight"), static_q8, &m.ffn_down_shexp, host_scratch, dev_scratch, scratch_cap, stream, error, error_size);
+
+    /* Optional pre-attention Shortcut-MoE norm (present in Nano blk.40, absent in Flash blk.52). */
+    if (ok && nc5f_gguf_find_tensor(&mg, mtp_tn(tn, sizeof tn, "ffn_pre_exp_norm.weight")) != nullptr) {
+        ok = load_f32_tensor(&mg, mtp_tn(tn, sizeof tn, "ffn_pre_exp_norm.weight"),
+                             &m.ffn_pre_exp_norm, host_scratch, scratch_cap, error, error_size);
+    }
 
     if (!ok) {
         nc5f_gguf_close(&mg);
         return false;
     }
 
-    /* Load and OCP-repack all 512 blk.52 routed MXFP4 experts (5.578 GiB resident in VRAM). */
-    const nc5f_gguf_tensor *t_up = nc5f_gguf_find_tensor(&mg, "blk.52.ffn_up_exps.weight");
-    const nc5f_gguf_tensor *t_dn = nc5f_gguf_find_tensor(&mg, "blk.52.ffn_down_exps.weight");
+    /* Load and OCP-repack all 512 MTP routed MXFP4 experts (resident in VRAM). */
+    const nc5f_gguf_tensor *t_up = nc5f_gguf_find_tensor(&mg, mtp_tn(tn, sizeof tn, "ffn_up_exps.weight"));
+    const nc5f_gguf_tensor *t_dn = nc5f_gguf_find_tensor(&mg, mtp_tn(tn, sizeof tn, "ffn_down_exps.weight"));
     if (!t_up || !t_dn || t_up->ggml_type != NC5F_GGML_TYPE_MXFP4 || t_dn->ggml_type != NC5F_GGML_TYPE_MXFP4 ||
         t_up->byte_length != static_cast<uint64_t>(NC5F_ROUTED_EXPERTS_PER_LAYER) * NC5F_EXPERT_UP_RAW_BYTES ||
         t_dn->byte_length != static_cast<uint64_t>(NC5F_ROUTED_EXPERTS_PER_LAYER) * NC5F_EXPERT_DOWN_RAW_BYTES) {
         nc5f_gguf_close(&mg);
-        set_err(error, error_size, "invalid blk.52 routed MXFP4 tensors");
+        set_err(error, error_size, "invalid blk.%u routed MXFP4 tensors", NC5F_LAYER_COUNT);
         return false;
     }
 
@@ -584,6 +613,7 @@ struct nc5f_worker {
     hipEvent_t         router_ev = nullptr;
 
     bool     static_q8 = false;
+    bool     disk_embed = false;
     bool     shortcut_prefetch = true;
     bool     force_raw_gguf = false;
     bool     has_snapshots = false;
@@ -596,9 +626,15 @@ struct nc5f_worker {
 
     /* Global static weights */
     uint16_t *token_embd_bf16 = nullptr;
+    uint32_t  token_embd_shard = 0u;
+    uint64_t  token_embd_offset = 0u;
+    uint16_t *disk_embd_h = nullptr;
+    uint16_t *disk_embd_d = nullptr;
     float    *output_norm_f32 = nullptr;
     float    *hc_head_read_f32 = nullptr;
     StaticMat output_head;
+    uint8_t  *mtp_head_q4_pk = nullptr; /* Optional draft-only Q4_32 shadow of output_head */
+    uint16_t *mtp_head_q4_sc = nullptr;
 
     /* Per-layer static weights */
     LayerWeights layers[NC5F_LAYER_COUNT];
@@ -615,6 +651,17 @@ struct nc5f_worker {
     uint64_t  stage_slot_bytes = 0u;
     uint32_t *mzg2_err_h = nullptr;
     uint32_t *mzg2_err_d = nullptr;
+
+    /* Optional per-phase profiler (enabled only when NC5F_PROFILE=1; syncs per phase for exact timing). */
+    bool     prof_enabled = false;
+    enum ProfCat : uint8_t {
+        PROF_EMBED = 0, PROF_ATTN_GDP, PROF_ATTN_DSA, PROF_DENSE_FFN,
+        PROF_ROUTER, PROF_LATENT_DN, PROF_SHARED_FFN,
+        PROF_MOE_HITS, PROF_MOE_MISS, PROF_MOE_MERGE, PROF_LM_HEAD,
+        PROF_MTP_PRE, PROF_MTP_EXP, PROF_MTP_HEAD, PROF_CAT_COUNT
+    };
+    double   prof_ms[5][PROF_CAT_COUNT]{}; /* index 1..4 = step_batch B, 0 = MTP */
+    uint64_t prof_cnt[5]{};
 
     /* Mapped host/device buffers for batched router top-10 (B*10) & argmax (B). */
     uint16_t *top10_ids_h = nullptr;
@@ -722,6 +769,35 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
     for (uint32_t s = 0u; s < kStagingSlots; ++s) {
         if (w->stage_host[s]) (void)hipHostFree(w->stage_host[s]);
     }
+    if (w->prof_enabled) {
+        static const char *const kProfNames[nc5f_worker::PROF_CAT_COUNT] = {
+            "embed", "attn_gdp", "attn_dsa", "dense_ffn",
+            "router", "latent_dn", "shared_ffn",
+            "moe_hits", "moe_miss", "moe_merge", "lm_head",
+            "mtp_pre", "mtp_exp", "mtp_head"
+        };
+        printf("\n=== NC5F_PROFILE GPU BREAKDOWN (ms/step) ===\n");
+        for (uint32_t b = 1u; b <= 4u; ++b) {
+            if (w->prof_cnt[b] == 0u) continue;
+            double sum = 0.0;
+            printf("  B=%u (%llu steps):", b, (unsigned long long)w->prof_cnt[b]);
+            for (uint32_t c = 0u; c <= nc5f_worker::PROF_LM_HEAD; ++c) {
+                const double avg = w->prof_ms[b][c] / static_cast<double>(w->prof_cnt[b]);
+                sum += avg;
+                printf(" %s=%.2f", kProfNames[c], avg);
+            }
+            printf(" | gpu_sum=%.2f ms\n", sum);
+        }
+        if (w->prof_cnt[0] > 0u) {
+            const double n = static_cast<double>(w->prof_cnt[0]);
+            const double a = w->prof_ms[0][nc5f_worker::PROF_MTP_PRE] / n;
+            const double e = w->prof_ms[0][nc5f_worker::PROF_MTP_EXP] / n;
+            const double h = w->prof_ms[0][nc5f_worker::PROF_MTP_HEAD] / n;
+            printf("  MTP (%llu drafts): pre=%.2f exp=%.2f head=%.2f | gpu_sum=%.2f ms\n",
+                   (unsigned long long)w->prof_cnt[0], a, e, h, a + e + h);
+        }
+        fflush(stdout);
+    }
     if (w->mzg2_err_h) (void)hipHostFree(w->mzg2_err_h);
     if (w->top10_ids_h) (void)hipHostFree(w->top10_ids_h);
     if (w->top10_w_h) (void)hipHostFree(w->top10_w_h);
@@ -745,9 +821,12 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
 
     if (w->expert_pool) (void)hipFree(w->expert_pool);
     if (w->token_embd_bf16) (void)hipFree(w->token_embd_bf16);
+    if (w->disk_embd_h) (void)hipHostFree(w->disk_embd_h);
     if (w->output_norm_f32) (void)hipFree(w->output_norm_f32);
     if (w->hc_head_read_f32) (void)hipFree(w->hc_head_read_f32);
     free_static_mat(w->output_head);
+    if (w->mtp_head_q4_pk) (void)hipFree(w->mtp_head_q4_pk);
+    if (w->mtp_head_q4_sc) (void)hipFree(w->mtp_head_q4_sc);
     free_mtp_layer(w->mtp);
 
     for (uint32_t l = 0u; l < NC5F_LAYER_COUNT; ++l) {
@@ -857,6 +936,7 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
 
     nc5f_worker *w = new nc5f_worker();
     w->static_q8 = cfg->static_q8;
+    w->disk_embed = cfg->disk_embed;
     w->shortcut_prefetch = cfg->shortcut_prefetch;
     w->force_raw_gguf = cfg->force_raw_gguf;
     w->max_context = cfg->max_context;
@@ -937,11 +1017,29 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
     }
 
     bool ok = true;
-    /* token_embd stays BF16 (lookup only). */
-    StaticMat embd_tmp{};
-    ok = ok && load_static_mat(&w->gguf, "token_embd.weight", false, &embd_tmp,
-                               host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
-    w->token_embd_bf16 = static_cast<uint16_t *>(embd_tmp.data);
+    /* token_embd stays BF16 (lookup only); optional --disk-embed streams rows via pread. */
+    if (w->disk_embed) {
+        const nc5f_gguf_tensor *te = nc5f_gguf_find_tensor(&w->gguf, "token_embd.weight");
+        if (!te || te->ggml_type != NC5F_GGML_TYPE_BF16 || te->n_dims != 2u ||
+            te->ne[0] != NC5F_HIDDEN_SIZE || te->ne[1] != NC5F_VOCAB_SIZE) {
+            set_err(error, error_size, "invalid token_embd.weight for --disk-embed");
+            ok = false;
+        } else {
+            w->token_embd_shard = te->shard;
+            w->token_embd_offset = te->byte_offset;
+            const size_t stage_bytes = static_cast<size_t>(kMaxChunk) * NC5F_HIDDEN_SIZE * sizeof(uint16_t);
+            if (hipHostMalloc(&w->disk_embd_h, stage_bytes, hipHostMallocMapped) != hipSuccess ||
+                hipHostGetDevicePointer(reinterpret_cast<void **>(&w->disk_embd_d), w->disk_embd_h, 0) != hipSuccess) {
+                set_err(error, error_size, "disk_embed mapped staging alloc failed");
+                ok = false;
+            }
+        }
+    } else {
+        StaticMat embd_tmp{};
+        ok = ok && load_static_mat(&w->gguf, "token_embd.weight", false, &embd_tmp,
+                                   host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
+        w->token_embd_bf16 = static_cast<uint16_t *>(embd_tmp.data);
+    }
     ok = ok && load_f32_tensor(&w->gguf, "output_norm.weight", &w->output_norm_f32,
                                host_scratch, kScratchCap, error, error_size);
     ok = ok && load_f32_tensor(&w->gguf, "hc_head_read.weight", &w->hc_head_read_f32,
@@ -1051,6 +1149,31 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
     if (!ok) {
         nc5f_worker_destroy(w);
         return false;
+    }
+
+    /* Optional draft-only Q4_32 shadow of output_head (allocated AFTER freeing 256 MiB load scratch!). */
+    if (cfg->mtp_draft_q4 && w->mtp.loaded) {
+        const size_t pk_bytes = static_cast<size_t>(NC5F_VOCAB_SIZE) * (NC5F_HIDDEN_SIZE >> 1);
+        const size_t sc_bytes = static_cast<size_t>(NC5F_VOCAB_SIZE) * (NC5F_HIDDEN_SIZE >> 5) * sizeof(uint16_t);
+        if (hipMalloc(&w->mtp_head_q4_pk, pk_bytes) != hipSuccess ||
+            hipMalloc(&w->mtp_head_q4_sc, sc_bytes) != hipSuccess) {
+            set_err(error, error_size, "hipMalloc mtp_draft_q4 (%.2f MiB) failed",
+                    (double)(pk_bytes + sc_bytes) / (1024.0 * 1024.0));
+            nc5f_worker_destroy(w);
+            return false;
+        }
+        const bool qok = w->output_head.is_q8
+            ? nc5f_rocm_q8_128_to_q4_32(w->mtp_head_q4_pk, w->mtp_head_q4_sc,
+                                        static_cast<const int8_t *>(w->output_head.data),
+                                        w->output_head.scales, NC5F_VOCAB_SIZE, NC5F_HIDDEN_SIZE, w->stream)
+            : nc5f_rocm_bf16_to_q4_32(w->mtp_head_q4_pk, w->mtp_head_q4_sc,
+                                      static_cast<const uint16_t *>(w->output_head.data),
+                                      NC5F_VOCAB_SIZE, NC5F_HIDDEN_SIZE, w->stream);
+        if (!qok || hipStreamSynchronize(w->stream) != hipSuccess) {
+            set_err(error, error_size, "mtp_draft_q4 quantization failed");
+            nc5f_worker_destroy(w);
+            return false;
+        }
     }
 
     /* 2. Allocate Global-DLFU expert cache controller + VRAM pool (+1 scratch slot). */
@@ -1195,15 +1318,29 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         return false;
     }
 
+    if (const char *pe = getenv("NC5F_PROFILE"); pe && pe[0] == '1') {
+        w->prof_enabled = true;
+    }
+
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    printf("nc5f_worker ready in %.2fs: static=%s slots=%u/L (%.2f GiB cache) mzg2_experts=%llu "
+    char mtp_lbl[48];
+    if (w->mtp.loaded) {
+        snprintf(mtp_lbl, sizeof mtp_lbl, "ON(blk.%u%s%s)", NC5F_LAYER_COUNT,
+                 w->mtp.ffn_pre_exp_norm ? "+pre_exp" : "",
+                 w->mtp_head_q4_pk ? "+q4_head" : "");
+    } else {
+        snprintf(mtp_lbl, sizeof mtp_lbl, "OFF");
+    }
+    printf("nc5f_worker (%s) ready in %.2fs: static=%s disk_embed=%s slots=%u/L (%.2f GiB cache) mzg2_experts=%llu "
            "mtp=%s shortcut_prefetch=%s VmRSS=%.2f GiB VmSwap=%llu KiB\n",
+           NC5F_VARIANT_NAME,
            elapsed_ms(t0, t1) / 1000.0,
            w->static_q8 ? "Q8_128" : "BF16",
+           w->disk_embed ? "ON" : "OFF",
            cfg->slots_per_layer,
            (double)pool_bytes / (1024.0 * 1024.0 * 1024.0),
            (unsigned long long)(w->mzg2 ? nc5f_mzg2_store_expert_count(w->mzg2) : 0u),
-           w->mtp.loaded ? "ON(blk.52)" : "OFF",
+           mtp_lbl,
            w->shortcut_prefetch ? "ON" : "OFF",
            (double)nc5f_worker_vm_rss_kib() / (1024.0 * 1024.0),
            (unsigned long long)nc5f_worker_vm_swap_kib());
@@ -1266,9 +1403,6 @@ static bool hc_read_norm_dispatch(uint16_t *out_bf16, float *out_f32_opt,
 static bool hc_write_dispatch(float *streams, const float *hc_mix, const float *hc_write,
                               const uint16_t *update_bf16, uint32_t B, hipStream_t s)
 {
-    if (B == 1u) {
-        return nc5f_rocm_hc_write_bf16(streams, hc_mix, hc_write, update_bf16, NC5F_HIDDEN_SIZE, s);
-    }
     return nc5f_rocm_hc_write_bf16_batch(streams, hc_mix, hc_write, update_bf16, B, NC5F_HIDDEN_SIZE, s);
 }
 
@@ -1289,44 +1423,46 @@ static bool run_attention_block_batch(nc5f_worker *w,
 
     if (nc5f_layer_is_gdp(layer)) {
         const int32_t gi = nc5f_layer_gdp_index(layer);
-        if (!static_gemm_bf16(lw.attn_q, w->gdp_q, w->x_bf16, B, s) ||
-            !static_gemm_bf16(lw.attn_k, w->gdp_k, w->x_bf16, B, s) ||
-            !static_gemm_bf16(lw.attn_v, w->gdp_v, w->x_bf16, B, s) ||
-            !static_gemm_bf16(lw.attn_gate, w->gdp_gate, w->x_bf16, B, s) ||
-            !static_gemm_bf16(lw.ssm_alpha, w->gdp_alpha, w->x_bf16, B, s) ||
-            !static_gemm_bf16(lw.ssm_beta, w->gdp_beta, w->x_bf16, B, s)) {
+        bool proj_ok = false;
+        if (lw.attn_q.is_q8 && lw.attn_k.is_q8 && lw.attn_v.is_q8 &&
+            lw.attn_gate.is_q8 && lw.ssm_alpha.is_q8 && lw.ssm_beta.is_q8) {
+            nc5f_gdp6_q8_desc g6{};
+            g6.q8[0] = static_cast<const int8_t *>(lw.attn_q.data);     g6.scales[0] = lw.attn_q.scales;     g6.out[0] = w->gdp_q;     g6.rows[0] = lw.attn_q.rows;
+            g6.q8[1] = static_cast<const int8_t *>(lw.attn_k.data);     g6.scales[1] = lw.attn_k.scales;     g6.out[1] = w->gdp_k;     g6.rows[1] = lw.attn_k.rows;
+            g6.q8[2] = static_cast<const int8_t *>(lw.attn_v.data);     g6.scales[2] = lw.attn_v.scales;     g6.out[2] = w->gdp_v;     g6.rows[2] = lw.attn_v.rows;
+            g6.q8[3] = static_cast<const int8_t *>(lw.attn_gate.data);  g6.scales[3] = lw.attn_gate.scales;  g6.out[3] = w->gdp_gate;  g6.rows[3] = lw.attn_gate.rows;
+            g6.q8[4] = static_cast<const int8_t *>(lw.ssm_alpha.data);  g6.scales[4] = lw.ssm_alpha.scales;  g6.out[4] = w->gdp_alpha; g6.rows[4] = lw.ssm_alpha.rows;
+            g6.q8[5] = static_cast<const int8_t *>(lw.ssm_beta.data);   g6.scales[5] = lw.ssm_beta.scales;   g6.out[5] = w->gdp_beta;  g6.rows[5] = lw.ssm_beta.rows;
+            proj_ok = nc5f_rocm_q8_128_gemm_gdp6_bf16(&g6, w->x_bf16, B, NC5F_HIDDEN_SIZE, s);
+        } else {
+            proj_ok = static_gemm_bf16(lw.attn_q, w->gdp_q, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.attn_k, w->gdp_k, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.attn_v, w->gdp_v, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.attn_gate, w->gdp_gate, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.ssm_alpha, w->gdp_alpha, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.ssm_beta, w->gdp_beta, w->x_bf16, B, s);
+        }
+        if (!proj_ok) {
             set_err(error, error_size, "GDP projections failed L%u", layer);
             return false;
         }
-        if (B == 1u) {
-            if (!nc5f_rocm_gdp_conv1d_silu_f32(w->gdp_conv_out, w->gdp_conv_state[gi],
-                                               w->gdp_q, w->gdp_k, w->gdp_v, lw.ssm_conv1d, s) ||
-                !nc5f_rocm_gdp_delta_step_bf16(w->gdp_out, w->gdp_ssm_state[gi], w->gdp_conv_out,
-                                               w->gdp_alpha, w->gdp_beta, w->gdp_gate,
-                                               lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
-                                               NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s)) {
-                set_err(error, error_size, "GDP recurrence failed L%u", layer);
-                return false;
-            }
-        } else {
-            float *cs0 = (save_snapshots && B > 1u) ? w->gdp_conv_snap[0][gi] : nullptr;
-            float *cs1 = (save_snapshots && B > 2u) ? w->gdp_conv_snap[1][gi] : nullptr;
-            float *cs2 = (save_snapshots && B > 3u) ? w->gdp_conv_snap[2][gi] : nullptr;
-            float *ss0 = (save_snapshots && B > 1u) ? w->gdp_ssm_snap[0][gi] : nullptr;
-            float *ss1 = (save_snapshots && B > 2u) ? w->gdp_ssm_snap[1][gi] : nullptr;
-            float *ss2 = (save_snapshots && B > 3u) ? w->gdp_ssm_snap[2][gi] : nullptr;
-            if (!nc5f_rocm_gdp_conv1d_silu_batch_snap(w->gdp_conv_out, w->gdp_conv_state[gi],
-                                                      cs0, cs1, cs2,
-                                                      w->gdp_q, w->gdp_k, w->gdp_v,
-                                                      lw.ssm_conv1d, B, s) ||
-                !nc5f_rocm_gdp_delta_batch_snap(w->gdp_out, w->gdp_ssm_state[gi],
-                                                ss0, ss1, ss2,
-                                                w->gdp_conv_out, w->gdp_alpha, w->gdp_beta, w->gdp_gate,
-                                                lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
-                                                B, NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s)) {
-                set_err(error, error_size, "GDP fused batch recurrence failed L%u B=%u", layer, B);
-                return false;
-            }
+        float *cs0 = (save_snapshots && B > 1u) ? w->gdp_conv_snap[0][gi] : nullptr;
+        float *cs1 = (save_snapshots && B > 2u) ? w->gdp_conv_snap[1][gi] : nullptr;
+        float *cs2 = (save_snapshots && B > 3u) ? w->gdp_conv_snap[2][gi] : nullptr;
+        float *ss0 = (save_snapshots && B > 1u) ? w->gdp_ssm_snap[0][gi] : nullptr;
+        float *ss1 = (save_snapshots && B > 2u) ? w->gdp_ssm_snap[1][gi] : nullptr;
+        float *ss2 = (save_snapshots && B > 3u) ? w->gdp_ssm_snap[2][gi] : nullptr;
+        if (!nc5f_rocm_gdp_conv1d_silu_batch_snap(w->gdp_conv_out, w->gdp_conv_state[gi],
+                                                  cs0, cs1, cs2,
+                                                  w->gdp_q, w->gdp_k, w->gdp_v,
+                                                  lw.ssm_conv1d, B, s) ||
+            !nc5f_rocm_gdp_delta_batch_snap(w->gdp_out, w->gdp_ssm_state[gi],
+                                            ss0, ss1, ss2,
+                                            w->gdp_conv_out, w->gdp_alpha, w->gdp_beta, w->gdp_gate,
+                                            lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                                            B, NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s)) {
+            set_err(error, error_size, "GDP fused batch recurrence failed L%u B=%u", layer, B);
+            return false;
         }
         if (!static_gemm_bf16(lw.attn_output, w->attn_out_bf16, w->gdp_out, B, s)) {
             set_err(error, error_size, "GDP attn_output failed L%u", layer);
@@ -1655,7 +1791,42 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
 
     /* Only zero MZG2 error slots for layers that actually have misses (skip 100 KB memset on all-hit steps). */
 
-    if (B == 1u) {
+    /* Stage T embedding rows from file-backed token_embd.weight directly into zero-copy mapped RAM. */
+    auto stage_disk_rows = [&](const uint32_t *tids, uint32_t cnt) -> bool {
+        const size_t row_bytes = static_cast<size_t>(NC5F_HIDDEN_SIZE) * sizeof(uint16_t);
+        for (uint32_t b = 0u; b < cnt; ++b) {
+            uint8_t *dst = reinterpret_cast<uint8_t *>(w->disk_embd_h + static_cast<uint64_t>(b) * NC5F_HIDDEN_SIZE);
+            const uint64_t off = w->token_embd_offset + static_cast<uint64_t>(tids[b]) * row_bytes;
+            if (!nc5f_gguf_pread_shard(&w->gguf, w->token_embd_shard, off, dst, row_bytes, error, error_size)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const bool prof = w->prof_enabled && compute_logits;
+    struct timespec p_prev{};
+    if (prof) {
+        (void)hipStreamSynchronize(s);
+        clock_gettime(CLOCK_MONOTONIC, &p_prev);
+    }
+    auto prof_mark = [&](nc5f_worker::ProfCat cat) {
+        if (prof) {
+            (void)hipStreamSynchronize(s);
+            struct timespec p_now;
+            clock_gettime(CLOCK_MONOTONIC, &p_now);
+            w->prof_ms[B][cat] += elapsed_ms(p_prev, p_now);
+            p_prev = p_now;
+        }
+    };
+
+    if (w->disk_embed) {
+        if (!stage_disk_rows(token_ids, B) ||
+            !nc5f_rocm_embed_init_hc_from_embd(w->streams_f32, w->disk_embd_d, B, NC5F_HIDDEN_SIZE, s)) {
+            set_err(error, error_size, "disk_embed init_hc failed");
+            return false;
+        }
+    } else if (B == 1u) {
         if (!nc5f_rocm_embed_init_hc(w->streams_f32, w->token_embd_bf16, token_ids[0], NC5F_HIDDEN_SIZE, s)) {
             set_err(error, error_size, "embed_init_hc failed");
             return false;
@@ -1666,25 +1837,29 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
             return false;
         }
     }
+    prof_mark(nc5f_worker::PROF_EMBED);
 
     for (uint32_t l = 0u; l < NC5F_LAYER_COUNT; ++l) {
         const LayerWeights &lw = w->layers[l];
+        const auto attn_cat = nc5f_layer_is_gdp(l) ? nc5f_worker::PROF_ATTN_GDP : nc5f_worker::PROF_ATTN_DSA;
 
         if (nc5f_layer_is_no_ffn(l)) {
             if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size)) return false;
+            prof_mark(attn_cat);
             continue;
         }
 
         if (nc5f_layer_is_dense_ffn(l)) {
             if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size)) return false;
+            prof_mark(attn_cat);
             if (!hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
-                !static_gemm_bf16(lw.ffn_up, w->dense_inter_bf16, w->x_bf16, B, s) ||
-                !nc5f_rocm_relu2_clamp16_bf16(w->dense_inter_bf16, B * NC5F_DENSE_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
+                !static_gemm_bf16_relu2(lw.ffn_up, w->dense_inter_bf16, w->x_bf16, B, s) ||
                 !static_gemm_bf16(lw.ffn_down, w->ffn_out_bf16, w->dense_inter_bf16, B, s) ||
                 !hc_write_dispatch(w->streams_f32, lw.hc_ffn_mix, lw.hc_ffn_write, w->ffn_out_bf16, B, s)) {
                 set_err(error, error_size, "dense FFN failed L%u", l);
                 return false;
             }
+            prof_mark(nc5f_worker::PROF_DENSE_FFN);
             continue;
         }
 
@@ -1703,7 +1878,7 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
         PendingMiss misses[kStagingSlots];
         uint32_t n_uniq = 0u, n_miss = 0u, wave0_count = 0u, wave0_sqes = 0u;
 
-        auto launch_router_and_sync = [&]() -> bool {
+        auto launch_router_async = [&]() -> bool {
             if (!f32_gemm_bf16_in(w->router_logits_f32, lw.ffn_gate_inp, w->shortcut_bf16,
                                   B, NC5F_ROUTED_EXPERTS_PER_LAYER, NC5F_HIDDEN_SIZE, s)) {
                 set_err(error, error_size, "router gemm failed L%u", l);
@@ -1717,6 +1892,10 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
                 set_err(error, error_size, "router top10/event failed L%u", l);
                 return false;
             }
+            return true;
+        };
+
+        auto sync_router_ev = [&]() -> bool {
             struct timespec r0, r1;
             clock_gettime(CLOCK_MONOTONIC, &r0);
             if (hipEventSynchronize(w->router_ev) != hipSuccess) {
@@ -1725,6 +1904,37 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
             }
             clock_gettime(CLOCK_MONOTONIC, &r1);
             st.router_sync_ms += elapsed_ms(r0, r1);
+            return true;
+        };
+
+        auto launch_multi_hits = [&]() -> bool {
+            nc5f_hit_expert_desc hp[kMaxUnique];
+            for (uint32_t b_cnt = 1u; b_cnt <= B; ++b_cnt) {
+                uint32_t n_b = 0u;
+                uint32_t inter_off = 0u;
+                for (uint32_t u = 0u; u < n_uniq; ++u) {
+                    if (acc[u].hit && uniq[u].grp.count == b_cnt) {
+                        nc5f_hit_expert_desc &hd = hp[n_b++];
+                        hd.slot = acc[u].source_slot;
+                        hd.inter_offset = inter_off;
+                        hd.count = b_cnt;
+                        hd.pad0 = 0u;
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            hd.tok_idx[j]  = (j < b_cnt) ? uniq[u].grp.tok_idx[j] : 0u;
+                            hd.dst_slot[j] = (j < b_cnt) ? (uniq[u].grp.tok_idx[j] * NC5F_EXPERTS_PER_TOKEN + uniq[u].grp.k_idx[j]) : 0u;
+                            hd.weight[j]   = (j < b_cnt) ? uniq[u].grp.weight[j] : 0.0f;
+                        }
+                        inter_off += b_cnt;
+                    }
+                }
+                if (n_b > 0u) {
+                    if (!nc5f_rocm_mxfp4_multi_hit(w->exp_inter_bf16, w->latent_accum_f32, w->expert_pool,
+                                                   w->latent_in_bf16, hp, b_cnt, n_b, s)) {
+                        set_err(error, error_size, "pass-1 multi-hit expert failed L%u Bexp=%u", l, b_cnt);
+                        return false;
+                    }
+                }
+            }
             return true;
         };
 
@@ -1748,7 +1958,25 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
         };
 
         if (w->shortcut_prefetch) {
-            if (!launch_router_and_sync()) return false;
+            /* Zero-bubble schedule: enqueue independent latent_down + attn + shared FFN BEFORE
+             * waiting on router_ev so the GPU never drains while CPU plans cache & submits NVMe! */
+            if (!launch_router_async()) return false;
+            prof_mark(nc5f_worker::PROF_ROUTER);
+            if (!static_gemm_bf16(lw.ffn_latent_down, w->latent_in_bf16, w->shortcut_bf16, B, s)) {
+                set_err(error, error_size, "overlap latent_down failed L%u", l);
+                return false;
+            }
+            prof_mark(nc5f_worker::PROF_LATENT_DN);
+            if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size)) return false;
+            prof_mark(attn_cat);
+            if (!hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
+                !static_gemm_bf16_relu2(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
+                !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, B, s)) {
+                set_err(error, error_size, "overlap shared FFN failed L%u", l);
+                return false;
+            }
+            prof_mark(nc5f_worker::PROF_SHARED_FFN);
+            if (!sync_router_ev()) return false;
             if (!plan_cache_and_collect_misses()) {
                 ergo_expert_cache_abort(w->cache);
                 return false;
@@ -1766,26 +1994,11 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
                 }
             }
 
-            /* Overlap latent_down + attention + shared FFN + Pass-1 hits while NVMe streams misses! */
-            if (!static_gemm_bf16(lw.ffn_latent_down, w->latent_in_bf16, w->shortcut_bf16, B, s) ||
-                !run_attention_block_batch(w, l, B, save_snapshots, error, error_size) ||
-                !hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
-                !static_gemm_bf16(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
-                !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, B * NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
-                !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, B, s)) {
+            if (!launch_multi_hits()) {
                 ergo_expert_cache_abort(w->cache);
-                set_err(error, error_size, "overlap work failed L%u", l);
                 return false;
             }
-            for (uint32_t u = 0u; u < n_uniq; ++u) {
-                if (acc[u].hit) {
-                    if (!run_unique_expert(w, acc[u].source_slot, uniq[u])) {
-                        ergo_expert_cache_abort(w->cache);
-                        set_err(error, error_size, "pass-1 hit expert failed L%u", l);
-                        return false;
-                    }
-                }
-            }
+            prof_mark(nc5f_worker::PROF_MOE_HITS);
             if (wave0_sqes > 0u) {
                 if (!drain_miss_wave(w, l, uniq, misses, wave0_count, wave0_sqes, &st, error, error_size)) {
                     ergo_expert_cache_abort(w->cache);
@@ -1807,31 +2020,26 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
                     return false;
                 }
             }
+            prof_mark(nc5f_worker::PROF_MOE_MISS);
             if (!ergo_expert_cache_commit(w->cache, error, error_size)) return false;
         } else {
             /* NO-PREFETCH A/B BASELINE */
             if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size) ||
                 !hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
-                !static_gemm_bf16(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
-                !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, B * NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
+                !static_gemm_bf16_relu2(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
                 !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, B, s) ||
                 !static_gemm_bf16(lw.ffn_latent_down, w->latent_in_bf16, w->shortcut_bf16, B, s)) {
                 set_err(error, error_size, "baseline attn/shared failed L%u", l);
                 return false;
             }
-            if (!launch_router_and_sync()) return false;
+            if (!launch_router_async() || !sync_router_ev()) return false;
             if (!plan_cache_and_collect_misses()) {
                 ergo_expert_cache_abort(w->cache);
                 return false;
             }
-            for (uint32_t u = 0u; u < n_uniq; ++u) {
-                if (acc[u].hit) {
-                    if (!run_unique_expert(w, acc[u].source_slot, uniq[u])) {
-                        ergo_expert_cache_abort(w->cache);
-                        set_err(error, error_size, "baseline hit expert failed L%u", l);
-                        return false;
-                    }
-                }
+            if (!launch_multi_hits()) {
+                ergo_expert_cache_abort(w->cache);
+                return false;
             }
             for (uint32_t off = 0u; off < n_miss; off += kStagingSlots) {
                 if (off == 0u && n_miss > 0u) {
@@ -1859,11 +2067,12 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
             NC5F_EXPERTS_PER_TOKEN, NC5F_RMS_NORM_EPS, s);
         if (!sum_ok ||
             !static_gemm_bf16(lw.ffn_latent_up, w->ffn_out_bf16, w->latent_norm_bf16, B, s) ||
-            !nc5f_rocm_add_bf16(w->ffn_out_bf16, w->ffn_out_bf16, w->shared_out_bf16, B * NC5F_HIDDEN_SIZE, s) ||
-            !hc_write_dispatch(w->streams_f32, lw.hc_ffn_mix, lw.hc_ffn_write, w->ffn_out_bf16, B, s)) {
+            !nc5f_rocm_hc_write_add2_bf16_batch(w->streams_f32, lw.hc_ffn_mix, lw.hc_ffn_write,
+                                                w->ffn_out_bf16, w->shared_out_bf16, B, NC5F_HIDDEN_SIZE, s)) {
             set_err(error, error_size, "MoE merge/hc_write failed L%u", l);
             return false;
         }
+        prof_mark(nc5f_worker::PROF_MOE_MERGE);
     }
 
     if (compute_logits || w->mtp.loaded) {
@@ -1879,9 +2088,13 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
         const bool am_ok = (B == 1u)
             ? nc5f_rocm_argmax_f32(w->argmax_idx_d, w->argmax_val_d, w->logits_f32, NC5F_VOCAB_SIZE, s)
             : nc5f_rocm_argmax_f32_batch(w->argmax_idx_d, w->argmax_val_d, w->logits_f32, B, NC5F_VOCAB_SIZE, s);
+        prof_mark(nc5f_worker::PROF_LM_HEAD);
         if (!lm_ok || !am_ok || hipStreamSynchronize(s) != hipSuccess) {
             set_err(error, error_size, "lm_head/argmax failed");
             return false;
+        }
+        if (prof) {
+            w->prof_cnt[B]++;
         }
         for (uint32_t b = 0u; b < B; ++b) {
             if (out_next_ids) out_next_ids[b] = w->argmax_idx_h[b];
@@ -1922,6 +2135,10 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
     if (!w->live_has_vision) {
         for (uint32_t b = 0u; b < B; ++b) w->live_tokens.push_back(token_ids[b]);
     }
+    if (const char *pe = getenv("NC5F_PROFILE"); pe && pe[0] == '1') {
+        w->prof_enabled = true;
+    }
+
     clock_gettime(CLOCK_MONOTONIC, &t1);
     st.total_ms = elapsed_ms(t0, t1);
     if (stats_out) *stats_out = st;
@@ -2013,9 +2230,32 @@ static bool run_mtp_step_internal(nc5f_worker *w,
         set_err(error, error_size, "MTP pos=%u >= max_context=%u", pos, w->max_context);
         return false;
     }
-    if (!nc5f_rocm_mtp_concat_enorm_hnorm_bf16(m.eh_bf16, w->token_embd_bf16, token_id,
-                                               h_in_f32_or_null, m.enorm, m.hnorm,
-                                               NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
+    const bool mprof = w->prof_enabled && !kv_only;
+    struct timespec mp0{}, mp1{}, mp2{}, mp3{};
+    if (mprof) {
+        (void)hipStreamSynchronize(s);
+        clock_gettime(CLOCK_MONOTONIC, &mp0);
+    }
+    bool concat_ok = false;
+    if (w->disk_embed) {
+        const size_t row_bytes = static_cast<size_t>(NC5F_HIDDEN_SIZE) * sizeof(uint16_t);
+        const uint32_t slot = pos % kMaxChunk;
+        uint16_t *h_row = w->disk_embd_h + static_cast<uint64_t>(slot) * NC5F_HIDDEN_SIZE;
+        const uint16_t *d_row = w->disk_embd_d + static_cast<uint64_t>(slot) * NC5F_HIDDEN_SIZE;
+        const uint64_t off = w->token_embd_offset + static_cast<uint64_t>(token_id) * row_bytes;
+        if (!nc5f_gguf_pread_shard(&w->gguf, w->token_embd_shard, off, h_row, row_bytes, error, error_size)) {
+            set_err(error, error_size, "MTP disk_embed read failed pos=%u", pos);
+            return false;
+        }
+        concat_ok = nc5f_rocm_mtp_concat_enorm_hnorm_from_embd(m.eh_bf16, d_row,
+                                                               h_in_f32_or_null, nullptr, m.enorm, m.hnorm,
+                                                               1u, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
+    } else {
+        concat_ok = nc5f_rocm_mtp_concat_enorm_hnorm_bf16(m.eh_bf16, w->token_embd_bf16, token_id,
+                                                          h_in_f32_or_null, m.enorm, m.hnorm,
+                                                          NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
+    }
+    if (!concat_ok ||
         !static_gemv_f32(m.eh_proj, m.x_f32, m.eh_bf16, s) ||
         !nc5f_rocm_rmsnorm_f32_dual(w->x_bf16, nullptr, m.x_f32, m.attn_norm,
                                     NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
@@ -2066,12 +2306,23 @@ static bool run_mtp_step_internal(nc5f_worker *w,
         return false;
     }
 
-    /* Shared FFN + router + latent_down (blk.52 has no ffn_pre_exp_norm, so routed = cur). */
+    /* Shared FFN + router + latent_down.
+     * Flash blk.52 has no ffn_pre_exp_norm (routed = cur = w->x_bf16).
+     * Nano blk.40 has ffn_pre_exp_norm (routed = RMSNorm(x_pre_attn, ffn_pre_exp_norm)). */
+    const uint16_t *mtp_routed_in = w->x_bf16;
+    if (m.ffn_pre_exp_norm) {
+        if (!nc5f_rocm_rmsnorm_f32_dual(w->shortcut_bf16, nullptr, m.x_f32, m.ffn_pre_exp_norm,
+                                        NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s)) {
+            set_err(error, error_size, "MTP ffn_pre_exp_norm failed");
+            return false;
+        }
+        mtp_routed_in = w->shortcut_bf16;
+    }
     if (!static_gemv_bf16(m.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, s) ||
         !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
         !static_gemv_bf16(m.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, s) ||
-        !static_gemv_bf16(m.ffn_latent_down, w->latent_in_bf16, w->x_bf16, s) ||
-        !nc5f_rocm_f32_gemv_bf16_in(w->router_logits_f32, m.ffn_gate_inp, w->x_bf16,
+        !static_gemv_bf16(m.ffn_latent_down, w->latent_in_bf16, mtp_routed_in, s) ||
+        !nc5f_rocm_f32_gemv_bf16_in(w->router_logits_f32, m.ffn_gate_inp, mtp_routed_in,
                                     NC5F_ROUTED_EXPERTS_PER_LAYER, NC5F_HIDDEN_SIZE, s) ||
         !nc5f_rocm_router_top10_f32(w->top10_ids_d, w->top10_w_d, w->router_logits_f32,
                                     m.exp_probs_b, NC5F_ROUTED_EXPERTS_PER_LAYER,
@@ -2082,22 +2333,30 @@ static bool run_mtp_step_internal(nc5f_worker *w,
         return false;
     }
 
-    /* Run 10 resident MXFP4 experts (zero SSD I/O!). */
+    /* Run all 10 resident MXFP4 experts in 2 fused multi-expert kernel launches (zero SSD I/O!). */
+    if (mprof) {
+        (void)hipStreamSynchronize(s);
+        clock_gettime(CLOCK_MONOTONIC, &mp1);
+    }
+    nc5f_hit_expert_desc mtp_hp[NC5F_EXPERTS_PER_TOKEN];
     for (uint32_t k = 0u; k < NC5F_EXPERTS_PER_TOKEN; ++k) {
-        const uint8_t *base = m.experts + static_cast<uint64_t>(w->top10_ids_h[k]) * NC5F_EXPERT_TOTAL_BYTES;
-        const uint8_t *up_pk = base;
-        const uint8_t *up_sc = base + NC5F_EXPERT_UP_PACKED_BYTES;
-        const uint8_t *dn_pk = up_sc + NC5F_EXPERT_UP_SCALE_BYTES;
-        const uint8_t *dn_sc = dn_pk + NC5F_EXPERT_DOWN_PACKED_BYTES;
-        float *dst = w->latent_accum_f32 + static_cast<uint64_t>(k) * NC5F_MOE_LATENT_SIZE;
-        if (!nc5f_rocm_fast_mxfp4_gemv_bf16(w->exp_inter_bf16, up_pk, up_sc, w->latent_in_bf16,
-                                            NC5F_MOE_INTERMEDIATE_SIZE, NC5F_MOE_LATENT_SIZE, true, s) ||
-            !nc5f_rocm_fast_mxfp4_gemv_write_f32(dst, dn_pk, dn_sc, w->exp_inter_bf16,
-                                                 NC5F_MOE_LATENT_SIZE, NC5F_MOE_INTERMEDIATE_SIZE,
-                                                 w->top10_w_h[k], s)) {
-            set_err(error, error_size, "MTP routed expert GEMV failed");
-            return false;
-        }
+        nc5f_hit_expert_desc &hd = mtp_hp[k];
+        hd.slot = w->top10_ids_h[k];
+        hd.inter_offset = k;
+        hd.count = 1u;
+        hd.pad0 = 0u;
+        hd.tok_idx[0] = 0u;  hd.tok_idx[1] = 0u;  hd.tok_idx[2] = 0u;  hd.tok_idx[3] = 0u;
+        hd.dst_slot[0] = k;  hd.dst_slot[1] = 0u; hd.dst_slot[2] = 0u; hd.dst_slot[3] = 0u;
+        hd.weight[0] = w->top10_w_h[k]; hd.weight[1] = 0.0f; hd.weight[2] = 0.0f; hd.weight[3] = 0.0f;
+    }
+    if (!nc5f_rocm_mxfp4_multi_hit(w->exp_inter_bf16, w->latent_accum_f32, m.experts,
+                                   w->latent_in_bf16, mtp_hp, 1u, NC5F_EXPERTS_PER_TOKEN, s)) {
+        set_err(error, error_size, "MTP routed multi-expert GEMM failed");
+        return false;
+    }
+    if (mprof) {
+        (void)hipStreamSynchronize(s);
+        clock_gettime(CLOCK_MONOTONIC, &mp2);
     }
 
     if (!nc5f_rocm_sum10_rmsnorm_f32_to_bf16(w->latent_norm_bf16, w->latent_accum_f32,
@@ -2108,11 +2367,24 @@ static bool run_mtp_step_internal(nc5f_worker *w,
                                  NC5F_HIDDEN_SIZE, s) ||
         !nc5f_rocm_rmsnorm_f32_dual(w->x_bf16, out_h_f32, m.cur_out_f32, m.shared_head_norm,
                                     NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
-        !static_gemv_f32(w->output_head, w->logits_f32, w->x_bf16, s) ||
-        !nc5f_rocm_argmax_f32(w->argmax_idx_d, w->argmax_val_d, w->logits_f32, NC5F_VOCAB_SIZE, s) ||
-        hipStreamSynchronize(s) != hipSuccess) {
+        !((w->mtp_head_q4_pk && w->mtp_head_q4_sc)
+              ? nc5f_rocm_fast_q4_32_gemv_f32(w->logits_f32, w->mtp_head_q4_pk, w->mtp_head_q4_sc,
+                                              w->x_bf16, NC5F_VOCAB_SIZE, NC5F_HIDDEN_SIZE, s)
+              : static_gemv_f32(w->output_head, w->logits_f32, w->x_bf16, s)) ||
+        !nc5f_rocm_argmax_f32(w->argmax_idx_d, w->argmax_val_d, w->logits_f32, NC5F_VOCAB_SIZE, s)) {
         set_err(error, error_size, "MTP head/argmax failed");
         return false;
+    }
+    if (hipStreamSynchronize(s) != hipSuccess) {
+        set_err(error, error_size, "MTP sync failed");
+        return false;
+    }
+    if (mprof) {
+        clock_gettime(CLOCK_MONOTONIC, &mp3);
+        w->prof_ms[0][nc5f_worker::PROF_MTP_PRE] += elapsed_ms(mp0, mp1);
+        w->prof_ms[0][nc5f_worker::PROF_MTP_EXP] += elapsed_ms(mp1, mp2);
+        w->prof_ms[0][nc5f_worker::PROF_MTP_HEAD] += elapsed_ms(mp2, mp3);
+        w->prof_cnt[0]++;
     }
 
     if (out_next_id) *out_next_id = w->argmax_idx_h[0];
@@ -2541,7 +2813,26 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
         }
     }
     const uint16_t *chunk_embd_dev = nullptr;
-    if (has_override) {
+    if (w->disk_embed) {
+        const size_t row_bytes = static_cast<size_t>(NC5F_HIDDEN_SIZE) * sizeof(uint16_t);
+        for (uint32_t t = 0u; t < T; ++t) {
+            uint16_t *dst_row = w->disk_embd_h + static_cast<uint64_t>(t) * NC5F_HIDDEN_SIZE;
+            if (embd_overrides_opt && embd_overrides_opt[t] != nullptr) {
+                memcpy(dst_row, embd_overrides_opt[t], row_bytes);
+            } else {
+                const uint64_t off = w->token_embd_offset + static_cast<uint64_t>(token_ids[t]) * row_bytes;
+                if (!nc5f_gguf_pread_shard(&w->gguf, w->token_embd_shard, off, dst_row, row_bytes, error, error_size)) {
+                    return false;
+                }
+            }
+        }
+        chunk_embd_dev = w->disk_embd_d;
+        if (!nc5f_rocm_embed_init_hc_from_embd(w->streams_f32, chunk_embd_dev,
+                                               T, NC5F_HIDDEN_SIZE, s)) {
+            set_err(error, error_size, "prefill embed_init_hc_from_embd failed");
+            return false;
+        }
+    } else if (has_override) {
         if (!w->vision_chunk_embd_bf16) {
             if (hipMalloc(&w->vision_chunk_embd_bf16,
                           kMaxChunk * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) != hipSuccess) {
@@ -2759,6 +3050,10 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
     } else if (!w->live_has_vision) {
         for (uint32_t t = 0u; t < T; ++t) w->live_tokens.push_back(token_ids[t]);
     }
+    if (const char *pe = getenv("NC5F_PROFILE"); pe && pe[0] == '1') {
+        w->prof_enabled = true;
+    }
+
     clock_gettime(CLOCK_MONOTONIC, &t1);
     st.total_ms = elapsed_ms(t0, t1);
     if (stats_out) *stats_out = st;
@@ -2865,6 +3160,10 @@ extern "C" bool nc5f_worker_prefill_embd_ex(nc5f_worker              *w,
     if (out_first_logit) *out_first_logit = last_logit;
     tot.next_token_id = last_tok;
     tot.next_token_logit = last_logit;
+    if (const char *pe = getenv("NC5F_PROFILE"); pe && pe[0] == '1') {
+        w->prof_enabled = true;
+    }
+
     clock_gettime(CLOCK_MONOTONIC, &t1);
     tot.total_ms = elapsed_ms(t0, t1);
     if (stats_out) *stats_out = tot;
@@ -3032,6 +3331,10 @@ extern "C" bool nc5f_worker_speculate_step(nc5f_worker     *w,
     w->mtp.kv_pos = pos0 + a + 1u;
     clock_gettime(CLOCK_MONOTONIC, &tc1);
     sp.mtp_catchup_ms = elapsed_ms(tc0, tc1);
+
+    if (const char *pe = getenv("NC5F_PROFILE"); pe && pe[0] == '1') {
+        w->prof_enabled = true;
+    }
 
     clock_gettime(CLOCK_MONOTONIC, &t1);
     sp.total_ms = elapsed_ms(t0, t1);
@@ -3262,6 +3565,10 @@ extern "C" bool nc5f_worker_speculate_sample_step(nc5f_worker        *w,
     w->mtp.kv_pos = pos0 + a + 1u;
     clock_gettime(CLOCK_MONOTONIC, &tc1);
     sp.mtp_catchup_ms = elapsed_ms(tc0, tc1);
+
+    if (const char *pe = getenv("NC5F_PROFILE"); pe && pe[0] == '1') {
+        w->prof_enabled = true;
+    }
 
     clock_gettime(CLOCK_MONOTONIC, &t1);
     sp.total_ms = elapsed_ms(t0, t1);

@@ -3,7 +3,7 @@
 Start with [getting-started.md](getting-started.md), then
 [architecture.md](architecture.md). The rest is grouped by what it is for.
 [The README's lane table](../README.md#which-model-are-you-running) decides which
-of these apply to the binary you are running — the four lanes do not share an
+of these apply to the binary you are running — the six lanes do not share an
 entry point.
 
 ## Using it
@@ -36,11 +36,11 @@ documentation; where one disagrees with the code, the code is newer.
 |---|---|
 | [ergo.md](ergo.md) | Model contract, standalone MZG2-Ergo bundle, single-node serving, two-node Hybrid `TP=2 + EP=2`, paired disk KV checkpoints, and qualification gates |
 
-## Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`)
+## Mistral 5 Flash (`422B-A24B`) & Nano (`95B-A7B`)
 
 | Doc | What it covers |
 |---|---|
-| [mistral5-flash.md](mistral5-flash.md) | 1,348-tensor GGUF contract, 4-plane 256-symbol MZG2-Flash store, Shortcut-MoE prefetch, WMMA chunked prefill + GDP rollback, resident `blk.52` MTP, static-only GGUF compaction, and single-node 128/192 GiB serving |
+| [mistral5-flash.md](mistral5-flash.md) | 1,348-tensor Flash & 1,048-tensor Nano GGUF contracts, 4-plane 256-symbol MZG2 store, Shortcut-MoE prefetch, WMMA chunked prefill + GDP rollback, resident `blk.52`/`blk.40` MTP, static-only GGUF compaction, single-node 128/192 GiB Flash serving, and 24 GiB GTT `gfx1103` handheld Nano serving (`make nc5n`) |
 | [moonshine-nc5f.service.example](moonshine-nc5f.service.example) | Example `systemd` unit with zero-swap and `SIGINT` shutdown guardrails |
 
 ## MiMo V2.6 Flash

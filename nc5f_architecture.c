@@ -14,6 +14,20 @@ static void set_err(char *error, size_t error_size, const char *fmt, ...)
     va_end(ap);
 }
 
+#ifdef NC5F_VARIANT_NANO
+static const uint8_t kDsaLayers[NC5F_DSA_LAYER_COUNT] = {
+    3u, 7u, 12u, 17u, 22u, 27u, 32u, 36u
+};
+
+static const uint8_t kNoFfnLayers[NC5F_NO_FFN_LAYER_COUNT] = {
+    2u, 6u, 11u, 16u, 21u, 26u, 31u, 35u
+};
+
+static const uint8_t kMoeLayers[NC5F_MOE_LAYER_COUNT] = {
+     3u,  4u,  5u,  7u,  8u,  9u, 10u, 12u, 13u, 14u, 15u, 17u, 18u, 19u,
+    20u, 22u, 23u, 24u, 25u, 27u, 28u, 29u, 30u, 32u, 33u, 34u, 36u, 37u
+};
+#else
 static const uint8_t kDsaLayers[NC5F_DSA_LAYER_COUNT] = {
     3u, 7u, 11u, 15u, 19u, 23u, 27u, 32u, 36u, 40u, 44u, 48u
 };
@@ -27,11 +41,13 @@ static const uint8_t kMoeLayers[NC5F_MOE_LAYER_COUNT] = {
     19u, 20u, 21u, 23u, 24u, 25u, 27u, 28u, 29u, 30u, 32u, 33u,
     34u, 36u, 37u, 38u, 40u, 41u, 42u, 44u, 45u, 46u, 48u, 49u
 };
+#endif
 
 nc5f_layer_kind nc5f_layer_classify(uint32_t layer)
 {
     if (layer >= NC5F_LAYER_COUNT) return NC5F_LAYER_INVALID;
-    if (layer == 0u || layer == 1u || layer == 50u || layer == 51u) {
+    if (layer == 0u || layer == 1u ||
+        layer == (NC5F_LAYER_COUNT - 2u) || layer == (NC5F_LAYER_COUNT - 1u)) {
         return NC5F_LAYER_GDP_DENSE;
     }
     for (uint32_t i = 0u; i < NC5F_NO_FFN_LAYER_COUNT; ++i) {

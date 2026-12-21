@@ -11,10 +11,100 @@
 extern "C" {
 #endif
 
+#ifdef NC5F_VARIANT_NANO
+/*
+ * Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, native BF16 + MXFP4 GGUF).
+ * Audited directly across both shards (1,048 tensors, 58,005,482,044 B).
+ */
+#define NC5F_VARIANT_NAME              "Mistral-5-Nano"
+#define NC5F_FINGERPRINT_PREFIX        "moonshine-nc5n"
+#define NC5F_DEFAULT_SLOTS             160u
+
+#define NC5F_LAYER_COUNT               40u
+#define NC5F_GDP_LAYER_COUNT           32u
+#define NC5F_DSA_LAYER_COUNT            8u
+#define NC5F_DENSE_FFN_LAYER_COUNT      4u
+#define NC5F_NO_FFN_LAYER_COUNT         8u
+#define NC5F_MOE_LAYER_COUNT           28u
+
+#define NC5F_HIDDEN_SIZE             3072u
+#define NC5F_VOCAB_SIZE            262144u
+#define NC5F_MAX_CONTEXT          1048576u
+#define NC5F_HC_STREAMS                 3u
+
+/* Dense ReLU^2 FFN (layers 0, 1, 38, 39). */
+#define NC5F_DENSE_INTERMEDIATE_SIZE 12288u
+
+/* GDP (Gated Delta Product, r=3 Householder, 32 recurrent layers). */
+#define NC5F_GDP_HEAD_COUNT            24u
+#define NC5F_GDP_STATE_SIZE           128u
+#define NC5F_GDP_INNER_SIZE          1536u /* 24 * 64 */
+#define NC5F_GDP_V_HEAD_DIM            64u
+#define NC5F_GDP_HOUSEHOLDER_R          3u
+#define NC5F_GDP_CONV_KERNEL            4u
+#define NC5F_GDP_Q_DIM               3072u /* 24 * 128 */
+#define NC5F_GDP_K_DIM               9216u /* 24 * 128 * 3 */
+#define NC5F_GDP_V_DIM               4608u /* 24 * 64 * 3 */
+#define NC5F_GDP_CONV_CHANNELS      16896u /* Q + K + V */
+#define NC5F_GDP_DECAY_MIN           0.0f  /* Nano has no ssm.decay_min clamp */
+
+/* DSA (NoPE MQA 16Q/1KV + 4-head Lightning Indexer, 8 attention layers). */
+#define NC5F_DSA_Q_HEADS               16u
+#define NC5F_DSA_KV_HEADS               1u
+#define NC5F_DSA_HEAD_DIM             256u
+#define NC5F_DSA_Q_DIM               4096u /* 16 * 256 */
+#define NC5F_DSA_INDEXER_HEADS          4u
+#define NC5F_DSA_INDEXER_HEAD_DIM     128u
+#define NC5F_DSA_INDEXER_TOP_K       2048u
+
+/* Shortcut Latent ReLU^2 MoE (28 MoE layers: 8 DSA+MoE + 20 GDP+MoE). */
+#define NC5F_ROUTED_EXPERTS_PER_LAYER  512u
+#define NC5F_EXPERTS_PER_TOKEN          10u
+#define NC5F_SHARED_EXPERTS_PER_LAYER    1u
+#define NC5F_MOE_LATENT_SIZE           768u
+#define NC5F_MOE_INTERMEDIATE_SIZE    4096u
+#define NC5F_SHARED_INTERMEDIATE_SIZE 4096u
+#define NC5F_ROUTER_BIAS_ON_LOGITS       0  /* Nano: router_bias_space = "score" */
+#define NC5F_RELU_CLAMP              16.0f
+#define NC5F_EXPERT_WEIGHTS_SCALE     3.16f
+#define NC5F_RMS_NORM_EPS             1e-5f
+#define NC5F_LAYER_NORM_EPS           1e-6f
+#define NC5F_MXFP4_GROUP_SIZE           32u
+
+/*
+ * Exact canonical per-expert byte sizes for Nano (de-interleaved 4-plane MXFP4 layout):
+ *   up_exps:   768 x 4096 = 3,145,728 elems -> 1,572,864 B nibbles + 98,304 B E8M0 scales
+ *   down_exps: 4096 x 768 = 3,145,728 elems -> 1,572,864 B nibbles + 98,304 B E8M0 scales
+ *   Total canonical expert slot = 3,342,336 B (3.1875 MiB = 204 exact 16 KiB tiles, 0 padding)
+ */
+#define NC5F_EXPERT_UP_RAW_BYTES      UINT64_C(1671168)
+#define NC5F_EXPERT_DOWN_RAW_BYTES    UINT64_C(1671168)
+#define NC5F_EXPERT_UP_PACKED_BYTES   UINT64_C(1572864) /* 96 * 16384 */
+#define NC5F_EXPERT_UP_SCALE_BYTES    UINT64_C(98304)   /*  6 * 16384 */
+#define NC5F_EXPERT_DOWN_PACKED_BYTES UINT64_C(1572864) /* 96 * 16384 */
+#define NC5F_EXPERT_DOWN_SCALE_BYTES  UINT64_C(98304)   /*  6 * 16384 */
+#define NC5F_EXPERT_TOTAL_BYTES       UINT64_C(3342336)
+
+/* Exact checkpoint inventory counts (Mistral 5 Nano). */
+#define NC5F_GLOBAL_TENSOR_COUNT            4u
+#define NC5F_DENSE_LAYER_TENSOR_COUNT      21u
+#define NC5F_NO_FFN_LAYER_TENSOR_COUNT     15u
+#define NC5F_MOE_STATIC_TENSOR_COUNT       28u
+#define NC5F_MOE_ROUTED_TENSOR_COUNT        2u
+#define NC5F_TOTAL_TENSOR_COUNT          1048u
+#define NC5F_TOTAL_TENSOR_BYTES   UINT64_C(58005482044)
+#define NC5F_ROUTED_TENSOR_BYTES  UINT64_C(47915728896)
+#define NC5F_STATIC_TENSOR_BYTES  UINT64_C(10089753148)
+
+#else
 /*
  * Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview, native BF16 + MXFP4 GGUF).
  * Audited directly across all 6 shards (1,348 tensors, 248,561,258,828 B).
  */
+#define NC5F_VARIANT_NAME              "Mistral-5-Flash"
+#define NC5F_FINGERPRINT_PREFIX        "moonshine-nc5f"
+#define NC5F_DEFAULT_SLOTS             360u
+
 #define NC5F_LAYER_COUNT               52u
 #define NC5F_GDP_LAYER_COUNT           40u
 #define NC5F_DSA_LAYER_COUNT           12u
@@ -59,6 +149,7 @@ extern "C" {
 #define NC5F_MOE_LATENT_SIZE          1536u
 #define NC5F_MOE_INTERMEDIATE_SIZE    7168u
 #define NC5F_SHARED_INTERMEDIATE_SIZE 7168u
+#define NC5F_ROUTER_BIAS_ON_LOGITS       1  /* Flash: router_bias_space = "logit" */
 #define NC5F_RELU_CLAMP              16.0f
 #define NC5F_EXPERT_WEIGHTS_SCALE     3.16f
 #define NC5F_RMS_NORM_EPS             1e-5f
@@ -90,6 +181,7 @@ extern "C" {
 #define NC5F_TOTAL_TENSOR_BYTES   UINT64_C(248561258828)
 #define NC5F_ROUTED_TENSOR_BYTES  UINT64_C(215620780032)
 #define NC5F_STATIC_TENSOR_BYTES  UINT64_C(32940478796)
+#endif
 
 typedef enum {
     NC5F_LAYER_INVALID = 0,

@@ -239,6 +239,9 @@ bool nc5f_rocm_fast_bf16_gemv_bf16(uint16_t *out_bf16, const uint16_t *weights, 
 bool nc5f_rocm_fast_bf16_gemv_f32(float *out_f32, const uint16_t *weights, const uint16_t *input_bf16, uint32_t rows, uint32_t cols, void *stream);
 bool nc5f_rocm_fast_mxfp4_gemv_bf16(uint16_t *out_bf16, const uint8_t *packed, const uint8_t *scales, const uint16_t *input_bf16, uint32_t rows, uint32_t cols, bool fuse_relu2_clamp16, void *stream);
 bool nc5f_rocm_fast_mxfp4_gemv_accum_f32(float *accum_f32, const uint8_t *packed, const uint8_t *scales, const uint16_t *input_bf16, uint32_t rows, uint32_t cols, float weight, void *stream);
+bool nc5f_rocm_q8_128_to_q4_32(uint8_t *out_packed, uint16_t *out_scales_bf16, const int8_t *q8, const float *q8_scales, uint32_t rows, uint32_t cols, void *stream);
+bool nc5f_rocm_bf16_to_q4_32(uint8_t *out_packed, uint16_t *out_scales_bf16, const uint16_t *bf16, uint32_t rows, uint32_t cols, void *stream);
+bool nc5f_rocm_fast_q4_32_gemv_f32(float *out_f32, const uint8_t *packed, const uint16_t *scales_bf16, const uint16_t *input_bf16, uint32_t rows, uint32_t cols, void *stream);
 #ifdef __cplusplus
 }
 #endif

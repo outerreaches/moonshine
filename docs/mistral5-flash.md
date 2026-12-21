@@ -1,8 +1,8 @@
-# Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`) — Single-Node Guide
+# Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`) & Nano (`95B-A7B`) — Single-Node Guide
 
-Moonshine includes a native C/HIP ROCm lane for **Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`)** (422B total / 24B active parameters, 6-shard native BF16 + OCP MXFP4 GGUF + companion `blk.52` native MTP GGUF), targeting **single-node** 128 GB Strix Halo and 192 GB Gorgon Halo unified-memory APUs (`gfx1151`).
+Moonshine includes a native C/HIP ROCm lane for **Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`)** (422B total / 24B active parameters, 6-shard native BF16 + OCP MXFP4 GGUF + companion `blk.52` native MTP GGUF) targeting 128 GB Strix Halo / 192 GB Gorgon Halo unified-memory APUs (`gfx1151`), and a compile-time **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** variant (`make nc5n`, `-DNC5F_VARIANT_NANO=1`) qualified down to **32 GB / 24 GiB GTT `gfx1103` handhelds** (Lenovo Legion Go S).
 
-> **Support boundary:** Built and qualified on x86-64 Linux with ROCm 7.2 and AMD `gfx1151` unified-memory APUs (128 GiB Strix Halo and 192 GiB Gorgon Halo with `1×` Gen4 NVMe and `VmSwap = 0 KiB`). Other GPUs, ROCm versions, and operating systems are unqualified. Model weights are not included and remain governed by the upstream Mistral license.
+> **Support boundary:** Built and qualified on x86-64 Linux with ROCm 7.2 (`gfx1151` 128/192 GiB APUs for Flash; native `gfx1103` TheRock 7.13 32 GiB / 24 GiB GTT handheld for Nano, `1×` Gen4 NVMe, `VmSwap = 0 KiB`). Other GPUs, ROCm versions, and operating systems are unqualified. Model weights are not included and remain governed by the upstream Mistral license.
 
 ---
 
@@ -103,6 +103,7 @@ python3 tools/nc5f_extract_static.py \
 - **128 GiB Strix Halo profile:** set `--slots 204` (`--static-q8`, with MTP) or `--slots 228` (without MTP).
 - **Native BF16 profile (192 GiB):** omit `--static-q8` and set `--slots 328` (or `320` with `--mmproj`).
 - **Dual-NVMe mirror (optional):** add `--mzg2-dir2 /path/to/mirror --mirror --drive0-pct 50`.
+- **Memory & cache tuning flags:** `--disk-embed` keeps `token_embd.weight` file-backed via `pread()` (`-1.50 GiB` GTT on Nano / `-2.50 GiB` on Flash); `--half-life <N>` tunes Global DLFU decay half-life (default `32`, `16` recommended on tight caches); `--per-layer-dlfu` switches to per-layer DLFU; `--mtp-draft-q4` enables an opt-in draft-only symmetric `Q4_32` shadow of `output_head` (`~432 MiB` on Nano, `-30%` MTP draft latency, strictly quality-neutral since trunk verification still uses `Q8_128`).
 - **Lossless speculative rejection sampling (`temperature > 0`):** enabled automatically whenever `--mtp` and `--mtp-k > 0` are active; preserves the exact `(temperature, top_k, top_p)` target distribution via Leviathan/Chen rejection sampling with GPU threshold logit compaction (`< 0.3 ms`/step).
 - **Multi-turn GDP + DSA KV prefix reuse:** enabled by default (disable with `--no-prefix-reuse`), using `62.89 MiB` VRAM for a rolling prompt-boundary checkpoint across all 40 GDP layers + MTP state. Reuses the full conversation prefix with `0` copy when live state matches, or restores the prompt-boundary checkpoint in `~0.3 ms` even when the client strips prior `reasoning_content`, reporting `usage.prompt_tokens_details.cached_tokens`.
 - **Native Pixtral vision (`--mmproj <path>`):** accepts OpenAI `image_url` content parts with `data:image/...;base64,...` payloads (fail-closed: remote HTTP/file URLs are rejected with HTTP 400).
@@ -146,3 +147,53 @@ Key exactness gates:
 - **Deterministic rank-ordered MoE reduction:** `0.000000` cold-vs-warm logit delta across all `262,144` logits.
 - **MZG2-Flash GPU verify:** `18,432 / 18,432` experts bit-exact, `0` raw tiles, negative SHA-256 & 1-byte corruption tests rejected fail-closed.
 - **`tekken-num3` tokenizer parity:** `38/38` `code_short`, `45/45` `prose`, `12,507/12,507` `ctx_8k` (`1.10 ms`) token-identical to `llama.cpp`.
+
+---
+
+## 6. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) — Handheld `gfx1103` Guide
+
+`make nc5n` compiles the same engine with `-DNC5F_VARIANT_NANO=1`, producing `tools/nc5n_server`, `tools/nc5n_bench`, `tools/transcode_nc5n_mzg2_layer`, and `tests/test_nc5n_architecture` for **Mistral 5 Nano (95B total / 7B active)**.
+
+### 6.1 Pinned Nano Model Contract
+- **Source checkpoint:** `1,048` tensors (`54.022 GiB` payload: `992` static tensors `9.397 GiB` + `56` routed MXFP4 tensors `44.625 GiB`).
+- **Topology (`40` layers):** `32` GDP layers (`4` dense at `0, 1, 38, 39`, `8` no-FFN at `2, 6, 11, 16, 21, 26, 31, 35`, `20` GDP+MoE; `24` heads, `state=128`, `d_v=64`, `r=3`, no `decay_min` clamp) + `8` DSA+MoE layers (`3, 7, 12, 17, 22, 27, 32, 36`; `16` Q / `1` KV, `head_dim=256`, `4`-head Lightning Indexer `top_k=2048`), `d_model=3072`, `3` HC streams.
+- **MoE (`28` layers × `512` routed experts = `14,336` total):** `top_k=10`, `768 → 4096 → 768` (`ReLU²` clamp `16`, `router_bias_space="score"`), **`3.1875 MiB`/expert** (`204` exact `16 KiB` tiles, `26` MZG2 grid blocks). Verified MZG2 store occupies `40.626 GiB` (`-8.96%`, `0` raw tiles); combined with static-only GGUF (`9.415 GiB`) and companion `blk.40` MTP (`4.762 GiB`, with `ffn_pre_exp_norm`), the complete deployed store fits in **`54.803 GiB`**.
+- **SteamOS / tight `RLIMIT_MEMLOCK` compatibility:** `k3_io_uring.c` automatically falls back from `IORING_OP_READ_FIXED` to `IORING_OP_READ` when `IORING_REGISTER_BUFFERS` returns `ENOMEM`/`EPERM` (e.g., SteamOS `8 MiB` memlock limit).
+
+### 6.2 Build & Serve on `gfx1103` (32 GB / 24 GiB GTT Handheld)
+
+```sh
+# Build for default gfx1151, or cross-compile for native gfx1103 (e.g., Legion Go S):
+make HIPCC=/opt/rocm/bin/hipcc ROCM_ARCH=gfx1103 NC5N_CPUFLAGS="-march=znver4" -j$(nproc) nc5n
+
+# Recommended 24 GiB GTT handheld serving profile (1.72 GiB GTT headroom with Steam Gaming Mode):
+./tools/nc5n_server \
+  --model-dir /path/to/mistral5-nano-static \
+  --mzg2-dir /path/to/nc5n-mzg2 \
+  --mtp /path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf \
+  --mtp-k 2 \
+  --static-q8 \
+  --disk-embed \
+  --slots 176 \
+  --ctx 16384 \
+  --prefill-chunk 64 \
+  --half-life 16 \
+  --reasoning-effort high \
+  --model-id Mistral-5-Nano \
+  --host 127.0.0.1 \
+  --port 8113
+```
+
+- **Important `gfx1103` notes:** Do **not** set `HSA_OVERRIDE_GFX_VERSION`; cap `--prefill-chunk` at `64` (`128` can trigger Phoenix1 `MES REMOVE_QUEUE` timeouts); use `--slots 176` (`~22.28 GiB` peak GTT) alongside a compositor/Steam UI, or `--slots 184` (`~22.93 GiB` GTT) when running headless.
+
+### 6.3 Lenovo Legion Go S Qualification (`gfx1103`, 12 CUs, `24 GiB` GTT, `40 W` PPT, `VmSwap = 0 KiB`)
+
+Includes RDNA3 `v_dot2_f32_bf16` MXFP4 LUT kernels (`w8` UP + `w32` 1-row DOWN), `w64` pure-FP32 `Q8_128` GEMV (`cols==3072`), bucketed `readfirstlane` multi-hit dispatch with by-value kernargs, fused `gdp6` / `relu2_clamp16`, and unified `B=1..4` coalesced `float4` `gdp_delta_batch_snap` (`40/40` exact vs `llama.cpp`; `B=4 vs B=1`, rollback, and prefix-reuse max logit diff = `0.000000`):
+
+| Profile / Workload | Prefill | Decode | Cache Hit / Accept | Telemetry |
+|---|---:|---:|---|---|
+| `nc5n_bench` (`slots=184`, `K=0` warm) | — | **`15.30 t/s`** (`17.0` 2-miss) | `95.9%` of `102.9 GB/s` roofline | `22.93 GiB` GTT, `40/40` exact |
+| `nc5n_bench` (`slots=184`, `K=1` / `K=2` / `K=3` warm) | `62.71 t/s` (`46t`) | **`17.93` / `17.54` (`17.81` steady) / `14.92 t/s`** | `B=4` gate `116.1 → 88.5 ms` (`-23.8%`) | `0.000000` logit diff |
+| `nc5n_bench` (`slots=184`, `K=2` unseen prose) | — | **`14.50` / `14.81 t/s`** steady (`+29.5%` vs base) | `85.56%` hit, `1.95/2.00` tok/step | `VmSwap = 0 KiB` |
+| `nc5n_bench` (`slots=184`, `4,096`-tok `>2K` DSA, `chunk=64`) | **`54.66 t/s`** | **`23.96 t/s`** (`24.43` at `chunk=32`) | `97.25%` hit, `95.5%` acc | `36.4 W` avg / `39.4 W` peak, `73.0 °C` |
+| **`nc5n_server` (`slots=176`, live 5/5 SSE E2E)** | **`48.4 t/s`** (`483t`); **`15.3×` TTFT** (`10.11→0.66s` prefix reuse) | **`16.6–18.2 t/s`** prose & `T=0.6` sampling; **`21.3 t/s`** tool calls | `83.7–93.9%` hit, `54.8–87.5%` acc | `5.81 s` load, `22.28 GiB` GTT, `32.0 W` avg / `39.8 W` peak, `76.9 °C`, `VmSwap = 0` |

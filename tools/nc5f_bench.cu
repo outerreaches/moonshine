@@ -91,7 +91,8 @@ static bool run_batch_exact_test(nc5f_worker *w, const uint32_t *prompt, size_t 
         if (b4_ids[j] != ref_ids[j]) ids_match = false;
     }
     printf("  B=4 vs B=1: ids_match=%s max_abs_logit_diff=%.6f (%.1f ms | uniq=%.1f/L)\n",
-           ids_match ? "PASS" : "FAIL", max_abs_b4, bst.total_ms, (double)bst.unique_experts / 36.0);
+           ids_match ? "PASS" : "FAIL", max_abs_b4, bst.total_ms,
+           (double)bst.unique_experts / (double)NC5F_MOE_LAYER_COUNT);
     for (uint32_t j = 0u; j < 4u; ++j) {
         printf("    tok[%u]: B1=%u (%.4f) vs B4=%u (%.4f)\n", j, ref_ids[j], ref_logs[j], b4_ids[j], b4_logs[j]);
     }
@@ -502,7 +503,7 @@ int main(int argc, char **argv)
 {
     nc5f_worker_config cfg{};
     cfg.max_context = 8192u;
-    cfg.slots_per_layer = 208u;
+    cfg.slots_per_layer = NC5F_DEFAULT_SLOTS;
     cfg.cache_policy = ERGO_CACHE_POLICY_GLOBAL_DLFU;
     cfg.dlfu_half_life = 32.0;
     cfg.static_q8 = false;
@@ -530,8 +531,12 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--test-batch-exact") == 0) { test_batch_exact = true; cfg.enable_rollback = true; }
         else if (strcmp(argv[i], "--mirror") == 0) cfg.mzg2_dir2_is_mirror = true;
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) cfg.slots_per_layer = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        else if (strcmp(argv[i], "--half-life") == 0 && i + 1 < argc) cfg.dlfu_half_life = strtod(argv[++i], nullptr);
+        else if (strcmp(argv[i], "--per-layer-dlfu") == 0) cfg.cache_policy = ERGO_CACHE_POLICY_PER_LAYER_DLFU;
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) cfg.max_context = (uint32_t)strtoul(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--static-q8") == 0) cfg.static_q8 = true;
+        else if (strcmp(argv[i], "--disk-embed") == 0) cfg.disk_embed = true;
+        else if (strcmp(argv[i], "--mtp-draft-q4") == 0) cfg.mtp_draft_q4 = true;
         else if (strcmp(argv[i], "--no-shortcut") == 0) cfg.shortcut_prefetch = false;
         else if (strcmp(argv[i], "--force-raw") == 0) cfg.force_raw_gguf = true;
         else if (strcmp(argv[i], "--ab-shortcut") == 0) ab_shortcut = true;

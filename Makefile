@@ -1847,7 +1847,7 @@ tests/test_mimo26_tokenizer_c: tests/test_mimo26_tokenizer_c.o \
 
 # ---- Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) ----
 NC5F_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -I.
-NC5F_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I.
+NC5F_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I$(ROCM_HOME)/include
 
 NC5F_CORE_OBJS := \
 	nc5f_worker.o nc5f_spec_sample.o nc5f_prefill_ops.o nc5f_batch_ops.o nc5f_rocm_ops.o \
@@ -1930,3 +1930,91 @@ nc5f: tools/nc5f_server tools/nc5f_bench tools/nc5f_node_probe \
       tools/transcode_nc5f_mzg2_layer tools/nc5f_mzg2_contention_gate \
       tests/test_nc5f_architecture tests/test_nc5f_tokenizer \
       tests/test_nc5f_spec_sample tests/test_nc5f_vision
+
+# ---- Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) ----
+NC5N_DIR      := build_nc5n
+NC5N_CPUFLAGS ?=
+NC5N_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -DNC5F_VARIANT_NANO=1 $(NC5N_CPUFLAGS) -Wall -Wextra -I.
+NC5N_HIPFLAGS := -O3 -std=c++17 -DNC5F_VARIANT_NANO=1 $(NC5N_CPUFLAGS) --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I$(ROCM_HOME)/include
+
+NC5N_CORE_OBJS := \
+	$(NC5N_DIR)/nc5f_worker.o $(NC5N_DIR)/nc5f_spec_sample.o $(NC5N_DIR)/nc5f_prefill_ops.o \
+	$(NC5N_DIR)/nc5f_batch_ops.o $(NC5N_DIR)/nc5f_rocm_ops.o $(NC5N_DIR)/nc5f_fast_gemv.o \
+	$(NC5N_DIR)/nc5f_mzg2.o $(NC5N_DIR)/nc5f_architecture.o $(NC5N_DIR)/nc5f_gguf.o \
+	$(NC5N_DIR)/ergo_rocm_ops.o $(NC5N_DIR)/ergo_expert_cache.o $(NC5N_DIR)/k3_io_uring.o $(NC5N_DIR)/k3_rocm_ops.o
+
+NC5N_VISION_OBJS := \
+	$(NC5N_DIR)/nc5f_vision.o $(NC5N_DIR)/wuffs-image.o $(NC5N_DIR)/wuffs-v0.4-impl.o
+
+$(NC5N_DIR):
+	@mkdir -p $(NC5N_DIR)
+
+$(NC5N_DIR)/nc5f_gguf.o: nc5f_gguf.c nc5f_gguf.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_architecture.o: nc5f_architecture.c nc5f_architecture.h nc5f_gguf.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_spec_sample.o: nc5f_spec_sample.c nc5f_spec_sample.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_tokenizer.o: nc5f_tokenizer.c nc5f_tokenizer.h ergo_tokenizer.h k3_json.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/ergo_openai.o: ergo_openai.c ergo_openai.h k3_json.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/ergo_tokenizer.o: ergo_tokenizer.c ergo_tokenizer.h k3_json.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/k3_json.o: k3_json.c k3_json.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/k3_server_slot.o: k3_server_slot.c k3_server_slot.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/ergo_expert_cache.o: ergo_expert_cache.c ergo_expert_cache.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/k3_io_uring.o: k3_io_uring.c k3_io_uring.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/wuffs-v0.4-impl.o: vendor/wuffs/wuffs-v0.4-impl.c vendor/wuffs/wuffs-config.h vendor/wuffs/wuffs-v0.4.c | $(NC5N_DIR)
+	$(CC) -O3 -std=gnu11 $(NC5N_CPUFLAGS) -Wno-unused-function -Ivendor/wuffs -c $< -o $@
+$(NC5N_DIR)/wuffs-image.o: vendor/wuffs/wuffs-image.c vendor/wuffs/wuffs-image.h vendor/wuffs/wuffs-config.h vendor/wuffs/wuffs-v0.4.c | $(NC5N_DIR)
+	$(CC) -O3 -std=gnu11 $(NC5N_CPUFLAGS) -Wno-unused-function -Ivendor/wuffs -c $< -o $@
+
+$(NC5N_DIR)/ergo_rocm_ops.o: ergo_rocm_ops.cu ergo_rocm_ops.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -Wno-unused-function -c $< -o $@
+$(NC5N_DIR)/k3_rocm_ops.o: k3_rocm_ops.cu k3_rocm_ops.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -Wno-unused-function -c $< -o $@
+$(NC5N_DIR)/nc5f_vision.o: nc5f_vision.cu nc5f_vision.h nc5f_architecture.h nc5f_gguf.h vendor/wuffs/wuffs-image.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -Wno-unused-function -c $< -o $@
+$(NC5N_DIR)/nc5f_mzg2.o: nc5f_mzg2.cu nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_rocm_ops.o: nc5f_rocm_ops.cu nc5f_rocm_ops.h nc5f_architecture.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_fast_gemv.o: nc5f_fast_gemv.cu nc5f_rocm_ops.h nc5f_architecture.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_batch_ops.o: nc5f_batch_ops.cu nc5f_batch_ops.h nc5f_rocm_ops.h nc5f_architecture.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_prefill_ops.o: nc5f_prefill_ops.cu nc5f_prefill_ops.h nc5f_architecture.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_worker.o: nc5f_worker.cu nc5f_worker.h nc5f_spec_sample.h nc5f_prefill_ops.h nc5f_batch_ops.h nc5f_rocm_ops.h nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_bench.o: tools/nc5f_bench.cu nc5f_worker.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
+$(NC5N_DIR)/nc5f_server.o: tools/nc5f_server.cu nc5f_worker.h nc5f_vision.h nc5f_tokenizer.h ergo_openai.h k3_server_slot.h k3_json.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
+$(NC5N_DIR)/transcode_nc5f_mzg2_layer.o: tools/transcode_nc5f_mzg2_layer.cu nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h | $(NC5N_DIR)
+	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
+$(NC5N_DIR)/test_nc5f_architecture.o: tests/test_nc5f_architecture.c nc5f_architecture.h nc5f_gguf.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+
+tools/nc5n_bench: $(NC5N_DIR)/nc5f_bench.o $(NC5N_CORE_OBJS)
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas -lpthread -lm
+
+tools/nc5n_server: $(NC5N_DIR)/nc5f_server.o $(NC5N_CORE_OBJS) $(NC5N_VISION_OBJS) \
+		$(NC5N_DIR)/nc5f_tokenizer.o $(NC5N_DIR)/ergo_openai.o $(NC5N_DIR)/ergo_tokenizer.o \
+		$(NC5N_DIR)/k3_json.o $(NC5N_DIR)/k3_server_slot.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas $(ICU_LDLIBS) -lpthread -lm
+
+tools/transcode_nc5n_mzg2_layer: $(NC5N_DIR)/transcode_nc5f_mzg2_layer.o $(NC5N_DIR)/nc5f_mzg2.o \
+		$(NC5N_DIR)/nc5f_architecture.o $(NC5N_DIR)/nc5f_gguf.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+tests/test_nc5n_architecture: $(NC5N_DIR)/test_nc5f_architecture.o $(NC5N_DIR)/nc5f_architecture.o $(NC5N_DIR)/nc5f_gguf.o
+	$(CC) $(NC5N_CFLAGS) -o $@ $^ -lm
+
+.PHONY: nc5n
+nc5n: tools/nc5n_server tools/nc5n_bench tools/transcode_nc5n_mzg2_layer tests/test_nc5n_architecture

@@ -25,6 +25,17 @@ typedef struct {
     float    weight[NC5F_MAX_VERIFY_BATCH];    /* routing weight for each token */
 } nc5f_expert_group;
 
+/* Compact GPU-visible descriptor for launching all Pass-1 hit experts in ONE 2D kernel launch! */
+typedef struct {
+    uint32_t slot;                             /* slot index in expert_pool (or MTP experts[]) */
+    uint32_t inter_offset;                     /* starting row offset in exp_inter_bf16 [0..39] */
+    uint32_t count;                            /* 1..4 tokens sharing this expert */
+    uint32_t pad0;
+    uint32_t tok_idx[NC5F_MAX_VERIFY_BATCH];   /* token index in [0..B-1] */
+    uint32_t dst_slot[NC5F_MAX_VERIFY_BATCH];  /* flattened tok_idx * 10 + k_idx */
+    float    weight[NC5F_MAX_VERIFY_BATCH];    /* routing weight for each token */
+} nc5f_hit_expert_desc;
+
 bool nc5f_rocm_q8_128_gemm_b_bf16(uint16_t       *out_bf16,
                                   const int8_t   *q8,
                                   const float    *scales,
@@ -33,6 +44,29 @@ bool nc5f_rocm_q8_128_gemm_b_bf16(uint16_t       *out_bf16,
                                   uint32_t        rows,
                                   uint32_t        cols,
                                   void           *stream);
+
+bool nc5f_rocm_q8_128_gemm_b_bf16_relu2(uint16_t       *out_bf16,
+                                        const int8_t   *q8,
+                                        const float    *scales,
+                                        const uint16_t *input_bf16,
+                                        uint32_t        B,
+                                        uint32_t        rows,
+                                        uint32_t        cols,
+                                        void           *stream);
+
+/* Fused 6-projection Q8_128 GDP GEMM (q, k, v, gate, alpha, beta sharing input_bf16). */
+typedef struct {
+    const int8_t *q8[6];
+    const float  *scales[6];
+    uint16_t     *out[6];
+    uint32_t      rows[6];
+} nc5f_gdp6_q8_desc;
+
+bool nc5f_rocm_q8_128_gemm_gdp6_bf16(const nc5f_gdp6_q8_desc *desc,
+                                     const uint16_t          *input_bf16,
+                                     uint32_t                 B,
+                                     uint32_t                 cols,
+                                     void                    *stream);
 
 bool nc5f_rocm_q8_128_gemm_b_f32(float          *out_f32,
                                  const int8_t   *q8,
@@ -75,6 +109,17 @@ bool nc5f_rocm_mxfp4_expert_grouped(uint16_t               *inter_Bx7168,
                                     const nc5f_expert_group *grp,
                                     void                   *stream);
 
+/* Fused multi-expert Pass-1 hit launcher for a uniform Bexp (1..4) bucket (1 UP + 1 DOWN launch).
+ * Accepts host descriptor array and packs compact descriptors by value into GPU kernargs (zero uncached GTT reads). */
+bool nc5f_rocm_mxfp4_multi_hit(uint16_t                   *inter_multi,
+                               float                      *latent_slots_Bx10xD,
+                               const uint8_t              *expert_pool,
+                               const uint16_t             *latent_in_BxD,
+                               const nc5f_hit_expert_desc *descs_host,
+                               uint32_t                    Bexp,
+                               uint32_t                    n_hits,
+                               void                       *stream);
+
 /* Batched HC / norm / router / argmax (B = 1..4). */
 bool nc5f_rocm_embed_init_hc_batch(float          *streams_Bx3xH,
                                    const uint16_t *token_embd_bf16,
@@ -100,6 +145,16 @@ bool nc5f_rocm_hc_write_bf16_batch(float          *streams_Bx3xH,
                                    uint32_t        B,
                                    uint32_t        hidden_size,
                                    void           *stream);
+
+/* Fused BF16 add + vectorized float4 HC write: u = bf16_rne(a + b) (bit-exact with add_bf16 + hc_write). */
+bool nc5f_rocm_hc_write_add2_bf16_batch(float          *streams_Bx3xH,
+                                        const float    *hc_mix_f32,
+                                        const float    *hc_write_f32,
+                                        const uint16_t *a_BxH,
+                                        const uint16_t *b_BxH,
+                                        uint32_t        B,
+                                        uint32_t        hidden_size,
+                                        void           *stream);
 
 bool nc5f_rocm_sum10_rmsnorm_batch(uint16_t    *out_BxD,
                                    const float *slots_Bx10xD,

@@ -149,9 +149,9 @@ void gdp_delta_chunk_kernel(uint16_t       *out_all,
 
         if (wid < 4u) {
             const float *q_src = conv_out + h * 128u;
-            const float *k0_src = conv_out + NC5F_GDP_Q_DIM + (0u * 40u + h) * 128u;
-            const float *k1_src = conv_out + NC5F_GDP_Q_DIM + (1u * 40u + h) * 128u;
-            const float *k2_src = conv_out + NC5F_GDP_Q_DIM + (2u * 40u + h) * 128u;
+            const float *k0_src = conv_out + NC5F_GDP_Q_DIM + (0u * NC5F_GDP_HEAD_COUNT + h) * 128u;
+            const float *k1_src = conv_out + NC5F_GDP_Q_DIM + (1u * NC5F_GDP_HEAD_COUNT + h) * 128u;
+            const float *k2_src = conv_out + NC5F_GDP_Q_DIM + (2u * NC5F_GDP_HEAD_COUNT + h) * 128u;
             const float *src = (wid == 0u) ? q_src : (wid == 1u ? k0_src : (wid == 2u ? k1_src : k2_src));
             float *dst = (wid == 0u) ? sq : sk[wid - 1u];
             float v0 = src[lane], v1 = src[lane + 32u], v2 = src[lane + 64u], v3 = src[lane + 96u];
@@ -163,9 +163,9 @@ void gdp_delta_chunk_kernel(uint16_t       *out_all,
             dst[lane + 96u] = v3 * inv;
         }
         if (tid < 64u) {
-            sv[0][tid] = conv_out[NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (0u * 40u + h) * 64u + tid];
-            sv[1][tid] = conv_out[NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (1u * 40u + h) * 64u + tid];
-            sv[2][tid] = conv_out[NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (2u * 40u + h) * 64u + tid];
+            sv[0][tid] = conv_out[NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (0u * NC5F_GDP_HEAD_COUNT + h) * 64u + tid];
+            sv[1][tid] = conv_out[NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (1u * NC5F_GDP_HEAD_COUNT + h) * 64u + tid];
+            sv[2][tid] = conv_out[NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (2u * NC5F_GDP_HEAD_COUNT + h) * 64u + tid];
         }
         if (tid == 0u) {
             float g = softplus_f32(bf16_to_f32(alpha_bf16[h]) + dt_b_h) * a_h;
@@ -174,9 +174,9 @@ void gdp_delta_chunk_kernel(uint16_t       *out_all,
                 if (g > 0.0f) g = 0.0f;
             }
             s_g0 = expf(g);
-            s_beta[0] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[0u * 40u + h])));
-            s_beta[1] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[1u * 40u + h])));
-            s_beta[2] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[2u * 40u + h])));
+            s_beta[0] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[0u * NC5F_GDP_HEAD_COUNT + h])));
+            s_beta[1] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[1u * NC5F_GDP_HEAD_COUNT + h])));
+            s_beta[2] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[2u * NC5F_GDP_HEAD_COUNT + h])));
         }
         __syncthreads();
 

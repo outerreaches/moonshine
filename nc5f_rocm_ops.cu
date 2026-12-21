@@ -248,13 +248,23 @@ void router_top10_f32_kernel(uint16_t    *out_ids,
         float v1 = -FLT_MAX;
         if (i0 < n_experts) {
             const float lg = logits[i0];
-            s_log[i0] = lg;
+            const float pr = 1.0f / (1.0f + expf(-lg));
+            s_log[i0] = pr;
+#if NC5F_ROUTER_BIAS_ON_LOGITS
             v0 = bias ? (lg + bias[i0]) : lg;
+#else
+            v0 = bias ? (pr + bias[i0]) : pr;
+#endif
         }
         if (i1 < n_experts) {
             const float lg = logits[i1];
-            s_log[i1] = lg;
+            const float pr = 1.0f / (1.0f + expf(-lg));
+            s_log[i1] = pr;
+#if NC5F_ROUTER_BIAS_ON_LOGITS
             v1 = bias ? (lg + bias[i1]) : lg;
+#else
+            v1 = bias ? (pr + bias[i1]) : pr;
+#endif
         }
         __syncthreads();
 
@@ -281,7 +291,7 @@ void router_top10_f32_kernel(uint16_t    *out_ids,
                 if (lane == 0u) {
                     s_pick = wi;
                     out_ids[k] = static_cast<uint16_t>(wi);
-                    const float prob = 1.0f / (1.0f + expf(-s_log[wi]));
+                    const float prob = s_log[wi];
                     out_weights[k] = prob;
                     wsum += prob;
                 }
@@ -307,7 +317,12 @@ void router_top10_f32_kernel(uint16_t    *out_ids,
                 bool used = false;
                 for (uint32_t p = 0u; p < k; ++p) if (out_ids[p] == e) { used = true; break; }
                 if (used) continue;
+#if NC5F_ROUTER_BIAS_ON_LOGITS
                 const float v = bias ? (logits[e] + bias[e]) : logits[e];
+#else
+                const float p_e = 1.0f / (1.0f + expf(-logits[e]));
+                const float v = bias ? (p_e + bias[e]) : p_e;
+#endif
                 if (v > best_v) { best_v = v; best_i = e; }
             }
             out_ids[k] = static_cast<uint16_t>(best_i);
@@ -486,12 +501,12 @@ void gdp_delta_step_kernel(uint16_t       *out_bf16,
 
     /* Load q[128] and k[0..2][128] into shared memory and L2-normalize (eps = 1e-6). */
     const float *q_src = conv_out + h * 128u;
-    const float *k0_src = conv_out + NC5F_GDP_Q_DIM + (0u * 40u + h) * 128u;
-    const float *k1_src = conv_out + NC5F_GDP_Q_DIM + (1u * 40u + h) * 128u;
-    const float *k2_src = conv_out + NC5F_GDP_Q_DIM + (2u * 40u + h) * 128u;
-    const float *v0_src = conv_out + NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (0u * 40u + h) * 64u;
-    const float *v1_src = conv_out + NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (1u * 40u + h) * 64u;
-    const float *v2_src = conv_out + NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (2u * 40u + h) * 64u;
+    const float *k0_src = conv_out + NC5F_GDP_Q_DIM + (0u * NC5F_GDP_HEAD_COUNT + h) * 128u;
+    const float *k1_src = conv_out + NC5F_GDP_Q_DIM + (1u * NC5F_GDP_HEAD_COUNT + h) * 128u;
+    const float *k2_src = conv_out + NC5F_GDP_Q_DIM + (2u * NC5F_GDP_HEAD_COUNT + h) * 128u;
+    const float *v0_src = conv_out + NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (0u * NC5F_GDP_HEAD_COUNT + h) * 64u;
+    const float *v1_src = conv_out + NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (1u * NC5F_GDP_HEAD_COUNT + h) * 64u;
+    const float *v2_src = conv_out + NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (2u * NC5F_GDP_HEAD_COUNT + h) * 64u;
 
     /* 4 waves (0..3) each L2-normalize one 128-element vector (q, k0, k1, k2) in parallel! */
     const uint32_t wid = tid >> 5;
@@ -521,9 +536,9 @@ void gdp_delta_step_kernel(uint16_t       *out_bf16,
             if (g > 0.0f) g = 0.0f;
         }
         s_g0 = expf(g);
-        s_beta[0] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[0u * 40u + h])));
-        s_beta[1] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[1u * 40u + h])));
-        s_beta[2] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[2u * 40u + h])));
+        s_beta[0] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[0u * NC5F_GDP_HEAD_COUNT + h])));
+        s_beta[1] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[1u * NC5F_GDP_HEAD_COUNT + h])));
+        s_beta[2] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[2u * NC5F_GDP_HEAD_COUNT + h])));
     }
     __syncthreads();
 
@@ -673,7 +688,7 @@ __global__ void dsa_kv_append_kernel(uint16_t       *k_cache,
     }
 }
 
-/* 16. DSA Lightning Indexer scores: scores[t] = sum_{h=0..7} (w[h]/32) * relu(q[h] . k[t]). */
+/* 16. DSA Lightning Indexer scores: scores[t] = sum_{h=0..H-1} (w[h]/sqrt(H*128)) * relu(q[h] . k[t]). */
 __global__ __launch_bounds__(256)
 void dsa_indexer_scores_kernel(float          *scores,
                                const uint16_t *q_idx,
@@ -682,13 +697,17 @@ void dsa_indexer_scores_kernel(float          *scores,
                                uint32_t        n_kv)
 {
     /* Each block computes scores for 8 KV positions (1 wave32 per KV pos). */
-    __shared__ float sq[8][128];
-    __shared__ float sw[8];
+    constexpr uint32_t kIdxH = NC5F_DSA_INDEXER_HEADS;
+    constexpr uint32_t kIdxQElems = kIdxH * NC5F_DSA_INDEXER_HEAD_DIM;
+    __shared__ float sq[kIdxH][128];
+    __shared__ float sw[kIdxH];
     const uint32_t tid = threadIdx.x;
-    for (uint32_t i = tid; i < 1024u; i += blockDim.x) {
+    for (uint32_t i = tid; i < kIdxQElems; i += blockDim.x) {
         sq[i >> 7][i & 127u] = bf16_to_f32(q_idx[i]);
     }
-    if (tid < 8u) sw[tid] = w_idx[tid] * (1.0f / 32.0f); /* 1 / sqrt(8 * 128) = 1/32 */
+    if (tid < kIdxH) {
+        sw[tid] = w_idx[tid] * rsqrtf(static_cast<float>(kIdxQElems));
+    }
     __syncthreads();
 
     const uint32_t wid = tid >> 5;
@@ -704,7 +723,7 @@ void dsa_indexer_scores_kernel(float          *scores,
 
     float total = 0.0f;
 #pragma unroll
-    for (uint32_t h = 0u; h < 8u; ++h) {
+    for (uint32_t h = 0u; h < kIdxH; ++h) {
         float dot = sq[h][lane] * k0 + sq[h][lane + 32u] * k1
                   + sq[h][lane + 64u] * k2 + sq[h][lane + 96u] * k3;
         dot = warp_sum32(dot);

@@ -1379,19 +1379,23 @@ void print_usage(const char *prog)
             "  --mtp-k <0..3>             MTP draft length for greedy & lossless sampling (default 2 with --mtp)\n"
             "  --mmproj <path>            Optional Pixtral mmproj BF16 GGUF for native image_url vision\n"
             "  --no-prefix-reuse          Disable multi-turn GDP + DSA KV prefix reuse\n"
-            "  --slots <N>                Expert cache slots per layer (default 360)\n"
+            "  --slots <N>                Expert cache slots per layer (default %u)\n"
             "  --ctx <N>                  DSA context window (default 16384)\n"
             "  --static-q8                Quantize BF16 static weights to Q8_128 (recommended)\n"
+            "  --disk-embed               Keep token_embd file-backed via pread (saves 1.5-2.75 GiB RAM)\n"
             "  --prefill-chunk <1..128>   WMMA prefill chunk size (default 64)\n"
             "  --reasoning-effort <lvl>   Default reasoning effort: low|high|max (default high)\n"
-            "  --model-id <name>          Served model name (default Mistral-5-Flash)\n"
+            "  --model-id <name>          Served model name (default %s)\n"
             "  --host <addr>              Bind address (default 127.0.0.1)\n"
             "  --port <N>                 Bind port (default 8080)\n"
             "  --api-key <secret>         Optional Bearer token\n"
             "  --max-output-tokens <N>    Default max_tokens (default 8192)\n"
             "  --no-shortcut              Disable Shortcut-MoE prefetch\n"
+            "  --half-life <N>            DLFU decay half-life in steps (default 32)\n"
+            "  --per-layer-dlfu           Use per-layer DLFU instead of global DLFU\n"
+            "  --mtp-draft-q4             Draft-only Q4_32 lm_head shadow for MTP (~432 MiB, quality-neutral)\n"
             "  --force-raw                Ignore MZG2 store (A/B debugging)\n",
-            prog);
+            prog, NC5F_DEFAULT_SLOTS, NC5F_VARIANT_NAME);
 }
 
 } /* namespace */
@@ -1401,7 +1405,7 @@ int main(int argc, char **argv)
     ServerConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.worker.max_context = 16384u;
-    cfg.worker.slots_per_layer = 360u;
+    cfg.worker.slots_per_layer = NC5F_DEFAULT_SLOTS;
     cfg.worker.cache_policy = ERGO_CACHE_POLICY_GLOBAL_DLFU;
     cfg.worker.dlfu_half_life = 32.0;
     cfg.worker.shortcut_prefetch = true;
@@ -1410,7 +1414,7 @@ int main(int argc, char **argv)
     cfg.worker.prefill_chunk_size = 64u;
     cfg.host = "127.0.0.1";
     cfg.port = kDefaultPort;
-    cfg.model_id = "Mistral-5-Flash";
+    cfg.model_id = NC5F_VARIANT_NAME;
     cfg.reasoning_effort = "high";
     cfg.max_output_tokens = kDefaultMaxOutput;
 
@@ -1427,6 +1431,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) cfg.worker.slots_per_layer = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) cfg.worker.max_context = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--static-q8") == 0) cfg.worker.static_q8 = true;
+        else if (strcmp(argv[i], "--disk-embed") == 0) cfg.worker.disk_embed = true;
+        else if (strcmp(argv[i], "--mtp-draft-q4") == 0) cfg.worker.mtp_draft_q4 = true;
         else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.worker.prefill_chunk_size = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) cfg.reasoning_effort = argv[++i];
         else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) cfg.model_id = argv[++i];
@@ -1435,6 +1441,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--api-key") == 0 && i + 1 < argc) cfg.api_key = argv[++i];
         else if (strcmp(argv[i], "--max-output-tokens") == 0 && i + 1 < argc) cfg.max_output_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--no-shortcut") == 0) cfg.worker.shortcut_prefetch = false;
+        else if (strcmp(argv[i], "--half-life") == 0 && i + 1 < argc) cfg.worker.dlfu_half_life = strtod(argv[++i], NULL);
+        else if (strcmp(argv[i], "--per-layer-dlfu") == 0) cfg.worker.cache_policy = ERGO_CACHE_POLICY_PER_LAYER_DLFU;
         else if (strcmp(argv[i], "--force-raw") == 0) cfg.worker.force_raw_gguf = true;
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
@@ -1503,7 +1511,8 @@ int main(int argc, char **argv)
     }
 
     snprintf(st.system_fingerprint, sizeof st.system_fingerprint,
-             "moonshine-nc5f-%s-%s%s%s",
+             "%s-%s-%s%s%s",
+             NC5F_FINGERPRINT_PREFIX,
              nc5f_worker_is_static_q8(st.worker) ? "q8" : "bf16",
              nc5f_worker_using_mzg2(st.worker) ? "mzg2" : "raw",
              nc5f_worker_has_mtp(st.worker) ? "-mtp" : "",

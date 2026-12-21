@@ -42,8 +42,8 @@ static void test_layer_classification(void)
     }
     assert(nc5f_layer_moe_index(0u) == -1);
     assert(nc5f_layer_moe_index(2u) == -1);
-    assert(nc5f_layer_moe_index(51u) == -1);
-    assert(nc5f_layer_classify(52u) == NC5F_LAYER_INVALID);
+    assert(nc5f_layer_moe_index(NC5F_LAYER_COUNT - 1u) == -1);
+    assert(nc5f_layer_classify(NC5F_LAYER_COUNT) == NC5F_LAYER_INVALID);
 }
 
 static void test_mxfp4_repack_bit_exact(void)
@@ -116,7 +116,8 @@ int main(int argc, char **argv)
     test_layer_classification();
     test_mxfp4_repack_bit_exact();
     test_negative_contracts();
-    printf("test_nc5f_architecture: unit tests OK (52 layers, 36 MoE, MXFP4 repack bit-exact)\n");
+    printf("test_nc5f_architecture (%s): unit tests OK (%u layers, %u MoE, MXFP4 repack bit-exact)\n",
+           NC5F_VARIANT_NAME, NC5F_LAYER_COUNT, NC5F_MOE_LAYER_COUNT);
 
     const char *model_dir = NULL;
     for (int i = 1; i + 1 < argc; ++i) {
@@ -135,21 +136,30 @@ int main(int argc, char **argv)
             nc5f_gguf_close(&model);
             return 1;
         }
-        nc5f_expert_spans sp;
-        if (!nc5f_resolve_expert_spans(&model, 3u, 0u, &sp, err, sizeof err)) {
-            fprintf(stderr, "FAIL spans L3 E0: %s\n", err);
-            nc5f_gguf_close(&model);
-            return 1;
+        if (model.static_only) {
+            printf("test_nc5f_architecture: LIVE STATIC-ONLY GGUF OK (%zu shards, %zu tensors, %llu B, "
+                   "static=%.3f GiB, sha256=%s)\n",
+                   model.shard_count, model.tensor_count,
+                   (unsigned long long)rep.total_bytes,
+                   (double)rep.static_bytes / (1024.0 * 1024.0 * 1024.0),
+                   model.manifest_sha256);
+        } else {
+            nc5f_expert_spans sp;
+            if (!nc5f_resolve_expert_spans(&model, 3u, 0u, &sp, err, sizeof err)) {
+                fprintf(stderr, "FAIL spans L3 E0: %s\n", err);
+                nc5f_gguf_close(&model);
+                return 1;
+            }
+            printf("test_nc5f_architecture: LIVE GGUF OK (%zu shards, %zu tensors, %llu B, "
+                   "static=%.3f GiB, routed=%.3f GiB, sha256=%s, L3.E0 up_off=%llu dn_off=%llu)\n",
+                   model.shard_count, model.tensor_count,
+                   (unsigned long long)rep.total_bytes,
+                   (double)rep.static_bytes / (1024.0 * 1024.0 * 1024.0),
+                   (double)rep.routed_bytes / (1024.0 * 1024.0 * 1024.0),
+                   model.manifest_sha256,
+                   (unsigned long long)sp.up_offset,
+                   (unsigned long long)sp.down_offset);
         }
-        printf("test_nc5f_architecture: LIVE GGUF OK (%zu shards, %zu tensors, %llu B, "
-               "static=%.3f GiB, routed=%.3f GiB, sha256=%s, L3.E0 up_off=%llu dn_off=%llu)\n",
-               model.shard_count, model.tensor_count,
-               (unsigned long long)rep.total_bytes,
-               (double)rep.static_bytes / (1024.0 * 1024.0 * 1024.0),
-               (double)rep.routed_bytes / (1024.0 * 1024.0 * 1024.0),
-               model.manifest_sha256,
-               (unsigned long long)sp.up_offset,
-               (unsigned long long)sp.down_offset);
         nc5f_gguf_close(&model);
     }
     return 0;

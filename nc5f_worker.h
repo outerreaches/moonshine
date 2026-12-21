@@ -29,6 +29,8 @@ typedef struct {
     ergo_cache_policy  cache_policy;       /* Default: ERGO_CACHE_POLICY_GLOBAL_DLFU */
     double             dlfu_half_life;     /* Default: 32.0 */
     bool               static_q8;          /* Quantize BF16 static matmuls to Q8_128 */
+    bool               disk_embed;         /* Stream token_embd rows via pread (saves 1.5-2.75 GiB RAM) */
+    bool               mtp_draft_q4;       /* Draft-only Q4_32 shadow of output.weight for MTP (100% quality-neutral) */
     bool               shortcut_prefetch;  /* true = early-router io_uring prefetch before attn */
     bool               force_raw_gguf;     /* Ignore mzg2_dir even if provided (for A/B) */
     bool               enable_rollback;    /* Allocate 3 GDP rollback snapshots even without MTP */
