@@ -7,6 +7,7 @@ core.*
 /moonshine-server
 /tools/k3_tp_follower
 /tools/k3_rlens_bench
+/tools/k3_chat_qual
 /tools/screen_static_q8
 /tests/mimo26_server_prefill_gate
 # Linked tools, as a pattern rather than a list, for the same reason as the gate

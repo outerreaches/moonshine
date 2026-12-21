@@ -1134,6 +1134,10 @@ tools/k3_rlens_bench.o: tools/k3_rlens_bench.c k3_engine.h k3_rlens_math.h k3_to
 tools/k3_rlens_bench: tools/k3_rlens_bench.o libmoonshine.a
 	$(HIPCC) $(HIPFLAGS) -o $@ tools/k3_rlens_bench.o libmoonshine.a $(ROCM_LDLIBS) $(ICU_LDLIBS)
 
+tools/k3_chat_qual.o: tools/k3_chat_qual.c k3_chat.h k3_engine.h k3_tokenizer.h
+tools/k3_chat_qual: tools/k3_chat_qual.o libmoonshine.a
+	$(HIPCC) $(HIPFLAGS) -o $@ tools/k3_chat_qual.o libmoonshine.a $(ROCM_LDLIBS) $(ICU_LDLIBS)
+
 k3_engine_fault.o: k3_engine.cu k3_engine_state.inc k3_engine_prefill.inc \
 	k3_engine_ep.inc k3_engine_rlens.inc k3_engine.h k3_rlens_math.h \
 	k3_bundle.h k3_prefill.h k3_static_store.h k3_expert_cache.h \
@@ -1812,6 +1816,7 @@ clean:
 		tools/transcode_mzg2_layer tools/transcode_mzg2_layer.o \
 		tools/bench_k31_dsa tools/bench_k31_dsa.o \
 		tools/k3_rlens_bench tools/k3_rlens_bench.o \
+		tools/k3_chat_qual tools/k3_chat_qual.o \
 		k3_engine_fault.o tests/test_k3_ep2_recovery tests/test_k3_ep2_recovery.o \
 		tools/screen_static_q8 tools/screen_static_q8.o \
 		tools/ergo_m3_parity tools/ergo_m3_parity.o \

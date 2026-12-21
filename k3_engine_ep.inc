@@ -153,6 +153,7 @@ static bool ep_reconnect(k3_engine *engine, char *error, size_t error_size)
             engine->ep_peer0_host, (unsigned)engine->ep_peer0_port,
             engine->ep_max_prefill_tokens, engine->ep_max_prefill_rows,
             (unsigned)engine->ep_r1_has_prefetch, (unsigned)engine->ep_r1_has_stats);
+    rlens_on_ep_reconnect(engine);
     return true;
 }
 

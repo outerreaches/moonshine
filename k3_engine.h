@@ -499,6 +499,7 @@ typedef struct {
     uint32_t      fire_at_inflight;      /* submit L+1 prefetch when <= N demand misses remain (0..3) */
     bool          skip_layer1;           /* abstain on layer 1 (common L2..L92 mask for D05 vs D1 comparisons) */
     bool          parity_hash;           /* step-level ordered route/weight/cache/logit FNV64 hashing (bench only) */
+    bool          r1_first;              /* assign first eligible EP=2 candidate to Rank 1 before Rank 0 */
 } k3_rlens_config;
 
 typedef struct {
@@ -602,6 +603,10 @@ bool k3_engine_rlens_save_calib(k3_engine  *engine,
 void k3_engine_rlens_reset_stats(k3_engine *engine);
 bool k3_engine_rlens_sync_ep_stats(k3_engine *engine, char *error, size_t error_size);
 void k3_engine_rlens_get_stats(const k3_engine *engine, k3_rlens_stats *stats);
+void k3_engine_rlens_get_config(const k3_engine *engine, k3_rlens_config *out);
+bool k3_engine_ep_r1_has_prefetch(const k3_engine *engine);
+bool k3_engine_ep_r1_has_stats(const k3_engine *engine);
+void k3_engine_ep_force_desync_for_test(k3_engine *engine);
 
 void k3_engine_destroy(k3_engine *engine);
 

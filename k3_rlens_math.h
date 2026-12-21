@@ -80,6 +80,51 @@ uint32_t k3_rlens_select_candidates(const float   *raw_logits,
                                     float          tau,
                                     uint16_t      *out_ids);
 
+typedef struct {
+    const char *mode_env;
+    const char *qd_env;
+    const char *r1_qd_env;
+    const char *tau_env;
+    const char *tau_kda_env;
+    const char *tau_dsa_env;
+    const char *fire_env;
+    const char *l1_env;
+    const char *btau_env;
+    const char *r1_first_env;
+    bool        ep_enabled;
+    bool        ep_r1_has_mzg2;
+    bool        ep_r1_has_prefetch;
+} k3_rlens_env_inputs;
+
+typedef struct {
+    bool        enabled;
+    uint32_t    mode_id; /* 0=OFF, 2=B1A_D05, 3=R0_D05, 4=R0_D1, 5=B1B_D1 */
+    uint32_t    qd;
+    uint32_t    r1_qd;
+    uint32_t    eff_r1_qd;
+    float       tau_kda;
+    float       tau_dsa;
+    uint32_t    fire_at_inflight;
+    bool        skip_attnres_boundary;
+    bool        d05_layer1_fallback;
+    float       d05_boundary_tau;
+    bool        r1_first;
+    bool        needs_calib;
+    bool        explicit_qd_override;
+    const char *reason;
+} k3_rlens_env_selection;
+
+/*
+ * Resolve MOONSHINE_RLENS_* environment variables and negotiated EP=2 peer
+ * capabilities into an effective policy. On EP=2 peers lacking
+ * K3_TP_CAP_R1_PREFETCH (or MZG2), r0_d1 fails safe to OFF unless the caller
+ * explicitly overrides QD/R1_QD, preserving the strict <=1.02x read cap.
+ */
+bool k3_rlens_resolve_env_policy(const k3_rlens_env_inputs *in,
+                                 k3_rlens_env_selection    *out,
+                                 char                      *error,
+                                 size_t                     error_size);
+
 #ifdef __cplusplus
 }
 #endif

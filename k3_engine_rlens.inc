@@ -83,6 +83,9 @@ struct k3_rlens_state {
     ergo_expert_cache_stats cache_base;
     bool                   cache_base_valid;
 
+    bool                   env_managed;
+    char                   env_mode_str[32];
+
     k3_rlens_stats stats;
 };
 
@@ -348,7 +351,7 @@ static bool rlens_prepare_target(k3_engine *engine,
 
     uint32_t n_sub = 0u;
     uint32_t n_r1 = 0u;
-    bool prefer_r1 = (r0_qd == 0u);
+    bool prefer_r1 = (r0_qd == 0u) || (rl->cfg.r1_first && r1_qd > 0u);
     for (uint32_t j = 0u; j < n_cand; j++) {
         k3_engine_expert_layout lay;
         if (!find_expert_layout(engine, target_layer, best_id[j], &lay, error, error_size)) {
@@ -533,6 +536,7 @@ extern "C" bool k3_engine_rlens_configure(k3_engine             *engine,
     }
 
     rl->cfg = norm;
+    rl->env_managed = false;
     return true;
 }
 
@@ -668,100 +672,169 @@ extern "C" void k3_engine_rlens_get_stats(const k3_engine *engine, k3_rlens_stat
     rlens_populate_cache_deltas(engine, stats);
 }
 
-/* Optional opt-in activation via MOONSHINE_RLENS_PREFETCH environment variable. */
-static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_size) {
-    const char *mode_env = getenv("MOONSHINE_RLENS_PREFETCH");
-    if (!mode_env || !mode_env[0] || strcmp(mode_env, "off") == 0 || strcmp(mode_env, "0") == 0) {
-        return true;
-    }
-    k3_rlens_config cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.qd = 2u;
-    cfg.tau_kda = 0.02f;
-    cfg.tau_dsa = 0.02f;
-    cfg.skip_attnres_boundary = true;
-    cfg.d05_layer1_fallback = false;
-    cfg.d05_boundary_tau = 100.0f;
-    cfg.fire_at_inflight = 1u;
+extern "C" void k3_engine_rlens_get_config(const k3_engine *engine, k3_rlens_config *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!engine || !engine->rlens) return;
+    *out = engine->rlens->cfg;
+}
 
-    if (strcmp(mode_env, "b1a") == 0 || strcmp(mode_env, "b1a_d05") == 0) {
-        cfg.mode = K3_RLENS_B1A_D05;
-        cfg.qd = 1u;
-    } else if (strcmp(mode_env, "r0_d05") == 0) {
-        cfg.mode = K3_RLENS_R0_D05;
-        cfg.qd = 1u;
-    } else if (strcmp(mode_env, "b1b") == 0 || strcmp(mode_env, "b1b_d1") == 0) {
-        cfg.mode = K3_RLENS_B1B_D1;
-        cfg.qd = 2u;
-    } else if (strcmp(mode_env, "r0_d1") == 0 || strcmp(mode_env, "1") == 0 || strcmp(mode_env, "on") == 0) {
-        cfg.mode = K3_RLENS_R0_D1;
-        if (engine->ep_enabled) {
-            if (engine->ep_r1_has_mzg2 && engine->ep_r1_has_prefetch) {
-                /* Promoted strict <=1.02x EP=2 reference: 1+1 tau=0.03. */
-                cfg.qd = 1u;
-                cfg.r1_qd = 1u;
-                cfg.tau_kda = 0.03f;
-                cfg.tau_dsa = 0.03f;
-            } else {
-                /* Strict <=1.02x Rank-0-only fallback when peer lacks R1 prefetch. */
-                cfg.qd = 1u;
-                cfg.r1_qd = 0u;
-                cfg.tau_kda = 0.02f;
-                cfg.tau_dsa = 0.02f;
-            }
-        } else {
-            cfg.qd = 2u;
-        }
-    } else {
-        engine_error(error, error_size,
-                     "unknown MOONSHINE_RLENS_PREFETCH='%s' (expected off|b1a|b1b|r0_d05|r0_d1)",
-                     mode_env);
+extern "C" bool k3_engine_ep_r1_has_prefetch(const k3_engine *engine) {
+    return engine != NULL && engine->ep_enabled && engine->ep_r1_has_prefetch;
+}
+
+extern "C" bool k3_engine_ep_r1_has_stats(const k3_engine *engine) {
+    return engine != NULL && engine->ep_enabled && engine->ep_r1_has_stats;
+}
+
+extern "C" void k3_engine_ep_force_desync_for_test(k3_engine *engine) {
+    ep_mark_link_desynced(engine);
+}
+
+static const char *rlens_mode_name(k3_rlens_mode mode) {
+    switch (mode) {
+        case K3_RLENS_OFF:      return "off";
+        case K3_RLENS_CALIB_R0: return "calib_r0";
+        case K3_RLENS_B1A_D05:  return "b1a_d05";
+        case K3_RLENS_R0_D05:   return "r0_d05";
+        case K3_RLENS_R0_D1:    return "r0_d1";
+        case K3_RLENS_B1B_D1:   return "b1b_d1";
+        default:                return "unknown";
+    }
+}
+
+static void rlens_log_effective(const k3_engine *engine,
+                                const char      *tag,
+                                const char      *reason) {
+    const k3_rlens_config *c = (engine && engine->rlens) ? &engine->rlens->cfg : NULL;
+    const k3_rlens_mode mode = c ? c->mode : K3_RLENS_OFF;
+    const uint32_t qd = c ? c->qd : 0u;
+    const uint32_t r1_qd = c ? c->r1_qd : 0u;
+    const uint32_t eff_r1_qd =
+        (mode != K3_RLENS_OFF && engine && engine->ep_enabled &&
+         engine->ep_r1_has_mzg2 && engine->ep_r1_has_prefetch) ? r1_qd : 0u;
+    fprintf(stderr,
+            "[k3-rlens] effective%s: mode=%s qd=%u r1_qd=%u (eff_r1_qd=%u) "
+            "tau_kda=%.3f tau_dsa=%.3f r1_first=%u fire=%u ep=%u "
+            "r1_pf_neg=%u r1_stats_neg=%u dlfu_hl=%.1f reason=%s\n",
+            tag ? tag : "",
+            rlens_mode_name(mode),
+            qd, r1_qd, eff_r1_qd,
+            c ? c->tau_kda : 0.0f,
+            c ? c->tau_dsa : 0.0f,
+            c ? (unsigned)c->r1_first : 0u,
+            c ? c->fire_at_inflight : 0u,
+            engine ? (unsigned)engine->ep_enabled : 0u,
+            engine ? (unsigned)engine->ep_r1_has_prefetch : 0u,
+            engine ? (unsigned)engine->ep_r1_has_stats : 0u,
+            (engine && engine->ep_enabled) ? engine->ep_default_dlfu_hl : 0.0,
+            reason ? reason : "ok");
+}
+
+static bool rlens_apply_env_policy(k3_engine  *engine,
+                                   const char *mode_override,
+                                   bool        is_reconnect,
+                                   char       *error,
+                                   size_t      error_size) {
+    k3_rlens_env_inputs in;
+    memset(&in, 0, sizeof(in));
+    in.mode_env = mode_override ? mode_override : getenv("MOONSHINE_RLENS_PREFETCH");
+    in.qd_env = getenv("MOONSHINE_RLENS_QD");
+    in.r1_qd_env = getenv("MOONSHINE_RLENS_R1_QD");
+    in.tau_env = getenv("MOONSHINE_RLENS_TAU");
+    in.tau_kda_env = getenv("MOONSHINE_RLENS_TAU_KDA");
+    in.tau_dsa_env = getenv("MOONSHINE_RLENS_TAU_DSA");
+    in.fire_env = getenv("MOONSHINE_RLENS_FIRE_INFLIGHT");
+    in.l1_env = getenv("MOONSHINE_RLENS_L1_D05");
+    in.btau_env = getenv("MOONSHINE_RLENS_BTAU");
+    in.r1_first_env = getenv("MOONSHINE_RLENS_R1_FIRST");
+    in.ep_enabled = engine->ep_enabled;
+    in.ep_r1_has_mzg2 = engine->ep_r1_has_mzg2;
+    in.ep_r1_has_prefetch = engine->ep_r1_has_prefetch;
+
+    k3_rlens_env_selection sel;
+    if (!k3_rlens_resolve_env_policy(&in, &sel, error, error_size)) {
         return false;
+    }
+    if (!in.mode_env || !in.mode_env[0] ||
+        strcmp(in.mode_env, "off") == 0 || strcmp(in.mode_env, "0") == 0) {
+        return true;
     }
 
     const char *calib_env = getenv("MOONSHINE_RLENS_CALIB");
-    if (cfg.mode == K3_RLENS_R0_D05 || cfg.mode == K3_RLENS_R0_D1) {
-        if (!calib_env || !calib_env[0]) {
-            engine_error(error, error_size,
-                         "MOONSHINE_RLENS_PREFETCH=%s requires MOONSHINE_RLENS_CALIB=<path>",
-                         mode_env);
-            return false;
+    if (sel.needs_calib) {
+        if (!engine->rlens || !engine->rlens->calib_loaded) {
+            if (!calib_env || !calib_env[0]) {
+                engine_error(error, error_size,
+                             "MOONSHINE_RLENS_PREFETCH=%s requires MOONSHINE_RLENS_CALIB=<path>",
+                             in.mode_env);
+                return false;
+            }
+            if (!k3_engine_rlens_load_calib(engine, calib_env, error, error_size)) {
+                return false;
+            }
         }
-        if (!k3_engine_rlens_load_calib(engine, calib_env, error, error_size)) {
-            return false;
-        }
+    } else if (calib_env && calib_env[0] &&
+               (!engine->rlens || !engine->rlens->calib_loaded)) {
+        /* Load optional calib if present even when downgraded to OFF. */
+        char dummy[128];
+        (void)k3_engine_rlens_load_calib(engine, calib_env, dummy, sizeof(dummy));
     }
-    const char *qd_env = getenv("MOONSHINE_RLENS_QD");
-    if (qd_env && qd_env[0]) cfg.qd = (uint32_t)strtoul(qd_env, NULL, 10);
-    const char *r1qd_env = getenv("MOONSHINE_RLENS_R1_QD");
-    if (r1qd_env && r1qd_env[0]) cfg.r1_qd = (uint32_t)strtoul(r1qd_env, NULL, 10);
-    const char *tau_env = getenv("MOONSHINE_RLENS_TAU");
-    if (tau_env && tau_env[0]) {
-        cfg.tau_kda = strtof(tau_env, NULL);
-        cfg.tau_dsa = cfg.tau_kda;
+
+    k3_rlens_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.mode = (k3_rlens_mode)sel.mode_id;
+    cfg.qd = sel.qd;
+    cfg.r1_qd = sel.r1_qd;
+    cfg.tau_kda = sel.tau_kda;
+    cfg.tau_dsa = sel.tau_dsa;
+    cfg.skip_attnres_boundary = sel.skip_attnres_boundary;
+    cfg.d05_layer1_fallback = sel.d05_layer1_fallback;
+    cfg.d05_boundary_tau = sel.d05_boundary_tau;
+    cfg.fire_at_inflight = sel.fire_at_inflight;
+    cfg.r1_first = sel.r1_first;
+    if (engine->rlens) {
+        cfg.parity_hash = engine->rlens->cfg.parity_hash;
     }
-    const char *tau_dsa_env = getenv("MOONSHINE_RLENS_TAU_DSA");
-    if (tau_dsa_env && tau_dsa_env[0]) cfg.tau_dsa = strtof(tau_dsa_env, NULL);
-    const char *fire_env = getenv("MOONSHINE_RLENS_FIRE_INFLIGHT");
-    if (fire_env && fire_env[0]) cfg.fire_at_inflight = (uint32_t)strtoul(fire_env, NULL, 10);
-    const char *l1_env = getenv("MOONSHINE_RLENS_L1_D05");
-    if (l1_env && strcmp(l1_env, "1") == 0) cfg.d05_layer1_fallback = true;
-    const char *btau_env = getenv("MOONSHINE_RLENS_BTAU");
-    if (btau_env && btau_env[0]) cfg.d05_boundary_tau = strtof(btau_env, NULL);
 
     if (!k3_engine_rlens_configure(engine, &cfg, error, error_size)) {
         return false;
     }
-    const uint32_t eff_r1_qd =
-        (engine->ep_enabled && engine->ep_r1_has_mzg2 && engine->ep_r1_has_prefetch) ?
-            engine->rlens->cfg.r1_qd : 0u;
-    fprintf(stderr,
-            "[k3-rlens] effective: mode=%s qd=%u r1_qd=%u (eff_r1_qd=%u) "
-            "tau_kda=%.3f tau_dsa=%.3f fire=%u ep=%u r1_pf_neg=%u r1_stats_neg=%u dlfu_hl=%.1f\n",
-            mode_env, engine->rlens->cfg.qd, engine->rlens->cfg.r1_qd, eff_r1_qd,
-            engine->rlens->cfg.tau_kda, engine->rlens->cfg.tau_dsa,
-            engine->rlens->cfg.fire_at_inflight, (unsigned)engine->ep_enabled,
-            (unsigned)engine->ep_r1_has_prefetch, (unsigned)engine->ep_r1_has_stats,
-            engine->ep_enabled ? engine->ep_default_dlfu_hl : 0.0);
+    engine->rlens->env_managed = true;
+    snprintf(engine->rlens->env_mode_str, sizeof(engine->rlens->env_mode_str),
+             "%s", in.mode_env);
+    rlens_log_effective(engine, is_reconnect ? " (reconnect)" : "", sel.reason);
     return true;
+}
+
+static void rlens_on_ep_reconnect(k3_engine *engine) {
+    if (!engine || !engine->rlens) return;
+    k3_rlens_state *rl = engine->rlens;
+    rlens_drain_all(engine);
+    rl->flw_base_valid = false;
+    if (rl->env_managed) {
+        char err[256] = {0};
+        const char *mode_s = rl->env_mode_str[0] ? rl->env_mode_str : NULL;
+        if (!rlens_apply_env_policy(engine, mode_s, true, err, sizeof(err))) {
+            rl->cfg.mode = K3_RLENS_OFF;
+            rl->cfg.r1_qd = 0u;
+            rlens_log_effective(engine, " (reconnect)", "reselect_failed_off");
+        }
+        return;
+    }
+    if (rl->cfg.mode != K3_RLENS_OFF && rl->cfg.r1_qd > 0u &&
+        (!engine->ep_r1_has_mzg2 || !engine->ep_r1_has_prefetch)) {
+        /* Fail safe to OFF when an explicitly configured split policy loses
+         * peer R1 prefetch capability on reconnect. */
+        rl->cfg.mode = K3_RLENS_OFF;
+        rl->cfg.r1_qd = 0u;
+        rlens_log_effective(engine, " (reconnect)", "peer_lacks_r1_prefetch");
+    } else if (rl->cfg.mode != K3_RLENS_OFF) {
+        rlens_log_effective(engine, " (reconnect)", "retained");
+    }
+}
+
+/* Optional opt-in activation via MOONSHINE_RLENS_PREFETCH environment variable. */
+static bool rlens_init_from_env(k3_engine *engine, char *error, size_t error_size) {
+    return rlens_apply_env_policy(engine, NULL, false, error, error_size);
 }

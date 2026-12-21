@@ -287,3 +287,144 @@ uint32_t k3_rlens_select_candidates(const float   *raw_logits,
     }
     return count;
 }
+
+bool k3_rlens_resolve_env_policy(const k3_rlens_env_inputs *in,
+                                 k3_rlens_env_selection    *out,
+                                 char                      *error,
+                                 size_t                     error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!in || !out) {
+        rlens_err(error, error_size, "invalid k3_rlens_resolve_env_policy arguments");
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->enabled = false;
+    out->mode_id = 0u;
+    out->qd = 1u;
+    out->r1_qd = 0u;
+    out->eff_r1_qd = 0u;
+    out->tau_kda = 0.02f;
+    out->tau_dsa = 0.02f;
+    out->fire_at_inflight = 1u;
+    out->skip_attnres_boundary = true;
+    out->d05_layer1_fallback = false;
+    out->d05_boundary_tau = 100.0f;
+    out->r1_first = false;
+    out->needs_calib = false;
+    out->explicit_qd_override = false;
+    out->reason = "off";
+
+    const char *m = in->mode_env;
+    if (!m || !m[0] || strcmp(m, "off") == 0 || strcmp(m, "0") == 0) {
+        return true;
+    }
+
+    const bool has_qd_ov = (in->qd_env && in->qd_env[0] != '\0');
+    const bool has_r1qd_ov = (in->r1_qd_env && in->r1_qd_env[0] != '\0');
+    out->explicit_qd_override = has_qd_ov || has_r1qd_ov;
+
+    if (strcmp(m, "b1a") == 0 || strcmp(m, "b1a_d05") == 0) {
+        out->enabled = true;
+        out->mode_id = 2u; /* K3_RLENS_B1A_D05 */
+        out->qd = 1u;
+        out->reason = "ok";
+    } else if (strcmp(m, "r0_d05") == 0) {
+        out->enabled = true;
+        out->mode_id = 3u; /* K3_RLENS_R0_D05 */
+        out->qd = 1u;
+        out->needs_calib = true;
+        out->reason = "ok";
+    } else if (strcmp(m, "b1b") == 0 || strcmp(m, "b1b_d1") == 0) {
+        out->enabled = true;
+        out->mode_id = 5u; /* K3_RLENS_B1B_D1 */
+        out->qd = 2u;
+        out->reason = "ok";
+    } else if (strcmp(m, "r0_d1") == 0 || strcmp(m, "1") == 0 || strcmp(m, "on") == 0) {
+        if (in->ep_enabled) {
+            if (in->ep_r1_has_mzg2 && in->ep_r1_has_prefetch) {
+                /* Qualified strict <=1.02x EP=2 reference: 1+1 tau=0.03. */
+                out->enabled = true;
+                out->mode_id = 4u; /* K3_RLENS_R0_D1 */
+                out->qd = 1u;
+                out->r1_qd = 1u;
+                out->tau_kda = 0.03f;
+                out->tau_dsa = 0.03f;
+                out->needs_calib = true;
+                out->reason = "ok";
+            } else if (!out->explicit_qd_override) {
+                /* Fail safe to OFF when peer lacks R1 prefetch so the hard
+                 * <=1.02x combined decode read cap is never breached silently. */
+                out->enabled = false;
+                out->mode_id = 0u; /* K3_RLENS_OFF */
+                out->qd = 1u;
+                out->r1_qd = 0u;
+                out->eff_r1_qd = 0u;
+                out->tau_kda = 0.03f;
+                out->tau_dsa = 0.03f;
+                out->needs_calib = false;
+                out->reason = "peer_lacks_r1_prefetch";
+                return true;
+            } else {
+                /* Caller explicitly overrode QD/R1_QD on an unsupported peer. */
+                out->enabled = true;
+                out->mode_id = 4u;
+                out->qd = 1u;
+                out->r1_qd = 0u;
+                out->tau_kda = 0.03f;
+                out->tau_dsa = 0.03f;
+                out->needs_calib = true;
+                out->reason = "explicit_override";
+            }
+        } else {
+            out->enabled = true;
+            out->mode_id = 4u; /* K3_RLENS_R0_D1 */
+            out->qd = 2u;
+            out->tau_kda = 0.02f;
+            out->tau_dsa = 0.02f;
+            out->needs_calib = true;
+            out->reason = "ok";
+        }
+    } else {
+        if (error && error_size) {
+            snprintf(error, error_size,
+                     "unknown MOONSHINE_RLENS_PREFETCH='%s' (expected off|b1a|b1b|r0_d05|r0_d1)",
+                     m);
+        }
+        return false;
+    }
+
+    if (has_qd_ov) out->qd = (uint32_t)strtoul(in->qd_env, NULL, 10);
+    if (has_r1qd_ov) out->r1_qd = (uint32_t)strtoul(in->r1_qd_env, NULL, 10);
+    if (in->tau_env && in->tau_env[0]) {
+        out->tau_kda = strtof(in->tau_env, NULL);
+        out->tau_dsa = out->tau_kda;
+    }
+    if (in->tau_kda_env && in->tau_kda_env[0]) {
+        out->tau_kda = strtof(in->tau_kda_env, NULL);
+    }
+    if (in->tau_dsa_env && in->tau_dsa_env[0]) {
+        out->tau_dsa = strtof(in->tau_dsa_env, NULL);
+    }
+    if (in->fire_env && in->fire_env[0]) {
+        out->fire_at_inflight = (uint32_t)strtoul(in->fire_env, NULL, 10);
+    }
+    if (in->l1_env && strcmp(in->l1_env, "1") == 0) {
+        out->d05_layer1_fallback = true;
+    }
+    if (in->btau_env && in->btau_env[0]) {
+        out->d05_boundary_tau = strtof(in->btau_env, NULL);
+    }
+    if (in->r1_first_env && strcmp(in->r1_first_env, "1") == 0) {
+        out->r1_first = true;
+    }
+
+    if (out->r1_qd > K3_RLENS_R1_MAX_QD) out->r1_qd = K3_RLENS_R1_MAX_QD;
+    if (out->qd == 0u && out->r1_qd == 0u) out->qd = 1u;
+    if (out->qd > K3_RLENS_MAX_QD) out->qd = K3_RLENS_MAX_QD;
+    if (out->fire_at_inflight > 3u) out->fire_at_inflight = 3u;
+
+    out->eff_r1_qd =
+        (out->enabled && in->ep_enabled && in->ep_r1_has_mzg2 && in->ep_r1_has_prefetch) ?
+            out->r1_qd : 0u;
+    return true;
+}

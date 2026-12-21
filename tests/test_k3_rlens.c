@@ -100,9 +100,72 @@ static void test_candidate_selection(void) {
     assert(n == 1u && out[0] == 10u);
 }
 
+static void test_env_policy_resolution(void) {
+    char err[256] = {0};
+    k3_rlens_env_inputs in;
+    k3_rlens_env_selection sel;
+
+    /* 1. Single-node default r0_d1 -> qd=2, r1_qd=0, tau=0.02 */
+    memset(&in, 0, sizeof(in));
+    in.mode_env = "r0_d1";
+    assert(k3_rlens_resolve_env_policy(&in, &sel, err, sizeof(err)));
+    assert(sel.enabled && sel.mode_id == 4u && sel.qd == 2u && sel.r1_qd == 0u && sel.eff_r1_qd == 0u);
+    assert(fabsf(sel.tau_kda - 0.02f) < 1e-6f && fabsf(sel.tau_dsa - 0.02f) < 1e-6f);
+    assert(sel.needs_calib && !sel.r1_first && strcmp(sel.reason, "ok") == 0);
+
+    /* 2. Capable EP=2 peer -> 1+1 tau=0.03 */
+    memset(&in, 0, sizeof(in));
+    in.mode_env = "r0_d1";
+    in.ep_enabled = true;
+    in.ep_r1_has_mzg2 = true;
+    in.ep_r1_has_prefetch = true;
+    assert(k3_rlens_resolve_env_policy(&in, &sel, err, sizeof(err)));
+    assert(sel.enabled && sel.mode_id == 4u && sel.qd == 1u && sel.r1_qd == 1u && sel.eff_r1_qd == 1u);
+    assert(fabsf(sel.tau_kda - 0.03f) < 1e-6f && fabsf(sel.tau_dsa - 0.03f) < 1e-6f);
+    assert(sel.needs_calib && strcmp(sel.reason, "ok") == 0);
+
+    /* 3. Unsupported/legacy EP=2 peer (no R1_PREFETCH) -> MUST fail safe to OFF! */
+    memset(&in, 0, sizeof(in));
+    in.mode_env = "r0_d1";
+    in.ep_enabled = true;
+    in.ep_r1_has_mzg2 = true;
+    in.ep_r1_has_prefetch = false;
+    assert(k3_rlens_resolve_env_policy(&in, &sel, err, sizeof(err)));
+    assert(!sel.enabled && sel.mode_id == 0u && sel.r1_qd == 0u && sel.eff_r1_qd == 0u);
+    assert(!sel.needs_calib && strcmp(sel.reason, "peer_lacks_r1_prefetch") == 0);
+
+    /* 4. Explicit QD override on unsupported EP=2 peer -> respects override, clamps eff_r1_qd=0 */
+    in.qd_env = "1";
+    in.r1_qd_env = "1";
+    assert(k3_rlens_resolve_env_policy(&in, &sel, err, sizeof(err)));
+    assert(sel.enabled && sel.mode_id == 4u && sel.qd == 1u && sel.r1_qd == 1u && sel.eff_r1_qd == 0u);
+    assert(sel.explicit_qd_override && strcmp(sel.reason, "explicit_override") == 0);
+
+    /* 5. TAU / TAU_KDA / TAU_DSA / R1_FIRST overrides all take effect */
+    memset(&in, 0, sizeof(in));
+    in.mode_env = "r0_d1";
+    in.ep_enabled = true;
+    in.ep_r1_has_mzg2 = true;
+    in.ep_r1_has_prefetch = true;
+    in.tau_env = "0.02";
+    in.tau_kda_env = "0.035";
+    in.tau_dsa_env = "0.015";
+    in.r1_first_env = "1";
+    assert(k3_rlens_resolve_env_policy(&in, &sel, err, sizeof(err)));
+    assert(fabsf(sel.tau_kda - 0.035f) < 1e-6f && fabsf(sel.tau_dsa - 0.015f) < 1e-6f);
+    assert(sel.r1_first);
+
+    /* 6. Invalid mode fails closed */
+    memset(&in, 0, sizeof(in));
+    in.mode_env = "bogus_mode";
+    assert(!k3_rlens_resolve_env_policy(&in, &sel, err, sizeof(err)));
+    assert(strstr(err, "unknown MOONSHINE_RLENS_PREFETCH") != NULL);
+}
+
 int main(void) {
     test_closed_form_calib();
     test_candidate_selection();
+    test_env_policy_resolution();
     printf("test_k3_rlens: PASS\n");
     return 0;
 }

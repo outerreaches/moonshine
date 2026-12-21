@@ -279,6 +279,12 @@ bool k3_chat_session_publish_checkpoint(
 bool k3_chat_session_checkpoint_enabled(const k3_chat_session *session);
 size_t k3_chat_session_checkpoint_count(const k3_chat_session *session);
 
+/* Qualification/instrumentation accessors (non-owning pointers). */
+k3_engine *k3_chat_session_engine(k3_chat_session *session);
+const k3_tokenizer *k3_chat_session_tokenizer(const k3_chat_session *session);
+const uint32_t *k3_chat_session_retained_tokens(
+    const k3_chat_session *session, size_t *count);
+
 #ifdef __cplusplus
 }
 #endif

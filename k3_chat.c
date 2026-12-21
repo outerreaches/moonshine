@@ -2232,3 +2232,20 @@ size_t k3_chat_session_checkpoint_count(
     return session == NULL || session->prefix_bundle == NULL ?
         0u : k3_prefix_bundle_count(session->prefix_bundle);
 }
+
+k3_engine *k3_chat_session_engine(k3_chat_session *session) {
+    return session != NULL ? session->engine : NULL;
+}
+
+const k3_tokenizer *k3_chat_session_tokenizer(
+        const k3_chat_session *session) {
+    return session != NULL ? session->tokenizer : NULL;
+}
+
+const uint32_t *k3_chat_session_retained_tokens(
+        const k3_chat_session *session, size_t *count) {
+    if (count != NULL) {
+        *count = session != NULL ? session->retained_tokens.count : 0u;
+    }
+    return session != NULL ? session->retained_tokens.data : NULL;
+}

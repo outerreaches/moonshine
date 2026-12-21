@@ -162,6 +162,10 @@ struct K3Follower {
     uint64_t pf_read_bytes;
     uint64_t pf_matched_bytes;
     uint64_t pf_false_bytes;
+
+    bool     disable_r1_prefetch;
+    uint32_t drop_r1_pf_after_sessions;
+    uint32_t sessions_served;
 };
 
 static uint64_t follower_now_ns(void)
@@ -780,10 +784,16 @@ static void serve_session(K3Follower *f, k3_tp_conn *conn)
     local_hs.r1_has_mzg2 = (f->mzg2_store != NULL) ? 1u : 0u;
     local_hs.max_prefill_tokens = kMaxChunkTokens;
     local_hs.max_prefill_rows = kMaxPrefillRows;
+    const bool advertise_r1_pf =
+        (f->pf_ring != NULL) &&
+        !f->disable_r1_prefetch &&
+        (f->drop_r1_pf_after_sessions == 0u ||
+         f->sessions_served < f->drop_r1_pf_after_sessions);
+    f->sessions_served++;
     local_hs.capabilities =
         K3_TP_CAP_PREFILL_WAVES | K3_TP_CAP_PREFILL_REUSE_LATENT |
         K3_TP_CAP_STATS |
-        (f->pf_ring ? K3_TP_CAP_R1_PREFETCH : 0u);
+        (advertise_r1_pf ? K3_TP_CAP_R1_PREFETCH : 0u);
     local_hs.model_layout_crc64 = f->model_layout_crc64;
 
     k3_tp_handshake peer_hs;
@@ -1035,7 +1045,9 @@ static void print_usage(const char *prog)
             "  --mzg2-split-pct <N>        Drive-0 split %% (10-90, default 64)\n"
             "  --r1-slots <N>              Resident L2 expert slots (0 = auto from MemAvailable)\n"
             "  --experts-per-layer <N>     896 (K3 / K3.1 Pro, default) or 384\n"
-            "  --guard-gib <N>             Host RAM headroom guard in GiB (default 14)\n",
+            "  --guard-gib <N>             Host RAM headroom guard in GiB (default 14)\n"
+            "  --disable-r1-prefetch       Omit K3_TP_CAP_R1_PREFETCH from handshake\n"
+            "  --drop-r1-prefetch-after N  Omit K3_TP_CAP_R1_PREFETCH after N sessions\n",
             prog, K3_TP_DEFAULT_PORT0, K3_TP_DEFAULT_PORT1);
 }
 
@@ -1053,6 +1065,8 @@ int main(int argc, char **argv)
     uint32_t r1_slots = 0u;
     uint32_t experts_per_layer = 896u;
     uint32_t guard_gib = 14u;
+    bool disable_r1_prefetch = false;
+    uint32_t drop_r1_pf_after = 0u;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--bind0") == 0 && i + 1 < argc) bind0 = argv[++i];
@@ -1065,6 +1079,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--r1-slots") == 0 && i + 1 < argc) r1_slots = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--experts-per-layer") == 0 && i + 1 < argc) experts_per_layer = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--guard-gib") == 0 && i + 1 < argc) guard_gib = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--disable-r1-prefetch") == 0) disable_r1_prefetch = true;
+        else if (strcmp(argv[i], "--drop-r1-prefetch-after") == 0 && i + 1 < argc) drop_r1_pf_after = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -1096,6 +1112,8 @@ int main(int argc, char **argv)
     K3Follower *f = (K3Follower *)calloc(1u, sizeof(*f));
     if (!f) return 1;
     f->experts_per_layer = experts_per_layer;
+    f->disable_r1_prefetch = disable_r1_prefetch;
+    f->drop_r1_pf_after_sessions = drop_r1_pf_after;
 
     char err[512] = {0};
     k3_bundle bundle;
