@@ -714,6 +714,7 @@ tests/test_ergo_ops.o: tests/test_ergo_ops.c ergo_ops.h ergo_architecture.h
 tests/test_ergo_ops.o: CFLAGS += -fno-fast-math
 tests/test_ergo_kv.o: tests/test_ergo_kv.c ergo_kv.h ergo_ops.h \
 	ergo_architecture.h
+tests/test_ergo_kv.o: CFLAGS += -fno-fast-math
 tests/test_ergo_attention.o: tests/test_ergo_attention.c ergo_attention.h \
 	ergo_kv.h ergo_ops.h ergo_architecture.h
 tests/test_ergo_attention.o: CFLAGS += -fno-fast-math
@@ -744,6 +745,7 @@ ergo_mzg2.o: ergo_mzg2.cu ergo_mzg2.h ergo_manifest.h ergo_architecture.h
 ergo_expert_cache.o: ergo_expert_cache.c ergo_expert_cache.h
 ergo_expert_cache.o: CFLAGS += -fno-fast-math
 tests/test_ergo_expert_cache.o: tests/test_ergo_expert_cache.c ergo_expert_cache.h
+tests/test_ergo_expert_cache.o: CFLAGS += -fno-fast-math
 tests/test_ergo_expert_cache: tests/test_ergo_expert_cache.o ergo_expert_cache.o
 	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
 ergo_tp.o: ergo_tp.c ergo_tp.h k3_tp.h
@@ -753,6 +755,7 @@ tests/test_ergo_tp: tests/test_ergo_tp.o ergo_tp.o k3_tp.o
 ergo_speculate.o: ergo_speculate.c ergo_speculate.h
 ergo_speculate.o: CFLAGS += -fno-fast-math
 tests/test_ergo_speculate.o: tests/test_ergo_speculate.c ergo_speculate.h
+tests/test_ergo_speculate.o: CFLAGS += -fno-fast-math
 tests/test_ergo_speculate: tests/test_ergo_speculate.o ergo_speculate.o
 	$(CC) $(CFLAGS) -fno-fast-math -o $@ $^ $(LDLIBS)
 tools/ergo_tp_probe.o: tools/ergo_tp_probe.c ergo_tp.h k3_tp.h
