@@ -112,3 +112,17 @@ tests/test_nc5n_*
 !tests/test_nc5n_*.cu
 !tests/test_nc5n_*.py
 /build_nc5n*/
+/tools/ds41_*
+!/tools/ds41_*.c
+!/tools/ds41_*.cu
+!/tools/ds41_*.h
+!/tools/ds41_*.py
+/tools/transcode_ds41_*
+!/tools/transcode_ds41_*.c
+!/tools/transcode_ds41_*.cu
+!/tools/transcode_ds41_*.h
+!/tools/transcode_ds41_*.py
+tests/test_ds41_*
+!tests/test_ds41_*.c
+!tests/test_ds41_*.cu
+!tests/test_ds41_*.py

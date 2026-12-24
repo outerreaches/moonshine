@@ -1589,7 +1589,7 @@ test-k31-bundle-roundtrip: tests/test_k3_bundle
 # claim "portable" was ever actually tested.
 test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-phase5a \
 		tests/test_glm53_fp8_dynamic tests/test_glm53_process_memory \
-		tests/test_glm53_static_layout \
+		tests/test_glm53_static_layout tests/test_ds41_architecture \
 		test-cache-analyzer \
 	test-prefill-screen-analyzer test-anchor-recovery-analyzer \
 	test-mzg2-bundle test-k31-checkpoint test-placement test-k31-bundle-roundtrip
@@ -1623,6 +1623,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 	./tests/test_glm53_fp8_dynamic
 	./tests/test_glm53_process_memory
 	./tests/test_glm53_static_layout
+	./tests/test_ds41_architecture
 
 test-decode-cache-replay: tests/test_k3_expert_cache
 	@test -n "$(MOONSHINE_DECODE_TRACE)" || \
@@ -1839,6 +1840,9 @@ clean:
 		tools/transcode_nc5f_mzg2_layer tools/nc5f_mzg2_contention_gate \
 		tests/test_nc5f_architecture tests/test_nc5f_tokenizer \
 		tests/test_nc5f_spec_sample tests/test_nc5f_vision \
+		ds41_*.o tools/ds41_*.o tools/transcode_ds41_mzg2_layer.o \
+		tools/ds41_bench tools/transcode_ds41_mzg2_layer \
+		tests/test_ds41_architecture tests/test_ds41_rocm_ops \
 		$(K3_OBJS) $(GLM53_OBJS) tests/*.o $(ALL_TESTS)
 
 mimo26_tokenizer.o: mimo26_tokenizer.c mimo26_tokenizer.h k3_json.h
@@ -2026,3 +2030,38 @@ tests/test_nc5n_vision: $(NC5N_DIR)/test_nc5f_vision.o $(NC5N_VISION_OBJS) $(NC5
 
 .PHONY: nc5n
 nc5n: tools/nc5n_server tools/nc5n_bench tools/transcode_nc5n_mzg2_layer tests/test_nc5n_architecture tests/test_nc5n_vision
+
+# ---- DeepSeek-V4.1-Flash-1214 (ds41) ----
+DS41_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -I.
+DS41_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I$(ROCM_HOME)/include
+
+ds41_architecture.o: ds41_architecture.c ds41_architecture.h nc5f_gguf.h
+	$(CC) $(DS41_CFLAGS) -c $< -o $@
+ds41_mzg2.o: ds41_mzg2.cu ds41_mzg2.h ds41_architecture.h nc5f_gguf.h
+	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
+ds41_rocm_ops.o: ds41_rocm_ops.cu ds41_rocm_ops.h ds41_architecture.h
+	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
+ds41_worker.o: ds41_worker.cu ds41_worker.h ds41_rocm_ops.h ds41_mzg2.h ds41_architecture.h ergo_expert_cache.h k3_io_uring.h nc5f_gguf.h
+	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
+tools/transcode_ds41_mzg2_layer.o: tools/transcode_ds41_mzg2_layer.cu ds41_mzg2.h ds41_architecture.h nc5f_gguf.h
+	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
+tools/ds41_bench.o: tools/ds41_bench.cu ds41_worker.h ds41_architecture.h
+	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
+tests/test_ds41_rocm_ops.o: tests/test_ds41_rocm_ops.cu ds41_rocm_ops.h ds41_architecture.h
+	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
+
+tools/transcode_ds41_mzg2_layer: tools/transcode_ds41_mzg2_layer.o ds41_mzg2.o ds41_architecture.o nc5f_gguf.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+tools/ds41_bench: tools/ds41_bench.o ds41_worker.o ds41_rocm_ops.o ds41_mzg2.o ds41_architecture.o ergo_expert_cache.o k3_io_uring.o nc5f_gguf.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+tests/test_ds41_architecture: tests/test_ds41_architecture.c ds41_architecture.o nc5f_gguf.o
+	$(CC) $(DS41_CFLAGS) -o $@ $^ -lm
+
+tests/test_ds41_rocm_ops: tests/test_ds41_rocm_ops.o ds41_rocm_ops.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+.PHONY: ds41-prep ds41
+ds41-prep: tools/transcode_ds41_mzg2_layer tests/test_ds41_architecture
+ds41: ds41-prep tools/ds41_bench tests/test_ds41_rocm_ops
