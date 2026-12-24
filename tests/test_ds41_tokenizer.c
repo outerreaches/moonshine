@@ -20,6 +20,207 @@ static bool contains_id(const ergo_token_buffer *buf, uint32_t id)
     return false;
 }
 
+static bool append_dsml_invoke_tokens(const ds41_tokenizer *tok,
+                                      ergo_token_buffer    *out,
+                                      const char           *name,
+                                      const char           *param_name,
+                                      const char           *param_val,
+                                      bool                  is_str,
+                                      char                 *err,
+                                      size_t                err_size)
+{
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf), " invoke name=\"%s\">\n<", name);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
+    if (!ergo_token_buffer_push(out, DS41_TOKEN_DSML)) return false;
+    if (!ds41_tokenizer_encode(tok, buf, (size_t)n, out, err, err_size)) return false;
+    if (!ergo_token_buffer_push(out, DS41_TOKEN_DSML)) return false;
+    n = snprintf(buf, sizeof(buf), " parameter name=\"%s\" string=\"%s\">%s</",
+                 param_name, is_str ? "true" : "false", param_val);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
+    if (!ds41_tokenizer_encode(tok, buf, (size_t)n, out, err, err_size)) return false;
+    if (!ergo_token_buffer_push(out, DS41_TOKEN_DSML)) return false;
+    if (!ds41_tokenizer_encode(tok, " parameter>\n</", 14u, out, err, err_size)) return false;
+    if (!ergo_token_buffer_push(out, DS41_TOKEN_DSML)) return false;
+    if (!ds41_tokenizer_encode(tok, " invoke>", 8u, out, err, err_size)) return false;
+    return true;
+}
+
+static bool append_dsml_call_block(const ds41_tokenizer *tok,
+                                   ergo_token_buffer    *out,
+                                   const char           *name,
+                                   const char           *param_name,
+                                   const char           *param_val,
+                                   bool                  is_str,
+                                   bool                  close_block,
+                                   char                 *err,
+                                   size_t                err_size)
+{
+    if (!ds41_tokenizer_encode(tok, "<", 1u, out, err, err_size)) return false;
+    if (!ergo_token_buffer_push(out, DS41_TOKEN_DSML)) return false;
+    if (!ds41_tokenizer_encode(tok, " calls>\n<", 9u, out, err, err_size)) return false;
+    if (!append_dsml_invoke_tokens(tok, out, name, param_name, param_val, is_str, err, err_size)) return false;
+    if (close_block) {
+        if (!ds41_tokenizer_encode(tok, "\n</", 3u, out, err, err_size)) return false;
+        if (!ergo_token_buffer_push(out, DS41_TOKEN_DSML)) return false;
+        if (!ds41_tokenizer_encode(tok, " calls>", 7u, out, err, err_size)) return false;
+    }
+    return true;
+}
+
+static int verify_stream_parity_case(const ds41_tokenizer *tok,
+                                     const char           *label,
+                                     const uint32_t       *ids,
+                                     size_t                count,
+                                     bool                  thinking_open,
+                                     bool                  allow_tools,
+                                     const char *const    *allowed_names,
+                                     size_t                allowed_count,
+                                     const char *const    *stop_seqs,
+                                     size_t                stop_count,
+                                     const char           *exp_reasoning,
+                                     const char           *exp_content,
+                                     size_t                exp_tc_count,
+                                     const char           *exp_tc0,
+                                     const char           *exp_finish)
+{
+    char err[256];
+    ds41_stream_parser sp;
+    if (!ds41_stream_parser_init(&sp, tok, thinking_open, allow_tools,
+                                 allowed_names, allowed_count,
+                                 stop_seqs, stop_count, err, sizeof(err))) {
+        fprintf(stderr, "FAIL [%s]: parser_init: %s\n", label, err);
+        return 1;
+    }
+
+    char *acc_r = (char *)calloc(1u, 1u);
+    size_t acc_r_len = 0u;
+    char *acc_c = (char *)calloc(1u, 1u);
+    size_t acc_c_len = 0u;
+    char **acc_tc = NULL;
+    size_t acc_tc_n = 0u;
+
+    for (size_t i = 0u; i < count && !sp.stopped; ++i) {
+        ds41_stream_delta d;
+        if (!ds41_stream_parser_push(&sp, ids[i], &d, err, sizeof(err))) {
+            fprintf(stderr, "FAIL [%s]: push[%zu]: %s\n", label, i, err);
+            goto fail;
+        }
+        if (d.reasoning_delta_len > 0u) {
+            acc_r = (char *)realloc(acc_r, acc_r_len + d.reasoning_delta_len + 1u);
+            memcpy(acc_r + acc_r_len, d.reasoning_delta, d.reasoning_delta_len);
+            acc_r_len += d.reasoning_delta_len;
+            acc_r[acc_r_len] = '\0';
+        }
+        if (d.content_delta_len > 0u) {
+            acc_c = (char *)realloc(acc_c, acc_c_len + d.content_delta_len + 1u);
+            memcpy(acc_c + acc_c_len, d.content_delta, d.content_delta_len);
+            acc_c_len += d.content_delta_len;
+            acc_c[acc_c_len] = '\0';
+        }
+        for (size_t j = 0u; j < d.tool_calls_delta_count; ++j) {
+            acc_tc = (char **)realloc(acc_tc, (acc_tc_n + 1u) * sizeof(char *));
+            acc_tc[acc_tc_n++] = strdup(d.tool_calls_delta[j]);
+        }
+    }
+    {
+        ds41_stream_delta d;
+        if (!ds41_stream_parser_finish(&sp, &d, err, sizeof(err))) {
+            fprintf(stderr, "FAIL [%s]: finish: %s\n", label, err);
+            goto fail;
+        }
+        if (d.reasoning_delta_len > 0u) {
+            acc_r = (char *)realloc(acc_r, acc_r_len + d.reasoning_delta_len + 1u);
+            memcpy(acc_r + acc_r_len, d.reasoning_delta, d.reasoning_delta_len);
+            acc_r_len += d.reasoning_delta_len;
+            acc_r[acc_r_len] = '\0';
+        }
+        if (d.content_delta_len > 0u) {
+            acc_c = (char *)realloc(acc_c, acc_c_len + d.content_delta_len + 1u);
+            memcpy(acc_c + acc_c_len, d.content_delta, d.content_delta_len);
+            acc_c_len += d.content_delta_len;
+            acc_c[acc_c_len] = '\0';
+        }
+        for (size_t j = 0u; j < d.tool_calls_delta_count; ++j) {
+            acc_tc = (char **)realloc(acc_tc, (acc_tc_n + 1u) * sizeof(char *));
+            acc_tc[acc_tc_n++] = strdup(d.tool_calls_delta[j]);
+        }
+    }
+
+    /* 1. Streamed deltas MUST match parser's final accumulated state byte-for-byte. */
+    if (acc_r_len != sp.reasoning_size || memcmp(acc_r, sp.reasoning, acc_r_len) != 0 ||
+        acc_c_len != sp.content_size || memcmp(acc_c, sp.content, acc_c_len) != 0 ||
+        acc_tc_n != sp.tool_call_count) {
+        fprintf(stderr, "FAIL [%s]: stream deltas diverged from parser state!\n", label);
+        goto fail;
+    }
+    for (size_t j = 0u; j < acc_tc_n; ++j) {
+        if (strcmp(acc_tc[j], sp.tool_call_jsons[j]) != 0) {
+            fprintf(stderr, "FAIL [%s]: tool_call[%zu] diverged!\n", label, j);
+            goto fail;
+        }
+    }
+
+    /* 2. Buffered ds41_response_parse_filtered MUST also match byte-for-byte. */
+    ergo_parsed_response resp;
+    if (!ds41_response_parse_filtered(tok, ids, count, thinking_open, allow_tools,
+                                      allowed_names, allowed_count,
+                                      stop_seqs, stop_count, &resp, err, sizeof(err))) {
+        fprintf(stderr, "FAIL [%s]: response_parse_filtered: %s\n", label, err);
+        goto fail;
+    }
+    const bool buf_match =
+        resp.reasoning_size == sp.reasoning_size &&
+        memcmp(resp.reasoning, sp.reasoning, resp.reasoning_size) == 0 &&
+        resp.content_size == sp.content_size &&
+        memcmp(resp.content, sp.content, resp.content_size) == 0 &&
+        resp.tool_call_count == sp.tool_call_count;
+    ergo_parsed_response_free(&resp);
+    if (!buf_match) {
+        fprintf(stderr, "FAIL [%s]: response_parse_filtered diverged from stream parser!\n", label);
+        goto fail;
+    }
+
+    /* 3. Verify expected semantic outputs. */
+    if (exp_reasoning && strcmp(acc_r, exp_reasoning) != 0) {
+        fprintf(stderr, "FAIL [%s]: reasoning='%s' expected='%s'\n", label, acc_r, exp_reasoning);
+        goto fail;
+    }
+    if (exp_content && strcmp(acc_c, exp_content) != 0) {
+        fprintf(stderr, "FAIL [%s]: content='%s' (len=%zu) expected='%s' (len=%zu)\n",
+                label, acc_c, acc_c_len, exp_content, strlen(exp_content));
+        goto fail;
+    }
+    if (acc_tc_n != exp_tc_count) {
+        fprintf(stderr, "FAIL [%s]: tool_call_count=%zu expected=%zu\n", label, acc_tc_n, exp_tc_count);
+        goto fail;
+    }
+    if (exp_tc0 && (acc_tc_n == 0u || strcmp(acc_tc[0], exp_tc0) != 0)) {
+        fprintf(stderr, "FAIL [%s]: tc[0]='%s' expected='%s'\n",
+                label, acc_tc_n ? acc_tc[0] : "(none)", exp_tc0);
+        goto fail;
+    }
+    if (exp_finish && strcmp(sp.finish_reason, exp_finish) != 0) {
+        fprintf(stderr, "FAIL [%s]: finish='%s' expected='%s'\n", label, sp.finish_reason, exp_finish);
+        goto fail;
+    }
+
+    free(acc_r);
+    free(acc_c);
+    for (size_t j = 0u; j < acc_tc_n; ++j) free(acc_tc[j]);
+    free(acc_tc);
+    ds41_stream_parser_free(&sp);
+    return 0;
+
+fail:
+    free(acc_r);
+    free(acc_c);
+    for (size_t j = 0u; j < acc_tc_n; ++j) free(acc_tc[j]);
+    free(acc_tc);
+    ds41_stream_parser_free(&sp);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     char err[256];
@@ -281,6 +482,149 @@ int main(int argc, char **argv)
               "roundtrip call 1 exact");
         ergo_parsed_response_free(&rt);
         ergo_token_buffer_free(&prompt);
+    }
+
+    /* 3d. Unified incremental stream-vs-buffered parity tests (High #1 + High #2 regressions) */
+    {
+        const char *allow_weather[1] = { "weather" };
+        const char *exp_weather_json = "{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}";
+
+        /* (1) Complete declared tool call */
+        {
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(append_dsml_call_block(tok, &gen, "weather", "city", "Paris", true, true, err, sizeof(err)), "d1");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_EOS), "d1 eos");
+            CHECK(verify_stream_parity_case(tok, "complete", gen.ids, gen.count, false, true,
+                                            allow_weather, 1u, NULL, 0u,
+                                            "", "", 1u, exp_weather_json, "tool_calls") == 0, "complete");
+            /* Same tokens with allow_tools=false (omitted / empty tools / tool_choice=none) -> 0 calls */
+            CHECK(verify_stream_parity_case(tok, "tool_choice_none", gen.ids, gen.count, false, false,
+                                            NULL, 0u, NULL, 0u,
+                                            "", NULL, 0u, NULL, "stop") == 0, "tool_choice_none");
+            ergo_token_buffer_free(&gen);
+        }
+
+        /* (2) Truncated block (no </DSML calls>, no EOS) -> 0 calls, finish="length" */
+        {
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(append_dsml_call_block(tok, &gen, "weather", "city", "Paris", true, false, err, sizeof(err)), "d2");
+            CHECK(verify_stream_parity_case(tok, "truncated", gen.ids, gen.count, false, true,
+                                            allow_weather, 1u, NULL, 0u,
+                                            "", "", 0u, NULL, "length") == 0, "truncated");
+            ergo_token_buffer_free(&gen);
+        }
+
+        /* (3) Undeclared tool name ("calendar" when only "weather" declared) -> 0 calls, finish="stop" */
+        {
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(append_dsml_call_block(tok, &gen, "calendar", "city", "Paris", true, true, err, sizeof(err)), "d3");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_EOS), "d3 eos");
+            CHECK(verify_stream_parity_case(tok, "undeclared_name", gen.ids, gen.count, false, true,
+                                            allow_weather, 1u, NULL, 0u,
+                                            "", "", 0u, NULL, "stop") == 0, "undeclared_name");
+            ergo_token_buffer_free(&gen);
+        }
+
+        /* (4) Mixed declared + undeclared in one block -> only declared "weather" emitted */
+        {
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(ds41_tokenizer_encode(tok, "<", 1u, &gen, err, sizeof(err)), "d4a");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_DSML), "d4b");
+            CHECK(ds41_tokenizer_encode(tok, " calls>\n<", 9u, &gen, err, sizeof(err)), "d4c");
+            CHECK(append_dsml_invoke_tokens(tok, &gen, "calendar", "city", "Rome", true, err, sizeof(err)), "d4d");
+            CHECK(ds41_tokenizer_encode(tok, "\n<", 2u, &gen, err, sizeof(err)), "d4e");
+            CHECK(append_dsml_invoke_tokens(tok, &gen, "weather", "city", "Paris", true, err, sizeof(err)), "d4f");
+            CHECK(ds41_tokenizer_encode(tok, "\n</", 3u, &gen, err, sizeof(err)), "d4g");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_DSML), "d4h");
+            CHECK(ds41_tokenizer_encode(tok, " calls>", 7u, &gen, err, sizeof(err)), "d4i");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_EOS), "d4j");
+            CHECK(verify_stream_parity_case(tok, "mixed_declared", gen.ids, gen.count, false, true,
+                                            allow_weather, 1u, NULL, 0u,
+                                            "", "", 1u, exp_weather_json, "tool_calls") == 0, "mixed_declared");
+            ergo_token_buffer_free(&gen);
+        }
+
+        /* (5) Already thinking (thinking_open=true, no </think>) -> 0 calls, content="" */
+        {
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(append_dsml_call_block(tok, &gen, "weather", "city", "Paris", true, true, err, sizeof(err)), "d5");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_EOS), "d5 eos");
+            CHECK(verify_stream_parity_case(tok, "already_thinking", gen.ids, gen.count, true, true,
+                                            allow_weather, 1u, NULL, 0u,
+                                            NULL, "", 0u, NULL, "stop") == 0, "already_thinking");
+            ergo_token_buffer_free(&gen);
+        }
+
+        /* (6) Generated <think> start when thinking_open=false -> DSML inside <think> NEVER dispatches! */
+        {
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_THINK_START), "d6 ts");
+            CHECK(append_dsml_call_block(tok, &gen, "weather", "city", "Paris", true, true, err, sizeof(err)), "d6 blk");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_THINK_END), "d6 te");
+            CHECK(ds41_tokenizer_encode(tok, "Done", 4u, &gen, err, sizeof(err)), "d6 done");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_EOS), "d6 eos");
+            CHECK(verify_stream_parity_case(tok, "generated_think_start", gen.ids, gen.count, false, true,
+                                            allow_weather, 1u, NULL, 0u,
+                                            NULL, "Done", 0u, NULL, "stop") == 0, "generated_think_start");
+            ergo_token_buffer_free(&gen);
+        }
+
+        /* (7) Reopened <think> mid-answer -> DSML inside 2nd <think> NEVER dispatches! */
+        {
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(ds41_tokenizer_encode(tok, "r1", 2u, &gen, err, sizeof(err)), "d7 r1");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_THINK_END), "d7 te1");
+            CHECK(ds41_tokenizer_encode(tok, "Hi", 2u, &gen, err, sizeof(err)), "d7 hi");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_THINK_START), "d7 ts2");
+            CHECK(append_dsml_call_block(tok, &gen, "weather", "city", "Paris", true, true, err, sizeof(err)), "d7 blk");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_THINK_END), "d7 te2");
+            CHECK(ds41_tokenizer_encode(tok, "Bye", 3u, &gen, err, sizeof(err)), "d7 bye");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_EOS), "d7 eos");
+            CHECK(verify_stream_parity_case(tok, "reopened_think", gen.ids, gen.count, true, true,
+                                            allow_weather, 1u, NULL, 0u,
+                                            NULL, "HiBye", 0u, NULL, "stop") == 0, "reopened_think");
+            ergo_token_buffer_free(&gen);
+        }
+
+        /* (8) Prefix 10 spaces split across tokens before DSML -> content="ok" (2 B) in BOTH stream and buffered! */
+        {
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(ds41_tokenizer_encode(tok, "ok", 2u, &gen, err, sizeof(err)), "d8 ok");
+            CHECK(ds41_tokenizer_encode(tok, "    ", 4u, &gen, err, sizeof(err)), "d8 sp1");
+            CHECK(ds41_tokenizer_encode(tok, "      ", 6u, &gen, err, sizeof(err)), "d8 sp2");
+            CHECK(append_dsml_call_block(tok, &gen, "weather", "city", "Paris", true, true, err, sizeof(err)), "d8 blk");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_EOS), "d8 eos");
+            CHECK(verify_stream_parity_case(tok, "prefix_10_spaces", gen.ids, gen.count, false, true,
+                                            allow_weather, 1u, NULL, 0u,
+                                            "", "ok", 1u, exp_weather_json, "tool_calls") == 0, "prefix_10_spaces");
+            ergo_token_buffer_free(&gen);
+        }
+
+        /* (9) False start "<" + DSML + " foo" recovers prefix whitespace + text cleanly */
+        {
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(ds41_tokenizer_encode(tok, "ok   <", 6u, &gen, err, sizeof(err)), "d9 pre");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_DSML), "d9 dsml");
+            CHECK(ds41_tokenizer_encode(tok, " foo", 4u, &gen, err, sizeof(err)), "d9 foo");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_EOS), "d9 eos");
+            CHECK(verify_stream_parity_case(tok, "false_start_dsml", gen.ids, gen.count, false, true,
+                                            allow_weather, 1u, NULL, 0u,
+                                            "", "ok   < foo", 0u, NULL, "stop") == 0, "false_start_dsml");
+            ergo_token_buffer_free(&gen);
+        }
+
+        /* (10) Stop sequence split across tokens (with trailing whitespace before stop) */
+        {
+            const char *stops[1] = { "WORLD" };
+            ergo_token_buffer gen = { NULL, 0u, 0u };
+            CHECK(ds41_tokenizer_encode(tok, "Hello   WO", 10u, &gen, err, sizeof(err)), "d10a");
+            CHECK(ds41_tokenizer_encode(tok, "RLD!", 4u, &gen, err, sizeof(err)), "d10b");
+            CHECK(ergo_token_buffer_push(&gen, DS41_TOKEN_EOS), "d10c");
+            CHECK(verify_stream_parity_case(tok, "split_stop_seq", gen.ids, gen.count, false, true,
+                                            allow_weather, 1u, stops, 1u,
+                                            "", "Hello   ", 0u, NULL, "stop") == 0, "split_stop_seq");
+            ergo_token_buffer_free(&gen);
+        }
     }
 
     /* 4. Multimodal image marker splice into embd_overrides */

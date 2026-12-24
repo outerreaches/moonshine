@@ -86,6 +86,15 @@ static bool load_token_file(const char *path, std::vector<uint32_t> &out)
     return parse_token_list(buf.c_str(), out);
 }
 
+static bool update_abs_diff_checked(float a, float b, float *max_diff)
+{
+    if (!std::isfinite(a) || !std::isfinite(b)) return false;
+    const float d = fabsf(a - b);
+    if (!std::isfinite(d)) return false;
+    if (d > *max_diff) *max_diff = d;
+    return true;
+}
+
 static void print_mem(const char *tag)
 {
     ds41_memory_stats ms{};
@@ -347,11 +356,25 @@ int main(int argc, char **argv)
                     }
                 }
             } else {
-                if (!ds41_worker_prefill(w, chunk_in.data(), first, nullptr, nullptr, nullptr, &st, err, sizeof(err)) ||
-                    !ds41_worker_prefill_chunk_logits(w, chunk_in.data() + first, n_tok, chunk_logits.data(), &st, err, sizeof(err))) {
-                    fprintf(stderr, "mix96 eval chunk %u FAILED: %s\n", c, err);
+                if (!ds41_worker_prefill(w, chunk_in.data(), first, nullptr, nullptr, nullptr, &st, err, sizeof(err))) {
+                    fprintf(stderr, "mix96 eval prefix chunk %u FAILED: %s\n", c, err);
                     fclose(rf);
+                    ds41_dspark_destroy(dspark);
+                    ds41_worker_destroy(w);
                     return 1;
+                }
+                const uint32_t max_slice = (cfg.prefill_chunk_size > 0u) ? cfg.prefill_chunk_size : 512u;
+                for (uint32_t off = 0u; off < n_tok; off += max_slice) {
+                    const uint32_t b = (n_tok - off < max_slice) ? (n_tok - off) : max_slice;
+                    if (!ds41_worker_prefill_chunk_logits(w, chunk_in.data() + first + off, b,
+                                                          chunk_logits.data() + static_cast<size_t>(off) * n_vocab,
+                                                          &st, err, sizeof(err))) {
+                        fprintf(stderr, "mix96 eval score chunk %u (off=%u b=%u) FAILED: %s\n", c, off, b, err);
+                        fclose(rf);
+                        ds41_dspark_destroy(dspark);
+                        ds41_worker_destroy(w);
+                        return 1;
+                    }
                 }
             }
             const uint64_t coff = data_base + static_cast<uint64_t>(c) * n_tok * nv * 2ull;
@@ -640,6 +663,7 @@ int main(int argc, char **argv)
         std::vector<float>    verify_logits_buf;
         float                 full_logit_max_diff = 0.0f;
         uint64_t              full_logit_elems = 0u;
+        bool                  full_logit_nonfinite = false;
         if (full_logit_check && run_plain_first) {
             verify_logits_buf.resize(static_cast<size_t>(DS41_MAX_VERIFY_TOKENS) * DS41_VOCAB_SIZE);
         }
@@ -712,8 +736,9 @@ int main(int argc, char **argv)
                         const float *pl = plain_all_logits.data() + (base_out_idx + n_acc) * DS41_VOCAB_SIZE;
                         const float *vl = v_lbuf + static_cast<size_t>(n_acc) * DS41_VOCAB_SIZE;
                         for (size_t vi = 0u; vi < DS41_VOCAB_SIZE; ++vi) {
-                            float df = fabsf(vl[vi] - pl[vi]);
-                            if (df > full_logit_max_diff) full_logit_max_diff = df;
+                            if (!update_abs_diff_checked(vl[vi], pl[vi], &full_logit_max_diff)) {
+                                full_logit_nonfinite = true;
+                            }
                         }
                         full_logit_elems += DS41_VOCAB_SIZE;
                     }
@@ -805,19 +830,32 @@ int main(int argc, char **argv)
         } else if (dspark_parity_check) {
             uint32_t match = 0u;
             float max_diff = 0.0f;
+            bool top1_nonfinite = false;
             for (size_t i = 0u; i < gen_tokens.size() && i < sp_tokens.size(); ++i) {
                 if (sp_tokens[i] == gen_tokens[i]) match++;
-                float d = fabsf(sp_logits[i] - gen_logits[i]);
-                if (d > max_diff) max_diff = d;
+                if (!update_abs_diff_checked(sp_logits[i], gen_logits[i], &max_diff)) {
+                    top1_nonfinite = true;
+                }
             }
-            printf("dspark_vs_plain: %u/%zu exact tokens, max_top1_logit_diff=%.6f",
-                   match, gen_tokens.size(), max_diff);
-            if (full_logit_elems > 0u) {
-                printf(", full_logit_max_abs=%.9g (%llu elems)",
-                       full_logit_max_diff, static_cast<unsigned long long>(full_logit_elems));
+            const uint64_t expected_full_elems =
+                (full_logit_check && gen_tokens.size() > 1u)
+                    ? (static_cast<uint64_t>(gen_tokens.size() - 1u) * DS41_VOCAB_SIZE)
+                    : 0ull;
+            printf("dspark_vs_plain: %u/%zu exact tokens (sp=%zu), max_top1_logit_diff=%.6f%s",
+                   match, gen_tokens.size(), sp_tokens.size(), max_diff,
+                   top1_nonfinite ? " [NONFINITE]" : "");
+            if (full_logit_check || full_logit_elems > 0u) {
+                printf(", full_logit_max_abs=%.9g (%llu/%llu elems%s)",
+                       full_logit_max_diff,
+                       static_cast<unsigned long long>(full_logit_elems),
+                       static_cast<unsigned long long>(expected_full_elems),
+                       full_logit_nonfinite ? " NONFINITE" : "");
             }
             printf("\n");
-            if (match != gen_tokens.size() || max_diff > 0.0f || full_logit_max_diff > 0.0f) {
+            if (sp_tokens.size() != gen_tokens.size() || match != gen_tokens.size() ||
+                top1_nonfinite || full_logit_nonfinite ||
+                max_diff > 0.0f || full_logit_max_diff > 0.0f ||
+                (full_logit_check && full_logit_elems != expected_full_elems)) {
                 fprintf(stderr, "DSPARK PARITY MISMATCH!\n");
                 ds41_dspark_destroy(dspark);
                 ds41_worker_destroy(w);
@@ -841,23 +879,28 @@ int main(int argc, char **argv)
             return 1;
         }
         uint32_t match = (c_first == gen_tokens[0]) ? 1u : 0u;
-        float max_diff = fabsf(c_logit - gen_logits[0]);
+        float max_diff = 0.0f;
+        bool cold_nonfinite = !update_abs_diff_checked(c_logit, gen_logits[0], &max_diff);
         uint32_t ct = c_first;
         for (uint32_t s = 1u; s < n_decode; ++s) {
             ds41_step_stats st{};
             if (!ds41_worker_step_token(w, ct, true, nullptr, &st, err, sizeof(err))) {
                 fprintf(stderr, "cold decode FAILED at %u: %s\n", s, err);
+                ds41_dspark_destroy(dspark);
                 ds41_worker_destroy(w);
                 return 1;
             }
             ct = st.next_token_id;
             if (ct == gen_tokens[s]) match++;
-            float d = fabsf(st.next_token_logit - gen_logits[s]);
-            if (d > max_diff) max_diff = d;
+            if (!update_abs_diff_checked(st.next_token_logit, gen_logits[s], &max_diff)) {
+                cold_nonfinite = true;
+            }
         }
-        printf("cold_vs_warm: %u/%u exact tokens, max_top1_logit_diff=%.6f\n", match, n_decode, max_diff);
-        if (match != n_decode || max_diff > 0.0f) {
+        printf("cold_vs_warm: %u/%u exact tokens, max_top1_logit_diff=%.6f%s\n",
+               match, n_decode, max_diff, cold_nonfinite ? " [NONFINITE]" : "");
+        if (match != n_decode || cold_nonfinite || max_diff > 0.0f) {
             fprintf(stderr, "COLD VS WARM DETERMINISM MISMATCH!\n");
+            ds41_dspark_destroy(dspark);
             ds41_worker_destroy(w);
             return 2;
         }
@@ -882,7 +925,8 @@ int main(int argc, char **argv)
         const uint32_t forced_accepts[4] = { 1u, 2u, 3u, 5u };
         uint32_t produced = 1u; /* gen_tokens[0] */
         uint32_t v_match = (v_first == gen_tokens[0]) ? 1u : 0u;
-        float v_max_diff = fabsf(v_logit - gen_logits[0]);
+        float v_max_diff = 0.0f;
+        bool v_nonfinite = !update_abs_diff_checked(v_logit, gen_logits[0], &v_max_diff);
         uint32_t anchor = v_first;
         double v_ms_sum = 0.0;
         uint32_t v_calls = 0u;
@@ -919,8 +963,9 @@ int main(int argc, char **argv)
             while (n_acc + 1u < B && out_ids[n_acc] == batch[n_acc + 1u]) {
                 if (produced < n_decode) {
                     if (out_ids[n_acc] == gen_tokens[produced]) v_match++;
-                    float d = fabsf(out_vals[n_acc] - gen_logits[produced]);
-                    if (d > v_max_diff) v_max_diff = d;
+                    if (!update_abs_diff_checked(out_vals[n_acc], gen_logits[produced], &v_max_diff)) {
+                        v_nonfinite = true;
+                    }
                     produced++;
                 }
                 n_acc++;
@@ -929,23 +974,27 @@ int main(int argc, char **argv)
             const uint32_t bonus = out_ids[n_acc];
             if (produced < n_decode) {
                 if (bonus == gen_tokens[produced]) v_match++;
-                float d = fabsf(out_vals[n_acc] - gen_logits[produced]);
-                if (d > v_max_diff) v_max_diff = d;
+                if (!update_abs_diff_checked(out_vals[n_acc], gen_logits[produced], &v_max_diff)) {
+                    v_nonfinite = true;
+                }
                 produced++;
             }
             const uint32_t commit = n_acc + 1u;
             if (!ds41_worker_rollback(w, pos_before + commit, err, sizeof(err))) {
                 fprintf(stderr, "rollback FAILED: %s\n", err);
+                ds41_dspark_destroy(dspark);
                 ds41_worker_destroy(w);
                 return 1;
             }
             anchor = bonus;
             step_i++;
         }
-        printf("verify_parity: %u/%u exact tokens, max_top1_logit_diff=%.6f, verify_calls=%u avg=%.2f ms/call\n",
-               v_match, n_decode, v_max_diff, v_calls, (v_calls > 0u) ? (v_ms_sum / v_calls) : 0.0);
-        if (v_match != n_decode || v_max_diff > 1e-4f) {
+        printf("verify_parity: %u/%u exact tokens (produced=%u), max_top1_logit_diff=%.6f%s, verify_calls=%u avg=%.2f ms/call\n",
+               v_match, n_decode, produced, v_max_diff, v_nonfinite ? " [NONFINITE]" : "",
+               v_calls, (v_calls > 0u) ? (v_ms_sum / v_calls) : 0.0);
+        if (produced != n_decode || v_match != n_decode || v_nonfinite || v_max_diff > 1e-4f) {
             fprintf(stderr, "VERIFY PARITY MISMATCH!\n");
+            ds41_dspark_destroy(dspark);
             ds41_worker_destroy(w);
             return 2;
         }
@@ -1011,16 +1060,22 @@ int main(int argc, char **argv)
             return 1;
         }
         float diff2 = 0.0f, diff3 = 0.0f;
+        bool r2_nonfinite = false, r3_nonfinite = false;
         for (size_t i = 0u; i < DS41_VOCAB_SIZE; ++i) {
-            diff2 = fmaxf(diff2, fabsf(l_reuse2[i] - l_fresh2[i]));
-            diff3 = fmaxf(diff3, fabsf(l_fb3[i] - l_fresh3[i]));
+            if (!update_abs_diff_checked(l_reuse2[i], l_fresh2[i], &diff2)) r2_nonfinite = true;
+            if (!update_abs_diff_checked(l_fb3[i], l_fresh3[i], &diff3)) r3_nonfinite = true;
         }
-        printf("rewind_parity: can_1200=%d can_200=%d | turn2_reuse_vs_fresh tok=%u/%u max_abs=%.9g | "
-               "turn3_fallback_vs_fresh tok=%u/%u max_abs=%.9g\n",
-               can_1200 ? 1 : 0, can_200 ? 1 : 0, t_r2, t_f2, diff2, t_fb3, t_f3, diff3);
+        printf("rewind_parity: can_1200=%d can_200=%d | turn2_reuse_vs_fresh tok=%u/%u max_abs=%.9g%s | "
+               "turn3_fallback_vs_fresh tok=%u/%u max_abs=%.9g%s\n",
+               can_1200 ? 1 : 0, can_200 ? 1 : 0,
+               t_r2, t_f2, diff2, r2_nonfinite ? " [NONFINITE]" : "",
+               t_fb3, t_f3, diff3, r3_nonfinite ? " [NONFINITE]" : "");
         const float tol2 = (1200u % cfg.prefill_chunk_size == 0u) ? 0.0f : 0.05f;
-        if (t_r2 != t_f2 || t_fb3 != t_f3 || diff2 > tol2 || diff3 > 0.0f) {
+        if (t_r2 != t_f2 || t_fb3 != t_f3 || r2_nonfinite || r3_nonfinite ||
+            diff2 > tol2 || diff3 > 0.0f) {
             fprintf(stderr, "REWIND PARITY MISMATCH!\n");
+            ds41_dspark_destroy(dspark);
+            ds41_worker_destroy(w);
             return 2;
         }
     }

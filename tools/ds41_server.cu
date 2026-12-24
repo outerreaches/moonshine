@@ -514,259 +514,126 @@ bool extract_multimodal_images(const char                         *body,
     return true;
 }
 
-/* ---------------- UTF-8 safe split + DS4.1 Streaming Emitter ---------------- */
-
-size_t utf8_complete_prefix(const std::string &s)
-{
-    const size_t n = s.size();
-    if (n == 0u) return 0u;
-    size_t back = (n < 4u) ? n : 4u;
-    for (size_t k = 1u; k <= back; ++k) {
-        const uint8_t c = (uint8_t)s[n - k];
-        if (c < 0x80u) return n;
-        if ((c & 0xC0u) != 0x80u) {
-            size_t need = 1u;
-            if ((c & 0xE0u) == 0xC0u)      need = 2u;
-            else if ((c & 0xF0u) == 0xE0u) need = 3u;
-            else if ((c & 0xF8u) == 0xF0u) need = 4u;
-            return (k >= need) ? n : (n - k);
-        }
-    }
-    return n;
-}
+/* ---------------- DS4.1 Streaming Emitter ---------------- */
 
 struct Ds41StreamEmitter {
-    const ds41_tokenizer      *tok;
-    const ergo_openai_request *req;
-    int                        fd;
-    bool                       sse_started;
-    bool                       thinking_open;
-    bool                       allow_tools;
-    const char                *comp_id;
-    time_t                     created;
-    const char                *model_name;
-    const char                *fingerprint;
+    const ds41_tokenizer      *tok = NULL;
+    const ergo_openai_request *req = NULL;
+    int                        fd = -1;
+    bool                       sse_started = false;
+    bool                       thinking_open = false;
+    bool                       allow_tools = false;
+    const char                *comp_id = NULL;
+    time_t                     created = 0;
+    const char                *model_name = NULL;
+    const char                *fingerprint = NULL;
 
-    enum State { ST_THINK = 0, ST_CONTENT, ST_DSML };
-    State                      state;
-    std::string                utf8_reason;
-    std::string                content_buf;
-    size_t                     content_emitted_bytes;
-    size_t                     max_stop_len;
-    size_t                     tool_idx;
-    bool                       stopped;
-    bool                       stopped_on_stop_seq;
-    size_t                     stop_trim_bytes;
-    const char                *finish_reason;
+    ds41_stream_parser         parser{};
+    bool                       parser_inited = false;
+    size_t                     content_emitted_bytes = 0u;
+    size_t                     tool_idx = 0u;
+    bool                       stopped = false;
+    bool                       parse_error = false;
+    const char                *finish_reason = "length";
     std::vector<uint32_t>      gen_ids;
+
+    ~Ds41StreamEmitter()
+    {
+        if (parser_inited) {
+            ds41_stream_parser_free(&parser);
+            parser_inited = false;
+        }
+    }
 
     void init(const ds41_tokenizer *t, const ergo_openai_request *r, int client_fd,
               bool sse, bool think_open, const char *cid, time_t cr,
               const char *mname, const char *fp)
     {
+        if (parser_inited) {
+            ds41_stream_parser_free(&parser);
+            parser_inited = false;
+        }
         tok = t; req = r; fd = client_fd; sse_started = sse; thinking_open = think_open;
-        allow_tools = (r && r->tools_json != NULL && r->tools_json[0] != '\0');
+        const bool has_tools = (r && r->tool_name_count > 0u && r->tool_names != NULL);
+        allow_tools = has_tools && (r->tool_choice != ERGO_TOOL_CHOICE_NONE);
         comp_id = cid; created = cr; model_name = mname; fingerprint = fp;
-        state = think_open ? ST_THINK : ST_CONTENT;
-        utf8_reason.clear();
-        content_buf.clear();
         content_emitted_bytes = 0u;
-        gen_ids.clear();
         tool_idx = 0u;
         stopped = false;
-        stopped_on_stop_seq = false;
-        stop_trim_bytes = 0u;
+        parse_error = false;
         finish_reason = "length";
-        max_stop_len = 0u;
-        for (size_t i = 0u; i < req->stop_count; ++i) {
-            if (req->stop_seqs[i]) {
-                const size_t sl = strlen(req->stop_seqs[i]);
-                if (sl > max_stop_len) max_stop_len = sl;
+        gen_ids.clear();
+
+        char err[128];
+        parser_inited = ds41_stream_parser_init(
+            &parser, t, think_open, allow_tools,
+            allow_tools ? (const char *const *)r->tool_names : NULL,
+            allow_tools ? r->tool_name_count : 0u,
+            (r && r->stop_count > 0u) ? (const char *const *)r->stop_seqs : NULL,
+            r ? r->stop_count : 0u,
+            err, sizeof(err));
+        if (!parser_inited) parse_error = true;
+    }
+
+    void emit_delta(const ds41_stream_delta &d)
+    {
+        if (d.content_delta && d.content_delta_len > 0u) {
+            content_emitted_bytes += d.content_delta_len;
+        }
+        if (sse_started && (d.reasoning_delta_len > 0u || d.content_delta_len > 0u)) {
+            char *f = NULL; size_t fl = 0u; char err[128];
+            if (ergo_openai_build_sse_chunk(comp_id, created, model_name, fingerprint,
+                                            false,
+                                            d.reasoning_delta, d.reasoning_delta_len,
+                                            d.content_delta, d.content_delta_len,
+                                            NULL, false, 0u, 0u, 0u,
+                                            &f, &fl, err, sizeof(err))) {
+                (void)write_all_fd(fd, f, fl);
+                free(f);
             }
         }
-    }
-
-    void emit_sse_delta(const char *r_ptr, size_t r_len, const char *c_ptr, size_t c_len)
-    {
-        if (c_ptr && c_len > 0u) content_emitted_bytes += c_len;
-        if (!sse_started) return;
-        if (r_len == 0u && c_len == 0u) return;
-        char *f = NULL; size_t fl = 0u; char err[128];
-        if (ergo_openai_build_sse_chunk(comp_id, created, model_name, fingerprint,
-                                        false, r_ptr, r_len, c_ptr, c_len,
-                                        NULL, false, 0u, 0u, 0u, &f, &fl, err, sizeof(err))) {
-            (void)write_all_fd(fd, f, fl);
-            free(f);
-        }
-    }
-
-    void flush_reasoning(bool force_all)
-    {
-        if (utf8_reason.empty()) return;
-        const size_t n = force_all ? utf8_reason.size() : utf8_complete_prefix(utf8_reason);
-        if (n > 0u) {
-            emit_sse_delta(utf8_reason.data(), n, NULL, 0u);
-            utf8_reason.erase(0u, n);
-        }
-    }
-
-    static size_t dsml_boundary_hold(const std::string &buf)
-    {
-        if (buf.empty()) return 0u;
-        size_t p = buf.size();
-        bool has_lt = false;
-        if (buf[p - 1u] == '<') {
-            has_lt = true;
-            p--;
-        }
-        const size_t max_ws = has_lt ? 16u : 4u;
-        size_t ws = 0u;
-        while (p > 0u && ws < max_ws &&
-               (buf[p - 1u] == '\n' || buf[p - 1u] == '\r' || buf[p - 1u] == ' ')) {
-            p--;
-            ws++;
-        }
-        return buf.size() - p;
-    }
-
-    void flush_content(bool force_all)
-    {
-        if (content_buf.empty()) return;
-        if (force_all) {
-            emit_sse_delta(NULL, 0u, content_buf.data(), content_buf.size());
-            content_buf.clear();
-            return;
-        }
-        size_t hold = (max_stop_len > 1u) ? (max_stop_len - 1u) : 0u;
-        if (allow_tools) {
-            const size_t dhold = dsml_boundary_hold(content_buf);
-            if (dhold > hold) hold = dhold;
-        }
-        if (content_buf.size() <= hold) return;
-        const size_t avail = content_buf.size() - hold;
-        std::string head = content_buf.substr(0u, avail);
-        const size_t valid = utf8_complete_prefix(head);
-        if (valid > 0u) {
-            emit_sse_delta(NULL, 0u, content_buf.data(), valid);
-            content_buf.erase(0u, valid);
-        }
-    }
-
-    void flush_dsml_tools()
-    {
-        ergo_parsed_response parsed;
-        memset(&parsed, 0, sizeof(parsed));
-        char err[256];
-        /* Use the exact same token-aware parser as the buffered JSON path! */
-        if (ds41_response_parse_ex(tok, gen_ids.data(), gen_ids.size(), thinking_open,
-                                   allow_tools, &parsed, err, sizeof(err))) {
-            if (parsed.content && parsed.content_size > content_emitted_bytes) {
-                emit_sse_delta(NULL, 0u,
-                               parsed.content + content_emitted_bytes,
-                               parsed.content_size - content_emitted_bytes);
-            }
-            for (size_t i = 0u; i < parsed.tool_call_count; ++i) {
-                if (sse_started) {
-                    char *f = NULL; size_t fl = 0u;
-                    if (ergo_openai_build_sse_tool_call_chunk(
-                            comp_id, created, model_name, fingerprint,
-                            tool_idx, parsed.tool_call_jsons[i], &f, &fl, err, sizeof(err))) {
-                        (void)write_all_fd(fd, f, fl);
-                        free(f);
-                    }
+        for (size_t i = 0u; i < d.tool_calls_delta_count; ++i) {
+            if (sse_started) {
+                char *f = NULL; size_t fl = 0u; char err[128];
+                if (ergo_openai_build_sse_tool_call_chunk(
+                        comp_id, created, model_name, fingerprint,
+                        tool_idx, d.tool_calls_delta[i], &f, &fl, err, sizeof(err))) {
+                    (void)write_all_fd(fd, f, fl);
+                    free(f);
                 }
-                tool_idx++;
             }
-            ergo_parsed_response_free(&parsed);
-        }
-    }
-
-    void check_stop_sequences()
-    {
-        if (req->stop_count == 0u || content_buf.empty()) return;
-        size_t best_pos = std::string::npos;
-        for (size_t i = 0u; i < req->stop_count; ++i) {
-            if (!req->stop_seqs[i] || !req->stop_seqs[i][0]) continue;
-            const size_t pos = content_buf.find(req->stop_seqs[i]);
-            if (pos != std::string::npos && pos < best_pos) best_pos = pos;
-        }
-        if (best_pos != std::string::npos) {
-            stop_trim_bytes = content_buf.size() - best_pos;
-            if (best_pos > 0u) {
-                emit_sse_delta(NULL, 0u, content_buf.data(), best_pos);
-            }
-            content_buf.clear();
-            stopped = true;
-            stopped_on_stop_seq = true;
-            finish_reason = "stop";
+            tool_idx++;
         }
     }
 
     void push_token(uint32_t id)
     {
-        if (stopped) return;
+        if (stopped || !parser_inited) return;
         gen_ids.push_back(id);
-
-        if (id == DS41_TOKEN_EOS || id == DS41_TOKEN_EOT) {
-            if (state == ST_THINK) flush_reasoning(true);
-            else if (state == ST_CONTENT) flush_content(true);
-            else flush_dsml_tools();
+        ds41_stream_delta d{};
+        char err[128];
+        if (!ds41_stream_parser_push(&parser, id, &d, err, sizeof(err))) {
+            parse_error = true;
             stopped = true;
-            finish_reason = (tool_idx > 0u) ? "tool_calls" : "stop";
             return;
         }
-        if (id == DS41_TOKEN_THINK_END && state == ST_THINK) {
-            flush_reasoning(true);
-            state = ST_CONTENT;
-            return;
-        }
-        if (id == DS41_TOKEN_THINK_START && state == ST_CONTENT) {
-            flush_content(true);
-            state = ST_THINK;
-            return;
-        }
-        if (state == ST_DSML) {
-            return;
-        }
-        if (allow_tools && id == DS41_TOKEN_DSML && state == ST_CONTENT) {
-            /* Flush only non-boundary prefix; the held whitespace/'<' and all DSML tokens
-             * remain verbatim in gen_ids for unified token-aware parsing. */
-            const size_t dhold = dsml_boundary_hold(content_buf);
-            if (content_buf.size() > dhold) {
-                const size_t avail = content_buf.size() - dhold;
-                std::string head = content_buf.substr(0u, avail);
-                const size_t valid = utf8_complete_prefix(head);
-                if (valid > 0u) emit_sse_delta(NULL, 0u, content_buf.data(), valid);
-            }
-            content_buf.clear();
-            state = ST_DSML;
-            return;
-        }
-
-        const uint8_t *piece = NULL;
-        size_t psz = 0u;
-        bool is_sp = false;
-        if (!ds41_tokenizer_piece(tok, id, &piece, &psz, &is_sp) || is_sp || psz == 0u) {
-            return;
-        }
-
-        if (state == ST_THINK) {
-            utf8_reason.append((const char *)piece, psz);
-            flush_reasoning(false);
-        } else {
-            content_buf.append((const char *)piece, psz);
-            check_stop_sequences();
-            if (!stopped) flush_content(false);
-        }
+        emit_delta(d);
+        stopped = parser.stopped;
+        finish_reason = parser.finish_reason;
     }
 
     void finalize_stream()
     {
-        if (stopped) return;
-        if (state == ST_THINK) flush_reasoning(true);
-        else if (state == ST_CONTENT) flush_content(true);
-        else if (state == ST_DSML) flush_dsml_tools();
-        finish_reason = (tool_idx > 0u) ? "tool_calls" : "length";
+        if (!parser_inited) return;
+        ds41_stream_delta d{};
+        char err[128];
+        if (!ds41_stream_parser_finish(&parser, &d, err, sizeof(err))) {
+            parse_error = true;
+            return;
+        }
+        emit_delta(d);
+        stopped = parser.stopped;
+        finish_reason = parser.finish_reason;
     }
 };
 
@@ -998,7 +865,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
 
     ds41_chat_options copts;
     ds41_chat_options_init(&copts);
-    copts.tools_json = req.tools_json;
+    copts.tools_json = (req.tool_choice == ERGO_TOOL_CHOICE_NONE) ? NULL : req.tools_json;
     copts.reasoning_effort = effort.c_str();
     copts.response_format_json = json_schema.empty() ? NULL : json_schema.c_str();
     copts.enable_thinking = req.enable_thinking;
@@ -1400,32 +1267,24 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         static const char kDone[] = "data: [DONE]\n\n";
         (void)write_all_fd(fd, kDone, sizeof(kDone) - 1u);
     } else {
-        ergo_parsed_response parsed;
-        memset(&parsed, 0, sizeof(parsed));
-        if (!ds41_response_parse_ex(st->tok, em.gen_ids.data(), em.gen_ids.size(),
-                                    thinking_open, em.allow_tools, &parsed, err, sizeof(err))) {
-            send_http_error(fd, 500, "Internal Server Error", "server_error", "parse_failed", err);
+        if (em.parse_error || !em.parser_inited) {
+            send_http_error(fd, 500, "Internal Server Error", "server_error",
+                            "parse_failed", "response stream parser failed");
         } else {
-            size_t content_sz = parsed.content_size;
-            if (em.stopped_on_stop_seq && content_sz >= em.stop_trim_bytes) {
-                content_sz -= em.stop_trim_bytes;
-            }
-            const char *fr = (parsed.tool_call_count > 0u)
-                ? "tool_calls"
-                : (em.stopped ? "stop" : "length");
+            /* Read directly from the EXACT same incremental parser that drives SSE! */
             ergo_openai_completion comp;
             memset(&comp, 0, sizeof(comp));
             comp.completion_id = comp_id;
             comp.created = created;
             comp.model = model_name;
             comp.system_fingerprint = st->system_fingerprint;
-            comp.finish_reason = fr;
-            comp.reasoning = parsed.reasoning;
-            comp.reasoning_size = parsed.reasoning_size;
-            comp.content = parsed.content;
-            comp.content_size = content_sz;
-            comp.tool_call_jsons = (const char *const *)parsed.tool_call_jsons;
-            comp.tool_call_count = parsed.tool_call_count;
+            comp.finish_reason = em.finish_reason;
+            comp.reasoning = (em.parser.reasoning_size > 0u) ? em.parser.reasoning : NULL;
+            comp.reasoning_size = em.parser.reasoning_size;
+            comp.content = em.parser.content;
+            comp.content_size = em.parser.content_size;
+            comp.tool_call_jsons = (const char *const *)em.parser.tool_call_jsons;
+            comp.tool_call_count = em.parser.tool_call_count;
             comp.prompt_tokens = prompt_toks;
             comp.cached_tokens = reused_len;
             comp.completion_tokens = comp_toks;
@@ -1438,7 +1297,6 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
             } else {
                 send_http_error(fd, 500, "Internal Server Error", "server_error", "encode_failed", err);
             }
-            ergo_parsed_response_free(&parsed);
         }
     }
 

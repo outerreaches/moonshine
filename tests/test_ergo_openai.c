@@ -49,6 +49,9 @@ int main(void)
     CHECK(req.has_seed && req.seed == 42u, "seed == 42");
     CHECK(req.stop_count == 2u && strcmp(req.stop_seqs[0], "END") == 0, "stop seqs");
     CHECK(req.tools_json != NULL && strstr(req.tools_json, "\"add\"") != NULL, "tools_json");
+    CHECK(req.tool_name_count == 1u && req.tool_names != NULL &&
+          strcmp(req.tool_names[0], "add") == 0, "declared tool name parsed");
+    CHECK(req.tool_choice == ERGO_TOOL_CHOICE_AUTO, "default tool_choice == auto");
     CHECK(req.message_count == 4u, "4 messages");
     CHECK(req.messages[1].role == ERGO_ROLE_USER &&
           strcmp(req.messages[1].content, "Hello Ergo") == 0,
@@ -62,15 +65,57 @@ int main(void)
           "tool message");
     ergo_openai_request_free(&req);
 
-    /* 2. Negative tests: multimodal part rejected, invalid role, empty messages, bad temperature. */
-    const char *bad_cases[5] = {
+    /* 1b. tool_choice ("auto", "none", null) and declared tools[] extraction. */
+    {
+        const char *tc_none =
+            "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\"}},"
+            "{\"function\":{\"name\":\"calc\"}}],"
+            "\"tool_choice\":\"none\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        CHECK(ergo_openai_parse_request(tc_none, strlen(tc_none), 1024u, 8192u, &req, err, sizeof err),
+              "parse tool_choice=none");
+        CHECK(req.tool_choice == ERGO_TOOL_CHOICE_NONE, "tool_choice == none");
+        CHECK(req.tool_name_count == 2u &&
+              strcmp(req.tool_names[0], "weather") == 0 &&
+              strcmp(req.tool_names[1], "calc") == 0,
+              "2 declared tool names extracted");
+        ergo_openai_request_free(&req);
+
+        const char *tc_auto =
+            "{\"tools\":[],\"tool_choice\":\"auto\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        CHECK(ergo_openai_parse_request(tc_auto, strlen(tc_auto), 1024u, 8192u, &req, err, sizeof err),
+              "parse empty tools + tool_choice=auto");
+        CHECK(req.tool_choice == ERGO_TOOL_CHOICE_AUTO, "tool_choice == auto");
+        CHECK(req.tool_name_count == 0u && req.tools_json == NULL, "empty tools -> 0 names");
+        ergo_openai_request_free(&req);
+
+        const char *tc_null =
+            "{\"tools\":null,\"tool_choice\":null,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        CHECK(ergo_openai_parse_request(tc_null, strlen(tc_null), 1024u, 8192u, &req, err, sizeof err),
+              "parse null tools + null tool_choice");
+        CHECK(req.tool_choice == ERGO_TOOL_CHOICE_AUTO && req.tool_name_count == 0u,
+              "null tools/tool_choice defaults");
+        ergo_openai_request_free(&req);
+    }
+
+    /* 2. Negative tests: multimodal part, invalid role, empty messages, bad sampler, bad tools/tool_choice. */
+    const char *bad_cases[12] = {
         "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]}",
         "{\"messages\":[{\"role\":\"bogus\",\"content\":\"hi\"}]}",
         "{\"messages\":[]}",
         "{\"temperature\":-0.1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
         "{\"top_p\":0.0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"add\"}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"tool_choice\":\"bogus\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"tool_choice\":123,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"tools\":[{}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"tools\":[{\"type\":\"code_interpreter\",\"function\":{\"name\":\"x\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 12; i++) {
         CHECK(!ergo_openai_parse_request(bad_cases[i], strlen(bad_cases[i]),
                                          1024u, 8192u, &req, err, sizeof err),
               "invalid request must be rejected");

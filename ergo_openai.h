@@ -15,11 +15,19 @@ extern "C" {
 #define ERGO_OPENAI_MODEL_ID          "Amazon-FMR/Ergo"
 #define ERGO_OPENAI_MAX_STOP_SEQS     4u
 
+typedef enum {
+    ERGO_TOOL_CHOICE_AUTO = 0,
+    ERGO_TOOL_CHOICE_NONE = 1
+} ergo_tool_choice_mode;
+
 typedef struct {
     char              *model;
     ergo_chat_message *messages;
     size_t             message_count;
     char              *tools_json; /* compact JSON array string, or NULL */
+    char             **tool_names; /* declared function names from tools[] */
+    size_t             tool_name_count;
+    ergo_tool_choice_mode tool_choice; /* AUTO (default) or NONE */
     uint32_t           max_tokens;
     bool               stream;
     bool               enable_thinking;

@@ -1672,16 +1672,34 @@ static void free_call_vec(char **arr, size_t n)
     free(arr);
 }
 
+static bool tool_name_is_allowed(const char        *name,
+                                 size_t             name_len,
+                                 const char *const *allowed_names,
+                                 size_t             allowed_count)
+{
+    if (!allowed_names) return true;
+    for (size_t i = 0u; i < allowed_count; ++i) {
+        if (allowed_names[i] && strlen(allowed_names[i]) == name_len &&
+            memcmp(allowed_names[i], name, name_len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Strictly parse the interior [blk_s, blk_e) of a CLOSED <｜DSML｜ calls>...</｜DSML｜ calls> block.
- * Sets *out_valid = true only if >= 1 invocation is present and every invocation, parameter, and
- * JSON argument validates cleanly. Returns false only on OOM. */
-static bool parse_dsml_calls_block_tagged(const char    *raw,
-                                          const uint8_t *ctrl,
-                                          size_t         blk_s,
-                                          size_t         blk_e,
-                                          char        ***out_calls,
-                                          size_t        *out_count,
-                                          bool          *out_valid)
+ * Sets *out_valid = true only if >= 1 allowed invocation is present and every invocation, parameter,
+ * and JSON argument validates cleanly. Undeclared tool names (when allowed_names != NULL) are
+ * never emitted. Returns false only on OOM. */
+static bool parse_dsml_calls_block_tagged(const char        *raw,
+                                          const uint8_t     *ctrl,
+                                          size_t             blk_s,
+                                          size_t             blk_e,
+                                          const char *const *allowed_names,
+                                          size_t             allowed_count,
+                                          char            ***out_calls,
+                                          size_t            *out_count,
+                                          bool              *out_valid)
 {
     *out_calls = NULL;
     *out_count = 0u;
@@ -1860,6 +1878,12 @@ static bool parse_dsml_calls_block_tagged(const char    *raw,
             return true;
         }
 
+        if (!tool_name_is_allowed(raw + inv_e, name_e - inv_e, allowed_names, allowed_count)) {
+            free(js);
+            cur = inv_after;
+            continue;
+        }
+
         char **narr = (char **)realloc(calls, (n_calls + 1u) * sizeof(char *));
         if (!narr) {
             free(js);
@@ -1881,6 +1905,510 @@ static bool parse_dsml_calls_block_tagged(const char    *raw,
     return true;
 }
 
+static size_t utf8_complete_prefix_len(const char *s, size_t n)
+{
+    if (n == 0u) return 0u;
+    size_t i = n;
+    size_t back = 0u;
+    while (i > 0u && back < 3u && ((unsigned char)s[i - 1u] & 0xC0u) == 0x80u) {
+        i--;
+        back++;
+    }
+    if (i == 0u) return n;
+    const unsigned char lead = (unsigned char)s[i - 1u];
+    size_t need = 1u;
+    if ((lead & 0x80u) == 0x00u) need = 1u;
+    else if ((lead & 0xE0u) == 0xC0u) need = 2u;
+    else if ((lead & 0xF0u) == 0xE0u) need = 3u;
+    else if ((lead & 0xF8u) == 0xF0u) need = 4u;
+    else return n;
+    const size_t have = n - (i - 1u);
+    return (have < need) ? (i - 1u) : n;
+}
+
+static size_t dsml_boundary_hold_len(const char *s, size_t n)
+{
+    static const size_t kMaxWsHold = 1024u;
+    if (n == 0u) return 0u;
+    size_t p = n;
+    if (s[p - 1u] == '<') p--;
+    size_t ws = 0u;
+    while (p > 0u && ws < kMaxWsHold && is_ascii_ws(s[p - 1u])) {
+        p--;
+        ws++;
+    }
+    return n - p;
+}
+
+static bool find_bytes_first(const char *hay, size_t hlen,
+                             const char *needle, size_t nlen,
+                             size_t *out_pos)
+{
+    if (nlen == 0u || nlen > hlen) return false;
+    for (size_t i = 0u; i + nlen <= hlen; ++i) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, nlen) == 0) {
+            *out_pos = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool stream_flush_reason(ds41_stream_parser *p, bool force_all)
+{
+    if (p->pending_reason_len == 0u) return true;
+    const size_t n = force_all
+        ? p->pending_reason_len
+        : utf8_complete_prefix_len(p->pending_reason, p->pending_reason_len);
+    if (n == 0u) return true;
+    if (!append_str_buf(&p->reasoning, &p->reasoning_size, &p->reasoning_cap,
+                        p->pending_reason, n)) {
+        return false;
+    }
+    const size_t rem = p->pending_reason_len - n;
+    if (rem > 0u) memmove(p->pending_reason, p->pending_reason + n, rem);
+    p->pending_reason_len = rem;
+    p->pending_reason[rem] = '\0';
+    return true;
+}
+
+static bool stream_flush_answer(ds41_stream_parser *p, bool force_all)
+{
+    if (p->pending_answer_len == 0u) return true;
+    size_t n = 0u;
+    if (force_all) {
+        n = p->pending_answer_len;
+    } else {
+        size_t hold = (p->max_stop_len > 1u) ? (p->max_stop_len - 1u) : 0u;
+        if (p->allow_tools) {
+            const size_t dhold = dsml_boundary_hold_len(p->pending_answer, p->pending_answer_len);
+            if (dhold > hold) hold = dhold;
+        }
+        if (p->pending_answer_len <= hold) return true;
+        const size_t avail = p->pending_answer_len - hold;
+        n = utf8_complete_prefix_len(p->pending_answer, avail);
+    }
+    if (n == 0u) return true;
+    if (!append_str_buf(&p->content, &p->content_size, &p->content_cap,
+                        p->pending_answer, n)) {
+        return false;
+    }
+    const size_t rem = p->pending_answer_len - n;
+    if (rem > 0u) memmove(p->pending_answer, p->pending_answer + n, rem);
+    p->pending_answer_len = rem;
+    p->pending_answer[rem] = '\0';
+    return true;
+}
+
+static bool stream_check_stop_seqs(ds41_stream_parser *p)
+{
+    if (p->stop_count == 0u || p->pending_answer_len == 0u) return true;
+    bool found = false;
+    size_t best_pos = 0u;
+    for (size_t i = 0u; i < p->stop_count; ++i) {
+        const char *ss = p->stop_seqs[i];
+        if (!ss || ss[0] == '\0') continue;
+        size_t pos = 0u;
+        if (find_bytes_first(p->pending_answer, p->pending_answer_len, ss, strlen(ss), &pos)) {
+            if (!found || pos < best_pos) {
+                found = true;
+                best_pos = pos;
+            }
+        }
+    }
+    if (!found) return true;
+    if (best_pos > 0u) {
+        if (!append_str_buf(&p->content, &p->content_size, &p->content_cap,
+                            p->pending_answer, best_pos)) {
+            return false;
+        }
+    }
+    p->pending_answer_len = 0u;
+    if (p->pending_answer) p->pending_answer[0] = '\0';
+    p->stopped = true;
+    p->finalized = true;
+    p->stopped_on_stop_seq = true;
+    p->state = DS41_PARSE_DONE;
+    p->finish_reason = "stop";
+    return true;
+}
+
+static bool stream_finalize_dsml(ds41_stream_parser *p)
+{
+    if (p->dsml_len == 0u) return true;
+
+    size_t open_s = 0u, open_e = 0u;
+    if (find_dsml_tag(p->dsml_raw, p->dsml_ctrl, 0u, p->dsml_len, "<", " calls>", &open_s, &open_e)) {
+        char *pre = NULL;
+        size_t pre_len = 0u;
+        if (!copy_nonctrl_slice(p->dsml_raw, p->dsml_ctrl, 0u, open_s, true, &pre, &pre_len)) {
+            return false;
+        }
+        const bool ok_pre = (pre_len == 0u) ||
+            append_str_buf(&p->content, &p->content_size, &p->content_cap, pre, pre_len);
+        free(pre);
+        if (!ok_pre) return false;
+
+        size_t close_s = 0u, close_e = 0u;
+        if (find_dsml_tag(p->dsml_raw, p->dsml_ctrl, open_e, p->dsml_len, "</", " calls>", &close_s, &close_e)) {
+            char **calls = NULL;
+            size_t n_calls = 0u;
+            bool valid = false;
+            if (!parse_dsml_calls_block_tagged(p->dsml_raw, p->dsml_ctrl, open_e, close_s,
+                                               p->allowed_tool_names, p->allowed_tool_count,
+                                               &calls, &n_calls, &valid)) {
+                return false;
+            }
+            if (valid && n_calls > 0u) {
+                char **narr = (char **)realloc(
+                    p->tool_call_jsons, (p->tool_call_count + n_calls) * sizeof(char *));
+                if (!narr) {
+                    free_call_vec(calls, n_calls);
+                    return false;
+                }
+                p->tool_call_jsons = narr;
+                for (size_t i = 0u; i < n_calls; ++i) {
+                    p->tool_call_jsons[p->tool_call_count++] = calls[i];
+                }
+                free(calls);
+            } else {
+                free_call_vec(calls, n_calls);
+            }
+        }
+    } else {
+        /* Truncated inside "<｜DSML｜ calls>" opening tag before '>': keep only trimmed prefix before '<'. */
+        size_t lt_pos = 0u;
+        for (size_t i = 0u; i < p->dsml_first_ctrl_end; ++i) {
+            if (p->dsml_ctrl[i] == 1u) {
+                lt_pos = (i > 0u && p->dsml_ctrl[i - 1u] == 0u && p->dsml_raw[i - 1u] == '<')
+                    ? (i - 1u) : i;
+                break;
+            }
+        }
+        char *pre = NULL;
+        size_t pre_len = 0u;
+        if (!copy_nonctrl_slice(p->dsml_raw, p->dsml_ctrl, 0u, lt_pos, true, &pre, &pre_len)) {
+            return false;
+        }
+        const bool ok_pre = (pre_len == 0u) ||
+            append_str_buf(&p->content, &p->content_size, &p->content_cap, pre, pre_len);
+        free(pre);
+        if (!ok_pre) return false;
+    }
+
+    p->dsml_len = 0u;
+    p->dsml_first_ctrl_end = 0u;
+    return true;
+}
+
+static void stream_fill_delta(ds41_stream_parser *p, ds41_stream_delta *delta)
+{
+    if (!delta) {
+        p->reasoning_emitted = p->reasoning_size;
+        p->content_emitted = p->content_size;
+        p->tool_calls_emitted = p->tool_call_count;
+        return;
+    }
+    memset(delta, 0, sizeof *delta);
+    if (p->reasoning_size > p->reasoning_emitted) {
+        delta->reasoning_delta = p->reasoning + p->reasoning_emitted;
+        delta->reasoning_delta_len = p->reasoning_size - p->reasoning_emitted;
+        p->reasoning_emitted = p->reasoning_size;
+    }
+    if (p->content_size > p->content_emitted) {
+        delta->content_delta = p->content + p->content_emitted;
+        delta->content_delta_len = p->content_size - p->content_emitted;
+        p->content_emitted = p->content_size;
+    }
+    if (p->tool_call_count > p->tool_calls_emitted) {
+        delta->tool_calls_delta = (const char *const *)(p->tool_call_jsons + p->tool_calls_emitted);
+        delta->tool_calls_delta_count = p->tool_call_count - p->tool_calls_emitted;
+        p->tool_calls_emitted = p->tool_call_count;
+    }
+}
+
+bool ds41_stream_parser_init(ds41_stream_parser   *p,
+                             const ds41_tokenizer *tok,
+                             bool                  thinking_open,
+                             bool                  allow_tools,
+                             const char *const    *allowed_tool_names,
+                             size_t                allowed_tool_count,
+                             const char *const    *stop_seqs,
+                             size_t                stop_count,
+                             char                 *error,
+                             size_t                error_size)
+{
+    if (!p || !tok) return fail(error, error_size, "invalid stream_parser_init args");
+    memset(p, 0, sizeof *p);
+    p->tok = tok;
+    p->allow_tools = allow_tools && (allowed_tool_names == NULL || allowed_tool_count > 0u);
+    p->allowed_tool_names = allowed_tool_names;
+    p->allowed_tool_count = allowed_tool_count;
+    p->stop_seqs = stop_seqs;
+    p->stop_count = stop_count;
+    p->state = thinking_open ? DS41_PARSE_THINK : DS41_PARSE_ANSWER;
+    p->finish_reason = "length";
+
+    for (size_t i = 0u; i < stop_count; ++i) {
+        if (stop_seqs && stop_seqs[i]) {
+            const size_t sl = strlen(stop_seqs[i]);
+            if (sl > p->max_stop_len) p->max_stop_len = sl;
+        }
+    }
+    if (!append_str_buf(&p->reasoning, &p->reasoning_size, &p->reasoning_cap, "", 0u) ||
+        !append_str_buf(&p->content, &p->content_size, &p->content_cap, "", 0u)) {
+        ds41_stream_parser_free(p);
+        return fail(error, error_size, "OOM initializing stream parser");
+    }
+    return true;
+}
+
+void ds41_stream_parser_free(ds41_stream_parser *p)
+{
+    if (!p) return;
+    free(p->reasoning);
+    free(p->content);
+    free_call_vec(p->tool_call_jsons, p->tool_call_count);
+    free(p->pending_reason);
+    free(p->pending_answer);
+    free(p->dsml_raw);
+    free(p->dsml_ctrl);
+    memset(p, 0, sizeof *p);
+}
+
+bool ds41_stream_parser_push(ds41_stream_parser *p,
+                             uint32_t            token_id,
+                             ds41_stream_delta  *delta_opt,
+                             char               *error,
+                             size_t              error_size)
+{
+    if (!p || !p->tok) return fail(error, error_size, "invalid stream_parser_push args");
+    if (p->stopped || p->finalized) {
+        stream_fill_delta(p, delta_opt);
+        return true;
+    }
+
+    if (token_id == DS41_TOKEN_EOS || token_id == DS41_TOKEN_EOT) {
+        bool ok = true;
+        if (p->state == DS41_PARSE_THINK) ok = stream_flush_reason(p, true);
+        else if (p->state == DS41_PARSE_ANSWER) ok = stream_flush_answer(p, true);
+        else if (p->state == DS41_PARSE_DSML) ok = stream_finalize_dsml(p);
+        if (!ok) return fail(error, error_size, "OOM finalizing on EOS");
+        p->stopped = true;
+        p->finalized = true;
+        p->stopped_on_eos = true;
+        p->state = DS41_PARSE_DONE;
+        p->finish_reason = (p->tool_call_count > 0u) ? "tool_calls" : "stop";
+        stream_fill_delta(p, delta_opt);
+        return true;
+    }
+
+    if (token_id == DS41_TOKEN_THINK_END && p->state == DS41_PARSE_THINK) {
+        if (!stream_flush_reason(p, true)) return fail(error, error_size, "OOM flushing reasoning");
+        p->state = DS41_PARSE_ANSWER;
+        stream_fill_delta(p, delta_opt);
+        return true;
+    }
+
+    if (token_id == DS41_TOKEN_THINK_START) {
+        if (p->state == DS41_PARSE_ANSWER) {
+            if (!stream_flush_answer(p, true)) return fail(error, error_size, "OOM flushing answer");
+            p->state = DS41_PARSE_THINK;
+        } else if (p->state == DS41_PARSE_DSML) {
+            if (!stream_finalize_dsml(p)) return fail(error, error_size, "OOM flushing DSML");
+            p->state = DS41_PARSE_THINK;
+        }
+        stream_fill_delta(p, delta_opt);
+        return true;
+    }
+
+    const uint8_t *pb = NULL;
+    size_t plen = 0u;
+    bool is_spec = false;
+    if (!ds41_tokenizer_piece(p->tok, token_id, &pb, &plen, &is_spec)) {
+        stream_fill_delta(p, delta_opt);
+        return true;
+    }
+
+    if (p->state == DS41_PARSE_THINK) {
+        /* Inside reasoning: ignore all special/control tokens (including DSML!). */
+        if (!is_spec && plen > 0u) {
+            if (!append_str_buf(&p->pending_reason, &p->pending_reason_len, &p->pending_reason_cap,
+                                (const char *)pb, plen) ||
+                !stream_flush_reason(p, false)) {
+                return fail(error, error_size, "OOM appending reasoning");
+            }
+        }
+        stream_fill_delta(p, delta_opt);
+        return true;
+    }
+
+    if (p->state == DS41_PARSE_DSML) {
+        if (is_spec) {
+            if (token_id == DS41_TOKEN_DSML && plen > 0u) {
+                if (!append_tagged_buf(&p->dsml_raw, &p->dsml_ctrl, &p->dsml_len, &p->dsml_cap,
+                                       (const char *)pb, plen, true)) {
+                    return fail(error, error_size, "OOM appending DSML control");
+                }
+            }
+        } else if (plen > 0u) {
+            if (!append_tagged_buf(&p->dsml_raw, &p->dsml_ctrl, &p->dsml_len, &p->dsml_cap,
+                                   (const char *)pb, plen, false)) {
+                return fail(error, error_size, "OOM appending DSML text");
+            }
+        }
+
+        /* Bail out immediately if tokens right after first DS41_TOKEN_DSML do not match " calls>". */
+        static const char kCallsOpen[] = " calls>";
+        const size_t kCallsOpenLen = 7u;
+        const size_t rem = p->dsml_len - p->dsml_first_ctrl_end;
+        const size_t chk = (rem < kCallsOpenLen) ? rem : kCallsOpenLen;
+        bool mismatch = false;
+        for (size_t k = 0u; k < chk; ++k) {
+            const size_t idx = p->dsml_first_ctrl_end + k;
+            if (p->dsml_ctrl[idx] != 0u || p->dsml_raw[idx] != kCallsOpen[k]) {
+                mismatch = true;
+                break;
+            }
+        }
+        if (mismatch) {
+            char *nonctrl = NULL;
+            size_t nlen = 0u;
+            if (!copy_nonctrl_slice(p->dsml_raw, p->dsml_ctrl, 0u, p->dsml_len, false, &nonctrl, &nlen)) {
+                return fail(error, error_size, "OOM recovering false-start DSML");
+            }
+            p->dsml_len = 0u;
+            p->dsml_first_ctrl_end = 0u;
+            p->state = DS41_PARSE_ANSWER;
+            const bool ok_rec = (nlen == 0u) ||
+                append_str_buf(&p->pending_answer, &p->pending_answer_len, &p->pending_answer_cap,
+                               nonctrl, nlen);
+            free(nonctrl);
+            if (!ok_rec || !stream_check_stop_seqs(p)) {
+                return fail(error, error_size, "OOM flushing recovered DSML");
+            }
+            if (!p->stopped && !stream_flush_answer(p, false)) {
+                return fail(error, error_size, "OOM flushing recovered answer");
+            }
+        }
+        stream_fill_delta(p, delta_opt);
+        return true;
+    }
+
+    /* State == DS41_PARSE_ANSWER */
+    if (is_spec) {
+        if (p->allow_tools && token_id == DS41_TOKEN_DSML && plen > 0u &&
+            p->pending_answer_len > 0u && p->pending_answer[p->pending_answer_len - 1u] == '<') {
+            const size_t hold = dsml_boundary_hold_len(p->pending_answer, p->pending_answer_len);
+            const size_t flush_n = p->pending_answer_len - hold;
+            if (flush_n > 0u) {
+                if (!append_str_buf(&p->content, &p->content_size, &p->content_cap,
+                                    p->pending_answer, flush_n)) {
+                    return fail(error, error_size, "OOM flushing answer prefix");
+                }
+            }
+            p->dsml_len = 0u;
+            if (!append_tagged_buf(&p->dsml_raw, &p->dsml_ctrl, &p->dsml_len, &p->dsml_cap,
+                                   p->pending_answer + flush_n, hold, false) ||
+                !append_tagged_buf(&p->dsml_raw, &p->dsml_ctrl, &p->dsml_len, &p->dsml_cap,
+                                   (const char *)pb, plen, true)) {
+                return fail(error, error_size, "OOM staging DSML block");
+            }
+            p->dsml_first_ctrl_end = p->dsml_len;
+            p->pending_answer_len = 0u;
+            p->pending_answer[0] = '\0';
+            p->state = DS41_PARSE_DSML;
+        }
+        stream_fill_delta(p, delta_opt);
+        return true;
+    }
+
+    if (plen > 0u) {
+        if (!append_str_buf(&p->pending_answer, &p->pending_answer_len, &p->pending_answer_cap,
+                            (const char *)pb, plen) ||
+            !stream_check_stop_seqs(p)) {
+            return fail(error, error_size, "OOM appending answer");
+        }
+        if (!p->stopped && !stream_flush_answer(p, false)) {
+            return fail(error, error_size, "OOM flushing answer");
+        }
+    }
+    stream_fill_delta(p, delta_opt);
+    return true;
+}
+
+bool ds41_stream_parser_finish(ds41_stream_parser *p,
+                               ds41_stream_delta  *delta_opt,
+                               char               *error,
+                               size_t              error_size)
+{
+    if (!p) return fail(error, error_size, "invalid stream_parser_finish args");
+    if (p->finalized) {
+        stream_fill_delta(p, delta_opt);
+        return true;
+    }
+    bool ok = true;
+    if (p->state == DS41_PARSE_THINK) ok = stream_flush_reason(p, true);
+    else if (p->state == DS41_PARSE_ANSWER) ok = stream_flush_answer(p, true);
+    else if (p->state == DS41_PARSE_DSML) ok = stream_finalize_dsml(p);
+    if (!ok) return fail(error, error_size, "OOM finalizing stream parser");
+    p->finalized = true;
+    p->state = DS41_PARSE_DONE;
+    p->finish_reason = (p->tool_call_count > 0u) ? "tool_calls" : "length";
+    stream_fill_delta(p, delta_opt);
+    return true;
+}
+
+bool ds41_response_parse_filtered(const ds41_tokenizer *tok,
+                                  const uint32_t       *ids,
+                                  size_t                count,
+                                  bool                  thinking_open,
+                                  bool                  parse_tools,
+                                  const char *const    *allowed_tool_names,
+                                  size_t                allowed_tool_count,
+                                  const char *const    *stop_seqs,
+                                  size_t                stop_count,
+                                  ergo_parsed_response *out,
+                                  char                 *error,
+                                  size_t                error_size)
+{
+    if (!tok || !out) return fail(error, error_size, "invalid response_parse args");
+    memset(out, 0, sizeof *out);
+
+    ds41_stream_parser sp;
+    if (!ds41_stream_parser_init(&sp, tok, thinking_open, parse_tools,
+                                 allowed_tool_names, allowed_tool_count,
+                                 stop_seqs, stop_count, error, error_size)) {
+        return false;
+    }
+    for (size_t i = 0u; i < count && !sp.stopped; ++i) {
+        if (!ds41_stream_parser_push(&sp, ids[i], NULL, error, error_size)) {
+            ds41_stream_parser_free(&sp);
+            return false;
+        }
+    }
+    if (!ds41_stream_parser_finish(&sp, NULL, error, error_size)) {
+        ds41_stream_parser_free(&sp);
+        return false;
+    }
+
+    /* Transfer ownership of parsed buffers directly to out. */
+    out->reasoning = sp.reasoning;
+    out->reasoning_size = sp.reasoning_size;
+    sp.reasoning = NULL;
+    out->content = sp.content;
+    out->content_size = sp.content_size;
+    sp.content = NULL;
+    out->tool_call_jsons = sp.tool_call_jsons;
+    out->tool_call_count = sp.tool_call_count;
+    sp.tool_call_jsons = NULL;
+    sp.tool_call_count = 0u;
+    out->stopped_on_eos = sp.stopped_on_eos;
+
+    ds41_stream_parser_free(&sp);
+    return true;
+}
+
 bool ds41_response_parse_ex(const ds41_tokenizer *tok,
                             const uint32_t       *ids,
                             size_t                count,
@@ -1890,100 +2418,8 @@ bool ds41_response_parse_ex(const ds41_tokenizer *tok,
                             char                 *error,
                             size_t                error_size)
 {
-    if (!tok || !out) return fail(error, error_size, "invalid response_parse args");
-    memset(out, 0, sizeof *out);
-
-    size_t stop = count;
-    for (size_t i = 0u; i < count; ++i) {
-        if (ids[i] == DS41_TOKEN_EOS || ids[i] == DS41_TOKEN_EOT) {
-            stop = i;
-            out->stopped_on_eos = true;
-            break;
-        }
-    }
-
-    size_t content_beg = 0u;
-    if (thinking_open) {
-        size_t think_end = stop;
-        for (size_t i = 0u; i < stop; ++i) {
-            if (ids[i] == DS41_TOKEN_THINK_END) {
-                think_end = i;
-                break;
-            }
-        }
-        if (!ds41_tokenizer_decode(tok, ids, think_end, true, &out->reasoning, &out->reasoning_size)) {
-            ergo_parsed_response_free(out);
-            return fail(error, error_size, "failed decoding reasoning tokens");
-        }
-        content_beg = (think_end < stop) ? (think_end + 1u) : stop;
-    }
-
-    char *raw = NULL;
-    uint8_t *ctrl = NULL;
-    size_t rlen = 0u, rcap = 0u;
-    if (!append_tagged_buf(&raw, &ctrl, &rlen, &rcap, "", 0u, false)) {
-        free(raw); free(ctrl);
-        ergo_parsed_response_free(out);
-        return fail(error, error_size, "OOM");
-    }
-    for (size_t i = content_beg; i < stop; ++i) {
-        const uint8_t *pb = NULL;
-        size_t plen = 0u;
-        bool is_spec = false;
-        if (!ds41_tokenizer_piece(tok, ids[i], &pb, &plen, &is_spec)) continue;
-        if (is_spec) {
-            if (parse_tools && ids[i] == DS41_TOKEN_DSML) {
-                if (!append_tagged_buf(&raw, &ctrl, &rlen, &rcap, (const char *)pb, plen, true)) {
-                    free(raw); free(ctrl);
-                    ergo_parsed_response_free(out);
-                    return fail(error, error_size, "OOM decoding content");
-                }
-            }
-            continue;
-        }
-        if (!append_tagged_buf(&raw, &ctrl, &rlen, &rcap, (const char *)pb, plen, false)) {
-            free(raw); free(ctrl);
-            ergo_parsed_response_free(out);
-            return fail(error, error_size, "OOM decoding content");
-        }
-    }
-
-    size_t open_s = 0u, open_e = 0u;
-    if (parse_tools && find_dsml_tag(raw, ctrl, 0u, rlen, "<", " calls>", &open_s, &open_e)) {
-        size_t close_s = 0u, close_e = 0u;
-        const bool has_close = find_dsml_tag(raw, ctrl, open_e, rlen, "</", " calls>", &close_s, &close_e);
-        if (has_close) {
-            char **calls = NULL;
-            size_t n_calls = 0u;
-            bool valid = false;
-            if (!parse_dsml_calls_block_tagged(raw, ctrl, open_e, close_s, &calls, &n_calls, &valid)) {
-                free(raw); free(ctrl);
-                ergo_parsed_response_free(out);
-                return fail(error, error_size, "OOM parsing DSML calls");
-            }
-            if (valid && n_calls > 0u) {
-                out->tool_call_jsons = calls;
-                out->tool_call_count = n_calls;
-            } else {
-                free_call_vec(calls, n_calls);
-            }
-        }
-        if (!copy_nonctrl_slice(raw, ctrl, 0u, open_s, true, &out->content, &out->content_size)) {
-            free(raw); free(ctrl);
-            ergo_parsed_response_free(out);
-            return fail(error, error_size, "OOM copying content");
-        }
-    } else {
-        if (!copy_nonctrl_slice(raw, ctrl, 0u, rlen, false, &out->content, &out->content_size)) {
-            free(raw); free(ctrl);
-            ergo_parsed_response_free(out);
-            return fail(error, error_size, "OOM copying content");
-        }
-    }
-
-    free(raw);
-    free(ctrl);
-    return true;
+    return ds41_response_parse_filtered(tok, ids, count, thinking_open, parse_tools,
+                                        NULL, 0u, NULL, 0u, out, error, error_size);
 }
 
 bool ds41_response_parse(const ds41_tokenizer *tok,

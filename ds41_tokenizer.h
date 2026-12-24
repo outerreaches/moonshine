@@ -128,14 +128,120 @@ bool ds41_chat_render_mm(const ds41_tokenizer    *tok,
                          char                    *error,
                          size_t                   error_size);
 
-/* Token-aware response parser for tokens generated after <｜Assistant｜><think>
- * (thinking_open=true) or <｜Assistant｜></think> (thinking_open=false):
- *   - splits on </think> (128822) when thinking_open=true -> reasoning / content
- *   - when parse_tools=true, parses <｜DSML｜ calls> ... </｜DSML｜ calls> ONLY when
- *     delimited by real DS41_TOKEN_DSML (128825) control tokens (never ordinary text
- *     spelling), requiring a closed calls block, closed invocations/parameters, and
- *     valid JSON arguments before emitting executable tool calls
- *   - stops at <｜end▁of▁sentence｜> (1) or <|EOT|> (128805). */
+/* Incremental token-aware response state machine shared by BOTH buffered JSON
+ * and SSE streaming transports:
+ *   - tracks <think> (128821) and </think> (128822) transitions regardless of
+ *     initial thinking_open (including generated or reopened reasoning spans);
+ *     DSML tokens inside reasoning never trigger tool dispatch
+ *   - accepts <｜DSML｜ calls>...</｜DSML｜ calls> ONLY in the answer state when
+ *     allow_tools=true and delimited by real DS41_TOKEN_DSML (128825) control
+ *     tokens, validating closed tags, JSON arguments, and optional declared tool
+ *     allow-list (allowed_tool_names != NULL)
+ *   - enforces stop sequences and UTF-8 delta framing identically across JSON
+ *     and SSE. */
+typedef enum {
+    DS41_PARSE_THINK  = 0,
+    DS41_PARSE_ANSWER = 1,
+    DS41_PARSE_DSML   = 2,
+    DS41_PARSE_DONE   = 3
+} ds41_parse_state;
+
+typedef struct {
+    const char        *reasoning_delta;
+    size_t             reasoning_delta_len;
+    const char        *content_delta;
+    size_t             content_delta_len;
+    const char *const *tool_calls_delta;
+    size_t             tool_calls_delta_count;
+} ds41_stream_delta;
+
+typedef struct {
+    const ds41_tokenizer *tok;
+    bool                  allow_tools;
+    const char *const    *allowed_tool_names; /* NULL = allow any valid name */
+    size_t                allowed_tool_count;
+    const char *const    *stop_seqs;
+    size_t                stop_count;
+    size_t                max_stop_len;
+
+    ds41_parse_state      state;
+    bool                  stopped;
+    bool                  finalized;
+    bool                  stopped_on_eos;
+    bool                  stopped_on_stop_seq;
+    const char           *finish_reason; /* "stop", "length", or "tool_calls" */
+
+    /* Final accumulated outputs (identical to concatenation of emitted deltas). */
+    char                 *reasoning;
+    size_t                reasoning_size;
+    size_t                reasoning_cap;
+    size_t                reasoning_emitted;
+
+    char                 *content;
+    size_t                content_size;
+    size_t                content_cap;
+    size_t                content_emitted;
+
+    char                **tool_call_jsons;
+    size_t                tool_call_count;
+    size_t                tool_calls_emitted;
+
+    /* Internal staging buffers. */
+    char                 *pending_reason;
+    size_t                pending_reason_len;
+    size_t                pending_reason_cap;
+
+    char                 *pending_answer;
+    size_t                pending_answer_len;
+    size_t                pending_answer_cap;
+
+    char                 *dsml_raw;
+    uint8_t              *dsml_ctrl;
+    size_t                dsml_len;
+    size_t                dsml_cap;
+    size_t                dsml_first_ctrl_end;
+} ds41_stream_parser;
+
+bool ds41_stream_parser_init(ds41_stream_parser   *p,
+                             const ds41_tokenizer *tok,
+                             bool                  thinking_open,
+                             bool                  allow_tools,
+                             const char *const    *allowed_tool_names,
+                             size_t                allowed_tool_count,
+                             const char *const    *stop_seqs,
+                             size_t                stop_count,
+                             char                 *error,
+                             size_t                error_size);
+
+void ds41_stream_parser_free(ds41_stream_parser *p);
+
+bool ds41_stream_parser_push(ds41_stream_parser *p,
+                             uint32_t            token_id,
+                             ds41_stream_delta  *delta_opt,
+                             char               *error,
+                             size_t              error_size);
+
+bool ds41_stream_parser_finish(ds41_stream_parser *p,
+                               ds41_stream_delta  *delta_opt,
+                               char               *error,
+                               size_t              error_size);
+
+/* Full batch parser driven by ds41_stream_parser (with optional declared-tool
+ * allow-list and stop sequences). */
+bool ds41_response_parse_filtered(const ds41_tokenizer *tok,
+                                  const uint32_t       *ids,
+                                  size_t                count,
+                                  bool                  thinking_open,
+                                  bool                  parse_tools,
+                                  const char *const    *allowed_tool_names,
+                                  size_t                allowed_tool_count,
+                                  const char *const    *stop_seqs,
+                                  size_t                stop_count,
+                                  ergo_parsed_response *out,
+                                  char                 *error,
+                                  size_t                error_size);
+
+/* Shorthand for ds41_response_parse_filtered(..., NULL, 0, NULL, 0, ...). */
 bool ds41_response_parse_ex(const ds41_tokenizer *tok,
                             const uint32_t       *ids,
                             size_t                count,

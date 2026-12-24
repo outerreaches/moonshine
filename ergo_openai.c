@@ -204,6 +204,7 @@ void ergo_openai_request_free(ergo_openai_request *req)
     free(req->model);
     free(req->messages);
     free(req->tools_json);
+    free(req->tool_names);
     for (size_t i = 0u; i < req->stop_count; i++) {
         free(req->stop_seqs[i]);
     }
@@ -381,7 +382,8 @@ bool ergo_openai_parse_request(const char          *json,
         }
     }
 
-    /* Optional tools array -> pass raw JSON slice directly to ergo_chat_render. */
+    /* Optional tools array -> validate entries, extract declared function names,
+     * and retain raw JSON slice for chat template rendering. */
     const int32_t tools_tok = k3_json_object_get(&doc, doc.root, "tools");
     if (tools_tok >= 0 && doc.tokens[tools_tok].type != K3_JSON_NULL) {
         if (doc.tokens[tools_tok].type != K3_JSON_ARRAY) {
@@ -389,7 +391,56 @@ bool ergo_openai_parse_request(const char          *json,
             ergo_openai_request_free(req);
             return fail(error, error_size, "'tools' must be an array");
         }
-        if (doc.tokens[tools_tok].size > 0u) {
+        const size_t tn = doc.tokens[tools_tok].size;
+        if (tn > 0u) {
+            req->tool_names = (char **)calloc(tn, sizeof(char *));
+            if (!req->tool_names) {
+                k3_json_document_free(&doc);
+                ergo_openai_request_free(req);
+                return fail(error, error_size, "OOM allocating tool_names");
+            }
+            for (size_t i = 0u; i < tn; i++) {
+                const int32_t item = k3_json_array_get(&doc, tools_tok, i);
+                if (item < 0 || doc.tokens[item].type != K3_JSON_OBJECT) {
+                    k3_json_document_free(&doc);
+                    ergo_openai_request_free(req);
+                    return fail(error, error_size, "tools[%zu] must be an object", i);
+                }
+                const int32_t ttype = k3_json_object_get(&doc, item, "type");
+                if (ttype >= 0 && doc.tokens[ttype].type != K3_JSON_NULL &&
+                    (doc.tokens[ttype].type != K3_JSON_STRING ||
+                     !k3_json_string_equal(&doc, ttype, "function"))) {
+                    k3_json_document_free(&doc);
+                    ergo_openai_request_free(req);
+                    return fail(error, error_size, "tools[%zu] has unsupported type (only \"function\" supported)", i);
+                }
+                const int32_t fn_tok = k3_json_object_get(&doc, item, "function");
+                int32_t name_parent = item;
+                if (fn_tok >= 0 && doc.tokens[fn_tok].type != K3_JSON_NULL) {
+                    if (doc.tokens[fn_tok].type != K3_JSON_OBJECT) {
+                        k3_json_document_free(&doc);
+                        ergo_openai_request_free(req);
+                        return fail(error, error_size, "tools[%zu].function must be an object", i);
+                    }
+                    name_parent = fn_tok;
+                }
+                const int32_t name_tok = k3_json_object_get(&doc, name_parent, "name");
+                char *tname = NULL;
+                if (name_tok < 0 || doc.tokens[name_tok].type != K3_JSON_STRING ||
+                    !k3_json_string_dup(&doc, name_tok, &tname, error, error_size) ||
+                    tname[0] == '\0') {
+                    free(tname);
+                    k3_json_document_free(&doc);
+                    ergo_openai_request_free(req);
+                    return fail(error, error_size, "tools[%zu] must declare a non-empty function name", i);
+                }
+                if (!req_track_str(req, tname)) {
+                    k3_json_document_free(&doc);
+                    ergo_openai_request_free(req);
+                    return fail(error, error_size, "OOM tracking tool name");
+                }
+                req->tool_names[req->tool_name_count++] = tname;
+            }
             const size_t st = doc.tokens[tools_tok].start;
             const size_t en = doc.tokens[tools_tok].end;
             req->tools_json = (char *)malloc(en - st + 1u);
@@ -400,6 +451,24 @@ bool ergo_openai_parse_request(const char          *json,
             }
             memcpy(req->tools_json, doc.source + st, en - st);
             req->tools_json[en - st] = '\0';
+        }
+    }
+
+    /* Optional tool_choice: explicitly support "auto" and "none"; reject unsupported modes. */
+    req->tool_choice = ERGO_TOOL_CHOICE_AUTO;
+    const int32_t tc_tok = k3_json_object_get(&doc, doc.root, "tool_choice");
+    if (tc_tok >= 0 && doc.tokens[tc_tok].type != K3_JSON_NULL) {
+        if (doc.tokens[tc_tok].type == K3_JSON_STRING &&
+            k3_json_string_equal(&doc, tc_tok, "auto")) {
+            req->tool_choice = ERGO_TOOL_CHOICE_AUTO;
+        } else if (doc.tokens[tc_tok].type == K3_JSON_STRING &&
+                   k3_json_string_equal(&doc, tc_tok, "none")) {
+            req->tool_choice = ERGO_TOOL_CHOICE_NONE;
+        } else {
+            k3_json_document_free(&doc);
+            ergo_openai_request_free(req);
+            return fail(error, error_size,
+                        "unsupported 'tool_choice' (only \"auto\" and \"none\" are supported)");
         }
     }
 
