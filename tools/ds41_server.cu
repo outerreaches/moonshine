@@ -1,0 +1,1881 @@
+#include "ds41_dspark.h"
+#include "ds41_rocm_ops.h"
+#include "ds41_tokenizer.h"
+#include "ds41_vision.h"
+#include "ds41_worker.h"
+#include "ergo_openai.h"
+extern "C" {
+#include "k3_json.h"
+#include "k3_server_slot.h"
+#include "nc5f_spec_sample.h"
+}
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr uint16_t kDefaultPort      = 8080u;
+constexpr uint32_t kDefaultMaxOutput = 8192u;
+constexpr uint32_t kMaxOutputCap     = 65536u;
+constexpr size_t   kMaxHeaders       = 64u * 1024u;
+constexpr size_t   kMaxBody          = 48u * 1024u * 1024u;
+constexpr int      kSocketTimeoutSec = 30;
+constexpr char     kDefaultModelId[] = "DeepSeek-V4.1-Flash-1214";
+
+volatile sig_atomic_t g_stop      = 0;
+volatile int          g_listen_fd = -1;
+
+void on_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+    if (g_listen_fd >= 0) {
+        (void)shutdown(g_listen_fd, SHUT_RDWR);
+    }
+}
+
+double elapsed_s(struct timespec a, struct timespec b)
+{
+    return (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) * 1e-9;
+}
+
+const char *rlens_mode_name(ds41_rlens_mode m)
+{
+    switch (m) {
+        case DS41_RLENS_OFF:         return "off";
+        case DS41_RLENS_SCREEN:      return "screen";
+        case DS41_RLENS_SAME_LAYER:  return "same";
+        case DS41_RLENS_CROSS_LAYER: return "cross";
+        default:                     return "unknown";
+    }
+}
+
+struct ServerConfig {
+    ds41_worker_config worker;
+    bool               slots_explicit;
+    const char        *dspark_path;
+    uint32_t           draft_max;
+    bool               draft_max_set;
+    float              draft_p_min;
+    const char        *mmproj_path;
+    bool               mmproj_stream;
+    const char        *host;
+    const char        *api_key;
+    const char        *model_id;
+    const char        *reasoning_effort;
+    uint16_t           port;
+    uint32_t           max_output_tokens;
+    bool               prefix_reuse;
+};
+
+struct HttpRequest {
+    char   method[16];
+    char   path[2048];
+    char  *body;
+    size_t body_size;
+    char  *authorization;
+};
+
+void http_request_free(HttpRequest *r)
+{
+    if (!r) return;
+    free(r->body);
+    free(r->authorization);
+    memset(r, 0, sizeof(*r));
+}
+
+struct ServerState {
+    ServerConfig          cfg;
+    ds41_tokenizer       *tok;
+    ds41_worker          *worker;
+    ds41_dspark          *dspark;
+    ds41_vision          *vision;
+    char                  system_fingerprint[128];
+
+    /* Exact sequence history currently resident in worker KV (text-only prefix reuse). */
+    std::vector<uint32_t> cached_seq_ids;
+    bool                  cached_seq_valid;
+
+    /* Reusable host logits buffer for T > 0 sampling ([DS41_MAX_VERIFY_TOKENS, 129280] F32). */
+    std::vector<float>    sample_logits_buf;
+
+    pthread_mutex_t       mu;
+    pthread_cond_t        cv;
+    k3_server_slot_state  slot;
+    bool                  ready;
+    bool                  quarantined;
+    uint64_t              completion_seq;
+    uint64_t              requests_served;
+    uint64_t              total_prompt_tokens;
+    uint64_t              total_cached_tokens;
+    uint64_t              prefix_reuse_hits;
+    uint64_t              total_completion_tokens;
+    uint64_t              vision_images_encoded;
+
+    int                   pending_fd;
+    HttpRequest           pending_req;
+    bool                  has_pending;
+};
+
+/* ---------------- Socket & HTTP I/O helpers ---------------- */
+
+bool write_all_fd(int fd, const void *buf, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0u;
+    while (sent < n) {
+        ssize_t w = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        sent += (size_t)w;
+    }
+    return true;
+}
+
+bool client_disconnected(int fd)
+{
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLERR | POLLHUP;
+    pfd.revents = 0;
+    const int r = poll(&pfd, 1, 0);
+    if (r < 0) return errno != EINTR;
+    if (r == 0) return false;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char b = 0;
+        ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+    }
+    return false;
+}
+
+void send_http_json(int fd, int status, const char *status_text,
+                    const char *body, size_t body_len)
+{
+    char hdr[512];
+    const int n = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %zu\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        status, status_text, body_len);
+    if (n > 0) {
+        (void)write_all_fd(fd, hdr, (size_t)n);
+        if (body && body_len > 0u) (void)write_all_fd(fd, body, body_len);
+    }
+}
+
+void send_http_cors_options(int fd)
+{
+    static const char kResp[] =
+        "HTTP/1.1 204 No Content\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    (void)write_all_fd(fd, kResp, sizeof(kResp) - 1u);
+}
+
+void send_http_error(int fd, int status, const char *status_text,
+                     const char *type, const char *code, const char *msg)
+{
+    char *json = NULL;
+    size_t len = 0u;
+    if (ergo_openai_build_error_json(type, code, msg, &json, &len)) {
+        send_http_json(fd, status, status_text, json, len);
+        free(json);
+    } else {
+        static const char kFallback[] = "{\"error\":{\"message\":\"internal error\"}}";
+        send_http_json(fd, status, status_text, kFallback, sizeof(kFallback) - 1u);
+    }
+}
+
+bool send_sse_headers(int fd)
+{
+    static const char kHdr[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "\r\n";
+    return write_all_fd(fd, kHdr, sizeof(kHdr) - 1u);
+}
+
+bool read_http_request(int fd, HttpRequest *req, int *out_err_status)
+{
+    memset(req, 0, sizeof(*req));
+    *out_err_status = 400;
+
+    char *buf = (char *)malloc(kMaxHeaders + 1u);
+    if (!buf) { *out_err_status = 500; return false; }
+    size_t got = 0u;
+    char *hdr_end = NULL;
+    while (got < kMaxHeaders) {
+        ssize_t n = recv(fd, buf + got, kMaxHeaders - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { free(buf); return false; }
+        got += (size_t)n;
+        buf[got] = '\0';
+        hdr_end = strstr(buf, "\r\n\r\n");
+        if (hdr_end) break;
+    }
+    if (!hdr_end) {
+        free(buf);
+        *out_err_status = 431;
+        return false;
+    }
+    const size_t hdr_len = (size_t)(hdr_end - buf) + 4u;
+
+    char *line_end = strstr(buf, "\r\n");
+    if (!line_end) { free(buf); return false; }
+    *line_end = '\0';
+    char ver[32];
+    if (sscanf(buf, "%15s %2047s %31s", req->method, req->path, ver) != 3) {
+        free(buf);
+        return false;
+    }
+    char *q = strchr(req->path, '?');
+    if (q) *q = '\0';
+
+    size_t content_length = 0u;
+    char *p = line_end + 2u;
+    while (p < hdr_end) {
+        char *next = strstr(p, "\r\n");
+        if (!next) break;
+        *next = '\0';
+        if (strncasecmp(p, "Content-Length:", 15) == 0) {
+            content_length = strtoull(p + 15, NULL, 10);
+        } else if (strncasecmp(p, "Authorization:", 14) == 0) {
+            const char *v = p + 14;
+            while (*v == ' ' || *v == '\t') v++;
+            free(req->authorization);
+            req->authorization = strdup(v);
+        }
+        p = next + 2u;
+    }
+
+    if (content_length > kMaxBody) {
+        free(buf);
+        http_request_free(req);
+        *out_err_status = 413;
+        return false;
+    }
+    if (content_length > 0u) {
+        req->body = (char *)malloc(content_length + 1u);
+        if (!req->body) {
+            free(buf);
+            http_request_free(req);
+            *out_err_status = 500;
+            return false;
+        }
+        const size_t already = got - hdr_len;
+        const size_t take = already < content_length ? already : content_length;
+        if (take > 0u) memcpy(req->body, buf + hdr_len, take);
+        size_t pos = take;
+        while (pos < content_length) {
+            ssize_t n = recv(fd, req->body + pos, content_length - pos, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                free(buf);
+                http_request_free(req);
+                return false;
+            }
+            pos += (size_t)n;
+        }
+        req->body[content_length] = '\0';
+        req->body_size = content_length;
+    }
+    free(buf);
+    return true;
+}
+
+bool check_auth(const ServerConfig *cfg, const HttpRequest *req)
+{
+    if (!cfg->api_key || cfg->api_key[0] == '\0') return true;
+    if (!req->authorization || strncmp(req->authorization, "Bearer ", 7u) != 0) {
+        return false;
+    }
+    return strcmp(req->authorization + 7u, cfg->api_key) == 0;
+}
+
+/* ---------------- Base64 + Fail-Closed Multimodal Extractor ---------------- */
+
+bool decode_base64(const char *src, size_t src_len, std::vector<uint8_t> &out, size_t max_bytes)
+{
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    out.clear();
+    out.reserve((src_len * 3u) / 4u + 4u);
+    uint32_t acc = 0u;
+    int bits = 0;
+    for (size_t i = 0u; i < src_len; ++i) {
+        const uint8_t c = static_cast<uint8_t>(src[i]);
+        if (c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
+        const int8_t v = kDec[c];
+        if (v == -2) break;
+        if (v < 0) return false;
+        acc = (acc << 6u) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out.size() >= max_bytes) return false;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    }
+    return !out.empty();
+}
+
+struct JsonSpanReplace {
+    size_t      start;
+    size_t      end;
+    std::string replacement;
+};
+
+bool extract_multimodal_images(const char                         *body,
+                               size_t                              body_len,
+                               bool                                vision_enabled,
+                               uint64_t                            nonce,
+                               std::string                        &out_body,
+                               std::string                        &out_marker_prefix,
+                               std::vector<std::vector<uint8_t>>  &out_images,
+                               char                               *error,
+                               size_t                              error_size)
+{
+    out_body.clear();
+    out_marker_prefix.clear();
+    out_images.clear();
+
+    if (!body || body_len == 0u || (!strstr(body, "image_url") && !strstr(body, "\"image\""))) {
+        return true;
+    }
+
+    k3_json_document doc;
+    memset(&doc, 0, sizeof(doc));
+    if (!k3_json_parse(&doc, body, body_len, error, error_size)) {
+        k3_json_document_free(&doc);
+        return false;
+    }
+    if (doc.root < 0 || doc.tokens[doc.root].type != K3_JSON_OBJECT) {
+        k3_json_document_free(&doc);
+        return true;
+    }
+
+    const int32_t msgs_tok = k3_json_object_get(&doc, doc.root, "messages");
+    if (msgs_tok < 0 || doc.tokens[msgs_tok].type != K3_JSON_ARRAY) {
+        k3_json_document_free(&doc);
+        return true;
+    }
+
+    char pfx[64];
+    uint64_t salt = nonce ^ UINT64_C(0x9e3779b97f4a7c15);
+    for (;;) {
+        snprintf(pfx, sizeof(pfx), "@@DS41IMG_%016llx_", (unsigned long long)salt);
+        if (strstr(body, pfx) == NULL) break;
+        salt = salt * UINT64_C(6364136223846793005) + 1u;
+    }
+
+    constexpr size_t kMaxImagesPerReq = 16u;
+    constexpr size_t kMaxImageBytes   = 24u * 1024u * 1024u;
+    std::vector<JsonSpanReplace> reps;
+
+    const size_t n_msgs = doc.tokens[msgs_tok].size;
+    for (size_t mi = 0u; mi < n_msgs; ++mi) {
+        const int32_t m_tok = k3_json_array_get(&doc, msgs_tok, mi);
+        if (m_tok < 0 || doc.tokens[m_tok].type != K3_JSON_OBJECT) continue;
+        const int32_t c_tok = k3_json_object_get(&doc, m_tok, "content");
+        if (c_tok < 0 || doc.tokens[c_tok].type != K3_JSON_ARRAY) continue;
+
+        const size_t n_parts = doc.tokens[c_tok].size;
+        for (size_t pi = 0u; pi < n_parts; ++pi) {
+            const int32_t part = k3_json_array_get(&doc, c_tok, pi);
+            if (part < 0 || doc.tokens[part].type != K3_JSON_OBJECT) continue;
+            const int32_t type_tok = k3_json_object_get(&doc, part, "type");
+            if (type_tok < 0) continue;
+            const bool is_img = k3_json_string_equal(&doc, type_tok, "image_url") ||
+                                k3_json_string_equal(&doc, type_tok, "image");
+            if (!is_img) continue;
+
+            if (!vision_enabled) {
+                snprintf(error, error_size, "vision not enabled on this server (start with --mmproj <path>)");
+                k3_json_document_free(&doc);
+                return false;
+            }
+            if (out_images.size() >= kMaxImagesPerReq) {
+                snprintf(error, error_size, "too many images in request (max %zu)", kMaxImagesPerReq);
+                k3_json_document_free(&doc);
+                return false;
+            }
+
+            const int32_t iu_tok = k3_json_object_get(&doc, part, "image_url");
+            int32_t url_tok = -1;
+            if (iu_tok >= 0 && doc.tokens[iu_tok].type == K3_JSON_OBJECT) {
+                url_tok = k3_json_object_get(&doc, iu_tok, "url");
+            } else if (iu_tok >= 0 && doc.tokens[iu_tok].type == K3_JSON_STRING) {
+                url_tok = iu_tok;
+            } else {
+                url_tok = k3_json_object_get(&doc, part, "url");
+            }
+            if (url_tok < 0 || doc.tokens[url_tok].type != K3_JSON_STRING) {
+                snprintf(error, error_size, "image_url part missing string url");
+                k3_json_document_free(&doc);
+                return false;
+            }
+
+            char *url = NULL;
+            if (!k3_json_string_dup(&doc, url_tok, &url, error, error_size) || !url) {
+                k3_json_document_free(&doc);
+                return false;
+            }
+            const bool is_data_img = (strncmp(url, "data:image/", 11u) == 0);
+            const char *b64_tag = is_data_img ? strstr(url, ";base64,") : NULL;
+            if (!is_data_img || !b64_tag) {
+                free(url);
+                snprintf(error, error_size, "only data:image/...;base64,... image_url payloads are supported");
+                k3_json_document_free(&doc);
+                return false;
+            }
+            const char *b64 = b64_tag + 8u;
+            std::vector<uint8_t> raw_img;
+            const bool dec_ok = decode_base64(b64, strlen(b64), raw_img, kMaxImageBytes);
+            free(url);
+            if (!dec_ok) {
+                snprintf(error, error_size, "invalid or oversized base64 image payload");
+                k3_json_document_free(&doc);
+                return false;
+            }
+
+            const size_t img_idx = out_images.size();
+            out_images.push_back(std::move(raw_img));
+            char repl[160];
+            snprintf(repl, sizeof(repl), "{\"type\":\"text\",\"text\":\"%s%zu>\"}", pfx, img_idx);
+            reps.push_back({ doc.tokens[part].start, doc.tokens[part].end, std::string(repl) });
+        }
+    }
+    k3_json_document_free(&doc);
+
+    if (reps.empty()) return true;
+
+    std::sort(reps.begin(), reps.end(),
+              [](const JsonSpanReplace &a, const JsonSpanReplace &b) { return a.start > b.start; });
+    out_body.assign(body, body_len);
+    for (const auto &r : reps) {
+        out_body.replace(r.start, r.end - r.start, r.replacement);
+    }
+    out_marker_prefix = pfx;
+    return true;
+}
+
+/* ---------------- UTF-8 safe split + DS4.1 Streaming Emitter ---------------- */
+
+size_t utf8_complete_prefix(const std::string &s)
+{
+    const size_t n = s.size();
+    if (n == 0u) return 0u;
+    size_t back = (n < 4u) ? n : 4u;
+    for (size_t k = 1u; k <= back; ++k) {
+        const uint8_t c = (uint8_t)s[n - k];
+        if (c < 0x80u) return n;
+        if ((c & 0xC0u) != 0x80u) {
+            size_t need = 1u;
+            if ((c & 0xE0u) == 0xC0u)      need = 2u;
+            else if ((c & 0xF0u) == 0xE0u) need = 3u;
+            else if ((c & 0xF8u) == 0xF0u) need = 4u;
+            return (k >= need) ? n : (n - k);
+        }
+    }
+    return n;
+}
+
+struct Ds41StreamEmitter {
+    const ds41_tokenizer      *tok;
+    const ergo_openai_request *req;
+    int                        fd;
+    bool                       sse_started;
+    bool                       thinking_open;
+    const char                *comp_id;
+    time_t                     created;
+    const char                *model_name;
+    const char                *fingerprint;
+
+    enum State { ST_THINK = 0, ST_CONTENT, ST_DSML };
+    State                      state;
+    std::string                utf8_reason;
+    std::string                content_buf;
+    std::vector<uint32_t>      dsml_ids;
+    size_t                     max_stop_len;
+    size_t                     tool_idx;
+    bool                       stopped;
+    bool                       stopped_on_stop_seq;
+    size_t                     stop_trim_bytes;
+    const char                *finish_reason;
+    std::vector<uint32_t>      gen_ids;
+
+    void init(const ds41_tokenizer *t, const ergo_openai_request *r, int client_fd,
+              bool sse, bool think_open, const char *cid, time_t cr,
+              const char *mname, const char *fp)
+    {
+        tok = t; req = r; fd = client_fd; sse_started = sse; thinking_open = think_open;
+        comp_id = cid; created = cr; model_name = mname; fingerprint = fp;
+        state = think_open ? ST_THINK : ST_CONTENT;
+        utf8_reason.clear();
+        content_buf.clear();
+        dsml_ids.clear();
+        gen_ids.clear();
+        tool_idx = 0u;
+        stopped = false;
+        stopped_on_stop_seq = false;
+        stop_trim_bytes = 0u;
+        finish_reason = "length";
+        max_stop_len = 0u;
+        for (size_t i = 0u; i < req->stop_count; ++i) {
+            if (req->stop_seqs[i]) {
+                const size_t sl = strlen(req->stop_seqs[i]);
+                if (sl > max_stop_len) max_stop_len = sl;
+            }
+        }
+    }
+
+    void emit_sse_delta(const char *r_ptr, size_t r_len, const char *c_ptr, size_t c_len)
+    {
+        if (!sse_started) return;
+        if (r_len == 0u && c_len == 0u) return;
+        char *f = NULL; size_t fl = 0u; char err[128];
+        if (ergo_openai_build_sse_chunk(comp_id, created, model_name, fingerprint,
+                                        false, r_ptr, r_len, c_ptr, c_len,
+                                        NULL, false, 0u, 0u, 0u, &f, &fl, err, sizeof(err))) {
+            (void)write_all_fd(fd, f, fl);
+            free(f);
+        }
+    }
+
+    void flush_reasoning(bool force_all)
+    {
+        if (utf8_reason.empty()) return;
+        const size_t n = force_all ? utf8_reason.size() : utf8_complete_prefix(utf8_reason);
+        if (n > 0u) {
+            emit_sse_delta(utf8_reason.data(), n, NULL, 0u);
+            utf8_reason.erase(0u, n);
+        }
+    }
+
+    void flush_content(bool force_all)
+    {
+        if (content_buf.empty()) return;
+        if (force_all) {
+            emit_sse_delta(NULL, 0u, content_buf.data(), content_buf.size());
+            content_buf.clear();
+            return;
+        }
+        /* Hold back at least 1 byte if tail is '<' in case next token is ｜DSML｜ (128825). */
+        size_t hold = (max_stop_len > 1u) ? (max_stop_len - 1u) : 0u;
+        if (hold < 1u && !content_buf.empty() && content_buf.back() == '<') hold = 1u;
+        if (content_buf.size() <= hold) return;
+        const size_t avail = content_buf.size() - hold;
+        std::string head = content_buf.substr(0u, avail);
+        const size_t valid = utf8_complete_prefix(head);
+        if (valid > 0u) {
+            emit_sse_delta(NULL, 0u, content_buf.data(), valid);
+            content_buf.erase(0u, valid);
+        }
+    }
+
+    void flush_dsml_tools()
+    {
+        if (dsml_ids.empty()) return;
+        ergo_parsed_response parsed;
+        memset(&parsed, 0, sizeof(parsed));
+        char err[256];
+        if (ds41_response_parse(tok, dsml_ids.data(), dsml_ids.size(), false, &parsed, err, sizeof(err))) {
+            if (parsed.content && parsed.content_size > 0u) {
+                emit_sse_delta(NULL, 0u, parsed.content, parsed.content_size);
+            }
+            for (size_t i = 0u; i < parsed.tool_call_count; ++i) {
+                if (sse_started) {
+                    char *f = NULL; size_t fl = 0u;
+                    if (ergo_openai_build_sse_tool_call_chunk(
+                            comp_id, created, model_name, fingerprint,
+                            tool_idx, parsed.tool_call_jsons[i], &f, &fl, err, sizeof(err))) {
+                        (void)write_all_fd(fd, f, fl);
+                        free(f);
+                    }
+                }
+                tool_idx++;
+            }
+            ergo_parsed_response_free(&parsed);
+        }
+        dsml_ids.clear();
+    }
+
+    void check_stop_sequences()
+    {
+        if (req->stop_count == 0u || content_buf.empty()) return;
+        size_t best_pos = std::string::npos;
+        for (size_t i = 0u; i < req->stop_count; ++i) {
+            if (!req->stop_seqs[i] || !req->stop_seqs[i][0]) continue;
+            const size_t pos = content_buf.find(req->stop_seqs[i]);
+            if (pos != std::string::npos && pos < best_pos) best_pos = pos;
+        }
+        if (best_pos != std::string::npos) {
+            stop_trim_bytes = content_buf.size() - best_pos;
+            if (best_pos > 0u) {
+                emit_sse_delta(NULL, 0u, content_buf.data(), best_pos);
+            }
+            content_buf.clear();
+            stopped = true;
+            stopped_on_stop_seq = true;
+            finish_reason = "stop";
+        }
+    }
+
+    void push_token(uint32_t id)
+    {
+        if (stopped) return;
+        gen_ids.push_back(id);
+
+        if (id == DS41_TOKEN_EOS || id == DS41_TOKEN_EOT) {
+            if (state == ST_THINK) flush_reasoning(true);
+            else if (state == ST_CONTENT) flush_content(true);
+            else flush_dsml_tools();
+            stopped = true;
+            finish_reason = (tool_idx > 0u) ? "tool_calls" : "stop";
+            return;
+        }
+        if (id == DS41_TOKEN_THINK_END && state == ST_THINK) {
+            flush_reasoning(true);
+            state = ST_CONTENT;
+            return;
+        }
+        if (id == DS41_TOKEN_THINK_START && state == ST_CONTENT) {
+            flush_content(true);
+            state = ST_THINK;
+            return;
+        }
+        if (state == ST_DSML) {
+            dsml_ids.push_back(id);
+            return;
+        }
+        if (id == DS41_TOKEN_DSML && state == ST_CONTENT) {
+            /* Move trailing '<' (if held) + DSML token into buffered DSML parser! */
+            if (!content_buf.empty() && content_buf.back() == '<') {
+                content_buf.pop_back();
+                flush_content(true);
+                /* Encode '<' as token 30 if present (DS4.1 vocab '<' == 30) or prepend raw via full gen_ids. */
+                if (gen_ids.size() >= 2u) {
+                    dsml_ids.push_back(gen_ids[gen_ids.size() - 2u]);
+                }
+            } else {
+                flush_content(true);
+            }
+            dsml_ids.push_back(id);
+            state = ST_DSML;
+            return;
+        }
+
+        const uint8_t *piece = NULL;
+        size_t psz = 0u;
+        bool is_sp = false;
+        if (!ds41_tokenizer_piece(tok, id, &piece, &psz, &is_sp) || is_sp || psz == 0u) {
+            return;
+        }
+
+        if (state == ST_THINK) {
+            utf8_reason.append((const char *)piece, psz);
+            flush_reasoning(false);
+        } else {
+            content_buf.append((const char *)piece, psz);
+            check_stop_sequences();
+            if (!stopped) flush_content(false);
+        }
+    }
+
+    void finalize_stream()
+    {
+        if (state == ST_THINK) flush_reasoning(true);
+        else if (state == ST_CONTENT) flush_content(true);
+        else if (state == ST_DSML) flush_dsml_tools();
+        if (!stopped && tool_idx > 0u) finish_reason = "tool_calls";
+    }
+};
+
+/* Extract DS4.1 optional fields (reasoning_effort, enable_thinking, drop_thinking, response_format). */
+void extract_ds41_extras(const char *json, size_t json_size,
+                         const char *default_effort,
+                         bool        parsed_enable_thinking,
+                         std::string &out_effort,
+                         bool        &out_thinking_explicit,
+                         bool        &out_drop_thinking,
+                         std::string &out_json_schema)
+{
+    out_effort = default_effort ? default_effort : "high";
+    out_thinking_explicit = false;
+    out_drop_thinking = true;
+    out_json_schema.clear();
+
+    k3_json_document doc;
+    memset(&doc, 0, sizeof(doc));
+    char dummy[64];
+    if (!k3_json_parse(&doc, json, json_size, dummy, sizeof(dummy)) ||
+        doc.root < 0 || doc.tokens[doc.root].type != K3_JSON_OBJECT) {
+        k3_json_document_free(&doc);
+        return;
+    }
+
+    bool saw_effort = false;
+    const int32_t re_tok = k3_json_object_get(&doc, doc.root, "reasoning_effort");
+    if (re_tok >= 0 && doc.tokens[re_tok].type == K3_JSON_STRING) {
+        char *s = NULL;
+        if (k3_json_string_dup(&doc, re_tok, &s, dummy, sizeof(dummy)) && s && s[0]) {
+            out_effort = s;
+            saw_effort = true;
+            free(s);
+        }
+    }
+    const int32_t et_tok = k3_json_object_get(&doc, doc.root, "enable_thinking");
+    bool tmp_b = false;
+    if (et_tok >= 0 && k3_json_bool(&doc, et_tok, &tmp_b)) {
+        out_thinking_explicit = true;
+    }
+    const int32_t ctk = k3_json_object_get(&doc, doc.root, "chat_template_kwargs");
+    if (ctk >= 0 && doc.tokens[ctk].type == K3_JSON_OBJECT) {
+        const int32_t cet = k3_json_object_get(&doc, ctk, "enable_thinking");
+        if (cet >= 0 && k3_json_bool(&doc, cet, &tmp_b)) {
+            out_thinking_explicit = true;
+        }
+        const int32_t cdt = k3_json_object_get(&doc, ctk, "drop_thinking");
+        if (cdt >= 0 && k3_json_bool(&doc, cdt, &tmp_b)) {
+            out_drop_thinking = tmp_b;
+        }
+    }
+    if (!saw_effort && !parsed_enable_thinking) {
+        out_effort = "none";
+    }
+
+    const int32_t rf_tok = k3_json_object_get(&doc, doc.root, "response_format");
+    if (rf_tok >= 0 && doc.tokens[rf_tok].type == K3_JSON_OBJECT) {
+        const int32_t js_tok = k3_json_object_get(&doc, rf_tok, "json_schema");
+        if (js_tok >= 0 && doc.tokens[js_tok].type == K3_JSON_OBJECT) {
+            const int32_t sc_tok = k3_json_object_get(&doc, js_tok, "schema");
+            const int32_t use_tok = (sc_tok >= 0) ? sc_tok : js_tok;
+            const size_t st = doc.tokens[use_tok].start;
+            const size_t en = doc.tokens[use_tok].end;
+            if (en > st) out_json_schema.assign(doc.source + st, en - st);
+        }
+    }
+    k3_json_document_free(&doc);
+}
+
+/* Sample one token from F32 logits[DS41_VOCAB_SIZE] using exact temperature/top_k/top_p. */
+bool sample_dense_logits(const float *logits_f32, nc5f_sample_params *sp, uint32_t *out_tok)
+{
+    nc5f_sparse_dist p{};
+    if (!nc5f_sparse_dist_from_dense(logits_f32, DS41_VOCAB_SIZE, sp->temperature, sp->top_k, sp->top_p, &p)) {
+        return false;
+    }
+    *out_tok = nc5f_sparse_dist_sample(&p, &sp->rng_state, NULL);
+    nc5f_sparse_dist_free(&p);
+    return true;
+}
+
+/* ---------------- HTTP Route Handlers ---------------- */
+
+void handle_health(int fd, ServerState *st)
+{
+    ds41_memory_stats ms{};
+    (void)ds41_worker_get_memory_stats(&ms);
+    const double avail_gib = (double)ms.mem_available_bytes / (1024.0 * 1024.0 * 1024.0);
+    const double rss_gib   = (double)ms.vm_rss_bytes / (1024.0 * 1024.0 * 1024.0);
+    const uint64_t swap_kib = ms.vm_swap_bytes / 1024ull;
+
+    pthread_mutex_lock(&st->mu);
+    const bool ready = st->ready && !st->quarantined;
+    const char *phase = st->quarantined ? "quarantined" : k3_server_slot_phase_name(st->slot.phase);
+    const bool inflight = k3_server_slot_busy(&st->slot);
+    const uint64_t reqs = st->requests_served;
+    const uint64_t ptoks = st->total_prompt_tokens;
+    const uint64_t cached_toks = st->total_cached_tokens;
+    const uint64_t phits = st->prefix_reuse_hits;
+    const uint64_t ctoks = st->total_completion_tokens;
+    const uint64_t vimgs = st->vision_images_encoded;
+    pthread_mutex_unlock(&st->mu);
+
+    char body[2560];
+    const int n = snprintf(
+        body, sizeof(body),
+        "{"
+        "\"ready\":%s,"
+        "\"phase\":\"%s\","
+        "\"inflight\":%s,"
+        "\"model\":\"%s\","
+        "\"max_context\":%u,"
+        "\"seq_pos\":%u,"
+        "\"slots_per_layer\":%u,"
+        "\"prefill_chunk\":%u,"
+        "\"compact_kv\":%s,"
+        "\"dspark\":%s,"
+        "\"draft_max\":%u,"
+        "\"draft_p_min\":%.2f,"
+        "\"rlens\":\"%s\","
+        "\"vision\":%s,"
+        "\"vision_stream\":%s,"
+        "\"prefix_reuse\":%s,"
+        "\"requests_served\":%llu,"
+        "\"total_prompt_tokens\":%llu,"
+        "\"total_cached_tokens\":%llu,"
+        "\"prefix_reuse_hits\":%llu,"
+        "\"total_completion_tokens\":%llu,"
+        "\"vision_images_encoded\":%llu,"
+        "\"mem_avail_gib\":%.3f,"
+        "\"vm_rss_gib\":%.3f,"
+        "\"vm_swap_kib\":%llu"
+        "}",
+        ready ? "true" : "false",
+        phase,
+        inflight ? "true" : "false",
+        st->cfg.model_id,
+        ds41_worker_max_context(st->worker),
+        ds41_worker_seq_pos(st->worker),
+        st->cfg.worker.slots_per_layer,
+        st->cfg.worker.prefill_chunk_size,
+        ds41_worker_is_compact_kv(st->worker) ? "true" : "false",
+        st->dspark ? "true" : "false",
+        st->dspark ? st->cfg.draft_max : 0u,
+        st->cfg.draft_p_min,
+        rlens_mode_name(st->cfg.worker.rlens_mode),
+        st->vision ? "true" : "false",
+        (st->vision && ds41_vision_is_streamed(st->vision)) ? "true" : "false",
+        st->cfg.prefix_reuse ? "true" : "false",
+        (unsigned long long)reqs,
+        (unsigned long long)ptoks,
+        (unsigned long long)cached_toks,
+        (unsigned long long)phits,
+        (unsigned long long)ctoks,
+        (unsigned long long)vimgs,
+        avail_gib,
+        rss_gib,
+        (unsigned long long)swap_kib);
+    send_http_json(fd, ready ? 200 : 503, ready ? "OK" : "Service Unavailable", body, (size_t)n);
+}
+
+void handle_models(int fd, const ServerState *st)
+{
+    char body[512];
+    const int n = snprintf(
+        body, sizeof(body),
+        "{\"object\":\"list\",\"data\":[{\"id\":\"%s\","
+        "\"object\":\"model\",\"created\":1766500000,\"owned_by\":\"moonshine\"}]}",
+        st->cfg.model_id);
+    send_http_json(fd, 200, "OK", body, (size_t)n);
+}
+
+void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
+{
+    char err[512];
+    err[0] = '\0';
+    const uint64_t req_seq = ++st->completion_seq;
+
+    /* 0. Extract multimodal data:image/...;base64,... content parts (fail-closed). */
+    std::string rewritten_body;
+    std::string img_marker_prefix;
+    std::vector<std::vector<uint8_t>> raw_images;
+    if (!extract_multimodal_images(hreq->body ? hreq->body : "", hreq->body_size,
+                                   st->vision != NULL, req_seq ^ (uint64_t)time(NULL),
+                                   rewritten_body, img_marker_prefix, raw_images,
+                                   err, sizeof(err))) {
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "vision_error", err);
+        return;
+    }
+    const char  *parse_body = rewritten_body.empty() ? (hreq->body ? hreq->body : "") : rewritten_body.c_str();
+    const size_t parse_len  = rewritten_body.empty() ? hreq->body_size : rewritten_body.size();
+
+    ergo_openai_request req;
+    memset(&req, 0, sizeof(req));
+    if (!ergo_openai_parse_request(parse_body, parse_len,
+                                   st->cfg.max_output_tokens, kMaxOutputCap,
+                                   &req, err, sizeof(err))) {
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "invalid_request", err);
+        return;
+    }
+
+    std::string effort, json_schema;
+    bool thinking_explicit = false;
+    bool drop_thinking = true;
+    extract_ds41_extras(parse_body, parse_len, st->cfg.reasoning_effort, req.enable_thinking,
+                        effort, thinking_explicit, drop_thinking, json_schema);
+
+    /* Encode any images through DS4.1 ViT + 3x3 aligner (0 B idle VRAM when streamed!). */
+    std::vector<ds41_vision_output> vis_outs(raw_images.size());
+    std::vector<const float *>      vis_ptrs(raw_images.size(), NULL);
+    std::vector<uint32_t>           vis_tok_counts(raw_images.size(), 0u);
+    double vis_ms = 0.0;
+    auto free_vis_outs = [&]() {
+        for (auto &vo : vis_outs) ds41_vision_output_free(&vo);
+    };
+    for (size_t i = 0u; i < raw_images.size(); ++i) {
+        if (!ds41_vision_encode_memory(st->vision, raw_images[i].data(), raw_images[i].size(),
+                                       &vis_outs[i], err, sizeof(err))) {
+            free_vis_outs();
+            ergo_openai_request_free(&req);
+            send_http_error(fd, 400, "Bad Request", "invalid_request_error", "vision_decode_error", err);
+            return;
+        }
+        vis_ptrs[i] = vis_outs[i].embd_f32;
+        vis_tok_counts[i] = vis_outs[i].n_tokens;
+        vis_ms += vis_outs[i].preproc_ms + vis_outs[i].encode_ms;
+    }
+
+    ds41_chat_options copts;
+    ds41_chat_options_init(&copts);
+    copts.tools_json = req.tools_json;
+    copts.reasoning_effort = effort.c_str();
+    copts.response_format_json = json_schema.empty() ? NULL : json_schema.c_str();
+    copts.enable_thinking = req.enable_thinking;
+    copts.thinking_explicit = thinking_explicit;
+    copts.drop_thinking = drop_thinking;
+    if (!raw_images.empty()) {
+        copts.image_marker_prefix = img_marker_prefix.c_str();
+        copts.image_embds_f32 = vis_ptrs.data();
+        copts.image_token_counts = vis_tok_counts.data();
+        copts.image_count = raw_images.size();
+    }
+
+    bool thinking_open = true;
+    int think_budget = 60;
+    if (!ds41_chat_resolve_thinking(&copts, &thinking_open, &think_budget, err, sizeof(err))) {
+        free_vis_outs();
+        ergo_openai_request_free(&req);
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "template_error", err);
+        return;
+    }
+
+    ergo_token_buffer prompt = { NULL, 0u, 0u };
+    const float **embd_overrides = NULL;
+    const bool render_ok = ds41_chat_render_mm(
+        st->tok, req.messages, req.message_count, &copts, &prompt,
+        raw_images.empty() ? NULL : &embd_overrides, err, sizeof(err));
+    if (!render_ok) {
+        free(embd_overrides);
+        free_vis_outs();
+        ergo_openai_request_free(&req);
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "template_error", err);
+        return;
+    }
+
+    const uint32_t max_ctx = ds41_worker_max_context(st->worker);
+    if (prompt.count == 0u || prompt.count >= max_ctx) {
+        free(embd_overrides);
+        free_vis_outs();
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                        "context_length_exceeded",
+                        "prompt length exceeds configured context window");
+        return;
+    }
+
+    uint32_t max_gen = req.max_tokens;
+    if (prompt.count + max_gen > max_ctx) {
+        max_gen = (uint32_t)(max_ctx - prompt.count);
+    }
+
+    const time_t created = time(NULL);
+    char comp_id[64];
+    snprintf(comp_id, sizeof(comp_id), "chatcmpl-ds41-%llu", (unsigned long long)req_seq);
+    const char *model_name = (req.model && strcmp(req.model, ERGO_OPENAI_MODEL_ID) != 0)
+                                 ? req.model
+                                 : st->cfg.model_id;
+
+    bool sse_started = false;
+    if (req.stream) {
+        if (!send_sse_headers(fd)) {
+            free(embd_overrides);
+            free_vis_outs();
+            ergo_token_buffer_free(&prompt);
+            ergo_openai_request_free(&req);
+            return;
+        }
+        sse_started = true;
+        char *f = NULL; size_t fl = 0u;
+        if (ergo_openai_build_sse_chunk(comp_id, created, model_name,
+                                        st->system_fingerprint, true,
+                                        NULL, 0u, NULL, 0u, NULL, false,
+                                        0u, 0u, 0u, &f, &fl, err, sizeof(err))) {
+            (void)write_all_fd(fd, f, fl);
+            free(f);
+        }
+    }
+
+    /* 1. Multi-turn KV prefix reuse (text-only) OR clean state reset (keeps warm expert cache). */
+    uint32_t reused_len = 0u;
+    bool prep_ok = false;
+    if (raw_images.empty() && st->cfg.prefix_reuse && st->cached_seq_valid && !st->cached_seq_ids.empty()) {
+        size_t lcp = 0u;
+        const size_t lim = std::min(st->cached_seq_ids.size(), prompt.count);
+        while (lcp < lim && st->cached_seq_ids[lcp] == prompt.ids[lcp]) lcp++;
+        const uint32_t tail_keep = st->dspark ? DS41_DSPARK_INJECT_KEEP : 1u;
+        uint32_t keep = (lcp > tail_keep) ? static_cast<uint32_t>(lcp - tail_keep) : 0u;
+        keep &= ~1u; /* even boundary -> zero ratio-2 carry needed! */
+        if (keep >= 64u && ds41_worker_can_truncate(st->worker, keep)) {
+            prep_ok = ds41_worker_truncate(st->worker, keep, err, sizeof(err));
+            if (prep_ok) {
+                reused_len = keep;
+                if (st->dspark) ds41_dspark_reset(st->dspark);
+            }
+        }
+    }
+    if (!prep_ok) {
+        reused_len = 0u;
+        st->cached_seq_valid = false;
+        st->cached_seq_ids.clear();
+        prep_ok = ds41_worker_reset_state(st->worker, false, err, sizeof(err));
+        if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
+    }
+    if (!prep_ok) {
+        if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "reset_failed", err);
+        free(embd_overrides);
+        free_vis_outs();
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        return;
+    }
+
+    /* 2. Prefill (text-only suffix OR mixed text/image spans) */
+    const bool greedy = (req.temperature <= 1e-6f);
+    if (!greedy && st->sample_logits_buf.size() < (size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE) {
+        st->sample_logits_buf.resize((size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE);
+    }
+
+    struct timespec t_req0, t_pf1, t_gen1;
+    clock_gettime(CLOCK_MONOTONIC, &t_req0);
+    uint32_t first_tok = 0u;
+    float first_logit = 0.0f;
+    ds41_step_stats pf_stats{};
+    bool pf_ok = false;
+    const size_t pf_len = prompt.count - reused_len;
+
+    if (raw_images.empty()) {
+        pf_ok = ds41_worker_prefill(st->worker, prompt.ids + reused_len, pf_len,
+                                    &first_tok, &first_logit,
+                                    greedy ? NULL : st->sample_logits_buf.data(),
+                                    &pf_stats, err, sizeof(err));
+    } else {
+        /* Partition prompt into contiguous text vs image spans. */
+        std::vector<ds41_prefill_span> spans;
+        size_t i = 0u;
+        while (i < prompt.count) {
+            if (embd_overrides[i] == NULL) {
+                size_t j = i;
+                while (j < prompt.count && embd_overrides[j] == NULL) j++;
+                spans.push_back({ prompt.ids + i, NULL, j - i });
+                i = j;
+            } else {
+                const float *base = embd_overrides[i];
+                size_t j = i + 1u;
+                while (j < prompt.count && embd_overrides[j] != NULL &&
+                       embd_overrides[j] == base + (j - i) * DS41_HIDDEN_SIZE) {
+                    j++;
+                }
+                spans.push_back({ NULL, base, j - i });
+                i = j;
+            }
+        }
+        pf_ok = ds41_worker_prefill_spans(st->worker, spans.data(), spans.size(),
+                                          &first_tok, &first_logit,
+                                          greedy ? NULL : st->sample_logits_buf.data(),
+                                          &pf_stats, err, sizeof(err));
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t_pf1);
+
+    free(embd_overrides);
+    embd_overrides = NULL;
+    free_vis_outs();
+
+    if (!pf_ok) {
+        st->cached_seq_valid = false;
+        pthread_mutex_lock(&st->mu);
+        st->quarantined = true;
+        pthread_mutex_unlock(&st->mu);
+        if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "prefill_failed", err);
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        return;
+    }
+
+    /* Update prefix history cache (text-only prompts). */
+    if (raw_images.empty()) {
+        st->cached_seq_ids.assign(prompt.ids, prompt.ids + prompt.count);
+        st->cached_seq_valid = true;
+    } else {
+        st->cached_seq_ids.clear();
+        st->cached_seq_valid = false;
+    }
+
+    /* Inject trailing prompt L37/38/39 features into DSpark SWA ring! */
+    const bool use_dspark = (st->dspark != NULL) && (st->cfg.draft_max > 0u);
+    if (use_dspark) {
+        uint32_t f_pos0 = 0u, f_cnt = 0u;
+        const float *f_dev = ds41_worker_get_dspark_features(st->worker, &f_pos0, &f_cnt);
+        if (!ds41_dspark_inject(st->dspark, f_dev, f_pos0, f_cnt, err, sizeof(err))) {
+            pthread_mutex_lock(&st->mu);
+            st->quarantined = true;
+            pthread_mutex_unlock(&st->mu);
+            if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "dspark_failed", err);
+            ergo_token_buffer_free(&prompt);
+            ergo_openai_request_free(&req);
+            return;
+        }
+    }
+
+    /* 3. Autoregressive Decode: Greedy DSpark OR Lossless T > 0 Rejection Sampling! */
+    const uint64_t rng = req.has_seed
+                             ? req.seed
+                             : ((uint64_t)created ^ (req_seq * UINT64_C(0x9e3779b97f4a7c15)));
+    nc5f_sample_params sparams;
+    sparams.temperature = req.temperature;
+    sparams.top_p = req.top_p;
+    sparams.top_k = req.top_k;
+    sparams.rng_state = rng ? rng : UINT64_C(0x123456789abcdef1);
+
+    if (!greedy) {
+        if (!sample_dense_logits(st->sample_logits_buf.data(), &sparams, &first_tok)) {
+            if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "sample_failed", "sampling failed");
+            ergo_token_buffer_free(&prompt);
+            ergo_openai_request_free(&req);
+            return;
+        }
+    }
+
+    Ds41StreamEmitter em;
+    em.init(st->tok, &req, fd, sse_started, thinking_open, comp_id, created, model_name, st->system_fingerprint);
+    em.push_token(first_tok);
+    uint32_t anchor = first_tok;
+
+    bool decode_ok = true;
+    bool cancelled = false;
+    uint64_t sp_drafted = 0u, sp_accepted = 0u;
+    uint64_t dec_hits = 0u, dec_misses = 0u;
+
+    while (!em.stopped && em.gen_ids.size() < max_gen) {
+        if (g_stop || (sse_started && client_disconnected(fd))) {
+            cancelled = true;
+            break;
+        }
+        const uint32_t cur_pos = ds41_worker_seq_pos(st->worker);
+        if (cur_pos + 1u >= max_ctx) {
+            em.finish_reason = "length";
+            break;
+        }
+
+        if (use_dspark) {
+            const uint32_t rem_gen = max_gen - (uint32_t)em.gen_ids.size();
+            const uint32_t rem_ctx = max_ctx - cur_pos - 1u;
+            uint32_t want_draft = st->cfg.draft_max;
+            if (want_draft > rem_gen) want_draft = rem_gen;
+            if (want_draft > rem_ctx) want_draft = rem_ctx;
+
+            if (want_draft > 0u) {
+                uint32_t drafts[DS41_DSPARK_BLOCK_SIZE]{};
+                uint32_t n_emit = 0u;
+                if (!ds41_dspark_draft(st->dspark, anchor, cur_pos, want_draft, st->cfg.draft_p_min,
+                                       drafts, &n_emit, NULL, NULL, NULL, err, sizeof(err))) {
+                    decode_ok = false;
+                    break;
+                }
+                sp_drafted += n_emit;
+
+                uint32_t batch[DS41_DSPARK_BLOCK_SIZE + 1u];
+                batch[0] = anchor;
+                for (uint32_t j = 0u; j < n_emit; ++j) batch[1u + j] = drafts[j];
+                const uint32_t B = 1u + n_emit;
+
+                uint32_t out_ids[DS41_DSPARK_BLOCK_SIZE + 1u]{};
+                ds41_step_stats vst{};
+                if (!ds41_worker_verify_tokens(st->worker, batch, B, out_ids, NULL,
+                                               greedy ? NULL : st->sample_logits_buf.data(),
+                                               &vst, err, sizeof(err))) {
+                    decode_ok = false;
+                    break;
+                }
+                dec_hits += vst.cache_hits;
+                dec_misses += vst.cache_misses;
+
+                uint32_t n_acc = 0u;
+                uint32_t bonus = 0u;
+                if (greedy) {
+                    while (n_acc < n_emit && out_ids[n_acc] == drafts[n_acc]) {
+                        n_acc++;
+                    }
+                    bonus = out_ids[n_acc];
+                } else {
+                    /* Exact lossless Leviathan/Chen rejection sampling with delta proposal q(drafts[j]) = 1. */
+                    bool rejected = false;
+                    for (uint32_t j = 0u; j < n_emit; ++j) {
+                        nc5f_sparse_dist p_t{};
+                        if (!nc5f_sparse_dist_from_dense(st->sample_logits_buf.data() + (size_t)j * DS41_VOCAB_SIZE,
+                                                         DS41_VOCAB_SIZE, sparams.temperature, sparams.top_k,
+                                                         sparams.top_p, &p_t)) {
+                            decode_ok = false;
+                            break;
+                        }
+                        uint32_t q_id = drafts[j];
+                        float    q_pr = 1.0f;
+                        nc5f_sparse_dist q_d = { &q_id, &q_pr, 1u, 1u };
+                        uint32_t repl = 0u;
+                        const bool acc = nc5f_spec_accept_or_resample(&p_t, &q_d, drafts[j], &sparams.rng_state, &repl);
+                        nc5f_sparse_dist_free(&p_t);
+                        if (acc) {
+                            n_acc++;
+                        } else {
+                            bonus = repl;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (!decode_ok) break;
+                    if (!rejected) {
+                        if (!sample_dense_logits(st->sample_logits_buf.data() + (size_t)n_emit * DS41_VOCAB_SIZE,
+                                                 &sparams, &bonus)) {
+                            decode_ok = false;
+                            break;
+                        }
+                    }
+                }
+                sp_accepted += n_acc;
+
+                const uint32_t commit = 1u + n_acc;
+                if (!ds41_worker_rollback(st->worker, cur_pos + commit, err, sizeof(err))) {
+                    decode_ok = false;
+                    break;
+                }
+                if (st->cached_seq_valid) {
+                    st->cached_seq_ids.insert(st->cached_seq_ids.end(), batch, batch + commit);
+                }
+
+                uint32_t f_pos0 = 0u, f_cnt = 0u;
+                const float *cf_dev = ds41_worker_get_dspark_features(st->worker, &f_pos0, &f_cnt);
+                if (!ds41_dspark_inject(st->dspark, cf_dev, f_pos0, f_cnt, err, sizeof(err))) {
+                    decode_ok = false;
+                    break;
+                }
+
+                for (uint32_t j = 0u; j < n_acc && !em.stopped && em.gen_ids.size() < max_gen; ++j) {
+                    em.push_token(drafts[j]);
+                }
+                if (!em.stopped && em.gen_ids.size() < max_gen) {
+                    em.push_token(bonus);
+                }
+                anchor = bonus;
+                continue;
+            }
+        }
+
+        /* Single-token path (no DSpark, or final token before limit). */
+        ds41_step_stats ss{};
+        if (!ds41_worker_step_token(st->worker, anchor, true,
+                                    greedy ? NULL : st->sample_logits_buf.data(),
+                                    &ss, err, sizeof(err))) {
+            decode_ok = false;
+            break;
+        }
+        if (st->cached_seq_valid) st->cached_seq_ids.push_back(anchor);
+        dec_hits += ss.cache_hits;
+        dec_misses += ss.cache_misses;
+
+        uint32_t next_id = ss.next_token_id;
+        if (!greedy) {
+            if (!sample_dense_logits(st->sample_logits_buf.data(), &sparams, &next_id)) {
+                decode_ok = false;
+                break;
+            }
+        }
+        em.push_token(next_id);
+        anchor = next_id;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t_gen1);
+
+    if (cancelled) {
+        st->cached_seq_valid = false;
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        return;
+    }
+    if (!decode_ok) {
+        st->cached_seq_valid = false;
+        pthread_mutex_lock(&st->mu);
+        st->quarantined = true;
+        pthread_mutex_unlock(&st->mu);
+        if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "decode_failed", err);
+        ergo_token_buffer_free(&prompt);
+        ergo_openai_request_free(&req);
+        return;
+    }
+
+    em.finalize_stream();
+    const uint32_t prompt_toks = (uint32_t)prompt.count;
+    const uint32_t comp_toks   = (uint32_t)em.gen_ids.size();
+
+    if (sse_started) {
+        char *f = NULL; size_t fl = 0u;
+        if (ergo_openai_build_sse_chunk(comp_id, created, model_name,
+                                        st->system_fingerprint, false,
+                                        NULL, 0u, NULL, 0u, em.finish_reason,
+                                        true, prompt_toks, reused_len, comp_toks,
+                                        &f, &fl, err, sizeof(err))) {
+            (void)write_all_fd(fd, f, fl);
+            free(f);
+        }
+        static const char kDone[] = "data: [DONE]\n\n";
+        (void)write_all_fd(fd, kDone, sizeof(kDone) - 1u);
+    } else {
+        ergo_parsed_response parsed;
+        memset(&parsed, 0, sizeof(parsed));
+        if (!ds41_response_parse(st->tok, em.gen_ids.data(), em.gen_ids.size(),
+                                 thinking_open, &parsed, err, sizeof(err))) {
+            send_http_error(fd, 500, "Internal Server Error", "server_error", "parse_failed", err);
+        } else {
+            size_t content_sz = parsed.content_size;
+            if (em.stopped_on_stop_seq && content_sz >= em.stop_trim_bytes) {
+                content_sz -= em.stop_trim_bytes;
+            }
+            const char *fr = em.finish_reason;
+            if (parsed.tool_call_count > 0u && strcmp(fr, "length") != 0) {
+                fr = "tool_calls";
+            }
+            ergo_openai_completion comp;
+            memset(&comp, 0, sizeof(comp));
+            comp.completion_id = comp_id;
+            comp.created = created;
+            comp.model = model_name;
+            comp.system_fingerprint = st->system_fingerprint;
+            comp.finish_reason = fr;
+            comp.reasoning = parsed.reasoning;
+            comp.reasoning_size = parsed.reasoning_size;
+            comp.content = parsed.content;
+            comp.content_size = content_sz;
+            comp.tool_call_jsons = (const char *const *)parsed.tool_call_jsons;
+            comp.tool_call_count = parsed.tool_call_count;
+            comp.prompt_tokens = prompt_toks;
+            comp.cached_tokens = reused_len;
+            comp.completion_tokens = comp_toks;
+
+            char *resp_json = NULL;
+            size_t resp_len = 0u;
+            if (ergo_openai_build_completion_json(&comp, &resp_json, &resp_len, err, sizeof(err))) {
+                send_http_json(fd, 200, "OK", resp_json, resp_len);
+                free(resp_json);
+            } else {
+                send_http_error(fd, 500, "Internal Server Error", "server_error", "encode_failed", err);
+            }
+            ergo_parsed_response_free(&parsed);
+        }
+    }
+
+    pthread_mutex_lock(&st->mu);
+    st->requests_served++;
+    st->total_prompt_tokens += prompt_toks;
+    st->total_cached_tokens += reused_len;
+    if (reused_len > 0u) st->prefix_reuse_hits++;
+    st->total_completion_tokens += comp_toks;
+    st->vision_images_encoded += raw_images.size();
+    pthread_mutex_unlock(&st->mu);
+
+    ds41_memory_stats ms{};
+    (void)ds41_worker_get_memory_stats(&ms);
+    const double pf_s  = elapsed_s(t_req0, t_pf1);
+    const double gen_s = elapsed_s(t_pf1, t_gen1);
+    const double pf_tps  = (pf_s > 0.0) ? ((double)pf_len / pf_s) : 0.0;
+    const double gen_tps = (gen_s > 0.0 && comp_toks > 1u) ? ((double)(comp_toks - 1u) / gen_s) : 0.0;
+    const double hit_pct = (dec_hits + dec_misses)
+                               ? (100.0 * (double)dec_hits / (double)(dec_hits + dec_misses))
+                               : 100.0;
+    const double acc_pct = sp_drafted ? (100.0 * (double)sp_accepted / (double)sp_drafted) : 0.0;
+    fprintf(stderr,
+            "[REQ %s] stream=%d temp=%.2f think=%d(%d) imgs=%zu(%.0fms) prompt=%u(cached=%u,new=%zu %.2fs %.1f t/s) "
+            "gen=%u (%.2fs, %.2f t/s) dspark=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s MemAvail=%.2fGiB VmSwap=%lluKiB\n",
+            comp_id, req.stream ? 1 : 0, req.temperature, thinking_open ? 1 : 0, think_budget,
+            raw_images.size(), vis_ms, prompt_toks, reused_len, pf_len, pf_s, pf_tps,
+            comp_toks, gen_s, gen_tps,
+            (unsigned long long)sp_accepted, (unsigned long long)sp_drafted, acc_pct,
+            hit_pct, em.finish_reason,
+            (double)ms.mem_available_bytes / (1024.0 * 1024.0 * 1024.0),
+            (unsigned long long)(ms.vm_swap_bytes / 1024ull));
+
+    ergo_token_buffer_free(&prompt);
+    ergo_openai_request_free(&req);
+}
+
+void *inference_worker_thread(void *arg)
+{
+    ServerState *st = (ServerState *)arg;
+    for (;;) {
+        pthread_mutex_lock(&st->mu);
+        while (!st->has_pending && !g_stop) {
+            pthread_cond_wait(&st->cv, &st->mu);
+        }
+        if (g_stop && !st->has_pending) {
+            pthread_mutex_unlock(&st->mu);
+            break;
+        }
+        int fd = st->pending_fd;
+        HttpRequest req = st->pending_req;
+        memset(&st->pending_req, 0, sizeof(st->pending_req));
+        st->pending_fd = -1;
+        st->has_pending = false;
+        pthread_mutex_unlock(&st->mu);
+
+        execute_chat_completion(st, fd, &req);
+        http_request_free(&req);
+        close(fd);
+
+        pthread_mutex_lock(&st->mu);
+        (void)k3_server_slot_finish_current(&st->slot, g_stop != 0);
+        pthread_cond_broadcast(&st->cv);
+        pthread_mutex_unlock(&st->mu);
+    }
+    return NULL;
+}
+
+int create_listen_socket(const char *host, uint16_t port)
+{
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return -1;
+
+    int lfd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0) continue;
+        int yes = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        if (bind(s, ai->ai_addr, ai->ai_addrlen) == 0 && listen(s, 32) == 0) {
+            lfd = s;
+            break;
+        }
+        close(s);
+    }
+    freeaddrinfo(res);
+    return lfd;
+}
+
+void print_usage(const char *prog)
+{
+    fprintf(stderr,
+            "Usage: %s --static-gguf <path> --engram-gguf <path> --mzg2-dir <dir> [options]\n"
+            "  --static-gguf <path>       Static-only GGUF (9.56 GiB) or Shard 1 GGUF (required)\n"
+            "  --engram-gguf <path>       Shard 2 Engram GGUF (required unless --no-engram)\n"
+            "  --mzg2-dir <dir>           MZG2-DS41 compressed expert store (40 layers)\n"
+            "  --mzg2-dir2 <dir>          Optional mirrored MZG2 directory\n"
+            "  --drive0-pct <10..90>      Mirror split %% for drive 0 (default 50)\n"
+            "  --dspark-gguf <path>       Native ROCm DSpark 1214 drafter GGUF (5.0 GiB resident)\n"
+            "  --draft-max <0..5>         DSpark draft length (default 4 with --dspark-gguf)\n"
+            "  --draft-p-min <F>          DSpark confidence threshold (default 0.55)\n"
+            "  --mmproj <path>            Optional deepseek41v mmproj-1214.gguf for native vision\n"
+            "  --mmproj-stream            Stream ViT layers on demand (0 B idle VRAM, default with --mmproj)\n"
+            "  --mmproj-resident          Keep ViT F16 slabs resident in GPU VRAM (~785 MiB)\n"
+            "  --rlens <off|same|cross>   R-Lens Shortcut-MoE prefetch (default cross)\n"
+            "  --rlens-k <1..12>          R-Lens top-K experts/token (default 4)\n"
+            "  --rlens-min-layer <L>      First layer for R-Lens prefetch (default 10)\n"
+            "  --slots <N>                Expert cache slots/layer (default 216 with DSpark, 224 without)\n"
+            "  --ctx <N>                  Max context length (default 131072)\n"
+            "  --prefill-chunk <1..1024>  Prefill chunk size (default 512)\n"
+            "  --fp16-kv                  Use FP16 compressed KV (default: compact NVFP4+MXFP4)\n"
+            "  --no-tail-skip             Disable YOCO tail-skip during prefill\n"
+            "  --no-prefix-reuse          Disable multi-turn KV prefix reuse\n"
+            "  --no-engram                Disable Engram lookup (diagnostic)\n"
+            "  --force-raw                Read routed experts raw from Shard 1 GGUF\n"
+            "  --reasoning-effort <lvl>   Default reasoning_effort: none|low|high|max|1..100 (default high)\n"
+            "  --model-id <name>          Served model name (default %s)\n"
+            "  --host <addr>              Bind address (default 127.0.0.1)\n"
+            "  --port <N>                 Bind port (default 8080)\n"
+            "  --api-key <secret>         Optional Bearer token\n"
+            "  --max-output-tokens <N>    Default max_tokens (default 8192)\n",
+            prog, kDefaultModelId);
+}
+
+} /* namespace */
+
+int main(int argc, char **argv)
+{
+    ServerConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    ds41_worker_config_init(&cfg.worker);
+    cfg.worker.rlens_mode = DS41_RLENS_CROSS_LAYER;
+    cfg.worker.rlens_top_k = 4u;
+    cfg.worker.rlens_min_layer = 10u;
+    cfg.draft_p_min = 0.55f;
+    cfg.mmproj_stream = true;
+    cfg.prefix_reuse = true;
+    cfg.host = "127.0.0.1";
+    cfg.port = kDefaultPort;
+    cfg.model_id = kDefaultModelId;
+    cfg.reasoning_effort = "high";
+    cfg.max_output_tokens = kDefaultMaxOutput;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--static-gguf") == 0 && i + 1 < argc) cfg.worker.static_gguf_path = argv[++i];
+        else if (strcmp(argv[i], "--engram-gguf") == 0 && i + 1 < argc) cfg.worker.engram_gguf_path = argv[++i];
+        else if (strcmp(argv[i], "--mzg2-dir") == 0 && i + 1 < argc) cfg.worker.mzg2_dir = argv[++i];
+        else if (strcmp(argv[i], "--mzg2-dir2") == 0 && i + 1 < argc) cfg.worker.mzg2_dir2 = argv[++i];
+        else if (strcmp(argv[i], "--drive0-pct") == 0 && i + 1 < argc) cfg.worker.drive0_pct = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--dspark-gguf") == 0 && i + 1 < argc) cfg.dspark_path = argv[++i];
+        else if (strcmp(argv[i], "--draft-max") == 0 && i + 1 < argc) { cfg.draft_max = (uint32_t)strtoul(argv[++i], NULL, 10); cfg.draft_max_set = true; }
+        else if (strcmp(argv[i], "--draft-p-min") == 0 && i + 1 < argc) cfg.draft_p_min = strtof(argv[++i], NULL);
+        else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) cfg.mmproj_path = argv[++i];
+        else if (strcmp(argv[i], "--mmproj-stream") == 0) cfg.mmproj_stream = true;
+        else if (strcmp(argv[i], "--mmproj-resident") == 0) cfg.mmproj_stream = false;
+        else if (strcmp(argv[i], "--rlens") == 0 && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (strcmp(m, "off") == 0) cfg.worker.rlens_mode = DS41_RLENS_OFF;
+            else if (strcmp(m, "same") == 0) cfg.worker.rlens_mode = DS41_RLENS_SAME_LAYER;
+            else if (strcmp(m, "cross") == 0) cfg.worker.rlens_mode = DS41_RLENS_CROSS_LAYER;
+            else { fprintf(stderr, "invalid --rlens mode: %s\n", m); return 2; }
+        }
+        else if (strcmp(argv[i], "--rlens-k") == 0 && i + 1 < argc) cfg.worker.rlens_top_k = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--rlens-min-layer") == 0 && i + 1 < argc) cfg.worker.rlens_min_layer = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) { cfg.worker.slots_per_layer = (uint32_t)strtoul(argv[++i], NULL, 10); cfg.slots_explicit = true; }
+        else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) cfg.worker.max_context = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.worker.prefill_chunk_size = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--fp16-kv") == 0) cfg.worker.compact_kv = false;
+        else if (strcmp(argv[i], "--compact-kv") == 0) cfg.worker.compact_kv = true;
+        else if (strcmp(argv[i], "--no-tail-skip") == 0) cfg.worker.enable_yoco_tail_skip = false;
+        else if (strcmp(argv[i], "--no-prefix-reuse") == 0) cfg.prefix_reuse = false;
+        else if (strcmp(argv[i], "--no-engram") == 0) cfg.worker.disable_engram = true;
+        else if (strcmp(argv[i], "--force-raw") == 0) cfg.worker.force_raw_gguf = true;
+        else if (strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) cfg.reasoning_effort = argv[++i];
+        else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) cfg.model_id = argv[++i];
+        else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) cfg.host = argv[++i];
+        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) cfg.port = (uint16_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--api-key") == 0 && i + 1 < argc) cfg.api_key = argv[++i];
+        else if (strcmp(argv[i], "--max-output-tokens") == 0 && i + 1 < argc) cfg.max_output_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "unknown arg: %s\n", argv[i]);
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (!cfg.worker.static_gguf_path) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    if (!cfg.slots_explicit) {
+        cfg.worker.slots_per_layer = cfg.dspark_path ? 216u : DS41_DEFAULT_SLOTS;
+    }
+    if (!cfg.draft_max_set) {
+        cfg.draft_max = cfg.dspark_path ? 4u : 0u;
+    }
+    if (cfg.draft_max > DS41_DSPARK_BLOCK_SIZE) cfg.draft_max = DS41_DSPARK_BLOCK_SIZE;
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    char err[512];
+    err[0] = '\0';
+    ServerState st;
+    st.cfg = cfg;
+    st.tok = NULL;
+    st.worker = NULL;
+    st.dspark = NULL;
+    st.vision = NULL;
+    st.system_fingerprint[0] = '\0';
+    st.cached_seq_valid = false;
+    st.ready = false;
+    st.quarantined = false;
+    st.completion_seq = 0u;
+    st.requests_served = 0u;
+    st.total_prompt_tokens = 0u;
+    st.total_cached_tokens = 0u;
+    st.prefix_reuse_hits = 0u;
+    st.total_completion_tokens = 0u;
+    st.vision_images_encoded = 0u;
+    st.pending_fd = -1;
+    memset(&st.pending_req, 0, sizeof(st.pending_req));
+    st.has_pending = false;
+    pthread_mutex_init(&st.mu, NULL);
+    pthread_cond_init(&st.cv, NULL);
+    k3_server_slot_init(&st.slot);
+
+    struct timespec t0, t1, t_all0;
+    clock_gettime(CLOCK_MONOTONIC, &t_all0);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (!ds41_tokenizer_create(&st.tok, cfg.worker.static_gguf_path, err, sizeof(err))) {
+        fprintf(stderr, "[ERROR] tokenizer load failed: %s\n", err);
+        return 1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    fprintf(stderr, "[INIT] loaded DS4.1 joyai-llm tokenizer in %.1f ms (vocab=%u)\n",
+            elapsed_s(t0, t1) * 1e3, ds41_tokenizer_vocab_size(st.tok));
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (!ds41_worker_create(&st.worker, &cfg.worker, err, sizeof(err))) {
+        fprintf(stderr, "[ERROR] ds41_worker_create failed: %s\n", err);
+        ds41_tokenizer_destroy(st.tok);
+        return 1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    fprintf(stderr, "[INIT] loaded DS4.1 worker in %.2fs (slots=%u/L, ctx=%u, kv=%s, rlens=%s)\n",
+            elapsed_s(t0, t1), cfg.worker.slots_per_layer, cfg.worker.max_context,
+            cfg.worker.compact_kv ? "NVFP4+MXFP4" : "FP16",
+            rlens_mode_name(cfg.worker.rlens_mode));
+
+    if (cfg.dspark_path && cfg.dspark_path[0]) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (!ds41_worker_set_dspark_capture(st.worker, true, err, sizeof(err)) ||
+            !ds41_dspark_create(&st.dspark, cfg.dspark_path,
+                                ds41_worker_get_token_embd_bf16(st.worker),
+                                ds41_worker_get_stream(st.worker), err, sizeof(err))) {
+            fprintf(stderr, "[ERROR] ds41_dspark_create failed: %s\n", err);
+            ds41_worker_destroy(st.worker);
+            ds41_tokenizer_destroy(st.tok);
+            return 1;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        fprintf(stderr, "[INIT] loaded DSpark 1214 drafter in %.2fs (draft_max=%u, p_min=%.2f)\n",
+                elapsed_s(t0, t1), cfg.draft_max, cfg.draft_p_min);
+    }
+
+    if (cfg.mmproj_path && cfg.mmproj_path[0]) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (!ds41_vision_create(&st.vision, cfg.mmproj_path, cfg.mmproj_stream, err, sizeof(err))) {
+            fprintf(stderr, "[ERROR] ds41_vision_create failed: %s\n", err);
+            ds41_dspark_destroy(st.dspark);
+            ds41_worker_destroy(st.worker);
+            ds41_tokenizer_destroy(st.tok);
+            return 1;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        fprintf(stderr, "[INIT] %s DS4.1 vision encoder in %.2fs%s\n",
+                cfg.mmproj_stream ? "indexed layer-streamed" : "loaded",
+                elapsed_s(t0, t1),
+                cfg.mmproj_stream ? " (0 B permanent VRAM)" : "");
+    }
+
+    snprintf(st.system_fingerprint, sizeof(st.system_fingerprint),
+             "ds41-1214-%s%s%s%s",
+             cfg.worker.compact_kv ? "nvfp4kv" : "fp16kv",
+             st.dspark ? "-dspark" : "",
+             cfg.worker.rlens_mode != DS41_RLENS_OFF ? "-rlens" : "",
+             st.vision ? "-vis" : "");
+
+    const int lfd = create_listen_socket(cfg.host, cfg.port);
+    if (lfd < 0) {
+        fprintf(stderr, "[ERROR] bind/listen %s:%u failed: %s\n",
+                cfg.host, (unsigned)cfg.port, strerror(errno));
+        ds41_vision_destroy(st.vision);
+        ds41_dspark_destroy(st.dspark);
+        ds41_worker_destroy(st.worker);
+        ds41_tokenizer_destroy(st.tok);
+        return 1;
+    }
+    g_listen_fd = lfd;
+
+    pthread_mutex_lock(&st.mu);
+    st.ready = true;
+    pthread_mutex_unlock(&st.mu);
+
+    pthread_t worker_tid;
+    if (pthread_create(&worker_tid, NULL, inference_worker_thread, &st) != 0) {
+        fprintf(stderr, "[ERROR] pthread_create failed\n");
+        close(lfd);
+        ds41_vision_destroy(st.vision);
+        ds41_dspark_destroy(st.dspark);
+        ds41_worker_destroy(st.worker);
+        ds41_tokenizer_destroy(st.tok);
+        return 1;
+    }
+
+    ds41_memory_stats ms{};
+    (void)ds41_worker_get_memory_stats(&ms);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    fprintf(stderr,
+            "[READY] moonshine ds41_server on http://%s:%u (model=%s, %.2fs load, "
+            "slots=%u/L, ctx=%u, chunk=%u, kv=%s, dspark=%s(K=%u,p=%.2f), "
+            "rlens=%s(K=%u,L%u+), vision=%s, prefix_reuse=%s, MemAvail=%.2f GiB, VmSwap=%llu KiB)\n",
+            cfg.host, (unsigned)cfg.port, cfg.model_id, elapsed_s(t_all0, t1),
+            cfg.worker.slots_per_layer, cfg.worker.max_context, cfg.worker.prefill_chunk_size,
+            cfg.worker.compact_kv ? "NVFP4+MXFP4" : "FP16",
+            st.dspark ? "ON" : "OFF", cfg.draft_max, cfg.draft_p_min,
+            rlens_mode_name(cfg.worker.rlens_mode), cfg.worker.rlens_top_k, cfg.worker.rlens_min_layer,
+            st.vision ? (ds41_vision_is_streamed(st.vision) ? "STREAM" : "ON") : "OFF",
+            cfg.prefix_reuse ? "ON" : "OFF",
+            (double)ms.mem_available_bytes / (1024.0 * 1024.0 * 1024.0),
+            (unsigned long long)(ms.vm_swap_bytes / 1024ull));
+
+    while (!g_stop) {
+        struct sockaddr_storage ss;
+        socklen_t slen = sizeof(ss);
+        int cfd = accept(lfd, (struct sockaddr *)&ss, &slen);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            if (g_stop) break;
+            continue;
+        }
+        struct timeval tv;
+        tv.tv_sec = kSocketTimeoutSec;
+        tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        HttpRequest hreq;
+        int err_status = 400;
+        if (!read_http_request(cfd, &hreq, &err_status)) {
+            send_http_error(cfd, err_status,
+                            err_status == 413 ? "Payload Too Large" : "Bad Request",
+                            "invalid_request_error", "http_parse", "malformed HTTP request");
+            close(cfd);
+            continue;
+        }
+
+        if (strcmp(hreq.method, "OPTIONS") == 0) {
+            send_http_cors_options(cfd);
+            http_request_free(&hreq);
+            close(cfd);
+            continue;
+        }
+        if (strcmp(hreq.method, "GET") == 0 && strcmp(hreq.path, "/health") == 0) {
+            handle_health(cfd, &st);
+            http_request_free(&hreq);
+            close(cfd);
+            continue;
+        }
+        if (!check_auth(&cfg, &hreq)) {
+            send_http_error(cfd, 401, "Unauthorized", "authentication_error",
+                            "invalid_api_key", "missing or invalid Bearer token");
+            http_request_free(&hreq);
+            close(cfd);
+            continue;
+        }
+        if (strcmp(hreq.method, "GET") == 0 && strcmp(hreq.path, "/v1/models") == 0) {
+            handle_models(cfd, &st);
+            http_request_free(&hreq);
+            close(cfd);
+            continue;
+        }
+        if (strcmp(hreq.method, "POST") == 0 && strcmp(hreq.path, "/v1/chat/completions") == 0) {
+            pthread_mutex_lock(&st.mu);
+            if (st.quarantined) {
+                pthread_mutex_unlock(&st.mu);
+                send_http_error(cfd, 503, "Service Unavailable", "server_error",
+                                "quarantined", "worker quarantined after internal error");
+                http_request_free(&hreq);
+                close(cfd);
+                continue;
+            }
+            const k3_server_slot_admission adm = k3_server_slot_admit(&st.slot);
+            if (adm == K3_SERVER_SLOT_REJECT_BUSY) {
+                pthread_mutex_unlock(&st.mu);
+                send_http_error(cfd, 429, "Too Many Requests", "rate_limit_error",
+                                "server_busy", "single-slot server busy (1 request active + 1 queued)");
+                http_request_free(&hreq);
+                close(cfd);
+                continue;
+            }
+            if (adm == K3_SERVER_SLOT_REJECT_STOPPING) {
+                pthread_mutex_unlock(&st.mu);
+                send_http_error(cfd, 503, "Service Unavailable", "server_error",
+                                "server_stopping", "server is shutting down");
+                http_request_free(&hreq);
+                close(cfd);
+                continue;
+            }
+            while (st.has_pending && !g_stop) {
+                pthread_cond_wait(&st.cv, &st.mu);
+            }
+            if (g_stop) {
+                pthread_mutex_unlock(&st.mu);
+                send_http_error(cfd, 503, "Service Unavailable", "server_error",
+                                "server_stopping", "server is shutting down");
+                http_request_free(&hreq);
+                close(cfd);
+                continue;
+            }
+            st.pending_fd = cfd;
+            st.pending_req = hreq;
+            st.has_pending = true;
+            pthread_cond_broadcast(&st.cv);
+            pthread_mutex_unlock(&st.mu);
+            continue;
+        }
+
+        send_http_error(cfd, 404, "Not Found", "invalid_request_error",
+                        "not_found", "unknown endpoint");
+        http_request_free(&hreq);
+        close(cfd);
+    }
+
+    fprintf(stderr, "[SHUTDOWN] stopping moonshine ds41_server...\n");
+    pthread_mutex_lock(&st.mu);
+    k3_server_slot_stop(&st.slot);
+    pthread_cond_broadcast(&st.cv);
+    pthread_mutex_unlock(&st.mu);
+
+    pthread_join(worker_tid, NULL);
+    close(lfd);
+    ds41_vision_destroy(st.vision);
+    ds41_dspark_destroy(st.dspark);
+    ds41_worker_destroy(st.worker);
+    ds41_tokenizer_destroy(st.tok);
+    pthread_mutex_destroy(&st.mu);
+    pthread_cond_destroy(&st.cv);
+    fprintf(stderr, "[SHUTDOWN] clean exit.\n");
+    return 0;
+}

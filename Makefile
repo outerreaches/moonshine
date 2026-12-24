@@ -1590,6 +1590,7 @@ test-k31-bundle-roundtrip: tests/test_k3_bundle
 test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-phase5a \
 		tests/test_glm53_fp8_dynamic tests/test_glm53_process_memory \
 		tests/test_glm53_static_layout tests/test_ds41_architecture \
+		tests/test_ds41_tokenizer \
 		test-cache-analyzer \
 	test-prefill-screen-analyzer test-anchor-recovery-analyzer \
 	test-mzg2-bundle test-k31-checkpoint test-placement test-k31-bundle-roundtrip
@@ -1624,6 +1625,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 	./tests/test_glm53_process_memory
 	./tests/test_glm53_static_layout
 	./tests/test_ds41_architecture
+	./tests/test_ds41_tokenizer
 
 test-decode-cache-replay: tests/test_k3_expert_cache
 	@test -n "$(MOONSHINE_DECODE_TRACE)" || \
@@ -2037,31 +2039,48 @@ DS41_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I
 
 ds41_architecture.o: ds41_architecture.c ds41_architecture.h nc5f_gguf.h
 	$(CC) $(DS41_CFLAGS) -c $< -o $@
+ds41_tokenizer.o: ds41_tokenizer.c ds41_tokenizer.h ergo_tokenizer.h nc5f_gguf.h k3_json.h
+	$(CC) $(DS41_CFLAGS) -c $< -o $@
 ds41_mzg2.o: ds41_mzg2.cu ds41_mzg2.h ds41_architecture.h nc5f_gguf.h
 	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
 ds41_rocm_ops.o: ds41_rocm_ops.cu ds41_rocm_ops.h ds41_architecture.h
 	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
+ds41_dspark.o: ds41_dspark.cu ds41_dspark.h ds41_rocm_ops.h ds41_architecture.h nc5f_gguf.h
+	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
+ds41_vision.o: ds41_vision.cu ds41_vision.h ds41_architecture.h nc5f_gguf.h vendor/wuffs/wuffs-image.h
+	$(HIPCC) $(DS41_HIPFLAGS) -Wno-unused-function -c $< -o $@
 ds41_worker.o: ds41_worker.cu ds41_worker.h ds41_rocm_ops.h ds41_mzg2.h ds41_architecture.h ergo_expert_cache.h k3_io_uring.h nc5f_gguf.h
 	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
 tools/transcode_ds41_mzg2_layer.o: tools/transcode_ds41_mzg2_layer.cu ds41_mzg2.h ds41_architecture.h nc5f_gguf.h
 	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
-tools/ds41_bench.o: tools/ds41_bench.cu ds41_worker.h ds41_architecture.h
+tools/ds41_bench.o: tools/ds41_bench.cu ds41_worker.h ds41_dspark.h ds41_architecture.h
 	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
-tests/test_ds41_rocm_ops.o: tests/test_ds41_rocm_ops.cu ds41_rocm_ops.h ds41_architecture.h
+tools/ds41_server.o: tools/ds41_server.cu ds41_worker.h ds41_dspark.h ds41_vision.h ds41_tokenizer.h ergo_openai.h k3_server_slot.h k3_json.h nc5f_spec_sample.h
+	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
+tests/test_ds41_rocm_ops.o: tests/test_ds41_rocm_ops.cu ds41_rocm_ops.h ds41_dspark.h ds41_architecture.h
 	$(HIPCC) $(DS41_HIPFLAGS) -c $< -o $@
 
 tools/transcode_ds41_mzg2_layer: tools/transcode_ds41_mzg2_layer.o ds41_mzg2.o ds41_architecture.o nc5f_gguf.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
 
-tools/ds41_bench: tools/ds41_bench.o ds41_worker.o ds41_rocm_ops.o ds41_mzg2.o ds41_architecture.o ergo_expert_cache.o k3_io_uring.o nc5f_gguf.o
+tools/ds41_bench: tools/ds41_bench.o ds41_worker.o ds41_dspark.o ds41_rocm_ops.o ds41_mzg2.o ds41_architecture.o ergo_expert_cache.o k3_io_uring.o nc5f_gguf.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+tools/ds41_server: tools/ds41_server.o ds41_worker.o ds41_dspark.o ds41_vision.o ds41_rocm_ops.o ds41_mzg2.o \
+		ds41_architecture.o ds41_tokenizer.o ergo_openai.o ergo_tokenizer.o ergo_expert_cache.o \
+		k3_io_uring.o k3_json.o k3_server_slot.o nc5f_gguf.o nc5f_spec_sample.o \
+		vendor/wuffs/wuffs-image.o vendor/wuffs/wuffs-v0.4-impl.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas $(ICU_LDLIBS) -lpthread -lm
 
 tests/test_ds41_architecture: tests/test_ds41_architecture.c ds41_architecture.o nc5f_gguf.o
 	$(CC) $(DS41_CFLAGS) -o $@ $^ -lm
 
-tests/test_ds41_rocm_ops: tests/test_ds41_rocm_ops.o ds41_rocm_ops.o
+tests/test_ds41_tokenizer: tests/test_ds41_tokenizer.c ds41_tokenizer.o nc5f_gguf.o ergo_tokenizer.o k3_json.o
+	$(CC) $(DS41_CFLAGS) -o $@ $^ $(ICU_LDLIBS) -lm
+
+tests/test_ds41_rocm_ops: tests/test_ds41_rocm_ops.o ds41_rocm_ops.o ds41_dspark.o nc5f_gguf.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
 
 .PHONY: ds41-prep ds41
-ds41-prep: tools/transcode_ds41_mzg2_layer tests/test_ds41_architecture
-ds41: ds41-prep tools/ds41_bench tests/test_ds41_rocm_ops
+ds41-prep: tools/transcode_ds41_mzg2_layer tests/test_ds41_architecture tests/test_ds41_tokenizer
+ds41: ds41-prep tools/ds41_bench tools/ds41_server tests/test_ds41_rocm_ops

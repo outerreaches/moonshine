@@ -23,7 +23,11 @@
 
 namespace {
 
-static constexpr uint32_t kStagingSlots       = 16u;
+static constexpr uint32_t kStagingSlots       = 16u; /* Demand staging slots [0..15] */
+static constexpr uint32_t kPfStagingSlots     = 12u; /* R-Lens prefetch staging slots [16..27] */
+static constexpr uint32_t kTotalStagingSlots  = kStagingSlots + kPfStagingSlots;
+static constexpr uint64_t kPfUserTagBit       = (1ull << 63);
+static constexpr uint32_t kRlensMaxK          = 12u;
 static constexpr uint32_t kScratchExpertSlots = 32u;
 static constexpr uint32_t kRawRingCap         = 2048u; /* handles chunks up to 1920 cleanly */
 static constexpr uint32_t kMaxChunkCap        = 1024u;
@@ -96,6 +100,7 @@ struct LayerWeights {
     float    *ffn_norm        = nullptr; /* F32 [5120] */
     uint16_t *ffn_gate_inp    = nullptr; /* BF16 [5120, 384] */
     float    *exp_probs_b     = nullptr; /* F32 [384] */
+    float    *exp_probs_b_vl  = nullptr; /* Optional F32 [384] (vision image-span routing bias) */
     void     *ffn_gate_shexp  = nullptr; /* Q8_0 [5120, 2304] */
     void     *ffn_up_shexp    = nullptr; /* Q8_0 [5120, 2304] */
     void     *ffn_down_shexp  = nullptr; /* Q8_0 [2304, 5120] */
@@ -128,6 +133,33 @@ struct MissJob {
     bool     use_mzg2;
     ds41_mzg2_span mzg2_span;
     ds41_expert_spans raw_spans;
+};
+
+struct PfSlot {
+    bool           in_flight = false;
+    bool           ready     = false;
+    bool           discard   = false;
+    uint32_t       layer     = 0u;
+    uint16_t       expert_id = 0u;
+    uint32_t       rem_parts = 0u;
+    ds41_mzg2_span span{};
+};
+
+struct RlensScreenBucket {
+    uint64_t true_all    = 0u;
+    uint64_t hit_all     = 0u;
+    uint64_t true_misses = 0u;
+    uint64_t pred_misses = 0u;
+    uint64_t hit_misses  = 0u;
+};
+
+struct RlensScreenState {
+    /* [probe: 0=Delta0.5, 1=Delta1.0, 2=Delta1.0+sh][k_idx: 4,6,8,10][layer_grp: L0, L1..9, L10..19, L20..29, L30..39] */
+    RlensScreenBucket b[3][4][5]{};
+    uint16_t          pending_d10[DS41_MAX_VERIFY_TOKENS * kRlensMaxK]{};
+    uint16_t          pending_d10s[DS41_MAX_VERIFY_TOKENS * kRlensMaxK]{};
+    bool              pending_valid = false;
+    uint32_t          pending_layer = 0u;
 };
 
 } /* anonymous namespace */
@@ -176,16 +208,38 @@ struct ds41_worker {
     ergo_expert_cache *cache = nullptr;
     uint8_t           *expert_pool = nullptr;
 
-    /* io_uring + 16 HIP-mapped staging buffers */
+    /* io_uring + HIP-mapped staging buffers (16 demand + optional 12 R-Lens prefetch) */
     k3_io_uring       *ring = nullptr;
-    void              *stage_host[kStagingSlots]{};
-    void              *stage_dev[kStagingSlots]{};
-    hipEvent_t         stage_ev[kStagingSlots]{};
-    bool               stage_ev_armed[kStagingSlots]{};
+    uint32_t           n_staging_alloc = kStagingSlots;
+    void              *stage_host[kTotalStagingSlots]{};
+    void              *stage_dev[kTotalStagingSlots]{};
+    hipEvent_t         stage_ev[kTotalStagingSlots]{};
+    bool               stage_ev_armed[kTotalStagingSlots]{};
     uint64_t           stage_slot_bytes = 0u;
     uint32_t          *mzg2_err_h = nullptr;
     uint32_t          *mzg2_err_d = nullptr;
     std::vector<size_t> mzg2_dirty_err;
+
+    /* R-Lens Shortcut-MoE Prefetch state (strictly bit-exact; never mutates expert cache) */
+    ds41_rlens_mode    rlens_mode = DS41_RLENS_OFF;
+    uint32_t           rlens_top_k = DS41_EXPERTS_PER_TOKEN;
+    uint32_t           rlens_min_layer = 0u;
+    PfSlot             pf[kPfStagingSlots]{};
+    float             *rlens_cur = nullptr;      /* [8, 5120] F32 */
+    float             *rlens_logits = nullptr;   /* [8, 384] F32 */
+    uint16_t          *rlens_ids_h = nullptr;    /* [8, kRlensMaxK] mapped */
+    uint16_t          *rlens_ids_d = nullptr;
+    hipEvent_t         rlens_ready_ev = nullptr;
+    float             *rlens_inpL = nullptr;     /* [8, 4, 5120] F32 (cross/screen) */
+    float             *rlens_x_pre = nullptr;    /* [8, 4] */
+    float             *rlens_x_post = nullptr;   /* [8, 4] */
+    float             *rlens_x_comb = nullptr;   /* [8, 16] */
+    float             *rlens_x_norm = nullptr;   /* [8, 20480] */
+    float             *rlens_x_mixes = nullptr;  /* [8, 24] */
+    uint16_t          *rlens_x_ids_h = nullptr;  /* [8, kRlensMaxK] mapped */
+    uint16_t          *rlens_x_ids_d = nullptr;
+    hipEvent_t         rlens_x_ready_ev = nullptr;
+    RlensScreenState   rlens_screen{};
 
     /* Engram mapped buffers [2][chunk_cap * 24 * 272 B] + async prefetch */
     uint8_t           *engram_q8_h[DS41_ENGRAM_LAYER_COUNT]{};
@@ -198,6 +252,19 @@ struct ds41_worker {
     void              *idx_k[DS41_KV_SOURCE_COUNT]{};         /* matching compressed rows */
     float             *carry_kv[3]{};                         /* [512] F32 for L2, L8, L14 */
     float             *carry_score[3]{};                      /* [512] F32 for L2, L8, L14 */
+    float             *pre_verify_carry_kv[3]{};              /* [512] F32 snapshot before verify */
+    float             *pre_verify_carry_score[3]{};           /* [512] F32 snapshot before verify */
+    float             *verify_state_kv[3]{};                  /* [8, 512] F32 states during verify */
+    float             *verify_state_score[3]{};               /* [8, 512] F32 states during verify */
+    uint32_t           verify_pos0 = 0u;
+    uint32_t           verify_B = 0u;
+    bool               verify_rollback_valid = false;
+
+    /* DSpark L37/38/39 target feature capture buffer [133, 15360] F32 (allocated on demand) */
+    bool               capture_dspark_features = false;
+    float             *dspark_feat_d = nullptr;
+    uint32_t           dspark_feat_pos0 = 0u;
+    uint32_t           dspark_feat_count = 0u;
 
     /* Activation & scratch buffers (sized for chunk_cap) */
     float             *inpL[2]{};             /* [chunk_cap, 4, 5120] */
@@ -269,6 +336,9 @@ extern "C" void ds41_worker_config_init(ds41_worker_config *cfg)
     cfg->compact_kv = true;
     cfg->enable_yoco_tail_skip = true;
     cfg->drive0_pct = 50u;
+    cfg->rlens_mode = DS41_RLENS_OFF;
+    cfg->rlens_top_k = DS41_EXPERTS_PER_TOKEN;
+    cfg->rlens_min_layer = 0u;
 }
 
 /* ---- Static Arena Loading ---- */
@@ -340,6 +410,10 @@ static bool load_static_arena(ds41_worker *w, char *error, size_t error_size)
         add_l("ffn_norm.weight",       reinterpret_cast<void **>(&lw.ffn_norm));
         add_l("ffn_gate_inp.weight",   reinterpret_cast<void **>(&lw.ffn_gate_inp));
         add_l("exp_probs_b.bias",      reinterpret_cast<void **>(&lw.exp_probs_b));
+        snprintf(tn, sizeof(tn), "blk.%u.exp_probs_b_vl.bias", l);
+        if (nc5f_gguf_find_tensor(&w->static_gguf, tn) != nullptr) {
+            add(tn, reinterpret_cast<void **>(&lw.exp_probs_b_vl));
+        }
         add_l("ffn_gate_shexp.weight", &lw.ffn_gate_shexp);
         add_l("ffn_up_shexp.weight",   &lw.ffn_up_shexp);
         add_l("ffn_down_shexp.weight", &lw.ffn_down_shexp);
@@ -637,6 +711,239 @@ static bool launch_decode_miss_unpack(ds41_worker *w, uint32_t layer, const Miss
     return true;
 }
 
+/* ---- R-Lens Shortcut-MoE Prefetch Helpers (strictly bit-exact; read-only cache lookup) ---- */
+
+static bool poll_pf_ring(ds41_worker *w, char *error, size_t error_size)
+{
+    if (!w->ring || w->n_staging_alloc <= kStagingSlots) return true;
+    k3_io_completion cqe[32];
+    uint16_t got = 0u;
+    if (!k3_io_uring_peek(w->ring, cqe, 32u, &got, error, error_size)) return false;
+    for (uint16_t ci = 0u; ci < got; ++ci) {
+        if (cqe[ci].result < 0) {
+            set_err(error, error_size, "rlens io_uring read error %d", cqe[ci].result);
+            return false;
+        }
+        if ((cqe[ci].user_data & kPfUserTagBit) != 0u) {
+            const uint32_t p = static_cast<uint32_t>((cqe[ci].user_data & ~kPfUserTagBit) >> 1);
+            if (p < kPfStagingSlots && w->pf[p].in_flight && --w->pf[p].rem_parts == 0u) {
+                w->pf[p].in_flight = false;
+                if (w->pf[p].discard) {
+                    w->pf[p].discard = false;
+                    w->pf[p].ready = false;
+                } else {
+                    w->pf[p].ready = true;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool drain_all_pf_io(ds41_worker *w, char *error, size_t error_size)
+{
+    if (!w->ring || w->n_staging_alloc <= kStagingSlots) return true;
+    uint32_t pending = 0u;
+    for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+        w->pf[p].ready = false;
+        if (w->pf[p].in_flight) {
+            w->pf[p].discard = true;
+            pending++;
+        }
+    }
+    while (pending > 0u) {
+        k3_io_completion cqe[32];
+        uint16_t got = 0u;
+        if (!k3_io_uring_wait(w->ring, cqe, 32u, &got, error, error_size)) return false;
+        for (uint16_t ci = 0u; ci < got; ++ci) {
+            if ((cqe[ci].user_data & kPfUserTagBit) != 0u) {
+                const uint32_t p = static_cast<uint32_t>((cqe[ci].user_data & ~kPfUserTagBit) >> 1);
+                if (p < kPfStagingSlots && w->pf[p].in_flight && --w->pf[p].rem_parts == 0u) {
+                    w->pf[p].in_flight = false;
+                    w->pf[p].discard = false;
+                    w->pf[p].ready = false;
+                    pending--;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool submit_rlens_prefetch(ds41_worker     *w,
+                                  uint32_t         layer,
+                                  uint32_t         T,
+                                  const uint16_t  *pred_ids,
+                                  uint32_t         pred_k,
+                                  ds41_step_stats *stats,
+                                  char            *error,
+                                  size_t           error_size)
+{
+    if (!w->ring || !w->mzg2 || w->force_raw_gguf || w->n_staging_alloc <= kStagingSlots) return true;
+    if (!poll_pf_ring(w, error, error_size)) return false;
+
+    struct Cand {
+        uint16_t       eid;
+        ds41_mzg2_span span;
+    };
+    Cand cands[DS41_MAX_VERIFY_TOKENS * kRlensMaxK];
+    uint32_t n_cand = 0u;
+    uint8_t seen[DS41_ROUTED_EXPERTS_PER_LAYER]{};
+
+    for (uint32_t i = 0u; i < T * pred_k; ++i) {
+        const uint16_t e = pred_ids[i];
+        if (e >= DS41_ROUTED_EXPERTS_PER_LAYER || seen[e]) continue;
+        seen[e] = 1u;
+        if (ergo_expert_cache_lookup(w->cache, static_cast<uint16_t>(layer), e) != ERGO_EXPERT_CACHE_NO_SLOT) {
+            continue;
+        }
+        bool dup = false;
+        for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+            if ((w->pf[p].in_flight || w->pf[p].ready) && !w->pf[p].discard &&
+                w->pf[p].layer == layer && w->pf[p].expert_id == e) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        ds41_mzg2_span sp{};
+        if (!ds41_mzg2_store_span(w->mzg2, layer, e, &sp)) continue;
+        cands[n_cand++] = { e, sp };
+    }
+    if (n_cand == 0u) return true;
+
+    std::sort(cands, cands + n_cand, [](const Cand &a, const Cand &b) {
+        return a.span.offset < b.span.offset;
+    });
+
+    for (uint32_t ci = 0u; ci < n_cand; ++ci) {
+        uint32_t slot_p = kPfStagingSlots;
+        for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+            if (w->pf[p].in_flight || w->pf[p].ready) continue;
+            const uint32_t st = kStagingSlots + p;
+            if (w->stage_ev_armed[st]) {
+                if (hipEventQuery(w->stage_ev[st]) != hipSuccess) continue;
+                w->stage_ev_armed[st] = false;
+            }
+            slot_p = p;
+            break;
+        }
+        if (slot_p == kPfStagingSlots) break;
+
+        const uint32_t st = kStagingSlots + slot_p;
+        const ds41_mzg2_span &sp = cands[ci].span;
+        const uint64_t tag_base = kPfUserTagBit | (static_cast<uint64_t>(slot_p) << 1);
+        uint32_t n_parts = 1u;
+        if (sp.mirror_fd >= 0 && sp.split_bytes > 0u && sp.split_bytes < sp.bytes) {
+            k3_io_request reqs[2];
+            uint64_t boffs[2];
+            reqs[0] = { sp.direct_fd, sp.offset, sp.split_bytes, static_cast<uint16_t>(st * 2u + 0u), tag_base | 0u };
+            boffs[0] = 0u;
+            reqs[1] = { sp.mirror_fd, sp.offset + sp.split_bytes, sp.bytes - sp.split_bytes,
+                        static_cast<uint16_t>(st * 2u + 1u), tag_base | 1u };
+            boffs[1] = sp.split_bytes;
+            if (!k3_io_uring_submit_batch_at(w->ring, reqs, boffs, 2u, error, error_size)) return false;
+            n_parts = 2u;
+        } else {
+            k3_io_request req = { sp.direct_fd, sp.offset, sp.bytes, static_cast<uint16_t>(st * 2u + 0u), tag_base | 0u };
+            if (!k3_io_uring_submit(w->ring, &req, 1u, error, error_size)) return false;
+        }
+        w->pf[slot_p].in_flight = true;
+        w->pf[slot_p].ready     = false;
+        w->pf[slot_p].discard   = false;
+        w->pf[slot_p].layer     = layer;
+        w->pf[slot_p].expert_id = cands[ci].eid;
+        w->pf[slot_p].rem_parts = n_parts;
+        w->pf[slot_p].span      = sp;
+        if (stats) stats->rlens_submitted++;
+    }
+    return true;
+}
+
+static bool launch_rlens_cross_probe(ds41_worker *w,
+                                     uint32_t     layer,
+                                     int          cur_buf,
+                                     bool         with_shared,
+                                     uint32_t     T,
+                                     uint32_t     pred_k,
+                                     uint16_t    *dst_ids_d,
+                                     hipEvent_t   ev_opt,
+                                     char        *error,
+                                     size_t       error_size)
+{
+    const uint32_t l_next = layer + 1u;
+    if (l_next >= DS41_LAYER_COUNT) return true;
+    const LayerWeights &ln = w->layers[l_next];
+    if (!ds41_rocm_hc_post(w->rlens_inpL, with_shared ? w->sh_out : nullptr, w->inpL[cur_buf],
+                           w->hc_post_w, w->hc_comb, T, DS41_HIDDEN_SIZE, w->stream) ||
+        !ds41_rocm_hc_mix(w->rlens_x_pre, w->rlens_x_post, w->rlens_x_comb, w->rlens_x_norm, w->rlens_x_mixes,
+                          w->rlens_inpL, ln.hc_attn_fn, ln.hc_attn_scale, ln.hc_attn_base,
+                          T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, DS41_HC_EPS, DS41_HC_SINKHORN_ITERS, w->stream) ||
+        !ds41_rocm_hc_rlens_pre_rmsnorm_f32(w->rlens_cur, w->rlens_inpL, w->rlens_x_pre, w->rlens_x_comb,
+                                            ln.ffn_norm, T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, w->stream) ||
+        !ds41_rocm_bf16_matmul_f32(w->rlens_logits, ln.ffn_gate_inp, w->rlens_cur,
+                                   T, DS41_ROUTED_EXPERTS_PER_LAYER, DS41_HIDDEN_SIZE, true, w->stream) ||
+        !ds41_rocm_router_sqrtsoftplus_topk(dst_ids_d, nullptr, w->rlens_logits, ln.exp_probs_b,
+                                            T, DS41_ROUTED_EXPERTS_PER_LAYER, pred_k,
+                                            DS41_EXPERT_WEIGHTS_SCALE, w->stream)) {
+        set_err(error, error_size, "rlens cross probe failed at L%u->L%u", layer, l_next);
+        return false;
+    }
+    if (ev_opt && hipEventRecord(ev_opt, w->stream) != hipSuccess) {
+        set_err(error, error_size, "rlens cross event record failed at L%u", layer);
+        return false;
+    }
+    return true;
+}
+
+static void score_rlens_screen(ds41_worker    *w,
+                               uint32_t        layer,
+                               uint32_t        T,
+                               uint32_t        probe,
+                               const uint16_t *pred_ids,
+                               uint32_t        pred_stride)
+{
+    static constexpr uint32_t kKs[4] = { 4u, 6u, 8u, 10u };
+    const uint32_t lg = (layer == 0u) ? 0u : ((layer < 10u) ? 1u : ((layer < 20u) ? 2u : ((layer < 30u) ? 3u : 4u)));
+
+    uint8_t true_mask[DS41_ROUTED_EXPERTS_PER_LAYER]{};
+    uint8_t true_miss[DS41_ROUTED_EXPERTS_PER_LAYER]{};
+    uint64_t n_true_all = 0u, n_true_miss = 0u;
+    for (uint32_t i = 0u; i < T * DS41_EXPERTS_PER_TOKEN; ++i) {
+        const uint16_t e = w->top6_ids_h[i];
+        if (e < DS41_ROUTED_EXPERTS_PER_LAYER && !true_mask[e]) {
+            true_mask[e] = 1u;
+            n_true_all++;
+            if (ergo_expert_cache_lookup(w->cache, static_cast<uint16_t>(layer), e) == ERGO_EXPERT_CACHE_NO_SLOT) {
+                true_miss[e] = 1u;
+                n_true_miss++;
+            }
+        }
+    }
+
+    for (uint32_t ki = 0u; ki < 4u; ++ki) {
+        const uint32_t K = kKs[ki];
+        uint8_t pred_mask[DS41_ROUTED_EXPERTS_PER_LAYER]{};
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t k = 0u; k < K && k < pred_stride; ++k) {
+                const uint16_t e = pred_ids[(size_t)t * pred_stride + k];
+                if (e < DS41_ROUTED_EXPERTS_PER_LAYER) pred_mask[e] = 1u;
+            }
+        }
+        RlensScreenBucket &bk = w->rlens_screen.b[probe][ki][lg];
+        bk.true_all += n_true_all;
+        bk.true_misses += n_true_miss;
+        for (uint32_t e = 0u; e < DS41_ROUTED_EXPERTS_PER_LAYER; ++e) {
+            if (!pred_mask[e]) continue;
+            if (true_mask[e]) bk.hit_all++;
+            if (ergo_expert_cache_lookup(w->cache, static_cast<uint16_t>(layer), static_cast<uint16_t>(e)) == ERGO_EXPERT_CACHE_NO_SLOT) {
+                bk.pred_misses++;
+                if (true_miss[e]) bk.hit_misses++;
+            }
+        }
+    }
+}
+
 /* ---- Core Layer-Major Chunk Forward Pass (handles both Decode T=1 and Prefill T>1) ---- */
 
 static bool run_moe_decode_layer(ds41_worker     *w,
@@ -718,20 +1025,88 @@ static bool run_moe_decode_layer(ds41_worker     *w,
         }
 
         if (!mzg2_idx.empty()) {
+            if (!poll_pf_ring(w, error, error_size)) {
+                ergo_expert_cache_abort(w->cache);
+                return false;
+            }
             const uint32_t nm = static_cast<uint32_t>(mzg2_idx.size());
             uint32_t rem_parts[DS41_EXPERTS_PER_TOKEN]{};
             uint32_t st_for_m[DS41_EXPERTS_PER_TOKEN]{};
-            for (uint32_t m = 0u; m < nm; ++m) {
-                const MissJob &mj = misses[mzg2_idx[m]];
-                st_for_m[m] = m % kStagingSlots;
-                rem_parts[m] = (mj.mzg2_span.mirror_fd >= 0 && mj.mzg2_span.split_bytes > 0u &&
-                                mj.mzg2_span.split_bytes < mj.mzg2_span.bytes) ? 2u : 1u;
-                if (!submit_miss_io(w, st_for_m[m], mj, m, error, error_size)) {
-                    ergo_expert_cache_abort(w->cache);
+            int32_t  pf_to_m[kPfStagingSlots];
+            for (uint32_t p = 0u; p < kPfStagingSlots; ++p) pf_to_m[p] = -1;
+            uint32_t done = 0u;
+            uint32_t next_dem_st = 0u;
+
+            auto launch_decode_miss_compute = [&](uint32_t m_idx, uint32_t st_idx) -> bool {
+                const MissJob &mj = misses[mzg2_idx[m_idx]];
+                if (!launch_decode_miss_unpack(w, layer, mj, st_idx, error, error_size)) {
                     return false;
                 }
+                const uint8_t *slot = w->expert_pool + static_cast<size_t>(mj.dst_slot) * DS41_EXPERT_TOTAL_BYTES;
+                const uint32_t k = mj.rank_or_idx;
+                if (!ds41_rocm_mxfp4_gate_up_swiglu_decode_f32(
+                        w->dec_inter_buf + (size_t)k * DS41_MOE_INTERMEDIATE_SIZE,
+                        slot + DS41_EXPERT_GATE_PACKED_OFF, slot + DS41_EXPERT_GATE_SCALE_OFF,
+                        slot + DS41_EXPERT_UP_PACKED_OFF,   slot + DS41_EXPERT_UP_SCALE_OFF,
+                        w->cur_f32, DS41_MOE_INTERMEDIATE_SIZE, DS41_HIDDEN_SIZE, DS41_SWIGLU_CLAMP, w->expert_stream) ||
+                    !ds41_rocm_mxfp4_down_decode_f32(
+                        w->moe_slots + (size_t)k * DS41_HIDDEN_SIZE,
+                        slot + DS41_EXPERT_DOWN_PACKED_OFF, slot + DS41_EXPERT_DOWN_SCALE_OFF,
+                        w->dec_inter_buf + (size_t)k * DS41_MOE_INTERMEDIATE_SIZE, DS41_HIDDEN_SIZE, DS41_MOE_INTERMEDIATE_SIZE, mj.weight, w->expert_stream)) {
+                    set_err(error, error_size, "decode miss compute launch failed at L%u", layer);
+                    return false;
+                }
+                return true;
+            };
+
+            for (uint32_t m = 0u; m < nm; ++m) {
+                const MissJob &mj = misses[mzg2_idx[m]];
+                uint32_t hit_p = kPfStagingSlots;
+                if (w->n_staging_alloc > kStagingSlots) {
+                    for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+                        if ((w->pf[p].ready || w->pf[p].in_flight) && !w->pf[p].discard &&
+                            w->pf[p].layer == layer && w->pf[p].expert_id == mj.expert_id) {
+                            hit_p = p;
+                            break;
+                        }
+                    }
+                }
+                if (hit_p < kPfStagingSlots) {
+                    if (stats) stats->rlens_hits++;
+                    st_for_m[m] = kStagingSlots + hit_p;
+                    if (w->pf[hit_p].ready) {
+                        w->pf[hit_p].ready = false;
+                        if (stats) stats->rlens_ready_hits++;
+                        if (!launch_decode_miss_compute(m, st_for_m[m])) {
+                            ergo_expert_cache_abort(w->cache);
+                            return false;
+                        }
+                        done++;
+                    } else {
+                        pf_to_m[hit_p] = static_cast<int32_t>(m);
+                    }
+                } else {
+                    const uint32_t dst = next_dem_st++ % kStagingSlots;
+                    st_for_m[m] = dst;
+                    rem_parts[m] = (mj.mzg2_span.mirror_fd >= 0 && mj.mzg2_span.split_bytes > 0u &&
+                                    mj.mzg2_span.split_bytes < mj.mzg2_span.bytes) ? 2u : 1u;
+                    if (!submit_miss_io(w, dst, mj, m, error, error_size)) {
+                        ergo_expert_cache_abort(w->cache);
+                        return false;
+                    }
+                }
             }
-            uint32_t done = 0u;
+
+            /* Discard unmatched prefetches belonging to this layer (never blocks!). */
+            if (w->n_staging_alloc > kStagingSlots) {
+                for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+                    if (w->pf[p].layer == layer && pf_to_m[p] < 0) {
+                        if (w->pf[p].ready) w->pf[p].ready = false;
+                        if (w->pf[p].in_flight) w->pf[p].discard = true;
+                    }
+                }
+            }
+
             k3_io_completion cqe[32];
             while (done < nm) {
                 uint16_t got = 0u;
@@ -747,30 +1122,47 @@ static bool run_moe_decode_layer(ds41_worker     *w,
                         set_err(error, error_size, "io_uring read error %d at L%u", cqe[ci].result, layer);
                         return false;
                     }
-                    const uint32_t m = static_cast<uint32_t>(cqe[ci].user_data >> 1);
-                    if (--rem_parts[m] == 0u) {
-                        const MissJob &mj = misses[mzg2_idx[m]];
-                        if (!launch_decode_miss_unpack(w, layer, mj, st_for_m[m], error, error_size)) {
-                            ergo_expert_cache_abort(w->cache);
-                            return false;
+                    if ((cqe[ci].user_data & kPfUserTagBit) != 0u) {
+                        const uint32_t p = static_cast<uint32_t>((cqe[ci].user_data & ~kPfUserTagBit) >> 1);
+                        if (p < kPfStagingSlots && w->pf[p].in_flight && --w->pf[p].rem_parts == 0u) {
+                            w->pf[p].in_flight = false;
+                            if (w->pf[p].discard) {
+                                w->pf[p].discard = false;
+                                w->pf[p].ready = false;
+                            } else if (pf_to_m[p] >= 0) {
+                                const uint32_t m = static_cast<uint32_t>(pf_to_m[p]);
+                                pf_to_m[p] = -1;
+                                if (!launch_decode_miss_compute(m, kStagingSlots + p)) {
+                                    ergo_expert_cache_abort(w->cache);
+                                    return false;
+                                }
+                                done++;
+                            } else {
+                                w->pf[p].ready = true;
+                            }
                         }
-                        const uint8_t *slot = w->expert_pool + static_cast<size_t>(mj.dst_slot) * DS41_EXPERT_TOTAL_BYTES;
-                        const uint32_t k = mj.rank_or_idx;
-                        if (!ds41_rocm_mxfp4_gate_up_swiglu_decode_f32(
-                                w->dec_inter_buf + (size_t)k * DS41_MOE_INTERMEDIATE_SIZE,
-                                slot + DS41_EXPERT_GATE_PACKED_OFF, slot + DS41_EXPERT_GATE_SCALE_OFF,
-                                slot + DS41_EXPERT_UP_PACKED_OFF,   slot + DS41_EXPERT_UP_SCALE_OFF,
-                                w->cur_f32, DS41_MOE_INTERMEDIATE_SIZE, DS41_HIDDEN_SIZE, DS41_SWIGLU_CLAMP, w->expert_stream) ||
-                            !ds41_rocm_mxfp4_down_decode_f32(
-                                w->moe_slots + (size_t)k * DS41_HIDDEN_SIZE,
-                                slot + DS41_EXPERT_DOWN_PACKED_OFF, slot + DS41_EXPERT_DOWN_SCALE_OFF,
-                                w->dec_inter_buf + (size_t)k * DS41_MOE_INTERMEDIATE_SIZE, DS41_HIDDEN_SIZE, DS41_MOE_INTERMEDIATE_SIZE, mj.weight, w->expert_stream)) {
-                            ergo_expert_cache_abort(w->cache);
-                            set_err(error, error_size, "decode miss compute launch failed at L%u", layer);
-                            return false;
+                    } else {
+                        const uint32_t m = static_cast<uint32_t>(cqe[ci].user_data >> 1);
+                        if (--rem_parts[m] == 0u) {
+                            if (!launch_decode_miss_compute(m, st_for_m[m])) {
+                                ergo_expert_cache_abort(w->cache);
+                                return false;
+                            }
+                            done++;
                         }
-                        done++;
                     }
+                }
+            }
+        } else if (w->n_staging_alloc > kStagingSlots) {
+            /* No MZG2 misses this layer: release any false-positive prefetches for this layer. */
+            if (!poll_pf_ring(w, error, error_size)) {
+                ergo_expert_cache_abort(w->cache);
+                return false;
+            }
+            for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+                if (w->pf[p].layer == layer) {
+                    if (w->pf[p].ready) w->pf[p].ready = false;
+                    if (w->pf[p].in_flight) w->pf[p].discard = true;
                 }
             }
         }
@@ -1123,12 +1515,387 @@ static bool run_moe_prefill_layer(ds41_worker     *w,
     return ergo_expert_cache_commit(w->cache, error, error_size);
 }
 
+static bool run_moe_verify_layer(ds41_worker     *w,
+                                 uint32_t         layer,
+                                 uint32_t         T,
+                                 ds41_step_stats *stats,
+                                 char            *error,
+                                 size_t           error_size)
+{
+    uint32_t e_count[DS41_ROUTED_EXPERTS_PER_LAYER]{};
+    for (uint32_t t = 0u; t < T; ++t) {
+        const uint16_t *ids = w->top6_ids_h + (size_t)t * DS41_EXPERTS_PER_TOKEN;
+        for (uint32_t k = 0u; k < DS41_EXPERTS_PER_TOKEN; ++k) {
+            e_count[ids[k]]++;
+        }
+    }
+
+    uint16_t uniq_eids[DS41_MAX_VERIFY_TOKENS * DS41_EXPERTS_PER_TOKEN];
+    uint32_t e_off[DS41_ROUTED_EXPERTS_PER_LAYER]{};
+    uint32_t e_cur[DS41_ROUTED_EXPERTS_PER_LAYER]{};
+    uint32_t off = 0u;
+    uint32_t n_uniq = 0u;
+    for (uint32_t e = 0u; e < DS41_ROUTED_EXPERTS_PER_LAYER; ++e) {
+        if (e_count[e] == 0u) continue;
+        e_off[e] = off;
+        e_cur[e] = off;
+        off += e_count[e];
+        uniq_eids[n_uniq++] = static_cast<uint16_t>(e);
+    }
+    if (stats) stats->unique_experts += n_uniq;
+
+    for (uint32_t t = 0u; t < T; ++t) {
+        const uint16_t *ids = w->top6_ids_h + (size_t)t * DS41_EXPERTS_PER_TOKEN;
+        const float    *wts = w->top6_w_h   + (size_t)t * DS41_EXPERTS_PER_TOKEN;
+        for (uint32_t k = 0u; k < DS41_EXPERTS_PER_TOKEN; ++k) {
+            const uint16_t e = ids[k];
+            const uint32_t pos = e_cur[e]++;
+            w->tok_idx_h[pos]  = t;
+            w->dst_slot_h[pos] = t * DS41_EXPERTS_PER_TOKEN + k;
+            w->wt_h[pos]       = wts[k];
+        }
+    }
+
+    ergo_expert_cache_access acc[DS41_MAX_VERIFY_TOKENS * DS41_EXPERTS_PER_TOKEN];
+    if (!ergo_expert_cache_plan(w->cache, static_cast<uint16_t>(layer),
+                                uniq_eids, static_cast<uint16_t>(n_uniq), acc, error, error_size)) {
+        return false;
+    }
+
+    std::vector<ds41_wmma_moe_item> hit_items;
+    hit_items.reserve(n_uniq);
+    std::vector<MissJob> misses;
+    misses.reserve(n_uniq);
+    uint32_t scr_cursor = 0u;
+
+    for (uint32_t ui = 0u; ui < n_uniq; ++ui) {
+        const uint16_t e = uniq_eids[ui];
+        if (acc[ui].hit) {
+            if (stats) stats->cache_hits++;
+            hit_items.push_back({ acc[ui].source_slot, e_count[e], e_off[e], e_off[e] });
+        } else {
+            if (stats) stats->cache_misses++;
+            MissJob mj{};
+            mj.expert_id = e;
+            mj.rank_or_idx = e;
+            mj.dst_slot = acc[ui].admit
+                ? acc[ui].destination_slot
+                : (w->total_cache_slots + (scr_cursor++ % kScratchExpertSlots));
+            if (w->mzg2 && !w->force_raw_gguf && ds41_mzg2_store_span(w->mzg2, layer, e, &mj.mzg2_span)) {
+                mj.use_mzg2 = true;
+                mj.lba_key = mj.mzg2_span.offset;
+                if (stats) stats->mzg2_misses++;
+            } else {
+                mj.use_mzg2 = false;
+                if (!ds41_resolve_expert_spans(&w->static_gguf, layer, e, &mj.raw_spans, error, error_size)) {
+                    ergo_expert_cache_abort(w->cache);
+                    return false;
+                }
+                mj.lba_key = mj.raw_spans.gate_offset;
+                if (stats) stats->raw_misses++;
+            }
+            misses.push_back(mj);
+        }
+    }
+
+    /* 1. Immediately enqueue ALL hit experts in bit-exact F32 verify kernels! */
+    if (!hit_items.empty()) {
+        if (!ds41_rocm_mxfp4_verify_f32_batch(w->dec_inter_buf, w->moe_slots, w->expert_pool,
+                                              w->cur_f32, w->tok_idx_d, w->dst_slot_d, w->wt_d,
+                                              hit_items.data(), static_cast<uint32_t>(hit_items.size()),
+                                              DS41_SWIGLU_CLAMP, w->expert_stream)) {
+            ergo_expert_cache_abort(w->cache);
+            set_err(error, error_size, "verify hit F32 batch launch failed at L%u", layer);
+            return false;
+        }
+    }
+
+    /* 2. Consume R-Lens prefetched misses + pipeline remaining misses via io_uring + MZG2 + F32 verify! */
+    if (!misses.empty()) {
+        if (!poll_pf_ring(w, error, error_size)) {
+            ergo_expert_cache_abort(w->cache);
+            return false;
+        }
+
+        struct ReadyVerify {
+            uint32_t st;
+            size_t   miss_i;
+        };
+        auto flush_verify_ready = [&](const std::vector<ReadyVerify> &rv) -> bool {
+            for (size_t base = 0u; base < rv.size(); base += DS41_MZG2_MAX_BATCH) {
+                const uint32_t cnt = static_cast<uint32_t>(
+                    (rv.size() - base > DS41_MZG2_MAX_BATCH) ? DS41_MZG2_MAX_BATCH : (rv.size() - base));
+                ds41_mzg2_batch_item bitems[DS41_MZG2_MAX_BATCH];
+                ds41_wmma_moe_item   vitems[DS41_MZG2_MAX_BATCH];
+                for (uint32_t bi = 0u; bi < cnt; ++bi) {
+                    const uint32_t st = rv[base + bi].st;
+                    const MissJob &mj = misses[rv[base + bi].miss_i];
+                    if (mj.dst_slot >= w->total_cache_slots) {
+                        const uint32_t scr = mj.dst_slot - w->total_cache_slots;
+                        if (w->scratch_ev_armed[scr]) {
+                            if (hipStreamWaitEvent(w->decode_stream, w->scratch_ev[scr], 0) != hipSuccess) {
+                                set_err(error, error_size, "hipStreamWaitEvent verify scratch_ev failed");
+                                return false;
+                            }
+                            w->scratch_ev_armed[scr] = false;
+                        }
+                    }
+                    const size_t err_idx = static_cast<size_t>(layer) * DS41_ROUTED_EXPERTS_PER_LAYER + mj.expert_id;
+                    w->mzg2_err_h[err_idx] = 0u;
+                    w->mzg2_dirty_err.push_back(err_idx);
+                    bitems[bi] = {
+                        layer, mj.expert_id,
+                        w->stage_host[st], w->stage_dev[st], mj.mzg2_span.bytes,
+                        w->expert_pool + static_cast<size_t>(mj.dst_slot) * DS41_EXPERT_TOTAL_BYTES,
+                        w->mzg2_err_d + err_idx
+                    };
+                    vitems[bi] = { mj.dst_slot, e_count[mj.expert_id], e_off[mj.expert_id], e_off[mj.expert_id] };
+                }
+                if (!ds41_mzg2_store_launch_batch(w->mzg2, bitems, cnt, w->decode_stream, error, error_size)) {
+                    return false;
+                }
+                for (uint32_t bi = 0u; bi < cnt; ++bi) {
+                    const uint32_t st = rv[base + bi].st;
+                    if (hipEventRecord(w->stage_ev[st], w->decode_stream) != hipSuccess) {
+                        set_err(error, error_size, "hipEventRecord verify stage_ev failed");
+                        return false;
+                    }
+                    w->stage_ev_armed[st] = true;
+                }
+                if (hipStreamWaitEvent(w->expert_stream, w->stage_ev[rv[base + cnt - 1u].st], 0) != hipSuccess) {
+                    set_err(error, error_size, "hipStreamWaitEvent verify decode->expert failed");
+                    return false;
+                }
+                if (!ds41_rocm_mxfp4_verify_f32_batch(w->dec_inter_buf, w->moe_slots, w->expert_pool,
+                                                      w->cur_f32, w->tok_idx_d, w->dst_slot_d, w->wt_d,
+                                                      vitems, cnt, DS41_SWIGLU_CLAMP, w->expert_stream)) {
+                    set_err(error, error_size, "verify miss F32 batch launch failed at L%u", layer);
+                    return false;
+                }
+                for (uint32_t bi = 0u; bi < cnt; ++bi) {
+                    if (vitems[bi].slot >= w->total_cache_slots) {
+                        const uint32_t scr = vitems[bi].slot - w->total_cache_slots;
+                        if (hipEventRecord(w->scratch_ev[scr], w->expert_stream) != hipSuccess) {
+                            set_err(error, error_size, "hipEventRecord verify scratch_ev failed");
+                            return false;
+                        }
+                        w->scratch_ev_armed[scr] = true;
+                    }
+                }
+            }
+            return true;
+        };
+
+        std::sort(misses.begin(), misses.end(), [](const MissJob &a, const MissJob &b) {
+            return a.lba_key < b.lba_key;
+        });
+
+        std::vector<ReadyVerify> pf_ready;
+        std::vector<size_t>      dem_list;
+        pf_ready.reserve(kPfStagingSlots);
+        dem_list.reserve(misses.size());
+        int32_t pf_to_miss[kPfStagingSlots];
+        for (uint32_t p = 0u; p < kPfStagingSlots; ++p) pf_to_miss[p] = -1;
+        uint32_t pf_inflight_cnt = 0u;
+
+        for (size_t mi = 0u; mi < misses.size(); ++mi) {
+            const MissJob &mj = misses[mi];
+            uint32_t hit_p = kPfStagingSlots;
+            if (mj.use_mzg2 && w->n_staging_alloc > kStagingSlots) {
+                for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+                    if ((w->pf[p].ready || w->pf[p].in_flight) && !w->pf[p].discard &&
+                        w->pf[p].layer == layer && w->pf[p].expert_id == mj.expert_id) {
+                        hit_p = p;
+                        break;
+                    }
+                }
+            }
+            if (hit_p < kPfStagingSlots) {
+                if (stats) stats->rlens_hits++;
+                if (w->pf[hit_p].ready) {
+                    w->pf[hit_p].ready = false;
+                    if (stats) stats->rlens_ready_hits++;
+                    pf_ready.push_back({ kStagingSlots + hit_p, mi });
+                } else {
+                    pf_to_miss[hit_p] = static_cast<int32_t>(mi);
+                    pf_inflight_cnt++;
+                }
+            } else {
+                dem_list.push_back(mi);
+            }
+        }
+
+        if (w->n_staging_alloc > kStagingSlots) {
+            for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+                if (w->pf[p].layer == layer && pf_to_miss[p] < 0) {
+                    if (w->pf[p].ready) w->pf[p].ready = false;
+                    if (w->pf[p].in_flight) w->pf[p].discard = true;
+                }
+            }
+        }
+
+        if (!pf_ready.empty()) {
+            if (!flush_verify_ready(pf_ready)) {
+                ergo_expert_cache_abort(w->cache);
+                return false;
+            }
+        }
+
+        const size_t n_dem = dem_list.size();
+        size_t next_sub = 0u;
+        size_t done_cnt = 0u;
+        const size_t need_done = n_dem + pf_inflight_cnt;
+        struct InFlight {
+            bool     active = false;
+            size_t   miss_i = 0u;
+            uint32_t rem_parts = 0u;
+        };
+        InFlight inflight[kStagingSlots];
+        uint32_t inflight_cnt = 0u;
+        std::vector<ReadyVerify> ready_batch;
+        ready_batch.reserve(kTotalStagingSlots);
+
+        while (done_cnt < need_done) {
+            while (next_sub < n_dem && inflight_cnt < kStagingSlots && misses[dem_list[next_sub]].use_mzg2) {
+                const size_t cur_mi = dem_list[next_sub];
+                bool slot_busy = false;
+                if (misses[cur_mi].dst_slot >= w->total_cache_slots) {
+                    for (uint32_t s = 0u; s < kStagingSlots; ++s) {
+                        if (inflight[s].active && misses[inflight[s].miss_i].dst_slot == misses[cur_mi].dst_slot) {
+                            slot_busy = true;
+                            break;
+                        }
+                    }
+                    for (uint32_t p = 0u; !slot_busy && p < kPfStagingSlots; ++p) {
+                        if (pf_to_miss[p] >= 0 && misses[pf_to_miss[p]].dst_slot == misses[cur_mi].dst_slot) {
+                            slot_busy = true;
+                            break;
+                        }
+                    }
+                }
+                if (slot_busy) break;
+
+                uint32_t st = kStagingSlots;
+                for (uint32_t s = 0u; s < kStagingSlots; ++s) {
+                    if (!inflight[s].active) { st = s; break; }
+                }
+                if (st == kStagingSlots) break;
+
+                const MissJob &mj = misses[cur_mi];
+                if (!submit_miss_io(w, st, mj, st, error, error_size)) {
+                    ergo_expert_cache_abort(w->cache);
+                    return false;
+                }
+                inflight[st].active = true;
+                inflight[st].miss_i = cur_mi;
+                inflight[st].rem_parts = (mj.mzg2_span.mirror_fd >= 0 && mj.mzg2_span.split_bytes > 0u &&
+                                          mj.mzg2_span.split_bytes < mj.mzg2_span.bytes) ? 2u : 1u;
+                inflight_cnt++;
+                next_sub++;
+            }
+
+            if (inflight_cnt > 0u || pf_inflight_cnt > 0u) {
+                k3_io_completion cqe[32];
+                uint16_t got = 0u;
+                const double t0 = now_ms();
+                if (!k3_io_uring_wait(w->ring, cqe, 32u, &got, error, error_size)) {
+                    ergo_expert_cache_abort(w->cache);
+                    return false;
+                }
+                if (stats) stats->io_wait_ms += (now_ms() - t0);
+
+                ready_batch.clear();
+                for (uint16_t ci = 0u; ci < got; ++ci) {
+                    if (cqe[ci].result < 0) {
+                        ergo_expert_cache_abort(w->cache);
+                        set_err(error, error_size, "verify io_uring read error %d at L%u", cqe[ci].result, layer);
+                        return false;
+                    }
+                    if ((cqe[ci].user_data & kPfUserTagBit) != 0u) {
+                        const uint32_t p = static_cast<uint32_t>((cqe[ci].user_data & ~kPfUserTagBit) >> 1);
+                        if (p < kPfStagingSlots && w->pf[p].in_flight && --w->pf[p].rem_parts == 0u) {
+                            w->pf[p].in_flight = false;
+                            if (w->pf[p].discard) {
+                                w->pf[p].discard = false;
+                                w->pf[p].ready = false;
+                            } else if (pf_to_miss[p] >= 0) {
+                                ready_batch.push_back({ kStagingSlots + p, static_cast<size_t>(pf_to_miss[p]) });
+                                pf_to_miss[p] = -1;
+                                pf_inflight_cnt--;
+                                done_cnt++;
+                            } else {
+                                w->pf[p].ready = true;
+                            }
+                        }
+                    } else {
+                        const uint32_t st = static_cast<uint32_t>(cqe[ci].user_data >> 1);
+                        if (--inflight[st].rem_parts == 0u) {
+                            ready_batch.push_back({ st, inflight[st].miss_i });
+                            inflight[st].active = false;
+                            inflight_cnt--;
+                            done_cnt++;
+                        }
+                    }
+                }
+                if (!ready_batch.empty()) {
+                    if (!flush_verify_ready(ready_batch)) {
+                        ergo_expert_cache_abort(w->cache);
+                        return false;
+                    }
+                }
+            } else if (next_sub < n_dem && !misses[dem_list[next_sub]].use_mzg2) {
+                const MissJob &mj = misses[dem_list[next_sub++]];
+                const uint32_t st = 0u;
+                const double t0 = now_ms();
+                if (!submit_miss_io(w, st, mj, 0u, error, error_size)) {
+                    ergo_expert_cache_abort(w->cache);
+                    return false;
+                }
+                if (stats) stats->io_wait_ms += (now_ms() - t0);
+                if (!launch_decode_miss_unpack(w, layer, mj, st, error, error_size)) {
+                    ergo_expert_cache_abort(w->cache);
+                    return false;
+                }
+                const ds41_wmma_moe_item one = {
+                    mj.dst_slot, e_count[mj.expert_id], e_off[mj.expert_id], e_off[mj.expert_id]
+                };
+                if (!ds41_rocm_mxfp4_verify_f32_batch(w->dec_inter_buf, w->moe_slots, w->expert_pool,
+                                                      w->cur_f32, w->tok_idx_d, w->dst_slot_d, w->wt_d,
+                                                      &one, 1u, DS41_SWIGLU_CLAMP, w->expert_stream)) {
+                    ergo_expert_cache_abort(w->cache);
+                    set_err(error, error_size, "verify raw miss F32 launch failed at L%u", layer);
+                    return false;
+                }
+                done_cnt++;
+            }
+        }
+    } else if (w->n_staging_alloc > kStagingSlots) {
+        if (!poll_pf_ring(w, error, error_size)) {
+            ergo_expert_cache_abort(w->cache);
+            return false;
+        }
+        for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+            if (w->pf[p].layer == layer) {
+                if (w->pf[p].ready) w->pf[p].ready = false;
+                if (w->pf[p].in_flight) w->pf[p].discard = true;
+            }
+        }
+    }
+
+    return ergo_expert_cache_commit(w->cache, error, error_size);
+}
+
 static bool step_chunk_internal(ds41_worker     *w,
                                 const uint32_t  *token_ids,
+                                const float     *image_embd_f32_opt,
                                 uint32_t         T,
                                 bool             tail_skip,
+                                bool             exact_verify,
                                 bool             compute_logits,
                                 float           *out_logits_f32_opt,
+                                uint32_t         feat_src_start,
+                                uint32_t         feat_dst_start,
+                                uint32_t         feat_n_tok,
                                 ds41_step_stats *stats,
                                 char            *error,
                                 size_t           error_size)
@@ -1145,23 +1912,56 @@ static bool step_chunk_internal(ds41_worker     *w,
 
     const double t_start = now_ms();
     const uint32_t pos0 = w->seq_pos;
+    const bool is_image_batch = (image_embd_f32_opt != nullptr);
     w->mzg2_dirty_err.clear();
 
-    /* 1. Start background Engram Shard 2 prefetch for L1 & L14 immediately! */
-    start_engram_prefetch(w, token_ids, pos0, T);
-
-    /* 2. Copy token IDs to mapped buffer & initialize 4-stream HC inpL + pre_mix=[1,0,0,0]. */
-    memcpy(w->tids_h, token_ids, T * sizeof(uint32_t));
-    int cur_buf = 0;
-    if (!ds41_rocm_embed_init_hc(w->inpL[cur_buf], w->pre_mix_cur, w->token_embd_bf16,
-                                 w->tids_d, T, DS41_HIDDEN_SIZE, w->stream)) {
+    /* 1. Start background Engram Shard 2 prefetch for L1 & L14 (skipped on image spans!). */
+    if (!is_image_batch) {
+        start_engram_prefetch(w, token_ids, pos0, T);
+    } else {
         w->engram_pf.join_if_active();
-        set_err(error, error_size, "embed_init_hc failed");
-        return false;
+        w->engram_pf.ready[0] = true;
+        w->engram_pf.ready[1] = true;
+        w->engram_pf.ok = true;
     }
 
-    /* Bounded prefill DLFU decay (advance epoch once per prefill chunk, capped at 64). */
-    if (T > 1u) {
+    /* Prefill never uses R-Lens; drain any lingering discarded prefetch CQEs before prefill. */
+    const bool rlens_step_ok = !is_image_batch && (T == 1u || exact_verify) && !tail_skip && (w->rlens_mode != DS41_RLENS_OFF);
+    if (!rlens_step_ok && w->n_staging_alloc > kStagingSlots) {
+        if (!drain_all_pf_io(w, error, error_size)) {
+            w->engram_pf.join_if_active();
+            return false;
+        }
+    }
+    if (w->rlens_mode == DS41_RLENS_SCREEN) {
+        w->rlens_screen.pending_valid = false;
+    }
+    const uint32_t rlens_k = (w->rlens_mode == DS41_RLENS_SCREEN) ? 10u : w->rlens_top_k;
+
+    /* 2. Initialize 4-stream HC inpL + pre_mix=[1,0,0,0] from token IDs or image F32 embeddings. */
+    int cur_buf = 0;
+    if (is_image_batch) {
+        if (hipMemcpyAsync(w->cur_f32, image_embd_f32_opt,
+                           static_cast<size_t>(T) * DS41_HIDDEN_SIZE * sizeof(float),
+                           hipMemcpyHostToDevice, w->stream) != hipSuccess ||
+            !ds41_rocm_embed_init_hc_f32(w->inpL[cur_buf], w->pre_mix_cur, w->cur_f32,
+                                         T, DS41_HIDDEN_SIZE, w->stream)) {
+            set_err(error, error_size, "embed_init_hc_f32 failed for image span");
+            return false;
+        }
+    } else {
+        memcpy(w->tids_h, token_ids, T * sizeof(uint32_t));
+        if (!ds41_rocm_embed_init_hc(w->inpL[cur_buf], w->pre_mix_cur, w->token_embd_bf16,
+                                     w->tids_d, T, DS41_HIDDEN_SIZE, w->stream)) {
+            w->engram_pf.join_if_active();
+            set_err(error, error_size, "embed_init_hc failed");
+            return false;
+        }
+    }
+
+    /* Bounded prefill DLFU decay (advance epoch once per prefill chunk, capped at 64).
+     * Exact verify uses ergo_expert_cache_plan() per layer, so skip prefill epoch advance! */
+    if (T > 1u && !exact_verify) {
         ergo_expert_cache_advance_prefill_epoch(w->cache, (T > 64u) ? 64u : T);
     }
 
@@ -1174,9 +1974,21 @@ static bool step_chunk_internal(ds41_worker     *w,
         const uint32_t ratio = ds41_layer_compress_ratio(l);
         const bool is_yarn = (ratio > 0u);
 
-        /* ---- Optional Engram before block (layers 1 & 14) ---- */
+        /* ---- Optional DSpark target feature capture (L37/38/39 layer inputs, hc_mean) ---- */
+        if (w->capture_dspark_features && w->dspark_feat_d != nullptr && !tail_skip &&
+            feat_n_tok > 0u && l >= 37u && l < 40u) {
+            if (!ds41_rocm_hc_mean_extract_f32(w->dspark_feat_d, w->inpL[cur_buf],
+                                               feat_src_start, feat_dst_start, feat_n_tok,
+                                               l - 37u, DS41_HIDDEN_SIZE, w->stream)) {
+                w->engram_pf.join_if_active();
+                set_err(error, error_size, "hc_mean_extract failed at L%u", l);
+                return false;
+            }
+        }
+
+        /* ---- Optional Engram before block (layers 1 & 14; skipped on image spans!) ---- */
         const int32_t eg = ds41_layer_engram_index(l);
-        if (eg >= 0 && !w->disable_engram) {
+        if (eg >= 0 && !w->disable_engram && !is_image_batch) {
             if (!wait_engram_prefetch(w, static_cast<uint32_t>(eg),
                                       stats ? &stats->engram_wait_ms : nullptr, error, error_size)) {
                 w->engram_pf.join_if_active();
@@ -1198,8 +2010,32 @@ static bool step_chunk_internal(ds41_worker     *w,
         /* ---- Attention HC Mix (produces attn_pre for THIS layer's FFN) + Collapse with incoming pre_mix_cur ---- */
         if (!ds41_rocm_hc_mix(w->attn_pre, w->hc_post_w, w->hc_comb, w->hc_norm, w->hc_mixes,
                               w->inpL[cur_buf], lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
-                              T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, DS41_HC_EPS, DS41_HC_SINKHORN_ITERS, w->stream) ||
-            !ds41_rocm_hc_pre(w->cur_f32, w->inpL[cur_buf], w->pre_mix_cur, T, DS41_HIDDEN_SIZE, w->stream) ||
+                              T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, DS41_HC_EPS, DS41_HC_SINKHORN_ITERS, w->stream)) {
+            w->engram_pf.join_if_active();
+            set_err(error, error_size, "attn HC mix failed at L%u", l);
+            return false;
+        }
+
+        /* ---- Optional Same-Layer Pre-Attention R-Lens (Delta=0.5, strictly read-only!) ---- */
+        const bool do_rlens_same = rlens_step_ok &&
+            (w->rlens_mode == DS41_RLENS_SCREEN ||
+             (l >= w->rlens_min_layer && w->mzg2 && !w->force_raw_gguf));
+        if (do_rlens_same) {
+            if (!ds41_rocm_hc_rlens_pre_rmsnorm_f32(w->rlens_cur, w->inpL[cur_buf], w->attn_pre, w->hc_comb,
+                                                    lw.ffn_norm, T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, w->stream) ||
+                !ds41_rocm_bf16_matmul_f32(w->rlens_logits, lw.ffn_gate_inp, w->rlens_cur,
+                                           T, DS41_ROUTED_EXPERTS_PER_LAYER, DS41_HIDDEN_SIZE, true, w->stream) ||
+                !ds41_rocm_router_sqrtsoftplus_topk(w->rlens_ids_d, nullptr, w->rlens_logits, lw.exp_probs_b,
+                                                    T, DS41_ROUTED_EXPERTS_PER_LAYER, rlens_k,
+                                                    DS41_EXPERT_WEIGHTS_SCALE, w->stream) ||
+                hipEventRecord(w->rlens_ready_ev, w->stream) != hipSuccess) {
+                w->engram_pf.join_if_active();
+                set_err(error, error_size, "rlens Delta=0.5 launch failed at L%u", l);
+                return false;
+            }
+        }
+
+        if (!ds41_rocm_hc_pre(w->cur_f32, w->inpL[cur_buf], w->pre_mix_cur, T, DS41_HIDDEN_SIZE, w->stream) ||
             !ds41_rocm_rmsnorm_f32(w->cur_f32, w->cur_f32, lw.attn_norm, T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, w->stream)) {
             w->engram_pf.join_if_active();
             set_err(error, error_size, "attn HC/norm failed at L%u", l);
@@ -1229,8 +2065,28 @@ static bool step_chunk_internal(ds41_worker     *w,
             }
             if (ratio == 2u) {
                 if (!ds41_rocm_bf16_matmul_f32(w->state_score, lw.attn_comp_wgate, w->cur_f32,
-                                               T, DS41_ATTN_HEAD_DIM, DS41_HIDDEN_SIZE, false, w->stream) ||
-                    !ds41_rocm_compress_ratio2(w->comp_kv[kv_slot], w->latent_pre, w->emit_pos_d,
+                                               T, DS41_ATTN_HEAD_DIM, DS41_HIDDEN_SIZE, false, w->stream)) {
+                    w->engram_pf.join_if_active();
+                    set_err(error, error_size, "comp_wgate failed at L%u", l);
+                    return false;
+                }
+                if (exact_verify) {
+                    const size_t one_row_b = DS41_ATTN_HEAD_DIM * sizeof(float);
+                    const size_t t_rows_b  = (size_t)T * one_row_b;
+                    if (hipMemcpyAsync(w->pre_verify_carry_kv[kv_slot], w->carry_kv[kv_slot],
+                                       one_row_b, hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+                        hipMemcpyAsync(w->pre_verify_carry_score[kv_slot], w->carry_score[kv_slot],
+                                       one_row_b, hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+                        hipMemcpyAsync(w->verify_state_kv[kv_slot], w->state_kv,
+                                       t_rows_b, hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+                        hipMemcpyAsync(w->verify_state_score[kv_slot], w->state_score,
+                                       t_rows_b, hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+                        w->engram_pf.join_if_active();
+                        set_err(error, error_size, "verify carry snapshot failed at L%u", l);
+                        return false;
+                    }
+                }
+                if (!ds41_rocm_compress_ratio2(w->comp_kv[kv_slot], w->latent_pre, w->emit_pos_d,
                                                w->carry_kv[kv_slot], w->carry_score[kv_slot],
                                                w->state_kv, w->state_score, lw.attn_comp_norm,
                                                pos0, T, DS41_RMS_NORM_EPS, w->compact_kv, w->stream)) {
@@ -1401,10 +2257,11 @@ static bool step_chunk_internal(ds41_worker     *w,
             return false;
         }
 
-        /* ---- MoE Router (exact F32 sqrtsoftplus top-6) + Shared Expert (overlapped!) ---- */
+        /* ---- MoE Router (exact F32 sqrtsoftplus top-6; exp_probs_b_vl on image spans!) + Shared Expert ---- */
+        const float *router_bias = (is_image_batch && lw.exp_probs_b_vl) ? lw.exp_probs_b_vl : lw.exp_probs_b;
         if (!ds41_rocm_bf16_matmul_f32(w->router_logits, lw.ffn_gate_inp, w->cur_f32,
                                        T, DS41_ROUTED_EXPERTS_PER_LAYER, DS41_HIDDEN_SIZE, true, w->stream) ||
-            !ds41_rocm_router_sqrtsoftplus_topk(w->top6_ids_d, w->top6_w_d, w->router_logits, lw.exp_probs_b,
+            !ds41_rocm_router_sqrtsoftplus_topk(w->top6_ids_d, w->top6_w_d, w->router_logits, router_bias,
                                                 T, DS41_ROUTED_EXPERTS_PER_LAYER, DS41_EXPERTS_PER_TOKEN,
                                                 DS41_EXPERT_WEIGHTS_SCALE, w->stream) ||
             hipEventRecord(w->route_ready_ev, w->stream) != hipSuccess ||
@@ -1416,10 +2273,10 @@ static bool step_chunk_internal(ds41_worker     *w,
         }
 
         /* Enqueue Shared Expert on main stream while waiting for router event! */
-        const bool sh_gu_ok = (T == 1u)
-            ? ds41_rocm_q8_0_gate_up_swiglu_decode_f32(w->sh_gate, lw.ffn_gate_shexp, lw.ffn_up_shexp,
-                                                       w->cur_f32, DS41_MOE_INTERMEDIATE_SIZE, DS41_HIDDEN_SIZE,
-                                                       DS41_SWIGLU_CLAMP, w->stream)
+        const bool sh_gu_ok = (T <= DS41_MAX_VERIFY_TOKENS)
+            ? ds41_rocm_q8_0_gate_up_swiglu_f32(w->sh_gate, lw.ffn_gate_shexp, lw.ffn_up_shexp,
+                                                w->cur_f32, T, DS41_MOE_INTERMEDIATE_SIZE, DS41_HIDDEN_SIZE,
+                                                DS41_SWIGLU_CLAMP, w->stream)
             : (ds41_rocm_q8_0_matmul_f32(w->sh_gate, lw.ffn_gate_shexp, w->cur_f32,
                                          T, DS41_MOE_INTERMEDIATE_SIZE, DS41_HIDDEN_SIZE, w->stream) &&
                ds41_rocm_q8_0_matmul_f32(w->sh_up, lw.ffn_up_shexp, w->cur_f32,
@@ -1434,6 +2291,33 @@ static bool step_chunk_internal(ds41_worker     *w,
             return false;
         }
 
+        /* Optional Cross-Layer R-Lens (Delta=1.0+shared) enqueued right after sh_out on main stream! */
+        const bool do_rlens_cross = rlens_step_ok &&
+            w->rlens_mode == DS41_RLENS_CROSS_LAYER &&
+            w->mzg2 && !w->force_raw_gguf &&
+            (l + 1u < DS41_LAYER_COUNT) && (l + 1u >= w->rlens_min_layer);
+        if (do_rlens_cross) {
+            if (!launch_rlens_cross_probe(w, l, cur_buf, true, T, rlens_k, w->rlens_x_ids_d,
+                                          w->rlens_x_ready_ev, error, error_size)) {
+                w->engram_pf.join_if_active();
+                return false;
+            }
+        }
+
+        /* While GPU executes attention + indexer + true router + shared expert, sync Delta=0.5 R-Lens
+         * (recorded BEFORE attention!) and submit NVMe prefetch reads into dedicated pf staging slots! */
+        if (do_rlens_same && w->rlens_mode >= DS41_RLENS_SAME_LAYER) {
+            if (hipEventSynchronize(w->rlens_ready_ev) != hipSuccess) {
+                w->engram_pf.join_if_active();
+                set_err(error, error_size, "rlens_ready_ev sync failed at L%u", l);
+                return false;
+            }
+            if (!submit_rlens_prefetch(w, l, T, w->rlens_ids_h, rlens_k, stats, error, error_size)) {
+                w->engram_pf.join_if_active();
+                return false;
+            }
+        }
+
         const double tr0 = now_ms();
         if (hipEventSynchronize(w->route_ready_ev) != hipSuccess) {
             w->engram_pf.join_if_active();
@@ -1442,12 +2326,58 @@ static bool step_chunk_internal(ds41_worker     *w,
         }
         if (stats) stats->router_sync_ms += (now_ms() - tr0);
 
+        /* Diagnostic screening: score Delta=0.5 & previous layer's Delta=1.0 / Delta=1.0+sh BEFORE cache plan! */
+        if (rlens_step_ok && w->rlens_mode == DS41_RLENS_SCREEN) {
+            score_rlens_screen(w, l, T, 0u, w->rlens_ids_h, rlens_k);
+            if (w->rlens_screen.pending_valid && w->rlens_screen.pending_layer == l) {
+                score_rlens_screen(w, l, T, 1u, w->rlens_screen.pending_d10, rlens_k);
+                score_rlens_screen(w, l, T, 2u, w->rlens_screen.pending_d10s, rlens_k);
+            }
+            w->rlens_screen.pending_valid = false;
+            if (l + 1u < DS41_LAYER_COUNT) {
+                if (!launch_rlens_cross_probe(w, l, cur_buf, false, T, rlens_k, w->rlens_x_ids_d,
+                                              w->rlens_x_ready_ev, error, error_size) ||
+                    hipEventSynchronize(w->rlens_x_ready_ev) != hipSuccess) {
+                    w->engram_pf.join_if_active();
+                    set_err(error, error_size, "screen Delta=1.0 probe failed at L%u", l);
+                    return false;
+                }
+                memcpy(w->rlens_screen.pending_d10, w->rlens_x_ids_h, (size_t)T * rlens_k * sizeof(uint16_t));
+                if (!launch_rlens_cross_probe(w, l, cur_buf, true, T, rlens_k, w->rlens_x_ids_d,
+                                              w->rlens_x_ready_ev, error, error_size) ||
+                    hipEventSynchronize(w->rlens_x_ready_ev) != hipSuccess) {
+                    w->engram_pf.join_if_active();
+                    set_err(error, error_size, "screen Delta=1.0+sh probe failed at L%u", l);
+                    return false;
+                }
+                memcpy(w->rlens_screen.pending_d10s, w->rlens_x_ids_h, (size_t)T * rlens_k * sizeof(uint16_t));
+                w->rlens_screen.pending_valid = true;
+                w->rlens_screen.pending_layer = l + 1u;
+            }
+        }
+
         const bool moe_ok = (T == 1u)
             ? run_moe_decode_layer(w, l, stats, error, error_size)
-            : run_moe_prefill_layer(w, l, T, stats, error, error_size);
+            : (exact_verify
+                ? run_moe_verify_layer(w, l, T, stats, error, error_size)
+                : run_moe_prefill_layer(w, l, T, stats, error, error_size));
         if (!moe_ok) {
             w->engram_pf.join_if_active();
             return false;
+        }
+
+        /* After layer l's demand misses are done, submit cross-layer (L+1) R-Lens prefetches so NVMe
+         * overlaps layer l's GPU MoE compute + layer L+1's attention without delaying layer l! */
+        if (do_rlens_cross) {
+            if (hipEventSynchronize(w->rlens_x_ready_ev) != hipSuccess) {
+                w->engram_pf.join_if_active();
+                set_err(error, error_size, "rlens_x_ready_ev sync failed at L%u", l);
+                return false;
+            }
+            if (!submit_rlens_prefetch(w, l + 1u, T, w->rlens_x_ids_h, rlens_k, stats, error, error_size)) {
+                w->engram_pf.join_if_active();
+                return false;
+            }
         }
 
         if (hipEventRecord(w->expert_done_ev, w->expert_stream) != hipSuccess ||
@@ -1482,16 +2412,17 @@ static bool step_chunk_internal(ds41_worker     *w,
 
     w->engram_pf.join_if_active();
 
-    /* ---- Output Head (last token collapsed by layer 39's unused pre_mix_cur!) ---- */
+    /* ---- Output Head (all T tokens when exact_verify, else last token only) ---- */
     if (!tail_skip && compute_logits) {
-        const float *last_inpL = w->inpL[cur_buf] + (size_t)(T - 1u) * DS41_HC_DIM;
-        const float *last_pre  = w->pre_mix_cur   + (size_t)(T - 1u) * DS41_HC_MULT;
-        if (!ds41_rocm_hc_pre(w->cur_f32, last_inpL, last_pre, 1u, DS41_HIDDEN_SIZE, w->stream) ||
-            !ds41_rocm_rmsnorm_f32(w->cur_f32, w->cur_f32, w->output_norm_f32, 1u, DS41_HIDDEN_SIZE,
+        const uint32_t out_n = exact_verify ? T : 1u;
+        const float *out_inpL = exact_verify ? w->inpL[cur_buf] : (w->inpL[cur_buf] + (size_t)(T - 1u) * DS41_HC_DIM);
+        const float *out_pre  = exact_verify ? w->pre_mix_cur   : (w->pre_mix_cur   + (size_t)(T - 1u) * DS41_HC_MULT);
+        if (!ds41_rocm_hc_pre(w->cur_f32, out_inpL, out_pre, out_n, DS41_HIDDEN_SIZE, w->stream) ||
+            !ds41_rocm_rmsnorm_f32(w->cur_f32, w->cur_f32, w->output_norm_f32, out_n, DS41_HIDDEN_SIZE,
                                    DS41_RMS_NORM_EPS, w->stream) ||
             !ds41_rocm_bf16_matmul_f32(w->logits_d, w->output_bf16, w->cur_f32,
-                                       1u, DS41_VOCAB_SIZE, DS41_HIDDEN_SIZE, true, w->stream) ||
-            !ds41_rocm_argmax_f32(w->argmax_id_d, w->argmax_val_d, w->logits_d, DS41_VOCAB_SIZE, w->stream)) {
+                                       out_n, DS41_VOCAB_SIZE, DS41_HIDDEN_SIZE, true, w->stream) ||
+            !ds41_rocm_argmax_batch_f32(w->argmax_id_d, w->argmax_val_d, w->logits_d, out_n, DS41_VOCAB_SIZE, w->stream)) {
             set_err(error, error_size, "output head failed");
             return false;
         }
@@ -1500,14 +2431,15 @@ static bool step_chunk_internal(ds41_worker     *w,
             return false;
         }
         if (out_logits_f32_opt) {
-            if (hipMemcpy(out_logits_f32_opt, w->logits_d, DS41_VOCAB_SIZE * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+            if (hipMemcpy(out_logits_f32_opt, w->logits_d,
+                          (size_t)out_n * DS41_VOCAB_SIZE * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
                 set_err(error, error_size, "logits D2H failed");
                 return false;
             }
         }
         if (stats) {
-            stats->next_token_id = *w->argmax_id_h;
-            stats->next_token_logit = *w->argmax_val_h;
+            stats->next_token_id = w->argmax_id_h[out_n - 1u];
+            stats->next_token_logit = w->argmax_val_h[out_n - 1u];
         }
     } else {
         if (hipStreamSynchronize(w->stream) != hipSuccess) {
@@ -1527,13 +2459,24 @@ static bool step_chunk_internal(ds41_worker     *w,
         }
     }
 
-    /* Commit sequence position & token history. */
-    w->token_history.insert(w->token_history.end(), token_ids, token_ids + T);
+    /* Commit sequence position & token history (UINT32_MAX at image spans -> Engram pad_id!). */
+    if (is_image_batch) {
+        w->token_history.insert(w->token_history.end(), T, UINT32_MAX);
+    } else {
+        w->token_history.insert(w->token_history.end(), token_ids, token_ids + T);
+    }
     w->seq_pos += T;
     if (tail_skip) {
         for (uint32_t l = DS41_YOCO_TAIL_FIRST + 1u; l < DS41_LAYER_COUNT; ++l) {
             w->raw_valid_from[l] = w->seq_pos;
         }
+    }
+    if (exact_verify) {
+        w->verify_pos0 = pos0;
+        w->verify_B = T;
+        w->verify_rollback_valid = true;
+    } else {
+        w->verify_rollback_valid = false;
     }
 
     if (stats) stats->total_ms += (now_ms() - t_start);
@@ -1568,6 +2511,11 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     w->enable_yoco_tail_skip = cfg->enable_yoco_tail_skip;
     w->force_raw_gguf = cfg->force_raw_gguf;
     w->disable_engram = cfg->disable_engram;
+    w->rlens_mode = cfg->rlens_mode;
+    w->rlens_top_k = cfg->rlens_top_k ? cfg->rlens_top_k : DS41_EXPERTS_PER_TOKEN;
+    if (w->rlens_top_k > kRlensMaxK) w->rlens_top_k = kRlensMaxK;
+    w->rlens_min_layer = cfg->rlens_min_layer;
+    w->n_staging_alloc = (w->rlens_mode >= DS41_RLENS_SAME_LAYER) ? kTotalStagingSlots : kStagingSlots;
 
     /* 1. Open and validate static GGUF (or Shard 1). */
     if (!nc5f_gguf_open_path(&w->static_gguf, cfg->static_gguf_path, error, error_size)) {
@@ -1639,9 +2587,18 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
         ds41_worker_destroy(w);
         return false;
     }
-    for (uint32_t s = 0u; s < kStagingSlots; ++s) {
+    for (uint32_t s = 0u; s < w->n_staging_alloc; ++s) {
         if (hipEventCreateWithFlags(&w->stage_ev[s], hipEventDisableTiming) != hipSuccess) {
             set_err(error, error_size, "stage_ev creation failed");
+            ds41_worker_destroy(w);
+            return false;
+        }
+    }
+    if (w->rlens_mode != DS41_RLENS_OFF) {
+        if (hipEventCreateWithFlags(&w->rlens_ready_ev, hipEventDisableTiming) != hipSuccess ||
+            ((w->rlens_mode == DS41_RLENS_SCREEN || w->rlens_mode == DS41_RLENS_CROSS_LAYER) &&
+             hipEventCreateWithFlags(&w->rlens_x_ready_ev, hipEventDisableTiming) != hipSuccess)) {
+            set_err(error, error_size, "rlens event creation failed");
             ds41_worker_destroy(w);
             return false;
         }
@@ -1680,8 +2637,8 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     const uint64_t mzg2_max = w->mzg2 ? align_up(ds41_mzg2_store_max_block_bytes(w->mzg2), 4096u) : 0u;
     const uint64_t raw_max = align_up(3u * DS41_EXPERT_MAT_RAW_BYTES, 4096u);
     w->stage_slot_bytes = (mzg2_max > raw_max) ? mzg2_max : raw_max;
-    struct iovec iovs[kStagingSlots * 2u];
-    for (uint32_t s = 0u; s < kStagingSlots; ++s) {
+    struct iovec iovs[kTotalStagingSlots * 2u];
+    for (uint32_t s = 0u; s < w->n_staging_alloc; ++s) {
         if (hipHostMalloc(&w->stage_host[s], static_cast<size_t>(w->stage_slot_bytes), hipHostMallocMapped) != hipSuccess ||
             hipHostGetDevicePointer(&w->stage_dev[s], w->stage_host[s], 0) != hipSuccess) {
             set_err(error, error_size, "staging buffer alloc failed");
@@ -1691,7 +2648,7 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
         iovs[s * 2u + 0u] = { w->stage_host[s], static_cast<size_t>(w->stage_slot_bytes) };
         iovs[s * 2u + 1u] = { w->stage_host[s], static_cast<size_t>(w->stage_slot_bytes) };
     }
-    if (!k3_io_uring_create(&w->ring, iovs, kStagingSlots * 2u, error, error_size)) {
+    if (!k3_io_uring_create(&w->ring, iovs, static_cast<uint16_t>(w->n_staging_alloc * 2u), error, error_size)) {
         ds41_worker_destroy(w);
         return false;
     }
@@ -1718,8 +2675,12 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
         }
     }
     for (uint32_t s = 0u; s < 3u; ++s) {
-        if (hipMalloc(&w->carry_kv[s],    DS41_ATTN_HEAD_DIM * sizeof(float)) != hipSuccess ||
-            hipMalloc(&w->carry_score[s], DS41_ATTN_HEAD_DIM * sizeof(float)) != hipSuccess) {
+        if (hipMalloc(&w->carry_kv[s],              DS41_ATTN_HEAD_DIM * sizeof(float)) != hipSuccess ||
+            hipMalloc(&w->carry_score[s],           DS41_ATTN_HEAD_DIM * sizeof(float)) != hipSuccess ||
+            hipMalloc(&w->pre_verify_carry_kv[s],   DS41_ATTN_HEAD_DIM * sizeof(float)) != hipSuccess ||
+            hipMalloc(&w->pre_verify_carry_score[s],DS41_ATTN_HEAD_DIM * sizeof(float)) != hipSuccess ||
+            hipMalloc(&w->verify_state_kv[s],       DS41_MAX_VERIFY_TOKENS * DS41_ATTN_HEAD_DIM * sizeof(float)) != hipSuccess ||
+            hipMalloc(&w->verify_state_score[s],    DS41_MAX_VERIFY_TOKENS * DS41_ATTN_HEAD_DIM * sizeof(float)) != hipSuccess) {
             set_err(error, error_size, "carry buffer alloc failed");
             ds41_worker_destroy(w);
             return false;
@@ -1774,10 +2735,10 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     ok = ok && alloc_d(&w->sh_gate,        cc * DS41_MOE_INTERMEDIATE_SIZE * sizeof(float));
     ok = ok && alloc_d(&w->sh_up,          cc * DS41_MOE_INTERMEDIATE_SIZE * sizeof(float));
     ok = ok && alloc_d(&w->sh_out,         cc * DS41_HIDDEN_SIZE * sizeof(float));
-    ok = ok && alloc_d(&w->dec_inter_buf, DS41_EXPERTS_PER_TOKEN * DS41_MOE_INTERMEDIATE_SIZE * sizeof(float));
+    ok = ok && alloc_d(&w->dec_inter_buf,  DS41_MAX_VERIFY_TOKENS * DS41_EXPERTS_PER_TOKEN * DS41_MOE_INTERMEDIATE_SIZE * sizeof(float));
     ok = ok && alloc_d(&w->moe_slots,      cc_assign * DS41_HIDDEN_SIZE * sizeof(float));
     ok = ok && alloc_d(&w->inter_bf16,     cc_assign * DS41_MOE_INTERMEDIATE_SIZE * sizeof(uint16_t));
-    ok = ok && alloc_d(&w->logits_d,       DS41_VOCAB_SIZE * sizeof(float));
+    ok = ok && alloc_d(&w->logits_d,       DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE * sizeof(float));
 
     ok = ok && alloc_m(&w->mzg2_err_h,   &w->mzg2_err_d,   DS41_LAYER_COUNT * DS41_ROUTED_EXPERTS_PER_LAYER * sizeof(uint32_t));
     ok = ok && alloc_m(&w->tids_h,       &w->tids_d,       cc * sizeof(uint32_t));
@@ -1786,11 +2747,25 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     ok = ok && alloc_m(&w->tok_idx_h,    &w->tok_idx_d,    cc_assign * sizeof(uint32_t));
     ok = ok && alloc_m(&w->dst_slot_h,   &w->dst_slot_d,   cc_assign * sizeof(uint32_t));
     ok = ok && alloc_m(&w->wt_h,         &w->wt_d,         cc_assign * sizeof(float));
-    ok = ok && alloc_m(&w->argmax_id_h,  &w->argmax_id_d,  sizeof(uint32_t));
-    ok = ok && alloc_m(&w->argmax_val_h, &w->argmax_val_d, sizeof(float));
+    ok = ok && alloc_m(&w->argmax_id_h,  &w->argmax_id_d,  DS41_MAX_VERIFY_TOKENS * sizeof(uint32_t));
+    ok = ok && alloc_m(&w->argmax_val_h, &w->argmax_val_d, DS41_MAX_VERIFY_TOKENS * sizeof(float));
     for (uint32_t eg = 0u; eg < DS41_ENGRAM_LAYER_COUNT; ++eg) {
         ok = ok && alloc_m(&w->engram_q8_h[eg], &w->engram_q8_d[eg],
                            cc * DS41_ENGRAM_COLS_PER_LAYER * DS41_ENGRAM_ROW_BYTES);
+    }
+    if (w->rlens_mode != DS41_RLENS_OFF) {
+        ok = ok && alloc_d(&w->rlens_cur,    DS41_MAX_VERIFY_TOKENS * DS41_HIDDEN_SIZE * sizeof(float));
+        ok = ok && alloc_d(&w->rlens_logits, DS41_MAX_VERIFY_TOKENS * DS41_ROUTED_EXPERTS_PER_LAYER * sizeof(float));
+        ok = ok && alloc_m(&w->rlens_ids_h,  &w->rlens_ids_d, DS41_MAX_VERIFY_TOKENS * kRlensMaxK * sizeof(uint16_t));
+        if (w->rlens_mode == DS41_RLENS_SCREEN || w->rlens_mode == DS41_RLENS_CROSS_LAYER) {
+            ok = ok && alloc_d(&w->rlens_inpL,    DS41_MAX_VERIFY_TOKENS * DS41_HC_DIM * sizeof(float));
+            ok = ok && alloc_d(&w->rlens_x_pre,   DS41_MAX_VERIFY_TOKENS * DS41_HC_MULT * sizeof(float));
+            ok = ok && alloc_d(&w->rlens_x_post,  DS41_MAX_VERIFY_TOKENS * DS41_HC_MULT * sizeof(float));
+            ok = ok && alloc_d(&w->rlens_x_comb,  DS41_MAX_VERIFY_TOKENS * 16u * sizeof(float));
+            ok = ok && alloc_d(&w->rlens_x_norm,  DS41_MAX_VERIFY_TOKENS * DS41_HC_DIM * sizeof(float));
+            ok = ok && alloc_d(&w->rlens_x_mixes, DS41_MAX_VERIFY_TOKENS * DS41_HC_MIX_DIM * sizeof(float));
+            ok = ok && alloc_m(&w->rlens_x_ids_h, &w->rlens_x_ids_d, DS41_MAX_VERIFY_TOKENS * kRlensMaxK * sizeof(uint16_t));
+        }
     }
 
     if (!ok) {
@@ -1809,8 +2784,10 @@ extern "C" void ds41_worker_destroy(ds41_worker *w)
 {
     if (!w) return;
     w->engram_pf.join_if_active();
+    (void)drain_all_pf_io(w, nullptr, 0u);
     if (w->stream) (void)hipStreamSynchronize(w->stream);
     if (w->expert_stream) (void)hipStreamSynchronize(w->expert_stream);
+    if (w->decode_stream) (void)hipStreamSynchronize(w->decode_stream);
 
     if (w->ring) k3_io_uring_destroy(w->ring);
     if (w->cache) ergo_expert_cache_destroy(w->cache);
@@ -1824,16 +2801,27 @@ extern "C" void ds41_worker_destroy(ds41_worker *w)
 
     free_d(w->static_arena);
     free_d(w->expert_pool);
-    for (uint32_t s = 0u; s < kStagingSlots; ++s) {
+    for (uint32_t s = 0u; s < kTotalStagingSlots; ++s) {
         free_h(w->stage_host[s]);
         if (w->stage_ev[s]) (void)hipEventDestroy(w->stage_ev[s]);
     }
+    if (w->rlens_ready_ev) (void)hipEventDestroy(w->rlens_ready_ev);
+    if (w->rlens_x_ready_ev) (void)hipEventDestroy(w->rlens_x_ready_ev);
+    free_d(w->rlens_cur); free_d(w->rlens_logits); free_h(w->rlens_ids_h);
+    free_d(w->rlens_inpL); free_d(w->rlens_x_pre); free_d(w->rlens_x_post);
+    free_d(w->rlens_x_comb); free_d(w->rlens_x_norm); free_d(w->rlens_x_mixes);
+    free_h(w->rlens_x_ids_h);
     for (uint32_t s = 0u; s < kScratchExpertSlots; ++s) {
         if (w->scratch_ev[s]) (void)hipEventDestroy(w->scratch_ev[s]);
     }
     for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) free_d(w->raw_kv_ring[l]);
     for (uint32_t s = 0u; s < DS41_KV_SOURCE_COUNT; ++s) { free_d(w->comp_kv[s]); free_d(w->idx_k[s]); }
-    for (uint32_t s = 0u; s < 3u; ++s) { free_d(w->carry_kv[s]); free_d(w->carry_score[s]); }
+    for (uint32_t s = 0u; s < 3u; ++s) {
+        free_d(w->carry_kv[s]); free_d(w->carry_score[s]);
+        free_d(w->pre_verify_carry_kv[s]); free_d(w->pre_verify_carry_score[s]);
+        free_d(w->verify_state_kv[s]); free_d(w->verify_state_score[s]);
+    }
+    free_d(w->dspark_feat_d);
 
     free_d(w->inpL[0]); free_d(w->inpL[1]);
     free_d(w->pre_mix_cur); free_d(w->attn_pre); free_d(w->hc_post_w); free_d(w->hc_comb);
@@ -1866,7 +2854,13 @@ extern "C" void ds41_worker_destroy(ds41_worker *w)
 extern "C" bool ds41_worker_reset_state(ds41_worker *w, bool reset_cache, char *error, size_t error_size)
 {
     if (!w) { set_err(error, error_size, "null worker"); return false; }
+    if (!drain_all_pf_io(w, error, error_size)) return false;
     w->seq_pos = 0u;
+    w->verify_pos0 = 0u;
+    w->verify_B = 0u;
+    w->verify_rollback_valid = false;
+    w->dspark_feat_pos0 = 0u;
+    w->dspark_feat_count = 0u;
     memset(w->raw_valid_from, 0, sizeof(w->raw_valid_from));
     w->token_history.clear();
     if (reset_cache && !ergo_expert_cache_reset(w->cache, error, error_size)) {
@@ -1883,8 +2877,214 @@ extern "C" bool ds41_worker_step_token(ds41_worker     *w,
                                        char            *error,
                                        size_t           error_size)
 {
+    if (!w) { set_err(error, error_size, "null worker"); return false; }
     if (stats) memset(stats, 0, sizeof(*stats));
-    return step_chunk_internal(w, &token_id, 1u, false, compute_logits, out_logits_f32_opt, stats, error, error_size);
+    const uint32_t pos0 = w->seq_pos;
+    const uint32_t n_feat = (w->capture_dspark_features && w->dspark_feat_d != nullptr) ? 1u : 0u;
+    if (!step_chunk_internal(w, &token_id, nullptr, 1u, false, false, compute_logits, out_logits_f32_opt,
+                             0u, 0u, n_feat, stats, error, error_size)) {
+        return false;
+    }
+    if (n_feat > 0u) {
+        w->dspark_feat_pos0 = pos0;
+        w->dspark_feat_count = 1u;
+    }
+    return true;
+}
+
+extern "C" bool ds41_worker_verify_tokens(ds41_worker     *w,
+                                          const uint32_t  *token_ids,
+                                          uint32_t         B,
+                                          uint32_t        *out_next_ids,
+                                          float           *out_next_logits_opt,
+                                          float           *out_all_logits_f32_opt,
+                                          ds41_step_stats *stats,
+                                          char            *error,
+                                          size_t           error_size)
+{
+    if (!w || !token_ids || B == 0u || B > DS41_MAX_VERIFY_TOKENS || !out_next_ids) {
+        set_err(error, error_size, "invalid verify_tokens arguments (B=%u)", B);
+        return false;
+    }
+    if (stats) memset(stats, 0, sizeof(*stats));
+    const uint32_t pos0 = w->seq_pos;
+    const uint32_t n_feat = (w->capture_dspark_features && w->dspark_feat_d != nullptr) ? B : 0u;
+    if (!step_chunk_internal(w, token_ids, nullptr, B, false, true, true, out_all_logits_f32_opt,
+                             0u, 0u, n_feat, stats, error, error_size)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < B; ++i) {
+        out_next_ids[i] = w->argmax_id_h[i];
+        if (out_next_logits_opt) out_next_logits_opt[i] = w->argmax_val_h[i];
+    }
+    if (n_feat > 0u) {
+        w->dspark_feat_pos0 = pos0;
+        w->dspark_feat_count = B;
+    }
+    return true;
+}
+
+extern "C" bool ds41_worker_rollback(ds41_worker *w,
+                                     uint32_t     new_seq_pos,
+                                     char        *error,
+                                     size_t       error_size)
+{
+    if (!w) { set_err(error, error_size, "null worker"); return false; }
+    if (new_seq_pos == w->seq_pos) return true;
+    if (!w->verify_rollback_valid || new_seq_pos < w->verify_pos0 || new_seq_pos > w->verify_pos0 + w->verify_B) {
+        set_err(error, error_size, "invalid rollback target %u (valid verify window [%u..%u])",
+                new_seq_pos, w->verify_pos0, w->verify_pos0 + w->verify_B);
+        return false;
+    }
+
+    if ((new_seq_pos & 1u) != 0u) {
+        const size_t row_b = DS41_ATTN_HEAD_DIM * sizeof(float);
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            const float *src_kv = (new_seq_pos == w->verify_pos0)
+                ? w->pre_verify_carry_kv[s]
+                : (w->verify_state_kv[s] + (size_t)(new_seq_pos - w->verify_pos0 - 1u) * DS41_ATTN_HEAD_DIM);
+            const float *src_sc = (new_seq_pos == w->verify_pos0)
+                ? w->pre_verify_carry_score[s]
+                : (w->verify_state_score[s] + (size_t)(new_seq_pos - w->verify_pos0 - 1u) * DS41_ATTN_HEAD_DIM);
+            if (hipMemcpyAsync(w->carry_kv[s], src_kv, row_b, hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
+                hipMemcpyAsync(w->carry_score[s], src_sc, row_b, hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+                set_err(error, error_size, "rollback carry restore failed for stream %u", s);
+                return false;
+            }
+        }
+    }
+
+    w->token_history.resize(new_seq_pos);
+    w->seq_pos = new_seq_pos;
+    if (w->capture_dspark_features && w->dspark_feat_pos0 == w->verify_pos0) {
+        w->dspark_feat_count = new_seq_pos - w->verify_pos0;
+    }
+    return true;
+}
+
+extern "C" bool ds41_worker_set_dspark_capture(ds41_worker *w,
+                                               bool         enable,
+                                               char        *error,
+                                               size_t       error_size)
+{
+    if (!w) { set_err(error, error_size, "null worker"); return false; }
+    w->capture_dspark_features = enable;
+    if (enable && w->dspark_feat_d == nullptr) {
+        const size_t bytes = (size_t)DS41_DSPARK_INJECT_KEEP * DS41_DSPARK_FEAT_DIM * sizeof(float);
+        if (hipMalloc(&w->dspark_feat_d, bytes) != hipSuccess) {
+            set_err(error, error_size, "hipMalloc dspark_feat_d (%.2f MiB) failed",
+                    static_cast<double>(bytes) / (1024.0 * 1024.0));
+            w->capture_dspark_features = false;
+            return false;
+        }
+    }
+    return true;
+}
+
+extern "C" const float *ds41_worker_get_dspark_features(const ds41_worker *w,
+                                                        uint32_t          *out_pos0,
+                                                        uint32_t          *out_count)
+{
+    if (!w || !w->dspark_feat_d) {
+        if (out_pos0) *out_pos0 = 0u;
+        if (out_count) *out_count = 0u;
+        return nullptr;
+    }
+    if (out_pos0) *out_pos0 = w->dspark_feat_pos0;
+    if (out_count) *out_count = w->dspark_feat_count;
+    return w->dspark_feat_d;
+}
+
+extern "C" const uint16_t *ds41_worker_get_token_embd_bf16(const ds41_worker *w)
+{
+    return w ? w->token_embd_bf16 : nullptr;
+}
+
+extern "C" void *ds41_worker_get_stream(const ds41_worker *w)
+{
+    return w ? static_cast<void *>(w->stream) : nullptr;
+}
+
+extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
+                                          const ds41_prefill_span *spans,
+                                          size_t                   n_spans,
+                                          uint32_t                *out_first_token,
+                                          float                   *out_first_logit,
+                                          float                   *out_last_logits_f32_opt,
+                                          ds41_step_stats         *stats,
+                                          char                    *error,
+                                          size_t                   error_size)
+{
+    if (!w || !spans || n_spans == 0u) {
+        set_err(error, error_size, "invalid prefill_spans arguments");
+        return false;
+    }
+    if (stats) memset(stats, 0, sizeof(*stats));
+
+    size_t n_prompt = 0u;
+    for (size_t si = 0u; si < n_spans; ++si) {
+        if (spans[si].n_tokens == 0u) continue;
+        if ((spans[si].token_ids == nullptr) == (spans[si].embd_f32 == nullptr)) {
+            set_err(error, error_size, "prefill span %zu must set exactly one of token_ids or embd_f32", si);
+            return false;
+        }
+        n_prompt += spans[si].n_tokens;
+    }
+    if (n_prompt == 0u) {
+        set_err(error, error_size, "empty prefill_spans");
+        return false;
+    }
+
+    const uint32_t start_pos = w->seq_pos;
+    const size_t keep_n = (w->capture_dspark_features && w->dspark_feat_d != nullptr)
+        ? ((n_prompt < DS41_DSPARK_INJECT_KEEP) ? n_prompt : DS41_DSPARK_INJECT_KEEP)
+        : 0u;
+    const size_t keep_start = n_prompt - keep_n;
+
+    size_t skip_end = 0u;
+    if (w->enable_yoco_tail_skip && w->seq_pos == 0u && n_prompt > DS41_YOCO_TAIL_CONE) {
+        skip_end = n_prompt - DS41_YOCO_TAIL_CONE;
+    }
+
+    size_t global_off = 0u;
+    for (size_t si = 0u; si < n_spans; ++si) {
+        const ds41_prefill_span &sp = spans[si];
+        size_t local_off = 0u;
+        while (local_off < sp.n_tokens) {
+            const bool in_skip = (global_off < skip_end);
+            size_t rem_span = sp.n_tokens - local_off;
+            if (in_skip && global_off + rem_span > skip_end) {
+                rem_span = skip_end - global_off;
+            }
+            const uint32_t T = static_cast<uint32_t>((rem_span > w->chunk_cap) ? w->chunk_cap : rem_span);
+            const bool is_last = (global_off + T == n_prompt);
+            const bool want_logits = is_last && (out_first_token != nullptr || out_last_logits_f32_opt != nullptr);
+            uint32_t f_src = 0u, f_dst = 0u, f_cnt = 0u;
+            if (!in_skip && keep_n > 0u && global_off + T > keep_start) {
+                const size_t ov0 = (global_off > keep_start) ? global_off : keep_start;
+                f_src = static_cast<uint32_t>(ov0 - global_off);
+                f_dst = static_cast<uint32_t>(ov0 - keep_start);
+                f_cnt = static_cast<uint32_t>((global_off + T) - ov0);
+            }
+            const uint32_t *tids_ptr = sp.token_ids ? (sp.token_ids + local_off) : nullptr;
+            const float    *embd_ptr = sp.embd_f32  ? (sp.embd_f32 + local_off * DS41_HIDDEN_SIZE) : nullptr;
+            if (!step_chunk_internal(w, tids_ptr, embd_ptr, T, in_skip, false, want_logits,
+                                     is_last ? out_last_logits_f32_opt : nullptr,
+                                     f_src, f_dst, f_cnt, stats, error, error_size)) {
+                return false;
+            }
+            local_off += T;
+            global_off += T;
+        }
+    }
+
+    if (keep_n > 0u) {
+        w->dspark_feat_pos0 = start_pos + static_cast<uint32_t>(keep_start);
+        w->dspark_feat_count = static_cast<uint32_t>(keep_n);
+    }
+    if (out_first_token) *out_first_token = w->argmax_id_h[0];
+    if (out_first_logit) *out_first_logit = w->argmax_val_h[0];
+    return true;
 }
 
 extern "C" bool ds41_worker_prefill(ds41_worker     *w,
@@ -1901,41 +3101,43 @@ extern "C" bool ds41_worker_prefill(ds41_worker     *w,
         set_err(error, error_size, "invalid prefill arguments");
         return false;
     }
-    if (stats) memset(stats, 0, sizeof(*stats));
+    const ds41_prefill_span sp = { prompt_ids, nullptr, n_prompt };
+    return ds41_worker_prefill_spans(w, &sp, 1u, out_first_token, out_first_logit,
+                                     out_last_logits_f32_opt, stats, error, error_size);
+}
 
-    /* Compute YOCO tail-skip prefix boundary if enabled and prompt exceeds tail cone (2560). */
-    size_t skip_end = 0u;
-    if (w->enable_yoco_tail_skip && w->seq_pos == 0u && n_prompt > DS41_YOCO_TAIL_CONE) {
-        skip_end = n_prompt - DS41_YOCO_TAIL_CONE;
-    }
-
-    size_t offset = 0u;
-    /* Phase A: YOCO prefix [0 .. skip_end - 1] (layers 0..19 + L20 KV/idx_k writes only!) */
-    while (offset < skip_end) {
-        const uint32_t T = static_cast<uint32_t>(
-            (skip_end - offset > w->chunk_cap) ? w->chunk_cap : (skip_end - offset));
-        if (!step_chunk_internal(w, prompt_ids + offset, T, true, false, nullptr, stats, error, error_size)) {
+extern "C" bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_pos)
+{
+    if (!w) return false;
+    if (new_seq_pos == 0u || new_seq_pos > w->seq_pos) return false;
+    if ((new_seq_pos & 1u) != 0u) return false; /* even boundary -> zero ratio-2 carry needed! */
+    const uint32_t max_rewind = kRawRingCap - DS41_ATTN_SWA_WINDOW;
+    if (w->seq_pos - new_seq_pos > max_rewind) return false;
+    /* Every layer's SWA window [new_seq_pos - 128 .. new_seq_pos - 1] must be valid (past YOCO skip). */
+    for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+        if (w->raw_valid_from[l] > 0u &&
+            new_seq_pos < w->raw_valid_from[l] + DS41_ATTN_SWA_WINDOW) {
             return false;
         }
-        offset += T;
     }
+    return true;
+}
 
-    /* Phase B: Full 40-layer tail [skip_end .. n_prompt - 1] */
-    while (offset < n_prompt) {
-        const uint32_t T = static_cast<uint32_t>(
-            (n_prompt - offset > w->chunk_cap) ? w->chunk_cap : (n_prompt - offset));
-        const bool is_last = (offset + T == n_prompt);
-        const bool want_logits = is_last && (out_first_token != nullptr || out_last_logits_f32_opt != nullptr);
-        if (!step_chunk_internal(w, prompt_ids + offset, T, false, want_logits,
-                                 is_last ? out_last_logits_f32_opt : nullptr,
-                                 stats, error, error_size)) {
-            return false;
-        }
-        offset += T;
+extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char *error, size_t error_size)
+{
+    if (!w || !ds41_worker_can_truncate(w, new_seq_pos)) {
+        set_err(error, error_size, "cannot truncate DS4.1 worker from %u to %u",
+                w ? w->seq_pos : 0u, new_seq_pos);
+        return false;
     }
-
-    if (out_first_token) *out_first_token = *w->argmax_id_h;
-    if (out_first_logit) *out_first_logit = *w->argmax_val_h;
+    if (!drain_all_pf_io(w, error, error_size)) return false;
+    w->seq_pos = new_seq_pos;
+    w->token_history.resize(new_seq_pos);
+    w->verify_pos0 = 0u;
+    w->verify_B = 0u;
+    w->verify_rollback_valid = false;
+    w->dspark_feat_pos0 = 0u;
+    w->dspark_feat_count = 0u;
     return true;
 }
 
@@ -1944,6 +3146,52 @@ extern "C" void ds41_worker_set_layer_dump(ds41_worker *w, int32_t layer, float 
     if (!w) return;
     w->dump_layer = layer;
     w->dump_buf = out_buf_20480;
+}
+
+extern "C" void ds41_worker_reset_rlens_screen(ds41_worker *w)
+{
+    if (!w) return;
+    w->rlens_screen = RlensScreenState{};
+}
+
+extern "C" void ds41_worker_print_rlens_screen(const ds41_worker *w)
+{
+    if (!w) return;
+    static const char *kProbeNames[3] = { "Delta=0.5 (same-layer)", "Delta=1.0 (cross-layer)", "Delta=1.0+sh (cross+shared)" };
+    static const uint32_t kKs[4] = { 4u, 6u, 8u, 10u };
+    static const char *kGrpNames[5] = { "L0", "L1-9", "L10-19", "L20-29", "L30-39" };
+
+    for (uint32_t pr = 0u; pr < 3u; ++pr) {
+        printf("  [%s]\n", kProbeNames[pr]);
+        for (uint32_t ki = 0u; ki < 4u; ++ki) {
+            RlensScreenBucket tot{};
+            for (uint32_t lg = 0u; lg < 5u; ++lg) {
+                const auto &bk = w->rlens_screen.b[pr][ki][lg];
+                tot.true_all += bk.true_all;
+                tot.hit_all += bk.hit_all;
+                tot.true_misses += bk.true_misses;
+                tot.pred_misses += bk.pred_misses;
+                tot.hit_misses += bk.hit_misses;
+            }
+            if (tot.true_all == 0u) continue;
+            const double all_rec = 100.0 * static_cast<double>(tot.hit_all) / static_cast<double>(tot.true_all);
+            const double m_rec = tot.true_misses ? (100.0 * static_cast<double>(tot.hit_misses) / static_cast<double>(tot.true_misses)) : 0.0;
+            const double m_prec = tot.pred_misses ? (100.0 * static_cast<double>(tot.hit_misses) / static_cast<double>(tot.pred_misses)) : 0.0;
+            printf("    K=%2u: all_rec=%5.1f%% | miss_rec=%5.1f%% (%llu/%llu) miss_prec=%5.1f%% (%llu/%llu) | by_layer:",
+                   kKs[ki], all_rec, m_rec,
+                   static_cast<unsigned long long>(tot.hit_misses), static_cast<unsigned long long>(tot.true_misses),
+                   m_prec,
+                   static_cast<unsigned long long>(tot.hit_misses), static_cast<unsigned long long>(tot.pred_misses));
+            for (uint32_t lg = 0u; lg < 5u; ++lg) {
+                const auto &bk = w->rlens_screen.b[pr][ki][lg];
+                const double lr = bk.true_misses ? (100.0 * static_cast<double>(bk.hit_misses) / static_cast<double>(bk.true_misses)) : 0.0;
+                const double lp = bk.pred_misses ? (100.0 * static_cast<double>(bk.hit_misses) / static_cast<double>(bk.pred_misses)) : 0.0;
+                printf(" %s=%.0f/%.0f%%", kGrpNames[lg], lr, lp);
+            }
+            printf("\n");
+        }
+    }
+    fflush(stdout);
 }
 
 extern "C" uint32_t ds41_worker_seq_pos(const ds41_worker *w) { return w ? w->seq_pos : 0u; }

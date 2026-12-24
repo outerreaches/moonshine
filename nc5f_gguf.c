@@ -170,7 +170,9 @@ uint64_t nc5f_gguf_tensor_bytes(uint32_t ggml_type, uint32_t n_dims, const uint6
     case NC5F_GGML_TYPE_F32:   blck = 1u;   type_bytes = 4u;   break;
     case NC5F_GGML_TYPE_F16:   blck = 1u;   type_bytes = 2u;   break;
     case NC5F_GGML_TYPE_BF16:  blck = 1u;   type_bytes = 2u;   break;
+    case NC5F_GGML_TYPE_I64:   blck = 1u;   type_bytes = 8u;   break;
     case NC5F_GGML_TYPE_Q8_0:  blck = 32u;  type_bytes = 34u;  break;
+    case NC5F_GGML_TYPE_Q2_K:  blck = 256u; type_bytes = 84u;  break;
     case NC5F_GGML_TYPE_Q4_K:  blck = 256u; type_bytes = 144u; break;
     case NC5F_GGML_TYPE_MXFP4: blck = 32u;  type_bytes = 17u;  break;
     default: return 0u;
@@ -190,7 +192,9 @@ const char *nc5f_gguf_type_name(uint32_t ggml_type)
     switch (ggml_type) {
     case NC5F_GGML_TYPE_F32:   return "F32";
     case NC5F_GGML_TYPE_F16:   return "F16";
+    case NC5F_GGML_TYPE_I64:   return "I64";
     case NC5F_GGML_TYPE_Q8_0:  return "Q8_0";
+    case NC5F_GGML_TYPE_Q2_K:  return "Q2_K";
     case NC5F_GGML_TYPE_Q4_K:  return "Q4_K";
     case NC5F_GGML_TYPE_BF16:  return "BF16";
     case NC5F_GGML_TYPE_MXFP4: return "MXFP4";

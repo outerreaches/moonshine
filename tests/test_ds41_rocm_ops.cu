@@ -241,6 +241,127 @@ static bool check_ratio2_carry_parity()
     return true;
 }
 
+/* Exact GGML block_q2_K CPU reference dequant + dot vs GPU dot16_q2k_subblock */
+struct TestBlockQ2K {
+    uint8_t  scales[16];
+    uint8_t  qs[64];
+    uint16_t d;
+    uint16_t dmin;
+};
+static_assert(sizeof(TestBlockQ2K) == 84, "block_q2_K size");
+
+__global__ __launch_bounds__(128)
+void test_q2k_gemv_kernel(float *out, const uint8_t *w_q2k, const float *x, uint32_t rows, uint32_t cols)
+{
+    const uint32_t wid  = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row  = blockIdx.x * 4u + wid;
+    if (row >= rows) return;
+    const uint32_t nb = cols / 256u;
+    const uint32_t n_sub = cols >> 4;
+    const uint8_t *wr = w_q2k + (size_t)row * nb * 84u;
+    float acc = 0.0f;
+    for (uint32_t s = lane; s < n_sub; s += 32u) {
+        const uint8_t *blk = wr + (size_t)(s >> 4) * 84u;
+        const uint32_t sb = s & 15u;
+        uint16_t db, dmb;
+        memcpy(&db, blk + 80u, 2u);
+        memcpy(&dmb, blk + 82u, 2u);
+        __half hd, hdm;
+        memcpy(&hd, &db, 2u); memcpy(&hdm, &dmb, 2u);
+        const float d = __half2float(hd), dmin = __half2float(hdm);
+        const uint8_t sc = blk[sb];
+        const float dl = d * static_cast<float>(sc & 0xFu);
+        const float ml = dmin * static_cast<float>(sc >> 4u);
+        const uint32_t n = sb >> 3, j = (sb >> 1) & 3u, hi16 = sb & 1u, shift = j * 2u;
+        uint32_t qw[4];
+        memcpy(qw, blk + 16u + n * 32u + hi16 * 16u, 16u);
+        const float4 *x4 = reinterpret_cast<const float4 *>(x + (size_t)s * 16u);
+        float sq = 0.0f, sx = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const float4 xv = x4[k];
+            const uint32_t w = qw[k];
+            sq = fmaf(static_cast<float>((w >> ( 0u + shift)) & 3u), xv.x, sq);
+            sq = fmaf(static_cast<float>((w >> ( 8u + shift)) & 3u), xv.y, sq);
+            sq = fmaf(static_cast<float>((w >> (16u + shift)) & 3u), xv.z, sq);
+            sq = fmaf(static_cast<float>((w >> (24u + shift)) & 3u), xv.w, sq);
+            sx += (xv.x + xv.y) + (xv.z + xv.w);
+        }
+        acc += fmaf(dl, sq, -ml * sx);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (lane == 0u) out[row] = acc;
+}
+
+static bool check_q2k_dot_exact()
+{
+    const uint32_t rows = 16u, cols = 5120u, nb = cols / 256u;
+    std::vector<TestBlockQ2K> h_w(rows * nb);
+    std::vector<float> h_x(cols);
+    uint64_t rng = 0xfeedface12345678ull;
+    auto nxt = [&]() -> uint32_t {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<uint32_t>(rng >> 32);
+    };
+    for (uint32_t i = 0u; i < cols; ++i) h_x[i] = (static_cast<float>(nxt() % 2001u) - 1000.0f) * 0.002f;
+    for (auto &b : h_w) {
+        for (int i = 0; i < 16; ++i) b.scales[i] = static_cast<uint8_t>(nxt() & 0xFFu);
+        for (int i = 0; i < 64; ++i) b.qs[i] = static_cast<uint8_t>(nxt() & 0xFFu);
+        __half hd = __float2half(0.05f + static_cast<float>(nxt() % 100u) * 0.003f);
+        __half hdm = __float2half(0.02f + static_cast<float>(nxt() % 100u) * 0.002f);
+        memcpy(&b.d, &hd, 2); memcpy(&b.dmin, &hdm, 2);
+    }
+    std::vector<float> ref(rows, 0.0f);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        double sum = 0.0;
+        for (uint32_t bi = 0u; bi < nb; ++bi) {
+            const TestBlockQ2K &b = h_w[r * nb + bi];
+            __half hd, hdm;
+            memcpy(&hd, &b.d, 2); memcpy(&hdm, &b.dmin, 2);
+            const float d = __half2float(hd), min = __half2float(hdm);
+            const uint8_t *q = b.qs;
+            int is = 0;
+            uint32_t xi = bi * 256u;
+            for (int n = 0; n < 256; n += 128) {
+                int shift = 0;
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t sc = b.scales[is++];
+                    float dl = d * (sc & 0xF), ml = min * (sc >> 4);
+                    for (int l = 0; l < 16; ++l) sum += (double)(dl * ((int8_t)((q[l] >> shift) & 3)) - ml) * h_x[xi++];
+                    sc = b.scales[is++];
+                    dl = d * (sc & 0xF); ml = min * (sc >> 4);
+                    for (int l = 0; l < 16; ++l) sum += (double)(dl * ((int8_t)((q[l + 16] >> shift) & 3)) - ml) * h_x[xi++];
+                    shift += 2;
+                }
+                q += 32;
+            }
+        }
+        ref[r] = static_cast<float>(sum);
+    }
+    uint8_t *d_w = nullptr; float *d_x = nullptr, *d_out = nullptr;
+    (void)hipMalloc(&d_w, h_w.size() * sizeof(TestBlockQ2K));
+    (void)hipMalloc(&d_x, cols * sizeof(float));
+    (void)hipMalloc(&d_out, rows * sizeof(float));
+    (void)hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(TestBlockQ2K), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_x, h_x.data(), cols * sizeof(float), hipMemcpyHostToDevice);
+    hipLaunchKernelGGL(test_q2k_gemv_kernel, dim3((rows + 3u) / 4u), dim3(128u), 0, 0, d_out, d_w, d_x, rows, cols);
+    (void)hipDeviceSynchronize();
+    std::vector<float> got(rows);
+    (void)hipMemcpy(got.data(), d_out, rows * sizeof(float), hipMemcpyDeviceToHost);
+    (void)hipFree(d_w); (void)hipFree(d_x); (void)hipFree(d_out);
+    float max_rel = 0.0f;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        float rel = fabsf(got[r] - ref[r]) / fmaxf(fabsf(ref[r]), 1.0f);
+        if (rel > max_rel) max_rel = rel;
+    }
+    if (max_rel > 1e-5f) {
+        fprintf(stderr, "q2k_dot_exact MISMATCH max_rel=%g\n", max_rel);
+        return false;
+    }
+    printf("  q2k_dot_exact: PASS (16x5120 max_rel=%.2e)\n", max_rel);
+    return true;
+}
+
 int main()
 {
     printf("test_ds41_rocm_ops:\n");
@@ -248,6 +369,7 @@ int main()
     if (!check_topk_radix()) return 1;
     if (!check_rope_roundtrip()) return 1;
     if (!check_ratio2_carry_parity()) return 1;
+    if (!check_q2k_dot_exact()) return 1;
     printf("test_ds41_rocm_ops: ALL PASS\n");
     return 0;
 }

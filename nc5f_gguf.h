@@ -9,12 +9,14 @@
 extern "C" {
 #endif
 
-/* Standard GGML tensor types present in Mistral 5 Flash / MTP GGUF files. */
+/* Standard GGML tensor types present in Mistral 5 Flash / DS4.1 / DSpark GGUF files. */
 enum {
     NC5F_GGML_TYPE_F32   = 0u,
     NC5F_GGML_TYPE_F16   = 1u,
     NC5F_GGML_TYPE_Q8_0  = 8u,
+    NC5F_GGML_TYPE_Q2_K  = 10u,
     NC5F_GGML_TYPE_Q4_K  = 12u,
+    NC5F_GGML_TYPE_I64   = 27u,
     NC5F_GGML_TYPE_BF16  = 30u,
     NC5F_GGML_TYPE_MXFP4 = 39u,
 };

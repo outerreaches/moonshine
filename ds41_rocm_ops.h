@@ -29,7 +29,11 @@ extern "C" {
 #define DS41_FP16_ROW_BYTES  1024u /* 512 * 2 B */
 #define DS41_FP16_IK_BYTES    256u /* 128 * 2 B */
 
-#define DS41_WMMA_MOE_MAX_BATCH 32u
+#define DS41_WMMA_MOE_MAX_BATCH   32u
+#define DS41_MAX_VERIFY_TOKENS     8u
+#define DS41_DSPARK_TARGET_LAYERS  3u
+#define DS41_DSPARK_FEAT_DIM      (DS41_DSPARK_TARGET_LAYERS * DS41_HIDDEN_SIZE)
+#define DS41_DSPARK_INJECT_KEEP   133u /* SWA 128 + block_size 5 */
 
 typedef struct {
     uint32_t slot;        /* resident or scratch slot index in expert_pool */
@@ -49,6 +53,15 @@ bool ds41_rocm_embed_init_hc(float          *inpL_Tx4xH,
                              uint32_t        T,
                              uint32_t        hidden_size,
                              void           *stream);
+
+/* Initialize inpL[T, 4, 5120] F32 from host-uploaded F32 embeddings[T, 5120] (vision spans)
+ * repeated 4x, and pre_mix[T, 4] F32 = {1, 0, 0, 0}. */
+bool ds41_rocm_embed_init_hc_f32(float       *inpL_Tx4xH,
+                                 float       *pre_mix_Tx4,
+                                 const float *embd_TxH_f32,
+                                 uint32_t     T,
+                                 uint32_t     hidden_size,
+                                 void        *stream);
 
 /* RMSNorm over `rows` contiguous vectors of length `dim`.
  * `weight_f32` may be NULL (unweighted RMSNorm, e.g. HC flat_norm over 20,480). */
@@ -73,6 +86,25 @@ bool ds41_rocm_argmax_f32(uint32_t    *out_id,
                           uint32_t     count,
                           void        *stream);
 
+/* Batched exact lower-ID tie-break greedy argmax over F32 logits[T, count]. */
+bool ds41_rocm_argmax_batch_f32(uint32_t    *out_ids,
+                                float       *out_vals,
+                                const float *logits_TxV,
+                                uint32_t     T,
+                                uint32_t     count,
+                                void        *stream);
+
+/* Extract mean over 4 HC streams (dsv41_hc_mean) for n_tok tokens starting at
+ * src_tok_start in inpL_Tx4xH -> dst_feat_Nx3xH[dst_row_start + i, feat_slot, 0..H-1]. */
+bool ds41_rocm_hc_mean_extract_f32(float       *dst_feat_Nx3xH,
+                                   const float *inpL_Tx4xH,
+                                   uint32_t     src_tok_start,
+                                   uint32_t     dst_row_start,
+                                   uint32_t     n_tok,
+                                   uint32_t     feat_slot,
+                                   uint32_t     hidden_size,
+                                   void        *stream);
+
 /* ---- 4-Stream Lagged Sinkhorn HyperConnections (exact dsv4-hc.cu match) ---- */
 
 /* Compute flat_norm(inpL[T, 20480]) -> mixes[T, 24] = flat_norm @ hc_fn^T ->
@@ -93,6 +125,23 @@ bool ds41_rocm_hc_mix(float       *pre_Tx4,
                       uint32_t     sinkhorn_iters,
                       void        *stream);
 
+/* Same as ds41_rocm_hc_mix, but with Q8_0 hc_fn [24, 20480] (used by DSpark 1214). */
+bool ds41_rocm_hc_mix_q8_0(float       *pre_Tx4,
+                           float       *post_Tx4,
+                           float       *comb_Tx16,
+                           float       *scratch_norm_Tx20480,
+                           float       *scratch_mixes_Tx24,
+                           const float *inpL_Tx4xH,
+                           const void  *hc_fn_24x20480_q8_0,
+                           const float *hc_scale_3_f32,
+                           const float *hc_base_24_f32,
+                           uint32_t     T,
+                           uint32_t     hidden_size,
+                           float        rms_eps,
+                           float        hc_eps,
+                           uint32_t     sinkhorn_iters,
+                           void        *stream);
+
 /* Collapse 4 HC streams with incoming pre_mix[T, 4] -> cur[T, H]. */
 bool ds41_rocm_hc_pre(float       *cur_TxH,
                       const float *inpL_Tx4xH,
@@ -101,8 +150,8 @@ bool ds41_rocm_hc_pre(float       *cur_TxH,
                       uint32_t     hidden_size,
                       void        *stream);
 
-/* Update 4 HC streams: dst[t, idst, d] = x[t, d]*post[t, idst] + sum_isrc res[t, isrc, d]*comb[t, isrc, idst].
- * `dst_Tx4xH` may alias `res_Tx4xH`? NO — pass separate output buffer (or ping-pong). */
+/* Update 4 HC streams: dst[t, idst, d] = (x ? x[t, d]*post[t, idst] : 0) + sum_isrc res[t, isrc, d]*comb[t, isrc, idst].
+ * `dst_Tx4xH` must not alias `res_Tx4xH`. `x_TxH` may be NULL for pure HC comb propagation (R-Lens). */
 bool ds41_rocm_hc_post(float       *dst_Tx4xH,
                        const float *x_TxH,
                        const float *res_Tx4xH,
@@ -111,6 +160,19 @@ bool ds41_rocm_hc_post(float       *dst_Tx4xH,
                        uint32_t     T,
                        uint32_t     hidden_size,
                        void        *stream);
+
+/* Fused R-Lens Shortcut-MoE pre-attention residual collapse + RMSNorm:
+ *   eff[t, isrc] = sum_{idst=0..3} attn_pre[t, idst] * comb[t, idst + 4*isrc]
+ *   out[t, d]    = RMSNorm(sum_{isrc=0..3} inpL[t, isrc, d] * eff[t, isrc]) * ffn_norm[d] */
+bool ds41_rocm_hc_rlens_pre_rmsnorm_f32(float       *out_TxH,
+                                        const float *inpL_Tx4xH,
+                                        const float *attn_pre_Tx4,
+                                        const float *comb_Tx16,
+                                        const float *ffn_norm_H,
+                                        uint32_t     T,
+                                        uint32_t     hidden_size,
+                                        float        eps,
+                                        void        *stream);
 
 /* ---- Native GGUF Q8_0 / BF16 / F32 Matrix Operations ---- */
 
@@ -353,6 +415,17 @@ bool ds41_rocm_q8_0_gate_up_swiglu_decode_f32(float       *out_f32,
                                               float        clamp_limit,
                                               void        *stream);
 
+/* Multi-token (1 <= T <= 8) weight-reusing exact F32 fused Q8_0 gate+up + clamped SwiGLU. */
+bool ds41_rocm_q8_0_gate_up_swiglu_f32(float       *out_TxR,
+                                       const void  *w_gate_q8_0,
+                                       const void  *w_up_q8_0,
+                                       const float *in_TxC,
+                                       uint32_t     T,
+                                       uint32_t     rows,
+                                       uint32_t     cols,
+                                       float        clamp_limit,
+                                       void        *stream);
+
 /* Decode (T = 1) fused MXFP4 gate+up GEMV with clamped SwiGLU -> inter_f32[2304]. */
 bool ds41_rocm_mxfp4_gate_up_swiglu_decode_f32(float         *inter_f32,
                                                const uint8_t *gate_packed,
@@ -386,6 +459,21 @@ bool ds41_rocm_mxfp4_decode_batch_f32(float         *inter_KxI,
                                       uint32_t        n_experts,
                                       float           clamp_limit,
                                       void           *stream);
+
+/* Multi-token verify (1 <= m <= 8 tokens per expert) bit-exact F32 MXFP4 gate+up+SwiGLU + down.
+ * Reads each unique expert's MXFP4 weights ONCE across all m routed tokens; buckets by m so
+ * accumulators stay in registers with zero spills and bit-identical results to T=1 decode. */
+bool ds41_rocm_mxfp4_verify_f32_batch(float                    *inter_f32,
+                                      float                    *dst_slots_f32,
+                                      const uint8_t            *expert_pool,
+                                      const float              *input_TxH_f32,
+                                      const uint32_t           *tok_idx_dev,
+                                      const uint32_t           *dst_slot_dev,
+                                      const float              *wt_dev,
+                                      const ds41_wmma_moe_item *items_host,
+                                      uint32_t                  n_experts,
+                                      float                     clamp_limit,
+                                      void                     *stream);
 
 /* 2D-batched pure-VALU zero-spill RDNA3.5 MXFP4 WMMA for prefill routed experts:
  *   Pass A (fused): gather input_bf16[tok_idx] -> GATE + UP MXFP4 WMMA -> clamped SwiGLU -> inter_bf16[m, 2304]
