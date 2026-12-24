@@ -50,7 +50,8 @@ static void print_usage(const char *prog)
         "  --eval-mix96-bos        Overwrite token 0 of each mix96 chunk with BOS=0 (matches llama-perplexity add_bos)\n"
         "  --rlens <mode>          R-Lens prefetch: off | screen | same | cross (default off)\n"
         "  --rlens-k <N>           R-Lens predicted top-K/token [1..12] (default 6)\n"
-        "  --rlens-min-layer <L>   First layer to enable R-Lens prefetch (default 0)\n",
+        "  --rlens-min-layer <L>   First layer to enable R-Lens prefetch (default 0)\n"
+        "  --no-rlens-adaptive     Disable automatic R-Lens hot-cache pause/resume\n",
         prog);
 }
 
@@ -207,6 +208,8 @@ int main(int argc, char **argv)
             cfg.rlens_top_k = static_cast<uint32_t>(atoi(argv[++i]));
         } else if (strcmp(argv[i], "--rlens-min-layer") == 0 && i + 1 < argc) {
             cfg.rlens_min_layer = static_cast<uint32_t>(atoi(argv[++i]));
+        } else if (strcmp(argv[i], "--no-rlens-adaptive") == 0) {
+            cfg.rlens_adaptive = false;
         } else if (strcmp(argv[i], "--dump-logits") == 0 && i + 1 < argc) {
             dump_logits_path = argv[++i];
         } else if (strcmp(argv[i], "--dump-layer") == 0 && i + 2 < argc) {
@@ -762,8 +765,9 @@ int main(int argc, char **argv)
                     const float *pl = plain_all_logits.data() + (base_out_idx + n_acc) * DS41_VOCAB_SIZE;
                     const float *vl = v_lbuf + static_cast<size_t>(n_acc) * DS41_VOCAB_SIZE;
                     for (size_t vi = 0u; vi < DS41_VOCAB_SIZE; ++vi) {
-                        float df = fabsf(vl[vi] - pl[vi]);
-                        if (df > full_logit_max_diff) full_logit_max_diff = df;
+                        if (!update_abs_diff_checked(vl[vi], pl[vi], &full_logit_max_diff)) {
+                            full_logit_nonfinite = true;
+                        }
                     }
                     full_logit_elems += DS41_VOCAB_SIZE;
                 }

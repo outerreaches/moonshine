@@ -6,7 +6,7 @@ ROCM_HOME ?= /opt/rocm
 ROCM_ARCH ?= gfx1151
 PYTHON ?= python3
 
-CFLAGS ?= -O3 -ffast-math -g -fno-finite-math-only -march=native \
+CFLAGS ?= -O3 -ffast-math -g -fno-finite-math-only -march=native -fPIC \
 	-Wall -Wextra -std=c99 -D_GNU_SOURCE
 HIPFLAGS ?= -O3 -ffast-math -g -fno-finite-math-only -march=native \
 	-pthread -D__HIP_PLATFORM_AMD__ -Wno-unused-command-line-argument \
@@ -1860,7 +1860,7 @@ tests/test_mimo26_tokenizer_c: tests/test_mimo26_tokenizer_c.o \
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) $(ICU_LDLIBS)
 
 # ---- Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) ----
-NC5F_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -I.
+NC5F_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -fPIC -Wall -Wextra -I.
 NC5F_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I$(ROCM_HOME)/include
 
 NC5F_CORE_OBJS := \
@@ -1962,7 +1962,7 @@ nc5f: tools/nc5f_server tools/nc5f_bench tools/nc5f_node_probe \
 # ---- Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) ----
 NC5N_DIR      := build_nc5n
 NC5N_CPUFLAGS ?=
-NC5N_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -DNC5F_VARIANT_NANO=1 $(NC5N_CPUFLAGS) -Wall -Wextra -I.
+NC5N_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -DNC5F_VARIANT_NANO=1 $(NC5N_CPUFLAGS) -fPIC -Wall -Wextra -I.
 NC5N_HIPFLAGS := -O3 -std=c++17 -DNC5F_VARIANT_NANO=1 $(NC5N_CPUFLAGS) --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I$(ROCM_HOME)/include
 
 NC5N_CORE_OBJS := \

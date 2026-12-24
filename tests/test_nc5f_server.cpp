@@ -632,6 +632,44 @@ static int test_unified_tool_parser_and_parity()
                         "stop", 0u, "hello", NULL) == 0,
           "case 8 stop sequence parity");
 
+    /* 9. Single & multiple tool calls inside [THINK] ... [/THINK] must NEVER dispatch!
+     * Only a valid external tool call after [/THINK] may survive. */
+    CHECK(run_tool_case(req_weather,
+                        { NC5F_TOKEN_THINK, NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_ARGS, 2003u,
+                          NC5F_TOKEN_THINK_END, NC5F_TOKEN_EOS },
+                        "stop", 0u, "", NULL) == 0,
+          "case 9a single tool marker inside think suppressed");
+    CHECK(run_tool_case(req_weather,
+                        { NC5F_TOKEN_THINK,
+                          NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_ARGS, 2003u,
+                          NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_ARGS, 2004u,
+                          NC5F_TOKEN_THINK_END, NC5F_TOKEN_EOS },
+                        "stop", 0u, "", NULL) == 0,
+          "case 9b second tool marker inside think suppressed");
+    CHECK(run_tool_case(req_weather,
+                        { NC5F_TOKEN_THINK,
+                          NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_ARGS, 2004u,
+                          NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_ARGS, 2004u,
+                          NC5F_TOKEN_THINK_END,
+                          NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_ARGS, 2003u,
+                          NC5F_TOKEN_EOS },
+                        "tool_calls", 1u, "", "Paris") == 0,
+          "case 9c only external call after [/THINK] survives");
+
+    /* 10. Missing [ARGS] or empty [ARGS] must NOT fabricate "{}"; explicit "{}" still works! */
+    CHECK(run_tool_case(req_weather,
+                        { NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_EOS },
+                        "stop", 0u, "", NULL) == 0,
+          "case 10a missing [ARGS] rejected");
+    CHECK(run_tool_case(req_weather,
+                        { NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_ARGS, NC5F_TOKEN_EOS },
+                        "stop", 0u, "", NULL) == 0,
+          "case 10b empty [ARGS] rejected");
+    CHECK(run_tool_case(req_weather,
+                        { NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_ARGS, 2002u, NC5F_TOKEN_EOS },
+                        "tool_calls", 1u, "", "{}") == 0,
+          "case 10c explicit {} object accepted");
+
     return 0;
 }
 

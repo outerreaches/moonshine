@@ -39,6 +39,7 @@ typedef struct {
     ds41_rlens_mode   rlens_mode;          /* R-Lens Shortcut-MoE prefetch mode (default OFF) */
     uint32_t          rlens_top_k;         /* Predicted experts/token to consider [1..12] (0 -> default 6) */
     uint32_t          rlens_min_layer;     /* First layer to enable R-Lens prefetch (default 0) */
+    bool              rlens_adaptive;      /* Auto-pause speculative R-Lens on hot cache, resume on misses (default true) */
 } ds41_worker_config;
 
 typedef struct {
@@ -113,6 +114,10 @@ bool ds41_worker_set_dspark_capture(ds41_worker *w,
                                     char        *error,
                                     size_t       error_size);
 
+/* Return true if committed exact L37/38/39 DSpark features cover [pos0 .. pos0 + count - 1]. */
+bool            ds41_worker_has_dspark_history(const ds41_worker *w,
+                                               uint32_t           pos0,
+                                               uint32_t           count);
 /* Return device pointer to captured [count, 15360] F32 L37/38/39 features starting at *out_pos0. */
 const float    *ds41_worker_get_dspark_features(const ds41_worker *w,
                                                 uint32_t          *out_pos0,
@@ -178,6 +183,8 @@ void ds41_worker_print_rlens_screen(const ds41_worker *w);
 
 uint32_t ds41_worker_seq_pos(const ds41_worker *w);
 uint32_t ds41_worker_max_context(const ds41_worker *w);
+uint32_t ds41_worker_prefill_chunk_cap(const ds41_worker *w);
+bool     ds41_worker_yoco_enabled(const ds41_worker *w);
 bool     ds41_worker_is_compact_kv(const ds41_worker *w);
 bool     ds41_worker_get_memory_stats(ds41_memory_stats *out);
 

@@ -119,9 +119,34 @@ struct EngramPrefetchTask {
     std::string             err;
     std::thread             worker;
 
+    /* Identity tag for lookahead validation (rejects any stale buffer on reset/branch). */
+    bool                    tag_valid = false;
+    uint32_t                tag_pos0 = 0u;
+    uint32_t                tag_T = 0u;
+    uint32_t                tag_prev_len = 0u;
+    uint32_t                tag_prev[3]{};
+    std::vector<uint32_t>   tag_tids;
+
     void join_if_active() {
         if (worker.joinable()) worker.join();
     }
+    void invalidate() {
+        join_if_active();
+        tag_valid = false;
+        tag_tids.clear();
+        ready[0] = true;
+        ready[1] = true;
+        ok = true;
+        err.clear();
+    }
+};
+
+struct EngramLookaheadDesc {
+    const uint32_t *token_ids = nullptr;
+    uint32_t        pos0 = 0u;
+    uint32_t        T = 0u;
+    uint32_t        prev3[3]{};
+    uint32_t        prev3_len = 0u;
 };
 
 struct MissJob {
@@ -235,6 +260,9 @@ struct ds41_worker {
     ds41_rlens_mode    rlens_mode = DS41_RLENS_OFF;
     uint32_t           rlens_top_k = DS41_EXPERTS_PER_TOKEN;
     uint32_t           rlens_min_layer = 0u;
+    bool               rlens_adaptive = true;
+    bool               rlens_paused = false;
+    uint32_t           rlens_hot_streak = 0u;
     PfSlot             pf[kPfStagingSlots]{};
     float             *rlens_cur = nullptr;      /* [8, 5120] F32 */
     float             *rlens_logits = nullptr;   /* [8, 384] F32 */
@@ -252,10 +280,10 @@ struct ds41_worker {
     hipEvent_t         rlens_x_ready_ev = nullptr;
     RlensScreenState   rlens_screen{};
 
-    /* Engram mapped buffers [2][chunk_cap * 24 * 272 B] + async prefetch */
-    uint8_t           *engram_q8_h[DS41_ENGRAM_LAYER_COUNT]{};
-    uint8_t           *engram_q8_d[DS41_ENGRAM_LAYER_COUNT]{};
-    EngramPrefetchTask engram_pf;
+    /* Double-buffered Engram mapped buffers [2][2][chunk_cap * 24 * 272 B] + 1-chunk lookahead */
+    uint8_t           *engram_q8_h[2][DS41_ENGRAM_LAYER_COUNT]{};
+    uint8_t           *engram_q8_d[2][DS41_ENGRAM_LAYER_COUNT]{};
+    EngramPrefetchTask engram_pf[2];
 
     /* KV caches */
     uint16_t          *raw_kv_ring[DS41_LAYER_COUNT]{};       /* [kRawRingCap, 512] FP16 per layer */
@@ -271,11 +299,16 @@ struct ds41_worker {
     uint32_t           verify_B = 0u;
     bool               verify_rollback_valid = false;
 
-    /* DSpark L37/38/39 target feature capture buffer [133, 15360] F32 (allocated on demand) */
+    /* DSpark L37/38/39 target feature capture buffer [133, 15360] F32 + committed ring [2048, 15360] F32 */
+    static constexpr uint32_t kDsparkHistCap = kRawRingCap; /* matches raw SWA truncation window */
     bool               capture_dspark_features = false;
     float             *dspark_feat_d = nullptr;
+    float             *dspark_hist_d = nullptr;
     uint32_t           dspark_feat_pos0 = 0u;
     uint32_t           dspark_feat_count = 0u;
+    uint32_t           dspark_hist_valid_from = 0u;
+    uint32_t           dspark_hist_valid_to = 0u;
+    bool               verify_hist_committed = false;
 
     /* Activation & scratch buffers (sized for chunk_cap) */
     float             *inpL[2]{};             /* [chunk_cap, 4, 5120] */
@@ -350,6 +383,7 @@ extern "C" void ds41_worker_config_init(ds41_worker_config *cfg)
     cfg->rlens_mode = DS41_RLENS_OFF;
     cfg->rlens_top_k = DS41_EXPERTS_PER_TOKEN;
     cfg->rlens_min_layer = 0u;
+    cfg->rlens_adaptive = true;
 }
 
 /* ---- Static Arena Loading ---- */
@@ -497,10 +531,13 @@ struct EngramLookupItem {
 };
 
 static bool fetch_engram_layer_rows(const ds41_worker *w,
+                                    uint32_t           buf_idx,
                                     uint32_t           eg,
                                     const uint32_t    *token_ids,
                                     uint32_t           pos0,
                                     uint32_t           T,
+                                    const uint32_t     prev3[3],
+                                    uint32_t           prev3_len,
                                     char              *error,
                                     size_t             error_size)
 {
@@ -515,7 +552,9 @@ static bool fetch_engram_layer_rows(const ds41_worker *w,
     };
     auto tok_at = [&](uint32_t abs_pos) -> uint32_t {
         if (abs_pos >= pos0) return token_ids[abs_pos - pos0];
-        return w->token_history[abs_pos];
+        const uint32_t back = pos0 - abs_pos; /* 1..3 */
+        if (back <= prev3_len) return prev3[prev3_len - back];
+        return UINT32_MAX;
     };
 
     const size_t total_rows = static_cast<size_t>(T) * DS41_ENGRAM_COLS_PER_LAYER;
@@ -556,7 +595,7 @@ static bool fetch_engram_layer_rows(const ds41_worker *w,
         }
     }
 
-    uint8_t *dst_base = w->engram_q8_h[eg];
+    uint8_t *dst_base = w->engram_q8_h[buf_idx][eg];
     const uint64_t tbl_off = w->engram_table_off[eg];
     const int fd = w->engram_fd;
     const size_t n_uniq = uniq_rows.size();
@@ -597,55 +636,173 @@ static bool fetch_engram_layer_rows(const ds41_worker *w,
     return true;
 }
 
-static void start_engram_prefetch(ds41_worker *w, const uint32_t *token_ids, uint32_t pos0, uint32_t T)
+static void join_and_invalidate_all_engram(ds41_worker *w)
 {
-    w->engram_pf.join_if_active();
+    w->engram_pf[0].invalidate();
+    w->engram_pf[1].invalidate();
+}
+
+static void fill_prev3_from_history(const ds41_worker *w, uint32_t pos0, uint32_t out_prev3[3], uint32_t *out_len)
+{
+    const uint32_t n = (pos0 < 3u) ? pos0 : 3u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint32_t p = pos0 - n + i;
+        out_prev3[i] = (p < w->token_history.size()) ? w->token_history[p] : UINT32_MAX;
+    }
+    *out_len = n;
+}
+
+static bool engram_prefetch_matches(const EngramPrefetchTask &pf,
+                                    const uint32_t           *token_ids,
+                                    uint32_t                  pos0,
+                                    uint32_t                  T,
+                                    const uint32_t            prev3[3],
+                                    uint32_t                  prev3_len)
+{
+    if (!pf.tag_valid || pf.tag_pos0 != pos0 || pf.tag_T != T || pf.tag_prev_len != prev3_len) {
+        return false;
+    }
+    if (prev3_len > 0u && memcmp(pf.tag_prev, prev3, prev3_len * sizeof(uint32_t)) != 0) {
+        return false;
+    }
+    if (pf.tag_tids.size() != T) return false;
+    return (T == 0u) || (memcmp(pf.tag_tids.data(), token_ids, T * sizeof(uint32_t)) == 0);
+}
+
+static void start_engram_prefetch(ds41_worker    *w,
+                                  uint32_t        buf_idx,
+                                  const uint32_t *token_ids,
+                                  uint32_t        pos0,
+                                  uint32_t        T,
+                                  const uint32_t  prev3[3],
+                                  uint32_t        prev3_len)
+{
+    EngramPrefetchTask &pf = w->engram_pf[buf_idx];
+    pf.join_if_active();
     if (w->disable_engram) {
-        w->engram_pf.ready[0] = true;
-        w->engram_pf.ready[1] = true;
-        w->engram_pf.ok = true;
+        pf.ready[0] = true;
+        pf.ready[1] = true;
+        pf.ok = true;
+        pf.tag_valid = false;
         return;
     }
-    w->engram_pf.ready[0] = false;
-    w->engram_pf.ready[1] = false;
-    w->engram_pf.ok = true;
-    w->engram_pf.err.clear();
-    std::vector<uint32_t> tids_copy(token_ids, token_ids + T);
+    pf.ready[0] = false;
+    pf.ready[1] = false;
+    pf.ok = true;
+    pf.err.clear();
+    pf.tag_valid = true;
+    pf.tag_pos0 = pos0;
+    pf.tag_T = T;
+    pf.tag_prev_len = prev3_len;
+    for (uint32_t i = 0u; i < 3u; ++i) pf.tag_prev[i] = (i < prev3_len) ? prev3[i] : UINT32_MAX;
+    pf.tag_tids.assign(token_ids, token_ids + T);
 
-    w->engram_pf.worker = std::thread([w, tids_copy = std::move(tids_copy), pos0, T]() {
+    std::vector<uint32_t> tids_copy(token_ids, token_ids + T);
+    uint32_t p3[3] = { pf.tag_prev[0], pf.tag_prev[1], pf.tag_prev[2] };
+
+    pf.worker = std::thread([w, buf_idx, tids_copy = std::move(tids_copy), pos0, T, p3, prev3_len]() {
+        EngramPrefetchTask &tpf = w->engram_pf[buf_idx];
         char ebuf[256];
         for (uint32_t eg = 0u; eg < DS41_ENGRAM_LAYER_COUNT; ++eg) {
             ebuf[0] = '\0';
-            bool ok = fetch_engram_layer_rows(w, eg, tids_copy.data(), pos0, T, ebuf, sizeof(ebuf));
+            bool ok = fetch_engram_layer_rows(w, buf_idx, eg, tids_copy.data(), pos0, T, p3, prev3_len,
+                                              ebuf, sizeof(ebuf));
             {
-                std::lock_guard<std::mutex> lk(w->engram_pf.mu);
+                std::lock_guard<std::mutex> lk(tpf.mu);
                 if (!ok) {
-                    w->engram_pf.ok = false;
-                    w->engram_pf.err = ebuf;
+                    tpf.ok = false;
+                    tpf.err = ebuf;
                 }
-                w->engram_pf.ready[eg] = true;
+                tpf.ready[eg] = true;
             }
-            w->engram_pf.cv.notify_all();
+            tpf.cv.notify_all();
             if (!ok) {
-                std::lock_guard<std::mutex> lk(w->engram_pf.mu);
-                for (uint32_t j = eg + 1u; j < DS41_ENGRAM_LAYER_COUNT; ++j) w->engram_pf.ready[j] = true;
-                w->engram_pf.cv.notify_all();
+                std::lock_guard<std::mutex> lk(tpf.mu);
+                for (uint32_t j = eg + 1u; j < DS41_ENGRAM_LAYER_COUNT; ++j) tpf.ready[j] = true;
+                tpf.cv.notify_all();
                 return;
             }
         }
     });
 }
 
-static bool wait_engram_prefetch(ds41_worker *w, uint32_t eg, double *wait_ms, char *error, size_t error_size)
+static bool wait_engram_prefetch(ds41_worker *w, uint32_t buf_idx, uint32_t eg,
+                                 double *wait_ms, char *error, size_t error_size)
 {
     if (w->disable_engram) return true;
+    EngramPrefetchTask &pf = w->engram_pf[buf_idx];
     const double t0 = now_ms();
-    std::unique_lock<std::mutex> lk(w->engram_pf.mu);
-    w->engram_pf.cv.wait(lk, [&]() { return w->engram_pf.ready[eg]; });
-    const bool ok = w->engram_pf.ok;
-    if (!ok) set_err(error, error_size, "%s", w->engram_pf.err.c_str());
+    std::unique_lock<std::mutex> lk(pf.mu);
+    pf.cv.wait(lk, [&]() { return pf.ready[eg]; });
+    const bool ok = pf.ok;
+    if (!ok) set_err(error, error_size, "%s", pf.err.c_str());
     if (wait_ms) *wait_ms += (now_ms() - t0);
     return ok;
+}
+
+static void commit_dspark_hist_range(ds41_worker *w, uint32_t pos0, uint32_t count)
+{
+    if (count == 0u) return;
+    if (w->dspark_hist_valid_to == pos0) {
+        w->dspark_hist_valid_to = pos0 + count;
+        const uint32_t floor = (w->dspark_hist_valid_to > ds41_worker::kDsparkHistCap)
+            ? (w->dspark_hist_valid_to - ds41_worker::kDsparkHistCap) : 0u;
+        if (floor > w->dspark_hist_valid_from) w->dspark_hist_valid_from = floor;
+    } else {
+        const uint32_t end = pos0 + count;
+        const uint32_t floor = (end > ds41_worker::kDsparkHistCap)
+            ? (end - ds41_worker::kDsparkHistCap) : 0u;
+        w->dspark_hist_valid_from = (pos0 > floor) ? pos0 : floor;
+        w->dspark_hist_valid_to = end;
+    }
+}
+
+static bool copy_dspark_ring_to_linear(ds41_worker *w, float *dst_dev, uint32_t pos0, uint32_t count,
+                                       char *error, size_t error_size)
+{
+    if (count == 0u) return true;
+    const uint32_t cap = ds41_worker::kDsparkHistCap;
+    const size_t row_bytes = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
+    const uint32_t ring_pos = pos0 % cap;
+    const uint32_t first = (count <= cap - ring_pos) ? count : (cap - ring_pos);
+    if (hipMemcpyAsync(dst_dev, w->dspark_hist_d + (size_t)ring_pos * DS41_DSPARK_FEAT_DIM,
+                       first * row_bytes, hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+        set_err(error, error_size, "dspark_hist ring->linear copy (part1) failed");
+        return false;
+    }
+    if (count > first) {
+        const uint32_t rem = count - first;
+        if (hipMemcpyAsync(dst_dev + (size_t)first * DS41_DSPARK_FEAT_DIM, w->dspark_hist_d,
+                           rem * row_bytes, hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "dspark_hist ring->linear copy (part2) failed");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool copy_linear_to_dspark_ring(ds41_worker *w, const float *src_dev, uint32_t pos0, uint32_t count,
+                                       char *error, size_t error_size)
+{
+    if (count == 0u) return true;
+    const uint32_t cap = ds41_worker::kDsparkHistCap;
+    const size_t row_bytes = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
+    const uint32_t ring_pos = pos0 % cap;
+    const uint32_t first = (count <= cap - ring_pos) ? count : (cap - ring_pos);
+    if (hipMemcpyAsync(w->dspark_hist_d + (size_t)ring_pos * DS41_DSPARK_FEAT_DIM, src_dev,
+                       first * row_bytes, hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+        set_err(error, error_size, "dspark_hist linear->ring copy (part1) failed");
+        return false;
+    }
+    if (count > first) {
+        const uint32_t rem = count - first;
+        if (hipMemcpyAsync(w->dspark_hist_d, src_dev + (size_t)first * DS41_DSPARK_FEAT_DIM,
+                           rem * row_bytes, hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "dspark_hist linear->ring copy (part2) failed");
+            return false;
+        }
+    }
+    return true;
 }
 
 /* ---- Routed Expert Miss Loader (MZG2 + io_uring with raw fallback) ---- */
@@ -1992,21 +2149,23 @@ static bool run_moe_verify_layer(ds41_worker     *w,
     return ergo_expert_cache_commit(w->cache, error, error_size);
 }
 
-static bool step_chunk_internal(ds41_worker     *w,
-                                const uint32_t  *token_ids,
-                                const float     *image_embd_f32_opt,
-                                uint32_t         T,
-                                bool             tail_skip,
-                                bool             exact_verify,
-                                bool             compute_logits,
-                                bool             all_chunk_logits,
-                                float           *out_logits_f32_opt,
-                                uint32_t         feat_src_start,
-                                uint32_t         feat_dst_start,
-                                uint32_t         feat_n_tok,
-                                ds41_step_stats *stats,
-                                char            *error,
-                                size_t           error_size)
+static bool step_chunk_internal(ds41_worker               *w,
+                                const uint32_t            *token_ids,
+                                const float               *image_embd_f32_opt,
+                                uint32_t                   T,
+                                bool                       tail_skip,
+                                bool                       exact_verify,
+                                bool                       compute_logits,
+                                bool                       all_chunk_logits,
+                                float                     *out_logits_f32_opt,
+                                uint32_t                   feat_src_start,
+                                uint32_t                   feat_dst_start,
+                                uint32_t                   feat_n_tok,
+                                ds41_step_stats           *stats,
+                                char                      *error,
+                                size_t                     error_size,
+                                uint32_t                   eng_buf = 0u,
+                                const EngramLookaheadDesc *next_engram_opt = nullptr)
 {
     if (T == 0u || T > w->scratch_cap) {
         set_err(error, error_size, "invalid chunk size T=%u (cap=%u)", T, w->scratch_cap);
@@ -2017,6 +2176,10 @@ static bool step_chunk_internal(ds41_worker     *w,
                 w->seq_pos, T, w->max_context);
         return false;
     }
+
+    ds41_step_stats local_st{};
+    ds41_step_stats *st_use = stats ? stats : &local_st;
+    const uint32_t misses_before = st_use->cache_misses;
 
     const double t_start = now_ms();
     const uint32_t pos0 = w->seq_pos;
@@ -2029,21 +2192,25 @@ static bool step_chunk_internal(ds41_worker     *w,
     const bool is_image_batch = (image_embd_f32_opt != nullptr);
     w->mzg2_dirty_err.clear();
 
-    /* 1. Start background Engram Shard 2 prefetch for L1 & L14 (skipped on image spans!). */
+    /* 1. Start or reuse background Engram Shard 2 prefetch for L1 & L14 (skipped on image spans!). */
     if (!is_image_batch) {
-        start_engram_prefetch(w, token_ids, pos0, T);
+        uint32_t prev3[3]{};
+        uint32_t prev3_len = 0u;
+        fill_prev3_from_history(w, pos0, prev3, &prev3_len);
+        if (!engram_prefetch_matches(w->engram_pf[eng_buf], token_ids, pos0, T, prev3, prev3_len)) {
+            start_engram_prefetch(w, eng_buf, token_ids, pos0, T, prev3, prev3_len);
+        }
     } else {
-        w->engram_pf.join_if_active();
-        w->engram_pf.ready[0] = true;
-        w->engram_pf.ready[1] = true;
-        w->engram_pf.ok = true;
+        join_and_invalidate_all_engram(w);
     }
 
-    /* Prefill never uses R-Lens; drain any lingering discarded prefetch CQEs before prefill. */
-    const bool rlens_step_ok = !is_image_batch && (T == 1u || exact_verify) && !tail_skip && (w->rlens_mode != DS41_RLENS_OFF);
+    /* Prefill never uses R-Lens; adaptive R-Lens pauses on sustained hot-cache decode and resumes on misses. */
+    const bool rlens_active_now = (w->rlens_mode == DS41_RLENS_SCREEN) || !w->rlens_adaptive || !w->rlens_paused;
+    const bool rlens_step_ok = !is_image_batch && (T == 1u || exact_verify) && !tail_skip &&
+                               (w->rlens_mode != DS41_RLENS_OFF) && rlens_active_now;
     if (!rlens_step_ok && w->n_staging_alloc > kStagingSlots) {
         if (!drain_all_pf_io(w, error, error_size)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             return false;
         }
     }
@@ -2067,7 +2234,7 @@ static bool step_chunk_internal(ds41_worker     *w,
         memcpy(w->tids_h, token_ids, T * sizeof(uint32_t));
         if (!ds41_rocm_embed_init_hc(w->inpL[cur_buf], w->pre_mix_cur, w->token_embd_bf16,
                                      w->tids_d, T, DS41_HIDDEN_SIZE, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "embed_init_hc failed");
             return false;
         }
@@ -2089,35 +2256,64 @@ static bool step_chunk_internal(ds41_worker     *w,
         const bool is_yarn = (ratio > 0u);
 
         /* ---- Optional DSpark target feature capture (L37/38/39 layer inputs, hc_mean) ---- */
-        if (w->capture_dspark_features && w->dspark_feat_d != nullptr && !tail_skip &&
-            feat_n_tok > 0u && l >= 37u && l < 40u) {
-            if (!ds41_rocm_hc_mean_extract_f32(w->dspark_feat_d, w->inpL[cur_buf],
-                                               feat_src_start, feat_dst_start, feat_n_tok,
-                                               l - 37u, DS41_HIDDEN_SIZE, w->stream)) {
-                w->engram_pf.join_if_active();
-                set_err(error, error_size, "hc_mean_extract failed at L%u", l);
-                return false;
+        if (w->capture_dspark_features && !tail_skip && l >= 37u && l < 40u) {
+            if (!exact_verify && !is_image_batch && w->dspark_hist_d != nullptr) {
+                const uint32_t cap = ds41_worker::kDsparkHistCap;
+                const uint32_t copy_n = (T <= cap) ? T : cap;
+                const uint32_t src_off = T - copy_n;
+                const uint32_t ring_pos = (pos0 + src_off) % cap;
+                const uint32_t first = (copy_n <= cap - ring_pos) ? copy_n : (cap - ring_pos);
+                if (!ds41_rocm_hc_mean_extract_f32(w->dspark_hist_d, w->inpL[cur_buf],
+                                                   src_off, ring_pos, first,
+                                                   l - 37u, DS41_HIDDEN_SIZE, w->stream)) {
+                    join_and_invalidate_all_engram(w);
+                    set_err(error, error_size, "hc_mean_extract hist(1) failed at L%u", l);
+                    return false;
+                }
+                if (copy_n > first) {
+                    if (!ds41_rocm_hc_mean_extract_f32(w->dspark_hist_d, w->inpL[cur_buf],
+                                                       src_off + first, 0u, copy_n - first,
+                                                       l - 37u, DS41_HIDDEN_SIZE, w->stream)) {
+                        join_and_invalidate_all_engram(w);
+                        set_err(error, error_size, "hc_mean_extract hist(2) failed at L%u", l);
+                        return false;
+                    }
+                }
+            }
+            if (w->dspark_feat_d != nullptr && feat_n_tok > 0u) {
+                if (!ds41_rocm_hc_mean_extract_f32(w->dspark_feat_d, w->inpL[cur_buf],
+                                                   feat_src_start, feat_dst_start, feat_n_tok,
+                                                   l - 37u, DS41_HIDDEN_SIZE, w->stream)) {
+                    join_and_invalidate_all_engram(w);
+                    set_err(error, error_size, "hc_mean_extract failed at L%u", l);
+                    return false;
+                }
             }
         }
 
         /* ---- Optional Engram before block (layers 1 & 14; skipped on image spans!) ---- */
         const int32_t eg = ds41_layer_engram_index(l);
         if (eg >= 0 && !w->disable_engram && !is_image_batch) {
-            if (!wait_engram_prefetch(w, static_cast<uint32_t>(eg),
-                                      stats ? &stats->engram_wait_ms : nullptr, error, error_size)) {
-                w->engram_pf.join_if_active();
+            if (!wait_engram_prefetch(w, eng_buf, static_cast<uint32_t>(eg),
+                                      &st_use->engram_wait_ms, error, error_size)) {
+                join_and_invalidate_all_engram(w);
                 return false;
             }
             const uint64_t n_blocks = static_cast<uint64_t>(T) * DS41_ENGRAM_COLS_PER_LAYER * (DS41_ENGRAM_KEY_LEN / 32u);
-            if (!ds41_rocm_dequant_q8_0_f32(w->engram_emb_f32, w->engram_q8_d[eg], n_blocks, w->stream) ||
+            if (!ds41_rocm_dequant_q8_0_f32(w->engram_emb_f32, w->engram_q8_d[eng_buf][eg], n_blocks, w->stream) ||
                 !ds41_rocm_q8_0_matmul_f32(w->engram_kv_f32, lw.engram_wkv, w->engram_emb_f32,
                                            T, DS41_ENGRAM_WKV_OUT_DIM, DS41_ENGRAM_FLAT_DIM, w->stream) ||
                 !ds41_rocm_engram_gate_add_inplace(w->inpL[cur_buf], w->engram_kv_f32,
                                                    lw.engram_k, lw.engram_q, T, DS41_HIDDEN_SIZE,
                                                    DS41_RMS_NORM_EPS, w->stream)) {
-                w->engram_pf.join_if_active();
+                join_and_invalidate_all_engram(w);
                 set_err(error, error_size, "Engram GPU op failed at L%u", l);
                 return false;
+            }
+            /* Launch 1-chunk Engram lookahead for next chunk right after L14 consumes this chunk's Engram! */
+            if (eg == 1 && next_engram_opt != nullptr && next_engram_opt->token_ids != nullptr && next_engram_opt->T > 0u) {
+                start_engram_prefetch(w, 1u - eng_buf, next_engram_opt->token_ids, next_engram_opt->pos0,
+                                      next_engram_opt->T, next_engram_opt->prev3, next_engram_opt->prev3_len);
             }
         }
 
@@ -2125,7 +2321,7 @@ static bool step_chunk_internal(ds41_worker     *w,
         if (!ds41_rocm_hc_mix(w->attn_pre, w->hc_post_w, w->hc_comb, w->hc_norm, w->hc_mixes,
                               w->inpL[cur_buf], lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
                               T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, DS41_HC_EPS, DS41_HC_SINKHORN_ITERS, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "attn HC mix failed at L%u", l);
             return false;
         }
@@ -2143,7 +2339,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                                                     T, DS41_ROUTED_EXPERTS_PER_LAYER, rlens_k,
                                                     DS41_EXPERT_WEIGHTS_SCALE, w->stream) ||
                 hipEventRecord(w->rlens_ready_ev, w->stream) != hipSuccess) {
-                w->engram_pf.join_if_active();
+                join_and_invalidate_all_engram(w);
                 set_err(error, error_size, "rlens Delta=0.5 launch failed at L%u", l);
                 return false;
             }
@@ -2151,7 +2347,7 @@ static bool step_chunk_internal(ds41_worker     *w,
 
         if (!ds41_rocm_hc_pre(w->cur_f32, w->inpL[cur_buf], w->pre_mix_cur, T, DS41_HIDDEN_SIZE, w->stream) ||
             !ds41_rocm_rmsnorm_f32(w->cur_f32, w->cur_f32, lw.attn_norm, T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "attn HC/norm failed at L%u", l);
             return false;
         }
@@ -2163,7 +2359,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                                          DS41_ATTN_HEAD_DIM, DS41_ATTN_NOPE_DIM, DS41_ATTN_ROPE_DIM,
                                          true, is_yarn, w->stream) ||
             !ds41_rocm_write_raw_kv_f16(w->raw_kv_ring[l], w->kv_f32, pos0, T, kRawRingCap, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "raw KV write failed at L%u", l);
             return false;
         }
@@ -2173,14 +2369,14 @@ static bool step_chunk_internal(ds41_worker     *w,
             const int32_t kv_slot = ds41_layer_kv_source_slot(l);
             if (!ds41_rocm_bf16_matmul_f32(w->state_kv, lw.attn_comp_wkv, w->cur_f32,
                                            T, DS41_ATTN_HEAD_DIM, DS41_HIDDEN_SIZE, false, w->stream)) {
-                w->engram_pf.join_if_active();
+                join_and_invalidate_all_engram(w);
                 set_err(error, error_size, "comp_wkv failed at L%u", l);
                 return false;
             }
             if (ratio == 2u) {
                 if (!ds41_rocm_bf16_matmul_f32(w->state_score, lw.attn_comp_wgate, w->cur_f32,
                                                T, DS41_ATTN_HEAD_DIM, DS41_HIDDEN_SIZE, false, w->stream)) {
-                    w->engram_pf.join_if_active();
+                    join_and_invalidate_all_engram(w);
                     set_err(error, error_size, "comp_wgate failed at L%u", l);
                     return false;
                 }
@@ -2195,7 +2391,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                                        t_rows_b, hipMemcpyDeviceToDevice, w->stream) != hipSuccess ||
                         hipMemcpyAsync(w->verify_state_score[kv_slot], w->state_score,
                                        t_rows_b, hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
-                        w->engram_pf.join_if_active();
+                        join_and_invalidate_all_engram(w);
                         set_err(error, error_size, "verify carry snapshot failed at L%u", l);
                         return false;
                     }
@@ -2204,7 +2400,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                                                w->carry_kv[kv_slot], w->carry_score[kv_slot],
                                                w->state_kv, w->state_score, lw.attn_comp_norm,
                                                pos0, T, DS41_RMS_NORM_EPS, w->compact_kv, w->stream)) {
-                    w->engram_pf.join_if_active();
+                    join_and_invalidate_all_engram(w);
                     set_err(error, error_size, "compress_ratio2 failed at L%u", l);
                     return false;
                 }
@@ -2215,7 +2411,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                         !ds41_rocm_write_idx_k(w->idx_k[kv_slot], w->idx_k_raw, lw.indexer_k_norm,
                                                w->emit_pos_d, 0, pos0 >> 1, n_emit,
                                                DS41_RMS_NORM_EPS, w->compact_kv, w->stream)) {
-                        w->engram_pf.join_if_active();
+                        join_and_invalidate_all_engram(w);
                         set_err(error, error_size, "write_idx_k ratio2 failed at L%u", l);
                         return false;
                     }
@@ -2228,7 +2424,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                     !ds41_rocm_write_idx_k(w->idx_k[kv_slot], w->idx_k_raw, lw.indexer_k_norm,
                                            nullptr, static_cast<int32_t>(pos0), pos0, T,
                                            DS41_RMS_NORM_EPS, w->compact_kv, w->stream)) {
-                    w->engram_pf.join_if_active();
+                    join_and_invalidate_all_engram(w);
                     set_err(error, error_size, "compress_ratio1/idx_k failed at L%u", l);
                     return false;
                 }
@@ -2247,7 +2443,7 @@ static bool step_chunk_internal(ds41_worker     *w,
             !ds41_rocm_rope_norm_inplace(w->q_f32, nullptr, static_cast<int32_t>(pos0), T, DS41_ATTN_Q_HEADS,
                                          DS41_ATTN_HEAD_DIM, DS41_ATTN_NOPE_DIM, DS41_ATTN_ROPE_DIM,
                                          true, is_yarn, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "Q proj/RoPE failed at L%u", l);
             return false;
         }
@@ -2269,7 +2465,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                                                  DS41_INDEX_HEAD_DIM, 64u, DS41_ATTN_ROPE_DIM, true, true, w->stream) ||
                     !ds41_rocm_bf16_matmul_f32(w->idx_w, lw.indexer_proj, w->cur_f32,
                                                T, DS41_INDEX_HEADS, DS41_HIDDEN_SIZE, true, w->stream)) {
-                    w->engram_pf.join_if_active();
+                    join_and_invalidate_all_engram(w);
                     set_err(error, error_size, "indexer Q/W failed at L%u", l);
                     return false;
                 }
@@ -2288,7 +2484,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                                                          w->cand_blocks + (size_t)t0 * active_cand_keep,
                                                          pos0 + t0, tn, n_comp, active_cand_keep, k_sel_now,
                                                          w->compact_kv, w->stream)) {
-                            w->engram_pf.join_if_active();
+                            join_and_invalidate_all_engram(w);
                             set_err(error, error_size, "indexer_cand_topk failed at L%u", l);
                             return false;
                         }
@@ -2311,7 +2507,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                                                            w->compact_kv, w->stream) ||
                             !ds41_rocm_topk_rows_f32(w->topk_idx + (size_t)t0 * k_sel_now,
                                                      w->idx_scores, tn, n_comp, k_sel_now, w->stream)) {
-                            w->engram_pf.join_if_active();
+                            join_and_invalidate_all_engram(w);
                             set_err(error, error_size, "indexer_score_dense/topk failed at L%u", l);
                             return false;
                         }
@@ -2320,7 +2516,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                             if (!ds41_rocm_select_cand_blocks(w->cand_blocks + (size_t)t0 * n_keep,
                                                               blk_sc, w->idx_scores,
                                                               pos0 + t0, tn, n_comp, n_keep, w->stream)) {
-                                w->engram_pf.join_if_active();
+                                join_and_invalidate_all_engram(w);
                                 set_err(error, error_size, "select_cand_blocks failed at L20");
                                 return false;
                             }
@@ -2346,7 +2542,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                                                DS41_ATTN_O_GROUP_DIM, w->stream) ||
             !ds41_rocm_q8_0_matmul_f32(w->cur_f32, lw.wo_b, w->oa_f32,
                                        T, DS41_HIDDEN_SIZE, DS41_ATTN_O_PROJ_DIM, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "sparse_attn/wo failed at L%u", l);
             return false;
         }
@@ -2355,7 +2551,7 @@ static bool step_chunk_internal(ds41_worker     *w,
         const int next_buf = 1 - cur_buf;
         if (!ds41_rocm_hc_post(w->inpL[next_buf], w->cur_f32, w->inpL[cur_buf],
                                w->hc_post_w, w->hc_comb, T, DS41_HIDDEN_SIZE, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "attn hc_post failed at L%u", l);
             return false;
         }
@@ -2366,7 +2562,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                               T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, DS41_HC_EPS, DS41_HC_SINKHORN_ITERS, w->stream) ||
             !ds41_rocm_hc_pre(w->cur_f32, w->inpL[cur_buf], w->attn_pre, T, DS41_HIDDEN_SIZE, w->stream) ||
             !ds41_rocm_rmsnorm_f32(w->cur_f32, w->cur_f32, lw.ffn_norm, T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "ffn HC/norm failed at L%u", l);
             return false;
         }
@@ -2381,7 +2577,7 @@ static bool step_chunk_internal(ds41_worker     *w,
             hipEventRecord(w->route_ready_ev, w->stream) != hipSuccess ||
             hipStreamWaitEvent(w->expert_stream, w->route_ready_ev, 0) != hipSuccess ||
             hipStreamWaitEvent(w->decode_stream, w->route_ready_ev, 0) != hipSuccess) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "router launch/sync failed at L%u", l);
             return false;
         }
@@ -2400,7 +2596,7 @@ static bool step_chunk_internal(ds41_worker     *w,
         if (!sh_gu_ok ||
             !ds41_rocm_q8_0_matmul_f32(w->sh_out, lw.ffn_down_shexp, w->sh_gate,
                                        T, DS41_HIDDEN_SIZE, DS41_MOE_INTERMEDIATE_SIZE, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "shared expert failed at L%u", l);
             return false;
         }
@@ -2413,7 +2609,7 @@ static bool step_chunk_internal(ds41_worker     *w,
         if (do_rlens_cross) {
             if (!launch_rlens_cross_probe(w, l, cur_buf, true, T, rlens_k, w->rlens_x_ids_d,
                                           w->rlens_x_ready_ev, error, error_size)) {
-                w->engram_pf.join_if_active();
+                join_and_invalidate_all_engram(w);
                 return false;
             }
         }
@@ -2422,19 +2618,19 @@ static bool step_chunk_internal(ds41_worker     *w,
          * (recorded BEFORE attention!) and submit NVMe prefetch reads into dedicated pf staging slots! */
         if (do_rlens_same && w->rlens_mode >= DS41_RLENS_SAME_LAYER) {
             if (hipEventSynchronize(w->rlens_ready_ev) != hipSuccess) {
-                w->engram_pf.join_if_active();
+                join_and_invalidate_all_engram(w);
                 set_err(error, error_size, "rlens_ready_ev sync failed at L%u", l);
                 return false;
             }
-            if (!submit_rlens_prefetch(w, l, T, w->rlens_ids_h, rlens_k, stats, error, error_size)) {
-                w->engram_pf.join_if_active();
+            if (!submit_rlens_prefetch(w, l, T, w->rlens_ids_h, rlens_k, st_use, error, error_size)) {
+                join_and_invalidate_all_engram(w);
                 return false;
             }
         }
 
         const double tr0 = now_ms();
         if (hipEventSynchronize(w->route_ready_ev) != hipSuccess) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "route_ready_ev sync failed at L%u", l);
             return false;
         }
@@ -2452,7 +2648,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                 if (!launch_rlens_cross_probe(w, l, cur_buf, false, T, rlens_k, w->rlens_x_ids_d,
                                               w->rlens_x_ready_ev, error, error_size) ||
                     hipEventSynchronize(w->rlens_x_ready_ev) != hipSuccess) {
-                    w->engram_pf.join_if_active();
+                    join_and_invalidate_all_engram(w);
                     set_err(error, error_size, "screen Delta=1.0 probe failed at L%u", l);
                     return false;
                 }
@@ -2460,7 +2656,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                 if (!launch_rlens_cross_probe(w, l, cur_buf, true, T, rlens_k, w->rlens_x_ids_d,
                                               w->rlens_x_ready_ev, error, error_size) ||
                     hipEventSynchronize(w->rlens_x_ready_ev) != hipSuccess) {
-                    w->engram_pf.join_if_active();
+                    join_and_invalidate_all_engram(w);
                     set_err(error, error_size, "screen Delta=1.0+sh probe failed at L%u", l);
                     return false;
                 }
@@ -2471,12 +2667,12 @@ static bool step_chunk_internal(ds41_worker     *w,
         }
 
         const bool moe_ok = (T == 1u)
-            ? run_moe_decode_layer(w, l, stats, error, error_size)
+            ? run_moe_decode_layer(w, l, st_use, error, error_size)
             : (exact_verify
-                ? run_moe_verify_layer(w, l, T, stats, error, error_size)
-                : run_moe_prefill_layer(w, l, T, stats, error, error_size));
+                ? run_moe_verify_layer(w, l, T, st_use, error, error_size)
+                : run_moe_prefill_layer(w, l, T, st_use, error, error_size));
         if (!moe_ok) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             return false;
         }
 
@@ -2484,12 +2680,12 @@ static bool step_chunk_internal(ds41_worker     *w,
          * overlaps layer l's GPU MoE compute + layer L+1's attention without delaying layer l! */
         if (do_rlens_cross) {
             if (hipEventSynchronize(w->rlens_x_ready_ev) != hipSuccess) {
-                w->engram_pf.join_if_active();
+                join_and_invalidate_all_engram(w);
                 set_err(error, error_size, "rlens_x_ready_ev sync failed at L%u", l);
                 return false;
             }
-            if (!submit_rlens_prefetch(w, l + 1u, T, w->rlens_x_ids_h, rlens_k, stats, error, error_size)) {
-                w->engram_pf.join_if_active();
+            if (!submit_rlens_prefetch(w, l + 1u, T, w->rlens_x_ids_h, rlens_k, st_use, error, error_size)) {
+                join_and_invalidate_all_engram(w);
                 return false;
             }
         }
@@ -2498,7 +2694,7 @@ static bool step_chunk_internal(ds41_worker     *w,
             hipStreamWaitEvent(w->stream, w->expert_done_ev, 0) != hipSuccess ||
             !ds41_rocm_moe_reduce_add_shared_f32(w->cur_f32, w->moe_slots, w->sh_out,
                                                  T, DS41_EXPERTS_PER_TOKEN, DS41_HIDDEN_SIZE, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "MoE reduce failed at L%u", l);
             return false;
         }
@@ -2506,7 +2702,7 @@ static bool step_chunk_internal(ds41_worker     *w,
         const int ffn_next = 1 - cur_buf;
         if (!ds41_rocm_hc_post(w->inpL[ffn_next], w->cur_f32, w->inpL[cur_buf],
                                w->hc_post_w, w->hc_comb, T, DS41_HIDDEN_SIZE, w->stream)) {
-            w->engram_pf.join_if_active();
+            join_and_invalidate_all_engram(w);
             set_err(error, error_size, "ffn hc_post failed at L%u", l);
             return false;
         }
@@ -2517,14 +2713,16 @@ static bool step_chunk_internal(ds41_worker     *w,
                 hipMemcpy(w->dump_buf,
                           w->inpL[cur_buf] + (size_t)(T - 1u) * DS41_HC_DIM,
                           DS41_HC_DIM * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
-                w->engram_pf.join_if_active();
+                join_and_invalidate_all_engram(w);
                 set_err(error, error_size, "layer dump copy failed at L%u", l);
                 return false;
             }
         }
     }
 
-    w->engram_pf.join_if_active();
+    /* Join ONLY this chunk's Engram thread so next chunk's lookahead stays overlapped! */
+    w->engram_pf[eng_buf].join_if_active();
+    w->engram_pf[eng_buf].tag_valid = false;
 
     /* ---- Output Head (all T tokens when exact_verify or all_chunk_logits, else last token only) ---- */
     if (!tail_skip && compute_logits && all_chunk_logits && out_logits_f32_opt) {
@@ -2593,7 +2791,7 @@ static bool step_chunk_internal(ds41_worker     *w,
         }
     }
 
-    /* Commit sequence position & token history (UINT32_MAX at image spans -> Engram pad_id!). */
+    /* Commit sequence position, token history, and committed DSpark feature ring. */
     if (is_image_batch) {
         w->token_history.insert(w->token_history.end(), T, UINT32_MAX);
     } else {
@@ -2605,12 +2803,41 @@ static bool step_chunk_internal(ds41_worker     *w,
             w->raw_valid_from[l] = w->seq_pos;
         }
     }
+    if (w->capture_dspark_features && w->dspark_hist_d != nullptr) {
+        if (is_image_batch || tail_skip) {
+            w->dspark_hist_valid_from = w->seq_pos;
+            w->dspark_hist_valid_to = w->seq_pos;
+        } else if (!exact_verify) {
+            commit_dspark_hist_range(w, pos0, T);
+        }
+    }
     if (exact_verify) {
         w->verify_pos0 = pos0;
         w->verify_B = T;
         w->verify_rollback_valid = true;
+        w->verify_hist_committed = false;
     } else {
         w->verify_rollback_valid = false;
+    }
+
+    /* Adaptive R-Lens gating: pause speculative reads on hot cache (<=4 misses/step for 3 steps),
+     * resume immediately when demand misses return (>=12 misses/step). Strictly bit-exact. */
+    if (!is_image_batch && (T == 1u || exact_verify) && !tail_skip && w->rlens_adaptive &&
+        (w->rlens_mode == DS41_RLENS_SAME_LAYER || w->rlens_mode == DS41_RLENS_CROSS_LAYER)) {
+        const uint32_t step_misses = st_use->cache_misses - misses_before;
+        if (!w->rlens_paused) {
+            if (step_misses <= 4u) {
+                w->rlens_hot_streak++;
+                if (w->rlens_hot_streak >= 3u) w->rlens_paused = true;
+            } else {
+                w->rlens_hot_streak = 0u;
+            }
+        } else {
+            if (step_misses >= 12u) {
+                w->rlens_paused = false;
+                w->rlens_hot_streak = 0u;
+            }
+        }
     }
 
     if (stats) stats->total_ms += (now_ms() - t_start);
@@ -2652,6 +2879,7 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     w->rlens_top_k = cfg->rlens_top_k ? cfg->rlens_top_k : DS41_EXPERTS_PER_TOKEN;
     if (w->rlens_top_k > kRlensMaxK) w->rlens_top_k = kRlensMaxK;
     w->rlens_min_layer = cfg->rlens_min_layer;
+    w->rlens_adaptive = cfg->rlens_adaptive;
     w->n_staging_alloc = (w->rlens_mode >= DS41_RLENS_SAME_LAYER) ? kTotalStagingSlots : kStagingSlots;
 
     /* 1. Open and validate static GGUF (or Shard 1). */
@@ -2886,9 +3114,11 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     ok = ok && alloc_m(&w->wt_h,         &w->wt_d,         cc_assign * sizeof(float));
     ok = ok && alloc_m(&w->argmax_id_h,  &w->argmax_id_d,  DS41_MAX_VERIFY_TOKENS * sizeof(uint32_t));
     ok = ok && alloc_m(&w->argmax_val_h, &w->argmax_val_d, DS41_MAX_VERIFY_TOKENS * sizeof(float));
-    for (uint32_t eg = 0u; eg < DS41_ENGRAM_LAYER_COUNT; ++eg) {
-        ok = ok && alloc_m(&w->engram_q8_h[eg], &w->engram_q8_d[eg],
-                           cc * DS41_ENGRAM_COLS_PER_LAYER * DS41_ENGRAM_ROW_BYTES);
+    for (uint32_t bi = 0u; bi < 2u; ++bi) {
+        for (uint32_t eg = 0u; eg < DS41_ENGRAM_LAYER_COUNT; ++eg) {
+            ok = ok && alloc_m(&w->engram_q8_h[bi][eg], &w->engram_q8_d[bi][eg],
+                               cc * DS41_ENGRAM_COLS_PER_LAYER * DS41_ENGRAM_ROW_BYTES);
+        }
     }
     if (w->rlens_mode != DS41_RLENS_OFF) {
         ok = ok && alloc_d(&w->rlens_cur,    DS41_MAX_VERIFY_TOKENS * DS41_HIDDEN_SIZE * sizeof(float));
@@ -2920,7 +3150,7 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
 extern "C" void ds41_worker_destroy(ds41_worker *w)
 {
     if (!w) return;
-    w->engram_pf.join_if_active();
+    join_and_invalidate_all_engram(w);
     (void)drain_all_pf_io(w, nullptr, 0u);
     if (w->stream) (void)hipStreamSynchronize(w->stream);
     if (w->expert_stream) (void)hipStreamSynchronize(w->expert_stream);
@@ -2959,6 +3189,7 @@ extern "C" void ds41_worker_destroy(ds41_worker *w)
         free_d(w->verify_state_kv[s]); free_d(w->verify_state_score[s]);
     }
     free_d(w->dspark_feat_d);
+    free_d(w->dspark_hist_d);
 
     free_d(w->inpL[0]); free_d(w->inpL[1]);
     free_d(w->pre_mix_cur); free_d(w->attn_pre); free_d(w->hc_post_w); free_d(w->hc_comb);
@@ -2977,7 +3208,9 @@ extern "C" void ds41_worker_destroy(ds41_worker *w)
     free_h(w->mzg2_err_h); free_h(w->tids_h); free_h(w->top6_ids_h); free_h(w->top6_w_h);
     free_h(w->tok_idx_h); free_h(w->dst_slot_h); free_h(w->wt_h);
     free_h(w->argmax_id_h); free_h(w->argmax_val_h);
-    for (uint32_t eg = 0u; eg < DS41_ENGRAM_LAYER_COUNT; ++eg) free_h(w->engram_q8_h[eg]);
+    for (uint32_t bi = 0u; bi < 2u; ++bi) {
+        for (uint32_t eg = 0u; eg < DS41_ENGRAM_LAYER_COUNT; ++eg) free_h(w->engram_q8_h[bi][eg]);
+    }
 
     if (w->route_ready_ev) (void)hipEventDestroy(w->route_ready_ev);
     if (w->expert_done_ev) (void)hipEventDestroy(w->expert_done_ev);
@@ -2991,18 +3224,26 @@ extern "C" void ds41_worker_destroy(ds41_worker *w)
 extern "C" bool ds41_worker_reset_state(ds41_worker *w, bool reset_cache, char *error, size_t error_size)
 {
     if (!w) { set_err(error, error_size, "null worker"); return false; }
+    join_and_invalidate_all_engram(w);
     if (!drain_all_pf_io(w, error, error_size)) return false;
     w->seq_pos = 0u;
     w->raw_ring_valid_from = 0u;
     w->verify_pos0 = 0u;
     w->verify_B = 0u;
     w->verify_rollback_valid = false;
+    w->verify_hist_committed = false;
     w->dspark_feat_pos0 = 0u;
     w->dspark_feat_count = 0u;
+    w->dspark_hist_valid_from = 0u;
+    w->dspark_hist_valid_to = 0u;
     memset(w->raw_valid_from, 0, sizeof(w->raw_valid_from));
     w->token_history.clear();
-    if (reset_cache && !ergo_expert_cache_reset(w->cache, error, error_size)) {
-        return false;
+    if (reset_cache) {
+        w->rlens_paused = false;
+        w->rlens_hot_streak = 0u;
+        if (!ergo_expert_cache_reset(w->cache, error, error_size)) {
+            return false;
+        }
     }
     return true;
 }
@@ -3068,7 +3309,20 @@ extern "C" bool ds41_worker_rollback(ds41_worker *w,
                                      size_t       error_size)
 {
     if (!w) { set_err(error, error_size, "null worker"); return false; }
-    if (new_seq_pos == w->seq_pos) return true;
+    if (new_seq_pos == w->seq_pos) {
+        /* Full-accept verify step: still commit accepted speculative features into dspark_hist_d once! */
+        if (w->capture_dspark_features && w->dspark_hist_d != nullptr && w->dspark_feat_d != nullptr &&
+            w->verify_rollback_valid && !w->verify_hist_committed &&
+            w->dspark_feat_pos0 == w->verify_pos0 && new_seq_pos >= w->verify_pos0) {
+            const uint32_t commit = new_seq_pos - w->verify_pos0;
+            if (!copy_linear_to_dspark_ring(w, w->dspark_feat_d, w->verify_pos0, commit, error, error_size)) {
+                return false;
+            }
+            commit_dspark_hist_range(w, w->verify_pos0, commit);
+            w->verify_hist_committed = true;
+        }
+        return true;
+    }
     if (!w->verify_rollback_valid || new_seq_pos < w->verify_pos0 || new_seq_pos > w->verify_pos0 + w->verify_B) {
         set_err(error, error_size, "invalid rollback target %u (valid verify window [%u..%u])",
                 new_seq_pos, w->verify_pos0, w->verify_pos0 + w->verify_B);
@@ -3095,7 +3349,15 @@ extern "C" bool ds41_worker_rollback(ds41_worker *w,
     w->token_history.resize(new_seq_pos);
     w->seq_pos = new_seq_pos;
     if (w->capture_dspark_features && w->dspark_feat_pos0 == w->verify_pos0) {
-        w->dspark_feat_count = new_seq_pos - w->verify_pos0;
+        const uint32_t commit = new_seq_pos - w->verify_pos0;
+        w->dspark_feat_count = commit;
+        if (w->dspark_hist_d != nullptr && w->dspark_feat_d != nullptr && !w->verify_hist_committed) {
+            if (!copy_linear_to_dspark_ring(w, w->dspark_feat_d, w->verify_pos0, commit, error, error_size)) {
+                return false;
+            }
+            commit_dspark_hist_range(w, w->verify_pos0, commit);
+            w->verify_hist_committed = true;
+        }
     }
     return true;
 }
@@ -3116,7 +3378,27 @@ extern "C" bool ds41_worker_set_dspark_capture(ds41_worker *w,
             return false;
         }
     }
+    if (enable && w->dspark_hist_d == nullptr) {
+        const size_t hbytes = (size_t)ds41_worker::kDsparkHistCap * DS41_DSPARK_FEAT_DIM * sizeof(float);
+        if (hipMalloc(&w->dspark_hist_d, hbytes) != hipSuccess) {
+            set_err(error, error_size, "hipMalloc dspark_hist_d (%.2f MiB) failed",
+                    static_cast<double>(hbytes) / (1024.0 * 1024.0));
+            w->capture_dspark_features = false;
+            return false;
+        }
+        w->dspark_hist_valid_from = 0u;
+        w->dspark_hist_valid_to = 0u;
+    }
     return true;
+}
+
+extern "C" bool ds41_worker_has_dspark_history(const ds41_worker *w,
+                                               uint32_t           pos0,
+                                               uint32_t           count)
+{
+    if (!w || !w->capture_dspark_features || !w->dspark_hist_d) return false;
+    if (count == 0u) return true;
+    return (pos0 >= w->dspark_hist_valid_from) && (pos0 + count <= w->dspark_hist_valid_to);
 }
 
 extern "C" const float *ds41_worker_get_dspark_features(const ds41_worker *w,
@@ -3184,9 +3466,23 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
         skip_end = n_prompt - DS41_YOCO_TAIL_CONE;
     }
 
+    struct ChunkPlan {
+        const uint32_t *tids_ptr;
+        const float    *embd_ptr;
+        uint32_t        pos0;
+        uint32_t        T;
+        bool            in_skip;
+        bool            is_last;
+        uint32_t        f_src;
+        uint32_t        f_dst;
+        uint32_t        f_cnt;
+    };
+    std::vector<ChunkPlan> plan;
+    bool any_image_span = false;
     size_t global_off = 0u;
     for (size_t si = 0u; si < n_spans; ++si) {
         const ds41_prefill_span &sp = spans[si];
+        if (sp.embd_f32 != nullptr && sp.n_tokens > 0u) any_image_span = true;
         size_t local_off = 0u;
         while (local_off < sp.n_tokens) {
             const bool in_skip = (global_off < skip_end);
@@ -3196,7 +3492,6 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
             }
             const uint32_t T = static_cast<uint32_t>((rem_span > w->chunk_cap) ? w->chunk_cap : rem_span);
             const bool is_last = (global_off + T == n_prompt);
-            const bool want_logits = is_last && (out_first_token != nullptr || out_last_logits_f32_opt != nullptr);
             uint32_t f_src = 0u, f_dst = 0u, f_cnt = 0u;
             if (!in_skip && keep_n > 0u && global_off + T > keep_start) {
                 const size_t ov0 = (global_off > keep_start) ? global_off : keep_start;
@@ -3206,19 +3501,69 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
             }
             const uint32_t *tids_ptr = sp.token_ids ? (sp.token_ids + local_off) : nullptr;
             const float    *embd_ptr = sp.embd_f32  ? (sp.embd_f32 + local_off * DS41_HIDDEN_SIZE) : nullptr;
-            if (!step_chunk_internal(w, tids_ptr, embd_ptr, T, in_skip, false, want_logits, false,
-                                     is_last ? out_last_logits_f32_opt : nullptr,
-                                     f_src, f_dst, f_cnt, stats, error, error_size)) {
-                return false;
-            }
+            plan.push_back({ tids_ptr, embd_ptr, start_pos + static_cast<uint32_t>(global_off),
+                             T, in_skip, is_last, f_src, f_dst, f_cnt });
             local_off += T;
             global_off += T;
         }
     }
 
-    if (keep_n > 0u) {
-        w->dspark_feat_pos0 = start_pos + static_cast<uint32_t>(keep_start);
-        w->dspark_feat_count = static_cast<uint32_t>(keep_n);
+    auto token_at_global = [&](uint32_t abs_pos) -> uint32_t {
+        if (abs_pos < start_pos) {
+            return (abs_pos < w->token_history.size()) ? w->token_history[abs_pos] : UINT32_MAX;
+        }
+        size_t rel = abs_pos - start_pos;
+        for (size_t si = 0u; si < n_spans; ++si) {
+            if (rel < spans[si].n_tokens) {
+                return spans[si].token_ids ? spans[si].token_ids[rel] : UINT32_MAX;
+            }
+            rel -= spans[si].n_tokens;
+        }
+        return UINT32_MAX;
+    };
+
+    join_and_invalidate_all_engram(w);
+    for (size_t ci = 0u; ci < plan.size(); ++ci) {
+        const ChunkPlan &cp = plan[ci];
+        const bool want_logits = cp.is_last && (out_first_token != nullptr || out_last_logits_f32_opt != nullptr);
+        EngramLookaheadDesc next_desc{};
+        const EngramLookaheadDesc *next_ptr = nullptr;
+        if (ci + 1u < plan.size() && plan[ci + 1u].tids_ptr != nullptr && plan[ci + 1u].T > 0u) {
+            const ChunkPlan &np = plan[ci + 1u];
+            next_desc.token_ids = np.tids_ptr;
+            next_desc.pos0 = np.pos0;
+            next_desc.T = np.T;
+            const uint32_t pn = (np.pos0 < 3u) ? np.pos0 : 3u;
+            for (uint32_t j = 0u; j < pn; ++j) {
+                next_desc.prev3[j] = token_at_global(np.pos0 - pn + j);
+            }
+            next_desc.prev3_len = pn;
+            next_ptr = &next_desc;
+        }
+        if (!step_chunk_internal(w, cp.tids_ptr, cp.embd_ptr, cp.T, cp.in_skip, false, want_logits, false,
+                                 cp.is_last ? out_last_logits_f32_opt : nullptr,
+                                 cp.f_src, cp.f_dst, cp.f_cnt, stats, error, error_size,
+                                 static_cast<uint32_t>(ci & 1u), next_ptr)) {
+            join_and_invalidate_all_engram(w);
+            return false;
+        }
+    }
+    join_and_invalidate_all_engram(w);
+
+    if (w->capture_dspark_features && w->dspark_feat_d != nullptr) {
+        const uint32_t want_cnt = (w->seq_pos < DS41_DSPARK_INJECT_KEEP) ? w->seq_pos : DS41_DSPARK_INJECT_KEEP;
+        const uint32_t want_pos0 = w->seq_pos - want_cnt;
+        if (!any_image_span && w->dspark_hist_d != nullptr && want_cnt > 0u &&
+            ds41_worker_has_dspark_history(w, want_pos0, want_cnt)) {
+            if (!copy_dspark_ring_to_linear(w, w->dspark_feat_d, want_pos0, want_cnt, error, error_size)) {
+                return false;
+            }
+            w->dspark_feat_pos0 = want_pos0;
+            w->dspark_feat_count = want_cnt;
+        } else if (keep_n > 0u) {
+            w->dspark_feat_pos0 = start_pos + static_cast<uint32_t>(keep_start);
+            w->dspark_feat_count = static_cast<uint32_t>(keep_n);
+        }
     }
     if (out_first_token) *out_first_token = w->argmax_id_h[0];
     if (out_first_logit) *out_first_logit = w->argmax_val_h[0];
@@ -3294,6 +3639,7 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
                 w ? w->seq_pos : 0u, new_seq_pos);
         return false;
     }
+    join_and_invalidate_all_engram(w);
     if (!drain_all_pf_io(w, error, error_size)) return false;
     /* Preserve monotone raw ring overwrite bound across truncation. */
     const uint32_t ring_floor = ds41_oldest_valid_raw_row(w);
@@ -3303,8 +3649,11 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
     w->verify_pos0 = 0u;
     w->verify_B = 0u;
     w->verify_rollback_valid = false;
+    w->verify_hist_committed = false;
     w->dspark_feat_pos0 = 0u;
     w->dspark_feat_count = 0u;
+    if (w->dspark_hist_valid_to > new_seq_pos) w->dspark_hist_valid_to = new_seq_pos;
+    if (w->dspark_hist_valid_from > w->dspark_hist_valid_to) w->dspark_hist_valid_from = w->dspark_hist_valid_to;
     return true;
 }
 
@@ -3363,6 +3712,8 @@ extern "C" void ds41_worker_print_rlens_screen(const ds41_worker *w)
 
 extern "C" uint32_t ds41_worker_seq_pos(const ds41_worker *w) { return w ? w->seq_pos : 0u; }
 extern "C" uint32_t ds41_worker_max_context(const ds41_worker *w) { return w ? w->max_context : 0u; }
+extern "C" uint32_t ds41_worker_prefill_chunk_cap(const ds41_worker *w) { return w ? w->chunk_cap : 0u; }
+extern "C" bool     ds41_worker_yoco_enabled(const ds41_worker *w) { return w ? w->enable_yoco_tail_skip : false; }
 extern "C" bool     ds41_worker_is_compact_kv(const ds41_worker *w) { return w ? w->compact_kv : false; }
 
 extern "C" bool ds41_worker_get_memory_stats(ds41_memory_stats *out)

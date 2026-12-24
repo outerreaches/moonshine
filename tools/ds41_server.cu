@@ -944,17 +944,69 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         }
     }
 
-    /* 1. Multi-turn KV prefix reuse (text-only) OR clean state reset (keeps warm expert cache). */
+    /* 1. Smart multi-turn KV prefix reuse (with committed DSpark feature ring + WMMA >=17 suffix guard +
+     * YOCO weak-prefix restart rule) OR clean state reset (keeps warm expert cache). */
+    auto align_wmma_keep = [](size_t n_prompt, uint32_t max_keep, uint32_t chunk_cap) -> uint32_t {
+        constexpr uint32_t kMinWmmaSuffix = 17u; /* T <= 16 switches attention from F16 WMMA to F32 split-K! */
+        if (n_prompt <= kMinWmmaSuffix || max_keep == 0u) return 0u;
+        const uint32_t lim = static_cast<uint32_t>(n_prompt - kMinWmmaSuffix);
+        uint32_t k = (max_keep < lim) ? max_keep : lim;
+        k &= ~1u; /* even boundary -> zero ratio-2 carry needed! */
+        if (chunk_cap > 0u && k > 0u) {
+            const uint32_t pf = static_cast<uint32_t>(n_prompt) - k;
+            const uint32_t rem = pf % chunk_cap;
+            if (rem > 0u && rem <= 16u) {
+                const uint32_t bump = ((17u - rem + 1u) & ~1u);
+                k = (k >= bump) ? (k - bump) : 0u;
+            }
+        }
+        return k;
+    };
+    auto should_yoco_restart = [](size_t n_prompt, uint32_t keep_len, bool yoco_on) -> bool {
+        if (!yoco_on || n_prompt <= DS41_YOCO_TAIL_CONE || keep_len == 0u) return false;
+        const uint64_t reuse_work   = 40ull * static_cast<uint64_t>(n_prompt - keep_len);
+        const uint64_t restart_work = 21ull * static_cast<uint64_t>(n_prompt) +
+                                      19ull * static_cast<uint64_t>(DS41_YOCO_TAIL_CONE);
+        /* Decline weak prefix hits when restarting from 0 with YOCO tail-skip saves > 20% layer-token work. */
+        return (reuse_work * 5ull) > (restart_work * 6ull);
+    };
+
     uint32_t reused_len = 0u;
     bool prep_ok = false;
     if (raw_images.empty() && st->cfg.prefix_reuse && st->cached_seq_valid && !st->cached_seq_ids.empty()) {
         size_t lcp = 0u;
         const size_t lim = std::min(st->cached_seq_ids.size(), prompt.count);
         while (lcp < lim && st->cached_seq_ids[lcp] == prompt.ids[lcp]) lcp++;
-        const uint32_t tail_keep = st->dspark ? DS41_DSPARK_INJECT_KEEP : 1u;
-        uint32_t keep = (lcp > tail_keep) ? static_cast<uint32_t>(lcp - tail_keep) : 0u;
-        keep &= ~1u; /* even boundary -> zero ratio-2 carry needed! */
-        if (keep >= 64u && ds41_worker_can_truncate(st->worker, keep)) {
+        const uint32_t chunk_cap = ds41_worker_prefill_chunk_cap(st->worker);
+
+        uint32_t keep = 0u;
+        if (st->dspark != NULL) {
+            /* Fast path: reuse committed DSpark feature ring so we only prefill the fresh >=17-row suffix! */
+            const uint32_t k_fast = align_wmma_keep(prompt.count, static_cast<uint32_t>(lcp), chunk_cap);
+            if (k_fast >= 64u && ds41_worker_can_truncate(st->worker, k_fast)) {
+                const uint32_t need_from = (prompt.count > DS41_DSPARK_INJECT_KEEP)
+                    ? static_cast<uint32_t>(prompt.count - DS41_DSPARK_INJECT_KEEP) : 0u;
+                const bool hist_ok = (k_fast <= need_from) ||
+                    ds41_worker_has_dspark_history(st->worker, need_from, k_fast - need_from);
+                if (hist_ok) keep = k_fast;
+            }
+            /* Fallback: ordinary DSpark reuse (re-evaluate trailing 133 rows to rebuild features). */
+            if (keep == 0u && lcp > DS41_DSPARK_INJECT_KEEP) {
+                const uint32_t k_ord = align_wmma_keep(prompt.count,
+                                                       static_cast<uint32_t>(lcp - DS41_DSPARK_INJECT_KEEP),
+                                                       chunk_cap);
+                if (k_ord >= 64u && ds41_worker_can_truncate(st->worker, k_ord)) keep = k_ord;
+            }
+        } else {
+            const uint32_t k_plain = align_wmma_keep(prompt.count, static_cast<uint32_t>(lcp), chunk_cap);
+            if (k_plain >= 64u && ds41_worker_can_truncate(st->worker, k_plain)) keep = k_plain;
+        }
+
+        if (keep >= 64u && should_yoco_restart(prompt.count, keep, ds41_worker_yoco_enabled(st->worker))) {
+            keep = 0u; /* Restart from 0 to unlock YOCO tail-skip (keeps warm expert cache!). */
+        }
+
+        if (keep >= 64u) {
             prep_ok = ds41_worker_truncate(st->worker, keep, err, sizeof(err));
             if (prep_ok) {
                 reused_len = keep;
@@ -1410,6 +1462,7 @@ void print_usage(const char *prog)
             "  --rlens <off|same|cross>   R-Lens Shortcut-MoE prefetch (default cross)\n"
             "  --rlens-k <1..12>          R-Lens top-K experts/token (default 4)\n"
             "  --rlens-min-layer <L>      First layer for R-Lens prefetch (default 10)\n"
+            "  --no-rlens-adaptive        Disable automatic R-Lens hot-cache pause/resume\n"
             "  --slots <N>                Expert cache slots/layer (default 216 with DSpark, 224 without)\n"
             "  --ctx <N>                  Max context length (default 131072)\n"
             "  --prefill-chunk <1..1024>  Prefill chunk size (default 512)\n"
@@ -1467,6 +1520,7 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--rlens-k") == 0 && i + 1 < argc) cfg.worker.rlens_top_k = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--rlens-min-layer") == 0 && i + 1 < argc) cfg.worker.rlens_min_layer = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--no-rlens-adaptive") == 0) cfg.worker.rlens_adaptive = false;
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) { cfg.worker.slots_per_layer = (uint32_t)strtoul(argv[++i], NULL, 10); cfg.slots_explicit = true; }
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) cfg.worker.max_context = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.worker.prefill_chunk_size = (uint32_t)strtoul(argv[++i], NULL, 10);

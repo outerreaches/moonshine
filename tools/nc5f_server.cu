@@ -642,6 +642,7 @@ struct StreamEmitter {
     std::vector<std::string>  tool_call_jsons;
     size_t                    max_stop_len;
     size_t                    tool_idx;
+    bool                      in_think;
     bool                      stopped;
     bool                      write_failed;
     const char               *finish_reason;
@@ -661,6 +662,7 @@ struct StreamEmitter {
         full_content.clear();
         tool_call_jsons.clear();
         tool_idx = 0u;
+        in_think = false;
         stopped = false;
         write_failed = false;
         finish_reason = "length";
@@ -744,12 +746,15 @@ struct StreamEmitter {
     void flush_tool_call(bool call_terminated)
     {
         const std::string clean_name = trim_ascii(tc_name);
-        if (call_terminated && is_declared_tool(req, clean_name)) {
-            const std::string a = tc_args.empty() ? "{}" : tc_args;
+        const std::string clean_args = trim_ascii(tc_args);
+        /* Require: terminated outside [THINK], explicit [ARGS] state, declared tool name,
+         * and explicit non-empty complete JSON object (explicit "{}" works; missing args rejected). */
+        if (call_terminated && !in_think && state == ST_TOOL_ARGS &&
+            !clean_args.empty() && is_declared_tool(req, clean_name)) {
             char dummy[64];
             k3_json_document doc;
             memset(&doc, 0, sizeof doc);
-            const bool args_ok = k3_json_parse(&doc, a.data(), a.size(), dummy, sizeof dummy) &&
+            const bool args_ok = k3_json_parse(&doc, clean_args.data(), clean_args.size(), dummy, sizeof dummy) &&
                                  doc.root >= 0 &&
                                  doc.tokens[doc.root].type == K3_JSON_OBJECT;
             k3_json_document_free(&doc);
@@ -761,7 +766,7 @@ struct StreamEmitter {
                     tc_json.append(name_esc, nlen);
                     tc_json.append(",\"arguments\":");
                     free(name_esc);
-                    tc_json.append(a);
+                    tc_json.append(clean_args);
                     tc_json.push_back('}');
 
                     tool_call_jsons.push_back(tc_json);
@@ -812,7 +817,7 @@ struct StreamEmitter {
         gen_ids.push_back(id);
 
         if (id == NC5F_TOKEN_EOS) {
-            if (state == ST_THINK) flush_reasoning(true);
+            if (in_think) flush_reasoning(true);
             else if (state == ST_CONTENT) flush_content(true);
             else flush_tool_call(true);
             stopped = true;
@@ -820,31 +825,36 @@ struct StreamEmitter {
             return;
         }
         if (id == NC5F_TOKEN_THINK) {
-            if (state == ST_CONTENT) flush_content(true);
-            else if (state >= ST_TOOL_NAME) flush_tool_call(true);
+            if (!in_think) {
+                if (state == ST_CONTENT) flush_content(true);
+                else if (state >= ST_TOOL_NAME) flush_tool_call(true);
+            }
+            in_think = true;
             state = ST_THINK;
             return;
         }
         if (id == NC5F_TOKEN_THINK_END) {
             flush_reasoning(true);
+            in_think = false;
             state = ST_CONTENT;
             return;
         }
-        /* Always consume [TOOL_CALLS]/[CALL_ID]/[ARGS] structurally even when tool_choice="none"
-         * or no tools are declared, so stray tool syntax never leaks into user content. */
+        /* Suppress tool dispatch completely while inside [THINK] ... [/THINK].
+         * Outside reasoning, always consume [TOOL_CALLS]/[CALL_ID]/[ARGS] structurally even when
+         * tool_choice="none" or no tools are declared, so stray tool syntax never leaks into content. */
         if (id == NC5F_TOKEN_TOOL_CALLS) {
-            if (state == ST_THINK) flush_reasoning(true);
-            else if (state == ST_CONTENT) flush_content(true);
-            else flush_tool_call(true);
+            if (in_think) return;
+            if (state == ST_CONTENT) flush_content(true);
+            else if (state >= ST_TOOL_NAME) flush_tool_call(true);
             state = ST_TOOL_NAME;
             return;
         }
-        if (id == NC5F_TOKEN_CALL_ID && state == ST_TOOL_NAME) {
-            state = ST_TOOL_CALL_ID;
+        if (id == NC5F_TOKEN_CALL_ID) {
+            if (!in_think && state == ST_TOOL_NAME) state = ST_TOOL_CALL_ID;
             return;
         }
-        if (id == NC5F_TOKEN_ARGS && (state == ST_TOOL_NAME || state == ST_TOOL_CALL_ID)) {
-            state = ST_TOOL_ARGS;
+        if (id == NC5F_TOKEN_ARGS) {
+            if (!in_think && (state == ST_TOOL_NAME || state == ST_TOOL_CALL_ID)) state = ST_TOOL_ARGS;
             return;
         }
 
@@ -871,7 +881,7 @@ struct StreamEmitter {
 
     void finalize_stream()
     {
-        if (state == ST_THINK) flush_reasoning(true);
+        if (in_think) flush_reasoning(true);
         else if (state == ST_CONTENT) flush_content(true);
         else if (state >= ST_TOOL_NAME) flush_tool_call(false);
         /* Preserve finish_reason="length" whenever generation stopped without EOS/stop-seq. */
