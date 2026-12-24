@@ -54,6 +54,7 @@ typedef struct {
     uint32_t rlens_submitted;
     uint32_t rlens_hits;
     uint32_t rlens_ready_hits;
+    uint64_t io_bytes_read;
     uint32_t next_token_id;
     float    next_token_logit;
 } ds41_step_stats;
@@ -130,6 +131,16 @@ bool ds41_worker_prefill(ds41_worker     *w,
                          ds41_step_stats *stats,
                          char            *error,
                          size_t           error_size);
+
+/* Prefill one chunk [1..chunk_cap] and extract F32 logits [T, 129280] for every token
+ * in the chunk (used for KLD / perplexity evaluation against llama-perplexity references). */
+bool ds41_worker_prefill_chunk_logits(ds41_worker     *w,
+                                      const uint32_t  *token_ids,
+                                      uint32_t         T,
+                                      float           *out_all_logits_f32,
+                                      ds41_step_stats *stats,
+                                      char            *error,
+                                      size_t           error_size);
 
 /* Mixed text + image prefill span:
  *   - Text span:  token_ids != NULL, embd_f32 == NULL (uses token_embd_bf16, Engram, exp_probs_b)

@@ -1273,12 +1273,13 @@ static bool render_assistant_tool_calls(const ds41_tokenizer      *tok,
         const char *args_s = (tcs[i].arguments && tcs[i].arguments[0]) ? tcs[i].arguments : "{}";
         k3_json_document doc;
         memset(&doc, 0, sizeof doc);
+        bool first_p = true;
         if (k3_json_parse(&doc, args_s, strlen(args_s), NULL, 0u) &&
             doc.root >= 0 && doc.tokens[doc.root].type == K3_JSON_OBJECT) {
-            bool first_p = true;
-            for (int32_t k_tok = doc.tokens[doc.root].first_child; k_tok >= 0; k_tok = doc.tokens[k_tok].next_sibling) {
-                const int32_t v_tok = doc.tokens[k_tok].first_child;
-                if (v_tok < 0) continue;
+            for (int32_t k_tok = doc.tokens[doc.root].first_child; k_tok >= 0; ) {
+                const int32_t v_tok = doc.tokens[k_tok].next_sibling;
+                if (v_tok < 0) break;
+                const int32_t next_k = doc.tokens[v_tok].next_sibling;
                 if (!first_p && !emit_cstr(tok, out, embds, "\n", error, error_size)) {
                     k3_json_document_free(&doc);
                     return false;
@@ -1325,10 +1326,11 @@ static bool render_assistant_tool_calls(const ds41_tokenizer      *tok,
                     k3_json_document_free(&doc);
                     return false;
                 }
+                k_tok = next_k;
             }
         }
         k3_json_document_free(&doc);
-        if (!emit_cstr(tok, out, embds, "\n</", error, error_size) ||
+        if (!emit_cstr(tok, out, embds, first_p ? "</" : "\n</", error, error_size) ||
             !emit_id(out, embds, DS41_TOKEN_DSML, error, error_size) ||
             !emit_cstr(tok, out, embds, " invoke>", error, error_size)) {
             return false;
@@ -1558,103 +1560,335 @@ static bool append_str_buf(char **buf, size_t *len, size_t *cap, const char *s, 
     return true;
 }
 
-static bool parse_dsml_calls_block(const char           *block,
-                                   size_t                block_len,
-                                   ergo_parsed_response *out)
+static bool append_tagged_buf(char **buf, uint8_t **ctrl, size_t *len, size_t *cap,
+                              const char *s, size_t n, bool is_dsml_ctrl)
 {
-    static const char *kInvOpen  = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke name=\"";
-    static const char *kInvClose = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke>";
-    static const char *kParOpen  = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter name=\"";
-    static const char *kParClose = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter>";
-    const size_t l_inv_open  = strlen(kInvOpen);
-    const size_t l_inv_close = strlen(kInvClose);
-    const size_t l_par_open  = strlen(kParOpen);
-    const size_t l_par_close = strlen(kParClose);
+    if (*len + n + 1u > *cap) {
+        size_t ncap = *cap ? *cap * 2u : 128u;
+        while (ncap < *len + n + 1u) ncap *= 2u;
+        char *nb = (char *)realloc(*buf, ncap);
+        if (!nb) return false;
+        *buf = nb;
+        uint8_t *nc = (uint8_t *)realloc(*ctrl, ncap);
+        if (!nc) return false;
+        *ctrl = nc;
+        *cap = ncap;
+    }
+    if (n > 0u) {
+        memcpy(*buf + *len, s, n);
+        if (is_dsml_ctrl) {
+            (*ctrl)[*len] = 1u;
+            if (n > 1u) memset(*ctrl + *len + 1u, 2u, n - 1u);
+        } else {
+            memset(*ctrl + *len, 0, n);
+        }
+    }
+    *len += n;
+    (*buf)[*len] = '\0';
+    (*ctrl)[*len] = 0u;
+    return true;
+}
 
-    const char *cur = block;
-    const char *end = block + block_len;
-    while (cur < end) {
-        const char *inv = strstr(cur, kInvOpen);
-        if (!inv || inv >= end) break;
-        const char *name_s = inv + l_inv_open;
-        const char *name_e = strchr(name_s, '"');
-        if (!name_e || name_e >= end) break;
-        const char *body_s = strchr(name_e, '>');
-        if (!body_s || body_s >= end) break;
-        body_s++;
-        const char *body_e = strstr(body_s, kInvClose);
-        if (!body_e || body_e > end) break;
+static bool is_ascii_ws(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/* Locate the next `prefix` + REAL DS41_TOKEN_DSML control token + `suffix` in [start, end).
+ * Ordinary text spelling "｜DSML｜" has ctrl==0 and NEVER matches. */
+static bool find_dsml_tag(const char    *raw,
+                          const uint8_t *ctrl,
+                          size_t         start,
+                          size_t         end,
+                          const char    *prefix,
+                          const char    *suffix,
+                          size_t        *out_tag_s,
+                          size_t        *out_tag_e)
+{
+    const size_t plen = strlen(prefix);
+    const size_t slen = strlen(suffix);
+    for (size_t p = start; p < end; ++p) {
+        if (ctrl[p] != 1u) continue;
+        if (p < start + plen) continue;
+        bool p_ok = true;
+        for (size_t k = 0u; k < plen; ++k) {
+            if (ctrl[p - plen + k] != 0u || raw[p - plen + k] != prefix[k]) {
+                p_ok = false;
+                break;
+            }
+        }
+        if (!p_ok) continue;
+        size_t c_end = p + 1u;
+        while (c_end < end && ctrl[c_end] == 2u) c_end++;
+        if (c_end + slen > end) continue;
+        bool s_ok = true;
+        for (size_t k = 0u; k < slen; ++k) {
+            if (ctrl[c_end + k] != 0u || raw[c_end + k] != suffix[k]) {
+                s_ok = false;
+                break;
+            }
+        }
+        if (!s_ok) continue;
+        *out_tag_s = p - plen;
+        *out_tag_e = c_end + slen;
+        return true;
+    }
+    return false;
+}
+
+static bool copy_nonctrl_slice(const char    *raw,
+                               const uint8_t *ctrl,
+                               size_t         beg,
+                               size_t         end,
+                               bool           trim_trailing_ws,
+                               char         **out_s,
+                               size_t        *out_len)
+{
+    size_t n = 0u;
+    for (size_t i = beg; i < end; ++i) {
+        if (ctrl[i] == 0u) n++;
+    }
+    char *dst = (char *)malloc(n + 1u);
+    if (!dst) return false;
+    size_t o = 0u;
+    for (size_t i = beg; i < end; ++i) {
+        if (ctrl[i] == 0u) dst[o++] = raw[i];
+    }
+    if (trim_trailing_ws) {
+        while (o > 0u && (dst[o - 1u] == '\n' || dst[o - 1u] == '\r' || dst[o - 1u] == ' ')) {
+            o--;
+        }
+    }
+    dst[o] = '\0';
+    *out_s = dst;
+    *out_len = o;
+    return true;
+}
+
+static void free_call_vec(char **arr, size_t n)
+{
+    if (!arr) return;
+    for (size_t i = 0u; i < n; ++i) free(arr[i]);
+    free(arr);
+}
+
+/* Strictly parse the interior [blk_s, blk_e) of a CLOSED <｜DSML｜ calls>...</｜DSML｜ calls> block.
+ * Sets *out_valid = true only if >= 1 invocation is present and every invocation, parameter, and
+ * JSON argument validates cleanly. Returns false only on OOM. */
+static bool parse_dsml_calls_block_tagged(const char    *raw,
+                                          const uint8_t *ctrl,
+                                          size_t         blk_s,
+                                          size_t         blk_e,
+                                          char        ***out_calls,
+                                          size_t        *out_count,
+                                          bool          *out_valid)
+{
+    *out_calls = NULL;
+    *out_count = 0u;
+    *out_valid = false;
+
+    char **calls = NULL;
+    size_t n_calls = 0u;
+    size_t cur = blk_s;
+
+    while (cur < blk_e) {
+        while (cur < blk_e && ctrl[cur] == 0u && is_ascii_ws(raw[cur])) cur++;
+        if (cur == blk_e) break;
+
+        size_t inv_s = 0u, inv_e = 0u;
+        if (!find_dsml_tag(raw, ctrl, cur, blk_e, "<", " invoke name=\"", &inv_s, &inv_e) || inv_s != cur) {
+            free_call_vec(calls, n_calls);
+            return true;
+        }
+        size_t name_e = inv_e;
+        while (name_e < blk_e && ctrl[name_e] == 0u && raw[name_e] != '"') name_e++;
+        if (name_e == inv_e || name_e >= blk_e || ctrl[name_e] != 0u) {
+            free_call_vec(calls, n_calls);
+            return true;
+        }
+        size_t gt = name_e + 1u;
+        while (gt < blk_e && ctrl[gt] == 0u && (raw[gt] == ' ' || raw[gt] == '\t')) gt++;
+        if (gt >= blk_e || ctrl[gt] != 0u || raw[gt] != '>') {
+            free_call_vec(calls, n_calls);
+            return true;
+        }
+        const size_t body_s = gt + 1u;
+
+        size_t body_e = 0u, inv_after = 0u;
+        if (!find_dsml_tag(raw, ctrl, body_s, blk_e, "</", " invoke>", &body_e, &inv_after)) {
+            free_call_vec(calls, n_calls);
+            return true;
+        }
+        /* Reject nested unclosed <｜DSML｜ invoke inside this invocation body. */
+        size_t nested_s = 0u, nested_e = 0u;
+        if (find_dsml_tag(raw, ctrl, body_s, body_e, "<", " invoke name=\"", &nested_s, &nested_e)) {
+            free_call_vec(calls, n_calls);
+            return true;
+        }
 
         char *js = NULL;
         size_t jlen = 0u, jcap = 0u;
-        char *qname = json_escape_dup(name_s, (size_t)(name_e - name_s));
+        char *qname = json_escape_dup(raw + inv_e, name_e - inv_e);
         if (!qname ||
             !append_str_buf(&js, &jlen, &jcap, "{\"name\":", 8u) ||
             !append_str_buf(&js, &jlen, &jcap, qname, strlen(qname)) ||
             !append_str_buf(&js, &jlen, &jcap, ",\"arguments\":{", 14u)) {
             free(qname);
             free(js);
+            free_call_vec(calls, n_calls);
             return false;
         }
         free(qname);
 
-        const char *pc = body_s;
+        size_t pc = body_s;
         bool first_p = true;
+        bool inv_ok = true;
         while (pc < body_e) {
-            const char *po = strstr(pc, kParOpen);
-            if (!po || po >= body_e) break;
-            const char *pn_s = po + l_par_open;
-            const char *pn_e = strchr(pn_s, '"');
-            if (!pn_e || pn_e >= body_e) break;
-            const char *gt = strchr(pn_e, '>');
-            if (!gt || gt >= body_e) break;
-            bool is_str = true;
-            const char *sf = strstr(pn_e, "string=\"false\"");
-            if (sf && sf < gt) is_str = false;
-            const char *pv_s = gt + 1;
-            const char *pv_e = strstr(pv_s, kParClose);
-            if (!pv_e || pv_e > body_e) break;
+            while (pc < body_e && ctrl[pc] == 0u && is_ascii_ws(raw[pc])) pc++;
+            if (pc == body_e) break;
 
-            if (!first_p && !append_str_buf(&js, &jlen, &jcap, ",", 1u)) { free(js); return false; }
+            size_t par_s = 0u, par_e = 0u;
+            if (!find_dsml_tag(raw, ctrl, pc, body_e, "<", " parameter name=\"", &par_s, &par_e) || par_s != pc) {
+                inv_ok = false;
+                break;
+            }
+            size_t pn_e = par_e;
+            while (pn_e < body_e && ctrl[pn_e] == 0u && raw[pn_e] != '"') pn_e++;
+            if (pn_e == par_e || pn_e >= body_e || ctrl[pn_e] != 0u) {
+                inv_ok = false;
+                break;
+            }
+            size_t pgt = pn_e + 1u;
+            while (pgt < body_e && ctrl[pgt] == 0u && raw[pgt] != '>') pgt++;
+            if (pgt >= body_e || ctrl[pgt] != 0u) {
+                inv_ok = false;
+                break;
+            }
+
+            /* Validate optional string="true" / string="false" attribute cleanly. */
+            size_t as = pn_e + 1u, ae = pgt;
+            while (as < ae && is_ascii_ws(raw[as])) as++;
+            while (ae > as && is_ascii_ws(raw[ae - 1u])) ae--;
+            bool is_str = true;
+            const size_t alen = ae - as;
+            if (alen == 0u || (alen == 13u && memcmp(raw + as, "string=\"true\"", 13u) == 0)) {
+                is_str = true;
+            } else if (alen == 14u && memcmp(raw + as, "string=\"false\"", 14u) == 0) {
+                is_str = false;
+            } else {
+                inv_ok = false;
+                break;
+            }
+
+            const size_t pv_s = pgt + 1u;
+            size_t pv_e = 0u, par_after = 0u;
+            if (!find_dsml_tag(raw, ctrl, pv_s, body_e, "</", " parameter>", &pv_e, &par_after)) {
+                inv_ok = false;
+                break;
+            }
+            size_t nested_ps = 0u, nested_pe = 0u;
+            if (find_dsml_tag(raw, ctrl, pv_s, pv_e, "<", " parameter name=\"", &nested_ps, &nested_pe)) {
+                inv_ok = false;
+                break;
+            }
+
+            if (!first_p && !append_str_buf(&js, &jlen, &jcap, ",", 1u)) {
+                free(js); free_call_vec(calls, n_calls); return false;
+            }
             first_p = false;
-            char *qk = json_escape_dup(pn_s, (size_t)(pn_e - pn_s));
+            char *qk = json_escape_dup(raw + par_e, pn_e - par_e);
             if (!qk || !append_str_buf(&js, &jlen, &jcap, qk, strlen(qk)) ||
                 !append_str_buf(&js, &jlen, &jcap, ":", 1u)) {
-                free(qk); free(js); return false;
+                free(qk); free(js); free_call_vec(calls, n_calls); return false;
             }
             free(qk);
+
+            char *pval = NULL;
+            size_t pvlen = 0u;
+            if (!copy_nonctrl_slice(raw, ctrl, pv_s, pv_e, false, &pval, &pvlen)) {
+                free(js); free_call_vec(calls, n_calls); return false;
+            }
             if (is_str) {
-                char *qv = json_escape_dup(pv_s, (size_t)(pv_e - pv_s));
+                char *qv = json_escape_dup(pval, pvlen);
+                free(pval);
                 if (!qv || !append_str_buf(&js, &jlen, &jcap, qv, strlen(qv))) {
-                    free(qv); free(js); return false;
+                    free(qv); free(js); free_call_vec(calls, n_calls); return false;
                 }
                 free(qv);
             } else {
-                const size_t vlen = (size_t)(pv_e - pv_s);
-                if (!append_str_buf(&js, &jlen, &jcap, vlen ? pv_s : "null", vlen ? vlen : 4u)) {
-                    free(js); return false;
+                size_t vs = 0u, ve = pvlen;
+                while (vs < ve && is_ascii_ws(pval[vs])) vs++;
+                while (ve > vs && is_ascii_ws(pval[ve - 1u])) ve--;
+                k3_json_document vdoc;
+                memset(&vdoc, 0, sizeof vdoc);
+                const bool v_valid = (ve > vs) && k3_json_parse(&vdoc, pval + vs, ve - vs, NULL, 0u);
+                k3_json_document_free(&vdoc);
+                if (!v_valid) {
+                    free(pval);
+                    inv_ok = false;
+                    break;
                 }
+                const bool ok = append_str_buf(&js, &jlen, &jcap, pval + vs, ve - vs);
+                free(pval);
+                if (!ok) { free(js); free_call_vec(calls, n_calls); return false; }
             }
-            pc = pv_e + l_par_close;
+            pc = par_after;
         }
-        if (!append_str_buf(&js, &jlen, &jcap, "}}", 2u)) { free(js); return false; }
 
-        char **narr = (char **)realloc(out->tool_call_jsons, (out->tool_call_count + 1u) * sizeof(char *));
-        if (!narr) { free(js); return false; }
-        out->tool_call_jsons = narr;
-        out->tool_call_jsons[out->tool_call_count++] = js;
-        cur = body_e + l_inv_close;
+        if (!inv_ok) {
+            free(js);
+            free_call_vec(calls, n_calls);
+            return true;
+        }
+        if (!append_str_buf(&js, &jlen, &jcap, "}}", 2u)) {
+            free(js);
+            free_call_vec(calls, n_calls);
+            return false;
+        }
+
+        /* Final defense-in-depth JSON validation of assembled call object. */
+        k3_json_document jdoc;
+        memset(&jdoc, 0, sizeof jdoc);
+        const bool j_valid = k3_json_parse(&jdoc, js, jlen, NULL, 0u) &&
+                             jdoc.root >= 0 &&
+                             jdoc.tokens[jdoc.root].type == K3_JSON_OBJECT &&
+                             k3_json_object_get(&jdoc, jdoc.root, "arguments") >= 0;
+        k3_json_document_free(&jdoc);
+        if (!j_valid) {
+            free(js);
+            free_call_vec(calls, n_calls);
+            return true;
+        }
+
+        char **narr = (char **)realloc(calls, (n_calls + 1u) * sizeof(char *));
+        if (!narr) {
+            free(js);
+            free_call_vec(calls, n_calls);
+            return false;
+        }
+        calls = narr;
+        calls[n_calls++] = js;
+        cur = inv_after;
     }
+
+    if (n_calls == 0u) {
+        free_call_vec(calls, n_calls);
+        return true;
+    }
+    *out_calls = calls;
+    *out_count = n_calls;
+    *out_valid = true;
     return true;
 }
 
-bool ds41_response_parse(const ds41_tokenizer *tok,
-                         const uint32_t       *ids,
-                         size_t                count,
-                         bool                  thinking_open,
-                         ergo_parsed_response *out,
-                         char                 *error,
-                         size_t                error_size)
+bool ds41_response_parse_ex(const ds41_tokenizer *tok,
+                            const uint32_t       *ids,
+                            size_t                count,
+                            bool                  thinking_open,
+                            bool                  parse_tools,
+                            ergo_parsed_response *out,
+                            char                 *error,
+                            size_t                error_size)
 {
     if (!tok || !out) return fail(error, error_size, "invalid response_parse args");
     memset(out, 0, sizeof *out);
@@ -1684,10 +1918,11 @@ bool ds41_response_parse(const ds41_tokenizer *tok,
         content_beg = (think_end < stop) ? (think_end + 1u) : stop;
     }
 
-    /* Decode content keeping DSML token (128825) so we can detect <｜DSML｜ calls> blocks! */
     char *raw = NULL;
+    uint8_t *ctrl = NULL;
     size_t rlen = 0u, rcap = 0u;
-    if (!append_str_buf(&raw, &rlen, &rcap, "", 0u)) {
+    if (!append_tagged_buf(&raw, &ctrl, &rlen, &rcap, "", 0u, false)) {
+        free(raw); free(ctrl);
         ergo_parsed_response_free(out);
         return fail(error, error_size, "OOM");
     }
@@ -1696,36 +1931,68 @@ bool ds41_response_parse(const ds41_tokenizer *tok,
         size_t plen = 0u;
         bool is_spec = false;
         if (!ds41_tokenizer_piece(tok, ids[i], &pb, &plen, &is_spec)) continue;
-        if (is_spec && ids[i] != DS41_TOKEN_DSML) continue;
-        if (!append_str_buf(&raw, &rlen, &rcap, (const char *)pb, plen)) {
-            free(raw);
+        if (is_spec) {
+            if (parse_tools && ids[i] == DS41_TOKEN_DSML) {
+                if (!append_tagged_buf(&raw, &ctrl, &rlen, &rcap, (const char *)pb, plen, true)) {
+                    free(raw); free(ctrl);
+                    ergo_parsed_response_free(out);
+                    return fail(error, error_size, "OOM decoding content");
+                }
+            }
+            continue;
+        }
+        if (!append_tagged_buf(&raw, &ctrl, &rlen, &rcap, (const char *)pb, plen, false)) {
+            free(raw); free(ctrl);
             ergo_parsed_response_free(out);
             return fail(error, error_size, "OOM decoding content");
         }
     }
 
-    static const char *kCallsOpen  = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>";
-    static const char *kCallsClose = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>";
-    char *c_open = strstr(raw, kCallsOpen);
-    if (c_open) {
-        char *c_close = strstr(c_open, kCallsClose);
-        const size_t blk_len = c_close ? (size_t)(c_close + strlen(kCallsClose) - c_open) : strlen(c_open);
-        if (!parse_dsml_calls_block(c_open, blk_len, out)) {
-            free(raw);
+    size_t open_s = 0u, open_e = 0u;
+    if (parse_tools && find_dsml_tag(raw, ctrl, 0u, rlen, "<", " calls>", &open_s, &open_e)) {
+        size_t close_s = 0u, close_e = 0u;
+        const bool has_close = find_dsml_tag(raw, ctrl, open_e, rlen, "</", " calls>", &close_s, &close_e);
+        if (has_close) {
+            char **calls = NULL;
+            size_t n_calls = 0u;
+            bool valid = false;
+            if (!parse_dsml_calls_block_tagged(raw, ctrl, open_e, close_s, &calls, &n_calls, &valid)) {
+                free(raw); free(ctrl);
+                ergo_parsed_response_free(out);
+                return fail(error, error_size, "OOM parsing DSML calls");
+            }
+            if (valid && n_calls > 0u) {
+                out->tool_call_jsons = calls;
+                out->tool_call_count = n_calls;
+            } else {
+                free_call_vec(calls, n_calls);
+            }
+        }
+        if (!copy_nonctrl_slice(raw, ctrl, 0u, open_s, true, &out->content, &out->content_size)) {
+            free(raw); free(ctrl);
             ergo_parsed_response_free(out);
-            return fail(error, error_size, "OOM parsing DSML calls");
+            return fail(error, error_size, "OOM copying content");
         }
-        /* Trim trailing whitespace before <｜DSML｜ calls> for clean content text. */
-        size_t text_len = (size_t)(c_open - raw);
-        while (text_len > 0u && (raw[text_len - 1u] == '\n' || raw[text_len - 1u] == '\r' || raw[text_len - 1u] == ' ')) {
-            text_len--;
-        }
-        raw[text_len] = '\0';
-        out->content = raw;
-        out->content_size = text_len;
     } else {
-        out->content = raw;
-        out->content_size = rlen;
+        if (!copy_nonctrl_slice(raw, ctrl, 0u, rlen, false, &out->content, &out->content_size)) {
+            free(raw); free(ctrl);
+            ergo_parsed_response_free(out);
+            return fail(error, error_size, "OOM copying content");
+        }
     }
+
+    free(raw);
+    free(ctrl);
     return true;
+}
+
+bool ds41_response_parse(const ds41_tokenizer *tok,
+                         const uint32_t       *ids,
+                         size_t                count,
+                         bool                  thinking_open,
+                         ergo_parsed_response *out,
+                         char                 *error,
+                         size_t                error_size)
+{
+    return ds41_response_parse_ex(tok, ids, count, thinking_open, true, out, error, error_size);
 }

@@ -541,6 +541,7 @@ struct Ds41StreamEmitter {
     int                        fd;
     bool                       sse_started;
     bool                       thinking_open;
+    bool                       allow_tools;
     const char                *comp_id;
     time_t                     created;
     const char                *model_name;
@@ -550,7 +551,7 @@ struct Ds41StreamEmitter {
     State                      state;
     std::string                utf8_reason;
     std::string                content_buf;
-    std::vector<uint32_t>      dsml_ids;
+    size_t                     content_emitted_bytes;
     size_t                     max_stop_len;
     size_t                     tool_idx;
     bool                       stopped;
@@ -564,11 +565,12 @@ struct Ds41StreamEmitter {
               const char *mname, const char *fp)
     {
         tok = t; req = r; fd = client_fd; sse_started = sse; thinking_open = think_open;
+        allow_tools = (r && r->tools_json != NULL && r->tools_json[0] != '\0');
         comp_id = cid; created = cr; model_name = mname; fingerprint = fp;
         state = think_open ? ST_THINK : ST_CONTENT;
         utf8_reason.clear();
         content_buf.clear();
-        dsml_ids.clear();
+        content_emitted_bytes = 0u;
         gen_ids.clear();
         tool_idx = 0u;
         stopped = false;
@@ -586,6 +588,7 @@ struct Ds41StreamEmitter {
 
     void emit_sse_delta(const char *r_ptr, size_t r_len, const char *c_ptr, size_t c_len)
     {
+        if (c_ptr && c_len > 0u) content_emitted_bytes += c_len;
         if (!sse_started) return;
         if (r_len == 0u && c_len == 0u) return;
         char *f = NULL; size_t fl = 0u; char err[128];
@@ -607,6 +610,25 @@ struct Ds41StreamEmitter {
         }
     }
 
+    static size_t dsml_boundary_hold(const std::string &buf)
+    {
+        if (buf.empty()) return 0u;
+        size_t p = buf.size();
+        bool has_lt = false;
+        if (buf[p - 1u] == '<') {
+            has_lt = true;
+            p--;
+        }
+        const size_t max_ws = has_lt ? 16u : 4u;
+        size_t ws = 0u;
+        while (p > 0u && ws < max_ws &&
+               (buf[p - 1u] == '\n' || buf[p - 1u] == '\r' || buf[p - 1u] == ' ')) {
+            p--;
+            ws++;
+        }
+        return buf.size() - p;
+    }
+
     void flush_content(bool force_all)
     {
         if (content_buf.empty()) return;
@@ -615,9 +637,11 @@ struct Ds41StreamEmitter {
             content_buf.clear();
             return;
         }
-        /* Hold back at least 1 byte if tail is '<' in case next token is ｜DSML｜ (128825). */
         size_t hold = (max_stop_len > 1u) ? (max_stop_len - 1u) : 0u;
-        if (hold < 1u && !content_buf.empty() && content_buf.back() == '<') hold = 1u;
+        if (allow_tools) {
+            const size_t dhold = dsml_boundary_hold(content_buf);
+            if (dhold > hold) hold = dhold;
+        }
         if (content_buf.size() <= hold) return;
         const size_t avail = content_buf.size() - hold;
         std::string head = content_buf.substr(0u, avail);
@@ -630,13 +654,16 @@ struct Ds41StreamEmitter {
 
     void flush_dsml_tools()
     {
-        if (dsml_ids.empty()) return;
         ergo_parsed_response parsed;
         memset(&parsed, 0, sizeof(parsed));
         char err[256];
-        if (ds41_response_parse(tok, dsml_ids.data(), dsml_ids.size(), false, &parsed, err, sizeof(err))) {
-            if (parsed.content && parsed.content_size > 0u) {
-                emit_sse_delta(NULL, 0u, parsed.content, parsed.content_size);
+        /* Use the exact same token-aware parser as the buffered JSON path! */
+        if (ds41_response_parse_ex(tok, gen_ids.data(), gen_ids.size(), thinking_open,
+                                   allow_tools, &parsed, err, sizeof(err))) {
+            if (parsed.content && parsed.content_size > content_emitted_bytes) {
+                emit_sse_delta(NULL, 0u,
+                               parsed.content + content_emitted_bytes,
+                               parsed.content_size - content_emitted_bytes);
             }
             for (size_t i = 0u; i < parsed.tool_call_count; ++i) {
                 if (sse_started) {
@@ -652,7 +679,6 @@ struct Ds41StreamEmitter {
             }
             ergo_parsed_response_free(&parsed);
         }
-        dsml_ids.clear();
     }
 
     void check_stop_sequences()
@@ -700,22 +726,19 @@ struct Ds41StreamEmitter {
             return;
         }
         if (state == ST_DSML) {
-            dsml_ids.push_back(id);
             return;
         }
-        if (id == DS41_TOKEN_DSML && state == ST_CONTENT) {
-            /* Move trailing '<' (if held) + DSML token into buffered DSML parser! */
-            if (!content_buf.empty() && content_buf.back() == '<') {
-                content_buf.pop_back();
-                flush_content(true);
-                /* Encode '<' as token 30 if present (DS4.1 vocab '<' == 30) or prepend raw via full gen_ids. */
-                if (gen_ids.size() >= 2u) {
-                    dsml_ids.push_back(gen_ids[gen_ids.size() - 2u]);
-                }
-            } else {
-                flush_content(true);
+        if (allow_tools && id == DS41_TOKEN_DSML && state == ST_CONTENT) {
+            /* Flush only non-boundary prefix; the held whitespace/'<' and all DSML tokens
+             * remain verbatim in gen_ids for unified token-aware parsing. */
+            const size_t dhold = dsml_boundary_hold(content_buf);
+            if (content_buf.size() > dhold) {
+                const size_t avail = content_buf.size() - dhold;
+                std::string head = content_buf.substr(0u, avail);
+                const size_t valid = utf8_complete_prefix(head);
+                if (valid > 0u) emit_sse_delta(NULL, 0u, content_buf.data(), valid);
             }
-            dsml_ids.push_back(id);
+            content_buf.clear();
             state = ST_DSML;
             return;
         }
@@ -739,10 +762,11 @@ struct Ds41StreamEmitter {
 
     void finalize_stream()
     {
+        if (stopped) return;
         if (state == ST_THINK) flush_reasoning(true);
         else if (state == ST_CONTENT) flush_content(true);
         else if (state == ST_DSML) flush_dsml_tools();
-        if (!stopped && tool_idx > 0u) finish_reason = "tool_calls";
+        finish_reason = (tool_idx > 0u) ? "tool_calls" : "length";
     }
 };
 
@@ -1378,18 +1402,17 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
     } else {
         ergo_parsed_response parsed;
         memset(&parsed, 0, sizeof(parsed));
-        if (!ds41_response_parse(st->tok, em.gen_ids.data(), em.gen_ids.size(),
-                                 thinking_open, &parsed, err, sizeof(err))) {
+        if (!ds41_response_parse_ex(st->tok, em.gen_ids.data(), em.gen_ids.size(),
+                                    thinking_open, em.allow_tools, &parsed, err, sizeof(err))) {
             send_http_error(fd, 500, "Internal Server Error", "server_error", "parse_failed", err);
         } else {
             size_t content_sz = parsed.content_size;
             if (em.stopped_on_stop_seq && content_sz >= em.stop_trim_bytes) {
                 content_sz -= em.stop_trim_bytes;
             }
-            const char *fr = em.finish_reason;
-            if (parsed.tool_call_count > 0u && strcmp(fr, "length") != 0) {
-                fr = "tool_calls";
-            }
+            const char *fr = (parsed.tool_call_count > 0u)
+                ? "tool_calls"
+                : (em.stopped ? "stop" : "length");
             ergo_openai_completion comp;
             memset(&comp, 0, sizeof(comp));
             comp.completion_id = comp_id;
@@ -1622,6 +1645,31 @@ int main(int argc, char **argv)
         cfg.draft_max = cfg.dspark_path ? 4u : 0u;
     }
     if (cfg.draft_max > DS41_DSPARK_BLOCK_SIZE) cfg.draft_max = DS41_DSPARK_BLOCK_SIZE;
+
+    /* Validate startup parameters before allocating GPU/GTT memory. */
+    if (cfg.worker.slots_per_layer == 0u) {
+        fprintf(stderr, "[ERROR] invalid --slots 0 (must be >= 1)\n");
+        return 2;
+    }
+    if (cfg.worker.max_context == 0u) {
+        fprintf(stderr, "[ERROR] invalid --ctx 0 (must be >= 1)\n");
+        return 2;
+    }
+    if (cfg.worker.prefill_chunk_size == 0u || cfg.worker.prefill_chunk_size > 1024u) {
+        fprintf(stderr, "[ERROR] invalid --prefill-chunk %u (must be in [1..1024])\n",
+                cfg.worker.prefill_chunk_size);
+        return 2;
+    }
+    if (cfg.worker.rlens_top_k == 0u || cfg.worker.rlens_top_k > 12u) {
+        fprintf(stderr, "[ERROR] invalid --rlens-k %u (must be in [1..12])\n",
+                cfg.worker.rlens_top_k);
+        return 2;
+    }
+    if (cfg.draft_p_min < 0.0f || cfg.draft_p_min > 1.0f) {
+        fprintf(stderr, "[ERROR] invalid --draft-p-min %.3f (must be in [0.0..1.0])\n",
+                cfg.draft_p_min);
+        return 2;
+    }
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);

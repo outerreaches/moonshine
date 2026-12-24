@@ -2149,8 +2149,10 @@ void sparse_attn_f32_merge_kernel(const float * __restrict__ part,
         if (M != -INFINITY) {
             for (int z = 0; z < nsplit; ++z) {
                 const float wz = wz_sh[z];
-                L = fmaf(wz, pp[z * (D + 2) + 1], L);
-                O = fmaf(wz, pp[z * (D + 2) + 2 + d], O);
+                if (wz != 0.0f) {
+                    L = fmaf(wz, pp[z * (D + 2) + 1], L);
+                    O = fmaf(wz, pp[z * (D + 2) + 2 + d], O);
+                }
             }
             if (sinks) L += expf(sinks[h] - M);
         }
@@ -3811,10 +3813,15 @@ extern "C" bool ds41_rocm_sparse_attn(float          *out_Tx64x512,
         const uint32_t n_vis_max = (ratio > 0u) ? ((pos_max + 1u) / ratio) : 0u;
         const uint32_t n_comp_max = (ratio > 0u && comp_kv_cache_or_null) ? (topk_idx_TxK_or_null ? k_sel : n_vis_max) : 0u;
         const uint32_t n_tot_max = n_raw_max + n_comp_max;
-        uint32_t nsplit = (n_tot_max + 63u) / 64u;
-        if (nsplit < 8u) nsplit = 8u;
-        if (nsplit > 16u) nsplit = 16u;
-        const uint32_t sel_per_split = (((n_tot_max + nsplit - 1u) / nsplit) + 31u) & ~31u;
+        /* Fixed 64-key split width whenever n_tot_max <= 1024 (DS4.1 max is 128 + 512 = 640)
+         * so each query row gets an identical reduction partition regardless of batch size T. */
+        uint32_t sel_per_split = 64u;
+        uint32_t nsplit = (n_tot_max + sel_per_split - 1u) / sel_per_split;
+        if (nsplit < 1u) nsplit = 1u;
+        if (nsplit > 16u) {
+            nsplit = 16u;
+            sel_per_split = (((n_tot_max + nsplit - 1u) / nsplit) + 31u) & ~31u;
+        }
 
         dim3 grid(DS41_ATTN_Q_HEADS / 16u, T, nsplit);
         dim3 block(32u, 16u, 1u);

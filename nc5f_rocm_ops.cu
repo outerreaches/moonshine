@@ -855,7 +855,8 @@ void dsa_topk_select_radix_batch_kernel(int32_t     *out_indices_sub,
     }
 
     const uint32_t thresh = prefix;
-    /* Deterministic block-wide ballot compaction (ascending KV order, zero LDS atomicAdd contention). */
+    /* Deterministic block-wide ballot compaction (>thresh ascending, then ==thresh ties ascending;
+     * zero LDS atomicAdd contention). */
     uint32_t write_base = 0u;
     const uint64_t lane_lt_mask = (1ULL << lane) - 1ULL;
     auto compact_pass = [&](bool ties_pass) {

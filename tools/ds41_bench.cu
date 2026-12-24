@@ -1,11 +1,14 @@
 #include "ds41_worker.h"
 #include "ds41_dspark.h"
+#include "ds41_rocm_ops.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void print_usage(const char *prog)
@@ -38,6 +41,13 @@ static void print_usage(const char *prog)
         "  --draft-max <N>         DSpark draft length [1..5] (default 4)\n"
         "  --draft-p-min <F>       DSpark confidence threshold (default 0.0 = disabled)\n"
         "  --dspark-parity-check   Compare DSpark greedy decode bit-exact against plain K=0 decode\n"
+        "  --reset-cache-between   Reset expert cache before DSpark arm in --dspark-parity-check\n"
+        "  --full-logit-check      Compare full [129280] F32 logits (plain vs DSpark) at every step\n"
+        "  --rewind-parity-check   Verify repeated KV rewinds reject overwritten rows & match fresh logits\n"
+        "  --eval-mix96 <ref.bin>  Evaluate KLD/PPL/same%% vs llama-perplexity _logits_ reference file\n"
+        "  --eval-mix96-stride <S> Chunk stride for --eval-mix96 (default 1 = all 96 chunks; e.g. 6 = 16 chunks)\n"
+        "  --eval-mix96-exact      Score mix96 chunks via exact-F32 verify_tokens (B=8, zero BF16/FP16 WMMA)\n"
+        "  --eval-mix96-bos        Overwrite token 0 of each mix96 chunk with BOS=0 (matches llama-perplexity add_bos)\n"
         "  --rlens <mode>          R-Lens prefetch: off | screen | same | cross (default off)\n"
         "  --rlens-k <N>           R-Lens predicted top-K/token [1..12] (default 6)\n"
         "  --rlens-min-layer <L>   First layer to enable R-Lens prefetch (default 0)\n",
@@ -103,6 +113,13 @@ int main(int argc, char **argv)
     uint32_t draft_max = 4u;
     float draft_p_min = 0.0f;
     bool dspark_parity_check = false;
+    bool reset_cache_between = false;
+    bool full_logit_check = false;
+    bool rewind_parity_check = false;
+    const char *eval_mix96_path = nullptr;
+    uint32_t eval_mix96_stride = 1u;
+    bool eval_mix96_exact = false;
+    bool eval_mix96_bos = false;
     bool dspark_trace = false;
     const char *dump_logits_path = nullptr;
     int32_t dump_layer = -1;
@@ -150,6 +167,21 @@ int main(int argc, char **argv)
             draft_p_min = static_cast<float>(atof(argv[++i]));
         } else if (strcmp(argv[i], "--dspark-parity-check") == 0) {
             dspark_parity_check = true;
+        } else if (strcmp(argv[i], "--reset-cache-between") == 0) {
+            reset_cache_between = true;
+        } else if (strcmp(argv[i], "--full-logit-check") == 0) {
+            full_logit_check = true;
+        } else if (strcmp(argv[i], "--rewind-parity-check") == 0) {
+            rewind_parity_check = true;
+        } else if (strcmp(argv[i], "--eval-mix96") == 0 && i + 1 < argc) {
+            eval_mix96_path = argv[++i];
+        } else if (strcmp(argv[i], "--eval-mix96-stride") == 0 && i + 1 < argc) {
+            eval_mix96_stride = static_cast<uint32_t>(atoi(argv[++i]));
+            if (eval_mix96_stride == 0u) eval_mix96_stride = 1u;
+        } else if (strcmp(argv[i], "--eval-mix96-exact") == 0) {
+            eval_mix96_exact = true;
+        } else if (strcmp(argv[i], "--eval-mix96-bos") == 0) {
+            eval_mix96_bos = true;
         } else if (strcmp(argv[i], "--dspark-trace") == 0) {
             dspark_trace = true;
         } else if (strcmp(argv[i], "--rlens") == 0 && i + 1 < argc) {
@@ -183,6 +215,14 @@ int main(int argc, char **argv)
 
     if (!cfg.static_gguf_path) {
         print_usage(argv[0]);
+        return 1;
+    }
+    if (cfg.slots_per_layer == 0u || cfg.max_context == 0u ||
+        cfg.prefill_chunk_size == 0u || cfg.prefill_chunk_size > 1024u ||
+        cfg.rlens_top_k == 0u || cfg.rlens_top_k > 12u ||
+        draft_p_min < 0.0f || draft_p_min > 1.0f) {
+        fprintf(stderr, "invalid startup config (slots=%u ctx=%u chunk=%u rlens_k=%u draft_p_min=%.3f)\n",
+                cfg.slots_per_layer, cfg.max_context, cfg.prefill_chunk_size, cfg.rlens_top_k, draft_p_min);
         return 1;
     }
     if (prompt.empty()) {
@@ -226,6 +266,205 @@ int main(int argc, char **argv)
     }
     print_mem("loaded");
 
+    if (eval_mix96_path) {
+        FILE *rf = fopen(eval_mix96_path, "rb");
+        if (!rf) {
+            fprintf(stderr, "failed to open %s\n", eval_mix96_path);
+            ds41_dspark_destroy(dspark);
+            ds41_worker_destroy(w);
+            return 1;
+        }
+        char magic[8];
+        int32_t hdr[3]{};
+        if (fread(magic, 1, 8, rf) != 8 || memcmp(magic, "_logits_", 8) != 0 ||
+            fread(hdr, sizeof(int32_t), 3, rf) != 3) {
+            fprintf(stderr, "invalid _logits_ header in %s\n", eval_mix96_path);
+            fclose(rf);
+            return 1;
+        }
+        const uint32_t n_ctx = static_cast<uint32_t>(hdr[0]);
+        const uint32_t n_vocab = static_cast<uint32_t>(hdr[1]);
+        const uint32_t n_chunk = static_cast<uint32_t>(hdr[2]);
+        if (n_vocab != DS41_VOCAB_SIZE || n_ctx > 4096u || n_ctx < 16u) {
+            fprintf(stderr, "unsupported mix96 shape ctx=%u vocab=%u chunks=%u\n", n_ctx, n_vocab, n_chunk);
+            fclose(rf);
+            return 1;
+        }
+        std::vector<uint32_t> all_toks(static_cast<size_t>(n_chunk) * n_ctx);
+        if (fread(all_toks.data(), sizeof(uint32_t), all_toks.size(), rf) != all_toks.size()) {
+            fprintf(stderr, "short read of token table in %s\n", eval_mix96_path);
+            fclose(rf);
+            return 1;
+        }
+        const uint32_t first = n_ctx / 2u;
+        const uint32_t n_tok = n_ctx - 1u - first;
+        const uint32_t nv = 2u * ((n_vocab + 1u) / 2u) + 4u;
+        const uint64_t data_base = 20ull + 4ull * static_cast<uint64_t>(n_chunk) * n_ctx;
+
+        struct SegAcc {
+            uint64_t n = 0u, same = 0u;
+            double kld_sum = 0.0, kld_sq = 0.0;
+            double nb_sum = 0.0, nt_sum = 0.0, dnll_sq = 0.0, dp_sq = 0.0;
+            double kld_max = 0.0;
+        };
+        SegAcc segs[5]{}; /* 0=prose, 1=code, 2=tool, 3=think, 4=all */
+        const char *seg_names[5] = { "prose", "code", "tool", "think", "all" };
+
+        std::vector<float> chunk_logits(static_cast<size_t>(n_tok) * n_vocab);
+        std::vector<uint16_t> ref_buf(static_cast<size_t>(n_tok) * nv);
+        const auto t_eval0 = std::chrono::steady_clock::now();
+        uint32_t chunks_done = 0u;
+
+        std::vector<uint32_t> chunk_in(n_ctx);
+        for (uint32_t c = 0u; c < n_chunk; c += eval_mix96_stride) {
+            const uint32_t *ctok = all_toks.data() + static_cast<size_t>(c) * n_ctx;
+            memcpy(chunk_in.data(), ctok, n_ctx * sizeof(uint32_t));
+            if (eval_mix96_bos) chunk_in[0] = 0u;
+            ds41_step_stats st{};
+            if (!ds41_worker_reset_state(w, false, err, sizeof(err))) {
+                fprintf(stderr, "mix96 reset chunk %u FAILED: %s\n", c, err);
+                fclose(rf);
+                return 1;
+            }
+            if (eval_mix96_exact) {
+                uint32_t dummy_ids[DS41_MAX_VERIFY_TOKENS]{};
+                for (uint32_t pos = 0u; pos < first; pos += DS41_MAX_VERIFY_TOKENS) {
+                    const uint32_t b = (first - pos < DS41_MAX_VERIFY_TOKENS) ? (first - pos) : DS41_MAX_VERIFY_TOKENS;
+                    if (!ds41_worker_verify_tokens(w, chunk_in.data() + pos, b, dummy_ids, nullptr, nullptr, &st, err, sizeof(err))) {
+                        fprintf(stderr, "mix96 exact prefix chunk %u FAILED: %s\n", c, err);
+                        fclose(rf);
+                        return 1;
+                    }
+                }
+                for (uint32_t off = 0u; off < n_tok; off += DS41_MAX_VERIFY_TOKENS) {
+                    const uint32_t b = (n_tok - off < DS41_MAX_VERIFY_TOKENS) ? (n_tok - off) : DS41_MAX_VERIFY_TOKENS;
+                    if (!ds41_worker_verify_tokens(w, chunk_in.data() + first + off, b, dummy_ids, nullptr,
+                                                   chunk_logits.data() + static_cast<size_t>(off) * n_vocab,
+                                                   &st, err, sizeof(err))) {
+                        fprintf(stderr, "mix96 exact score chunk %u FAILED: %s\n", c, err);
+                        fclose(rf);
+                        return 1;
+                    }
+                }
+            } else {
+                if (!ds41_worker_prefill(w, chunk_in.data(), first, nullptr, nullptr, nullptr, &st, err, sizeof(err)) ||
+                    !ds41_worker_prefill_chunk_logits(w, chunk_in.data() + first, n_tok, chunk_logits.data(), &st, err, sizeof(err))) {
+                    fprintf(stderr, "mix96 eval chunk %u FAILED: %s\n", c, err);
+                    fclose(rf);
+                    return 1;
+                }
+            }
+            const uint64_t coff = data_base + static_cast<uint64_t>(c) * n_tok * nv * 2ull;
+            if (fseeko(rf, static_cast<off_t>(coff), SEEK_SET) != 0 ||
+                fread(ref_buf.data(), sizeof(uint16_t), ref_buf.size(), rf) != ref_buf.size()) {
+                fprintf(stderr, "mix96 ref read failed at chunk %u\n", c);
+                fclose(rf);
+                return 1;
+            }
+
+            /* Parallel CPU scoring across the n_tok rows (matches llama.cpp kldcmp.py exact formula!). */
+            const uint32_t n_thr = 16u;
+            std::vector<SegAcc> local(n_thr);
+            std::vector<std::thread> threads;
+            for (uint32_t ti = 0u; ti < n_thr; ++ti) {
+                threads.emplace_back([&, ti]() {
+                    const uint32_t r0 = (n_tok * ti) / n_thr;
+                    const uint32_t r1 = (n_tok * (ti + 1u)) / n_thr;
+                    SegAcc &acc = local[ti];
+                    for (uint32_t r = r0; r < r1; ++r) {
+                        const uint16_t *rr = ref_buf.data() + static_cast<size_t>(r) * nv;
+                        float sc = 0.0f, mn = 0.0f;
+                        memcpy(&sc, rr, 4);
+                        memcpy(&mn, rr + 2, 4);
+                        const uint16_t *rq = rr + 4;
+                        const float *tl = chunk_logits.data() + static_cast<size_t>(r) * n_vocab;
+
+                        float tmax = tl[0];
+                        uint32_t arg_t = 0u;
+                        for (uint32_t v = 1u; v < n_vocab; ++v) {
+                            if (tl[v] > tmax) { tmax = tl[v]; arg_t = v; }
+                        }
+                        double sum_e = 0.0;
+                        for (uint32_t v = 0u; v < n_vocab; ++v) {
+                            sum_e += exp(static_cast<double>(tl[v] - tmax));
+                        }
+                        const double lse = static_cast<double>(tmax) + log(sum_e);
+
+                        uint16_t bmax_q = rq[0];
+                        uint32_t arg_b = 0u;
+                        double kld = 0.0;
+                        for (uint32_t v = 0u; v < n_vocab; ++v) {
+                            const uint16_t qv = rq[v];
+                            if (qv > bmax_q) { bmax_q = qv; arg_b = v; }
+                            const double lb = static_cast<double>(mn) + static_cast<double>(sc) * static_cast<double>(qv);
+                            if (lb > -16.0) {
+                                const double lt = static_cast<double>(tl[v]) - lse;
+                                kld += exp(lb) * (lb - lt);
+                            }
+                        }
+                        const uint32_t nxt = ctok[first + 1u + r];
+                        const double nb = -(static_cast<double>(mn) + static_cast<double>(sc) * static_cast<double>(rq[nxt]));
+                        const double nt = -(static_cast<double>(tl[nxt]) - lse);
+                        const double dnll = nt - nb;
+                        const double dp = exp(-nt) - exp(-nb);
+
+                        acc.n++;
+                        if (arg_b == arg_t) acc.same++;
+                        acc.kld_sum += kld;
+                        acc.kld_sq += kld * kld;
+                        if (kld > acc.kld_max) acc.kld_max = kld;
+                        acc.nb_sum += nb;
+                        acc.nt_sum += nt;
+                        acc.dnll_sq += dnll * dnll;
+                        acc.dp_sq += dp * dp;
+                    }
+                });
+            }
+            for (auto &th : threads) th.join();
+
+            const uint32_t sidx = (c < 24u) ? 0u : ((c < 48u) ? 1u : ((c < 72u) ? 2u : 3u));
+            for (uint32_t ti = 0u; ti < n_thr; ++ti) {
+                for (uint32_t dst_i : { sidx, 4u }) {
+                    segs[dst_i].n += local[ti].n;
+                    segs[dst_i].same += local[ti].same;
+                    segs[dst_i].kld_sum += local[ti].kld_sum;
+                    segs[dst_i].kld_sq += local[ti].kld_sq;
+                    if (local[ti].kld_max > segs[dst_i].kld_max) segs[dst_i].kld_max = local[ti].kld_max;
+                    segs[dst_i].nb_sum += local[ti].nb_sum;
+                    segs[dst_i].nt_sum += local[ti].nt_sum;
+                    segs[dst_i].dnll_sq += local[ti].dnll_sq;
+                    segs[dst_i].dp_sq += local[ti].dp_sq;
+                }
+            }
+            chunks_done++;
+        }
+        fclose(rf);
+        const double eval_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_eval0).count();
+        printf("mix96_eval (kv=%s, chunks=%u/%u stride=%u, wall=%.1fs):\n",
+               cfg.compact_kv ? "NVFP4+MXFP4" : "FP16", chunks_done, n_chunk, eval_mix96_stride, eval_s);
+        printf("  %-6s %7s %10s %9s %9s %8s %8s %8s %9s %7s\n",
+               "seg", "tokens", "meanKLD", "+-SE", "maxKLD", "same%", "PPLbase", "PPLtest", "PPLratio", "RMSdp%");
+        for (uint32_t s = 0u; s < 5u; ++s) {
+            const SegAcc &a = segs[s];
+            if (a.n == 0u) continue;
+            const double N = static_cast<double>(a.n);
+            const double mk = a.kld_sum / N;
+            const double vk = fmax(0.0, a.kld_sq / N - mk * mk);
+            const double se = sqrt(vk / N);
+            const double ppl_b = exp(a.nb_sum / N);
+            const double ppl_t = exp(a.nt_sum / N);
+            const double rms_dp = 100.0 * sqrt(a.dp_sq / N);
+            printf("  %-6s %7llu %10.6f %9.6f %9.5f %8.3f %8.4f %8.4f %9.5f %7.3f\n",
+                   seg_names[s], static_cast<unsigned long long>(a.n),
+                   mk, se, a.kld_max, 100.0 * static_cast<double>(a.same) / N,
+                   ppl_b, ppl_t, ppl_t / ppl_b, rms_dp);
+        }
+        print_mem("done");
+        ds41_dspark_destroy(dspark);
+        ds41_worker_destroy(w);
+        return 0;
+    }
+
     std::vector<float> logits;
     if (dump_logits_path) logits.resize(DS41_VOCAB_SIZE);
     std::vector<float> layer_dump;
@@ -256,6 +495,7 @@ int main(int argc, char **argv)
             pstats.cache_misses += st.cache_misses;
             pstats.mzg2_misses += st.mzg2_misses;
             pstats.raw_misses += st.raw_misses;
+            pstats.io_bytes_read += st.io_bytes_read;
             if (last) { next_tok = st.next_token_id; next_logit = st.next_token_logit; }
         }
     } else {
@@ -268,11 +508,12 @@ int main(int argc, char **argv)
     }
 
     const double prefill_tps = (pstats.total_ms > 0.0) ? (static_cast<double>(prompt.size()) * 1000.0 / pstats.total_ms) : 0.0;
-    printf("prefill: n=%zu wall=%.1f ms (%.2f tok/s) engram_wait=%.1f ms io_wait=%.1f ms router=%.1f ms "
-           "hits=%u misses=%u (mzg2=%u raw=%u) first_tok=%u (logit=%.4f)\n",
-           prompt.size(), pstats.total_ms, prefill_tps,
+    printf("prefill: n=%zu wall=%.1f ms (%.2f tok/s) ttft=%.1f ms engram_wait=%.1f ms io_wait=%.1f ms router=%.1f ms "
+           "hits=%u misses=%u (mzg2=%u raw=%u) io_read=%.1f MiB first_tok=%u (logit=%.4f)\n",
+           prompt.size(), pstats.total_ms, prefill_tps, pstats.total_ms,
            pstats.engram_wait_ms, pstats.io_wait_ms, pstats.router_sync_ms,
            pstats.cache_hits, pstats.cache_misses, pstats.mzg2_misses, pstats.raw_misses,
+           static_cast<double>(pstats.io_bytes_read) / (1024.0 * 1024.0),
            next_tok, next_logit);
 
     if (dump_logits_path) {
@@ -288,6 +529,7 @@ int main(int argc, char **argv)
     /* Greedy decode (DSpark speculative when --dspark-gguf is set, unless --dspark-parity-check runs K=0 first) */
     std::vector<uint32_t> gen_tokens;
     std::vector<float>    gen_logits;
+    std::vector<float>    plain_all_logits;
     gen_tokens.reserve(n_decode);
     gen_logits.reserve(n_decode);
     if (n_decode > 0u) {
@@ -297,12 +539,16 @@ int main(int argc, char **argv)
 
     const bool run_plain_first = (!dspark || dspark_parity_check);
     if (run_plain_first) {
+        if (full_logit_check && n_decode > 1u) {
+            plain_all_logits.resize(static_cast<size_t>(n_decode - 1u) * DS41_VOCAB_SIZE);
+        }
         if (cfg.rlens_mode == DS41_RLENS_SCREEN) ds41_worker_reset_rlens_screen(w);
         ds41_step_stats dsum{};
         uint32_t cur_tok = next_tok;
         for (uint32_t s = 1u; s < n_decode; ++s) {
             ds41_step_stats st{};
-            if (!ds41_worker_step_token(w, cur_tok, true, nullptr, &st, err, sizeof(err))) {
+            float *lbuf = full_logit_check ? (plain_all_logits.data() + static_cast<size_t>(s - 1u) * DS41_VOCAB_SIZE) : nullptr;
+            if (!ds41_worker_step_token(w, cur_tok, true, lbuf, &st, err, sizeof(err))) {
                 fprintf(stderr, "decode FAILED at step %u: %s\n", s, err);
                 ds41_dspark_destroy(dspark);
                 ds41_worker_destroy(w);
@@ -319,6 +565,7 @@ int main(int argc, char **argv)
             dsum.rlens_submitted += st.rlens_submitted;
             dsum.rlens_hits += st.rlens_hits;
             dsum.rlens_ready_hits += st.rlens_ready_hits;
+            dsum.io_bytes_read += st.io_bytes_read;
             cur_tok = st.next_token_id;
             gen_tokens.push_back(cur_tok);
             gen_logits.push_back(st.next_token_logit);
@@ -329,13 +576,15 @@ int main(int argc, char **argv)
             const double hit_pct = (dsum.cache_hits + dsum.cache_misses > 0u)
                 ? (100.0 * static_cast<double>(dsum.cache_hits) / static_cast<double>(dsum.cache_hits + dsum.cache_misses))
                 : 0.0;
-            printf("decode(%u steps): wall=%.1f ms (%.2f tok/s, %.2f ms/tok) engram_wait=%.1f ms io_wait=%.1f ms "
-                   "router=%.1f ms hits=%u misses=%u (%.2f%% hit)",
+            printf("decode(%u steps): wall=%.1f ms (%.2f tok/s, %.2f ms/tok) total_e2e=%.1f ms engram_wait=%.1f ms "
+                   "io_wait=%.1f ms router=%.1f ms hits=%u misses=%u (%.2f%% hit) io_read=%.1f MiB",
                    steps, dsum.total_ms,
                    static_cast<double>(steps) * 1000.0 / dsum.total_ms,
                    dsum.total_ms / static_cast<double>(steps),
+                   pstats.total_ms + dsum.total_ms,
                    dsum.engram_wait_ms, dsum.io_wait_ms, dsum.router_sync_ms,
-                   dsum.cache_hits, dsum.cache_misses, hit_pct);
+                   dsum.cache_hits, dsum.cache_misses, hit_pct,
+                   static_cast<double>(dsum.io_bytes_read) / (1024.0 * 1024.0));
             if (dsum.rlens_submitted > 0u) {
                 printf(" rlens(sub=%u hit=%u ready=%u prec=%.1f%% rec=%.1f%%)",
                        dsum.rlens_submitted, dsum.rlens_hits, dsum.rlens_ready_hits,
@@ -354,11 +603,12 @@ int main(int argc, char **argv)
     }
 
     if (dspark && n_decode > 1u) {
-        /* If plain decode already ran, reset sequence state (keep warm cache!) and re-prefill. */
+        /* If plain decode already ran, reset sequence state (and optionally expert cache) and re-prefill. */
         uint32_t sp_first = next_tok;
         float sp_logit = next_logit;
+        double sp_prefill_ms = pstats.total_ms;
         if (run_plain_first) {
-            if (!ds41_worker_reset_state(w, false, err, sizeof(err))) {
+            if (!ds41_worker_reset_state(w, reset_cache_between, err, sizeof(err))) {
                 fprintf(stderr, "dspark reset FAILED: %s\n", err);
                 ds41_dspark_destroy(dspark);
                 ds41_worker_destroy(w);
@@ -372,6 +622,7 @@ int main(int argc, char **argv)
                 ds41_worker_destroy(w);
                 return 1;
             }
+            sp_prefill_ms = p2.total_ms;
         }
 
         /* Inject trailing prompt target features [L37/38/39] into DSpark SWA ring! */
@@ -386,6 +637,12 @@ int main(int argc, char **argv)
 
         std::vector<uint32_t> sp_tokens;
         std::vector<float>    sp_logits;
+        std::vector<float>    verify_logits_buf;
+        float                 full_logit_max_diff = 0.0f;
+        uint64_t              full_logit_elems = 0u;
+        if (full_logit_check && run_plain_first) {
+            verify_logits_buf.resize(static_cast<size_t>(DS41_MAX_VERIFY_TOKENS) * DS41_VOCAB_SIZE);
+        }
         sp_tokens.reserve(n_decode);
         sp_logits.reserve(n_decode);
         sp_tokens.push_back(sp_first);
@@ -428,7 +685,8 @@ int main(int argc, char **argv)
             uint32_t out_ids[DS41_DSPARK_BLOCK_SIZE + 1u]{};
             float out_vals[DS41_DSPARK_BLOCK_SIZE + 1u]{};
             ds41_step_stats vst{};
-            if (!ds41_worker_verify_tokens(w, batch, B, out_ids, out_vals, nullptr, &vst, err, sizeof(err))) {
+            float *v_lbuf = verify_logits_buf.empty() ? nullptr : verify_logits_buf.data();
+            if (!ds41_worker_verify_tokens(w, batch, B, out_ids, out_vals, v_lbuf, &vst, err, sizeof(err))) {
                 fprintf(stderr, "dspark verify_tokens FAILED: %s\n", err);
                 ds41_dspark_destroy(dspark);
                 ds41_worker_destroy(w);
@@ -444,10 +702,21 @@ int main(int argc, char **argv)
             vsum.rlens_submitted += vst.rlens_submitted;
             vsum.rlens_hits += vst.rlens_hits;
             vsum.rlens_ready_hits += vst.rlens_ready_hits;
+            vsum.io_bytes_read += vst.io_bytes_read;
 
+            const size_t base_out_idx = sp_tokens.size() - 1u; /* 0-based into plain_all_logits */
             uint32_t n_acc = 0u;
             while (n_acc < n_emit && out_ids[n_acc] == drafts[n_acc]) {
                 if (sp_tokens.size() < n_decode) {
+                    if (v_lbuf && base_out_idx + n_acc < n_decode - 1u) {
+                        const float *pl = plain_all_logits.data() + (base_out_idx + n_acc) * DS41_VOCAB_SIZE;
+                        const float *vl = v_lbuf + static_cast<size_t>(n_acc) * DS41_VOCAB_SIZE;
+                        for (size_t vi = 0u; vi < DS41_VOCAB_SIZE; ++vi) {
+                            float df = fabsf(vl[vi] - pl[vi]);
+                            if (df > full_logit_max_diff) full_logit_max_diff = df;
+                        }
+                        full_logit_elems += DS41_VOCAB_SIZE;
+                    }
                     sp_tokens.push_back(out_ids[n_acc]);
                     sp_logits.push_back(out_vals[n_acc]);
                 }
@@ -464,6 +733,15 @@ int main(int argc, char **argv)
 
             const uint32_t bonus = out_ids[n_acc];
             if (sp_tokens.size() < n_decode) {
+                if (v_lbuf && base_out_idx + n_acc < n_decode - 1u) {
+                    const float *pl = plain_all_logits.data() + (base_out_idx + n_acc) * DS41_VOCAB_SIZE;
+                    const float *vl = v_lbuf + static_cast<size_t>(n_acc) * DS41_VOCAB_SIZE;
+                    for (size_t vi = 0u; vi < DS41_VOCAB_SIZE; ++vi) {
+                        float df = fabsf(vl[vi] - pl[vi]);
+                        if (df > full_logit_max_diff) full_logit_max_diff = df;
+                    }
+                    full_logit_elems += DS41_VOCAB_SIZE;
+                }
                 sp_tokens.push_back(bonus);
                 sp_logits.push_back(out_vals[n_acc]);
             }
@@ -496,16 +774,18 @@ int main(int argc, char **argv)
         const double hit_pct = (vsum.cache_hits + vsum.cache_misses > 0u)
             ? (100.0 * vsum.cache_hits / (vsum.cache_hits + vsum.cache_misses)) : 0.0;
 
-        printf("dspark_decode(%u toks in %u steps): wall=%.1f ms (%.2f tok/s, %.2f ms/tok) "
+        printf("dspark_decode(%u toks in %u steps): wall=%.1f ms (%.2f tok/s, %.2f ms/tok) total_e2e=%.1f ms "
                "draft=%.1f ms (%.2f ms/step) verify=%.1f ms (%.2f ms/step) "
-               "acc=%u/%u (%.1f%%, %.2f tok/step) io_wait=%.1f ms hits=%u misses=%u (%.2f%% hit)",
+               "acc=%u/%u (%.1f%%, %.2f tok/step) io_wait=%.1f ms hits=%u misses=%u (%.2f%% hit) io_read=%.1f MiB",
                gen_steps, steps_n, total_wall,
                static_cast<double>(gen_steps) * 1000.0 / total_wall,
                total_wall / static_cast<double>(gen_steps),
+               sp_prefill_ms + total_wall,
                draft_ms_sum, (steps_n > 0u) ? (draft_ms_sum / steps_n) : 0.0,
                verify_ms_sum, (steps_n > 0u) ? (verify_ms_sum / steps_n) : 0.0,
                total_accepted, total_drafted, acc_rate, tok_per_step,
-               vsum.io_wait_ms, vsum.cache_hits, vsum.cache_misses, hit_pct);
+               vsum.io_wait_ms, vsum.cache_hits, vsum.cache_misses, hit_pct,
+               static_cast<double>(vsum.io_bytes_read) / (1024.0 * 1024.0));
         if (vsum.rlens_submitted > 0u) {
             printf(" rlens(sub=%u hit=%u ready=%u prec=%.1f%% rec=%.1f%%)",
                    vsum.rlens_submitted, vsum.rlens_hits, vsum.rlens_ready_hits,
@@ -530,9 +810,14 @@ int main(int argc, char **argv)
                 float d = fabsf(sp_logits[i] - gen_logits[i]);
                 if (d > max_diff) max_diff = d;
             }
-            printf("dspark_vs_plain: %u/%zu exact tokens, max_top1_logit_diff=%.6f\n",
+            printf("dspark_vs_plain: %u/%zu exact tokens, max_top1_logit_diff=%.6f",
                    match, gen_tokens.size(), max_diff);
-            if (match != gen_tokens.size() || max_diff > 1e-4f) {
+            if (full_logit_elems > 0u) {
+                printf(", full_logit_max_abs=%.9g (%llu elems)",
+                       full_logit_max_diff, static_cast<unsigned long long>(full_logit_elems));
+            }
+            printf("\n");
+            if (match != gen_tokens.size() || max_diff > 0.0f || full_logit_max_diff > 0.0f) {
                 fprintf(stderr, "DSPARK PARITY MISMATCH!\n");
                 ds41_dspark_destroy(dspark);
                 ds41_worker_destroy(w);
@@ -662,6 +947,80 @@ int main(int argc, char **argv)
         if (v_match != n_decode || v_max_diff > 1e-4f) {
             fprintf(stderr, "VERIFY PARITY MISMATCH!\n");
             ds41_worker_destroy(w);
+            return 2;
+        }
+    }
+
+    if (rewind_parity_check) {
+        /* Live full-model repeated-rewind KV test (Finding 1 regression check):
+         *   1. Prefill 2500 tokens (overwrites raw KV ring slots 0..451).
+         *   2. Rewind to 1200 (valid: 1200 - 128 >= 452) and refill to 1340.
+         *   3. Verify 2nd rewind to 200 is REJECTED by ds41_worker_can_truncate() and falls back
+         *      to full reset + prefill, AND compare BOTH turn-2 (reused) and turn-3 (fallback)
+         *      full [129280] F32 logits against fresh-worker prefills! */
+        if (prompt.size() < 2500u) {
+            fprintf(stderr, "--rewind-parity-check requires prompt length >= 2500 (got %zu)\n", prompt.size());
+            ds41_dspark_destroy(dspark);
+            ds41_worker_destroy(w);
+            return 1;
+        }
+        std::vector<uint32_t> p_turn1(prompt.begin(), prompt.begin() + 2500u);
+        std::vector<uint32_t> p_turn2(prompt.begin(), prompt.begin() + 1340u);
+        for (size_t i = 1333u; i < 1340u; ++i) p_turn2[i] = (p_turn2[i] + 17u) % DS41_VOCAB_SIZE;
+        std::vector<uint32_t> p_turn3(prompt.begin(), prompt.begin() + 340u);
+        for (size_t i = 333u; i < 340u; ++i) p_turn3[i] = (p_turn3[i] + 31u) % DS41_VOCAB_SIZE;
+
+        std::vector<float> l_reuse2(DS41_VOCAB_SIZE), l_fresh2(DS41_VOCAB_SIZE);
+        std::vector<float> l_fb3(DS41_VOCAB_SIZE), l_fresh3(DS41_VOCAB_SIZE);
+        uint32_t t_r2 = 0u, t_f2 = 0u, t_fb3 = 0u, t_f3 = 0u;
+        float v_dummy = 0.0f;
+        ds41_step_stats st{};
+
+        if (!ds41_worker_reset_state(w, false, err, sizeof(err)) ||
+            !ds41_worker_prefill(w, p_turn1.data(), p_turn1.size(), &t_r2, &v_dummy, nullptr, &st, err, sizeof(err))) {
+            fprintf(stderr, "rewind check turn1 FAILED: %s\n", err);
+            return 1;
+        }
+        const bool can_1200 = ds41_worker_can_truncate(w, 1200u);
+        if (!can_1200 || !ds41_worker_truncate(w, 1200u, err, sizeof(err)) ||
+            !ds41_worker_prefill(w, p_turn2.data() + 1200u, p_turn2.size() - 1200u,
+                                 &t_r2, &v_dummy, l_reuse2.data(), &st, err, sizeof(err))) {
+            fprintf(stderr, "rewind check turn2 FAILED (can_1200=%d): %s\n", can_1200, err);
+            return 1;
+        }
+        const bool can_200 = ds41_worker_can_truncate(w, 200u);
+        if (can_200) {
+            fprintf(stderr, "rewind check FAILED: second rewind to 200 was ALLOWED despite overwritten raw KV rows 0..451!\n");
+            return 2;
+        }
+        /* Must fall back to clean reset + full prefill for turn 3. */
+        if (!ds41_worker_reset_state(w, false, err, sizeof(err)) ||
+            !ds41_worker_prefill(w, p_turn3.data(), p_turn3.size(),
+                                 &t_fb3, &v_dummy, l_fb3.data(), &st, err, sizeof(err))) {
+            fprintf(stderr, "rewind check turn3 fallback FAILED: %s\n", err);
+            return 1;
+        }
+        /* Fresh references for turn 2 and turn 3. */
+        if (!ds41_worker_reset_state(w, false, err, sizeof(err)) ||
+            !ds41_worker_prefill(w, p_turn2.data(), p_turn2.size(),
+                                 &t_f2, &v_dummy, l_fresh2.data(), &st, err, sizeof(err)) ||
+            !ds41_worker_reset_state(w, false, err, sizeof(err)) ||
+            !ds41_worker_prefill(w, p_turn3.data(), p_turn3.size(),
+                                 &t_f3, &v_dummy, l_fresh3.data(), &st, err, sizeof(err))) {
+            fprintf(stderr, "rewind check fresh ref FAILED: %s\n", err);
+            return 1;
+        }
+        float diff2 = 0.0f, diff3 = 0.0f;
+        for (size_t i = 0u; i < DS41_VOCAB_SIZE; ++i) {
+            diff2 = fmaxf(diff2, fabsf(l_reuse2[i] - l_fresh2[i]));
+            diff3 = fmaxf(diff3, fabsf(l_fb3[i] - l_fresh3[i]));
+        }
+        printf("rewind_parity: can_1200=%d can_200=%d | turn2_reuse_vs_fresh tok=%u/%u max_abs=%.9g | "
+               "turn3_fallback_vs_fresh tok=%u/%u max_abs=%.9g\n",
+               can_1200 ? 1 : 0, can_200 ? 1 : 0, t_r2, t_f2, diff2, t_fb3, t_f3, diff3);
+        const float tol2 = (1200u % cfg.prefill_chunk_size == 0u) ? 0.0f : 0.05f;
+        if (t_r2 != t_f2 || t_fb3 != t_f3 || diff2 > tol2 || diff3 > 0.0f) {
+            fprintf(stderr, "REWIND PARITY MISMATCH!\n");
             return 2;
         }
     }

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <vector>
 
 namespace {
 
@@ -186,6 +187,7 @@ struct PendingMiss {
     uint32_t expected_sqes;  /* 1 or 2 */
     uint32_t done_sqes;
     uint32_t mzg2_bytes;
+    uint32_t min_bytes[2];   /* exact bytes (MZG2) or pad + payload bytes (aligned raw) per SQE part */
     uint64_t raw_up_pad;
     uint64_t raw_dn_pad;
     bool     launched;
@@ -1687,13 +1689,15 @@ static bool submit_miss_wave(nc5f_worker                    *w,
             pm.is_mzg2 = true;
             pm.mzg2_bytes = msp.bytes;
             stats->mzg2_misses++;
-            if (msp.mirror_fd >= 0 && msp.split_bytes > 0u) {
+            if (msp.mirror_fd >= 0 && msp.split_bytes > 0u && msp.split_bytes < msp.bytes) {
                 pm.expected_sqes = 2u;
+                pm.min_bytes[0] = msp.split_bytes;
+                pm.min_bytes[1] = msp.bytes - msp.split_bytes;
                 reqs[n_req].fd = msp.direct_fd;
                 reqs[n_req].offset = msp.offset;
                 reqs[n_req].bytes = msp.split_bytes;
                 reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 0u);
-                reqs[n_req].user_data = wi;
+                reqs[n_req].user_data = (static_cast<uint64_t>(wi) << 1) | 0u;
                 boffs[n_req] = 0u;
                 n_req++;
 
@@ -1701,16 +1705,18 @@ static bool submit_miss_wave(nc5f_worker                    *w,
                 reqs[n_req].offset = msp.offset + msp.split_bytes;
                 reqs[n_req].bytes = msp.bytes - msp.split_bytes;
                 reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 1u);
-                reqs[n_req].user_data = wi;
+                reqs[n_req].user_data = (static_cast<uint64_t>(wi) << 1) | 1u;
                 boffs[n_req] = msp.split_bytes;
                 n_req++;
             } else {
                 pm.expected_sqes = 1u;
+                pm.min_bytes[0] = msp.bytes;
+                pm.min_bytes[1] = 0u;
                 reqs[n_req].fd = msp.direct_fd;
                 reqs[n_req].offset = msp.offset;
                 reqs[n_req].bytes = msp.bytes;
                 reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 0u);
-                reqs[n_req].user_data = wi;
+                reqs[n_req].user_data = (static_cast<uint64_t>(wi) << 1) | 0u;
                 boffs[n_req] = 0u;
                 n_req++;
             }
@@ -1726,16 +1732,18 @@ static bool submit_miss_wave(nc5f_worker                    *w,
             const uint64_t up_al = esp.up_offset & ~UINT64_C(4095);
             pm.raw_up_pad = esp.up_offset - up_al;
             const uint64_t up_len = align_up(pm.raw_up_pad + esp.up_bytes, 4096u);
+            pm.min_bytes[0] = static_cast<uint32_t>(pm.raw_up_pad + esp.up_bytes);
 
             const uint64_t dn_al = esp.down_offset & ~UINT64_C(4095);
             pm.raw_dn_pad = esp.down_offset - dn_al;
             const uint64_t dn_len = align_up(pm.raw_dn_pad + esp.down_bytes, 4096u);
+            pm.min_bytes[1] = static_cast<uint32_t>(pm.raw_dn_pad + esp.down_bytes);
 
             reqs[n_req].fd = (esp.up_direct_fd >= 0) ? esp.up_direct_fd : esp.up_fd;
             reqs[n_req].offset = up_al;
             reqs[n_req].bytes = static_cast<uint32_t>(up_len);
             reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 0u);
-            reqs[n_req].user_data = wi;
+            reqs[n_req].user_data = (static_cast<uint64_t>(wi) << 1) | 0u;
             boffs[n_req] = 0u;
             n_req++;
 
@@ -1743,7 +1751,7 @@ static bool submit_miss_wave(nc5f_worker                    *w,
             reqs[n_req].offset = dn_al;
             reqs[n_req].bytes = static_cast<uint32_t>(dn_len);
             reqs[n_req].buffer_index = static_cast<uint16_t>(pm.staging_idx * 2u + 1u);
-            reqs[n_req].user_data = wi;
+            reqs[n_req].user_data = (static_cast<uint64_t>(wi) << 1) | 1u;
             boffs[n_req] = kRawSubCap;
             n_req++;
         }
@@ -1757,6 +1765,8 @@ static bool submit_miss_wave(nc5f_worker                    *w,
     *out_sqe_count = n_req;
     return true;
 }
+
+static void drain_remaining_ring_sqes(nc5f_worker *w, uint32_t io_inflight_sqes);
 
 static bool drain_miss_wave(nc5f_worker        *w,
                             uint32_t            layer,
@@ -1791,12 +1801,20 @@ static bool drain_miss_wave(nc5f_worker        *w,
         uint32_t n_seq = 0u;
 
         for (uint16_t c = 0u; c < got; ++c) {
-            if (comps[c].result <= 0) {
-                set_err(error, error_size, "io_uring read failed L%u res=%d", layer, comps[c].result);
+            const uint32_t wi = static_cast<uint32_t>(comps[c].user_data >> 1);
+            const uint32_t part = static_cast<uint32_t>(comps[c].user_data & 1u);
+            PendingMiss &pm = misses[wi];
+            const uint32_t req_min = pm.min_bytes[part];
+            const bool short_or_err = (comps[c].result <= 0) ||
+                                      (pm.is_mzg2 ? (static_cast<uint32_t>(comps[c].result) != req_min)
+                                                  : (static_cast<uint32_t>(comps[c].result) < req_min));
+            if (short_or_err) {
+                drain_remaining_ring_sqes(w, (done_sqes >= total_sqes) ? 0u : (total_sqes - done_sqes));
+                set_err(error, error_size,
+                        "short/failed io_uring read L%u E%u part=%u res=%d need=%u",
+                        layer, pm.expert_id, part, comps[c].result, req_min);
                 return false;
             }
-            const uint32_t wi = static_cast<uint32_t>(comps[c].user_data);
-            PendingMiss &pm = misses[wi];
             pm.done_sqes++;
             if (pm.done_sqes == pm.expected_sqes && !pm.launched) {
                 pm.launched = true;
@@ -2819,15 +2837,22 @@ static bool submit_prefill_miss_ring(nc5f_worker           *w,
         if (it.is_mzg2) {
             pm.mzg2_bytes = it.msp.bytes;
             stats->mzg2_misses++;
-            if (it.msp.mirror_fd >= 0 && it.msp.split_bytes > 0u) {
+            if (it.msp.mirror_fd >= 0 && it.msp.split_bytes > 0u && it.msp.split_bytes < it.msp.bytes) {
                 pm.expected_sqes = 2u;
-                reqs[n_req] = { it.msp.direct_fd, it.msp.offset, it.msp.split_bytes, static_cast<uint16_t>(sl * 2u), sl };
+                pm.min_bytes[0] = it.msp.split_bytes;
+                pm.min_bytes[1] = it.msp.bytes - it.msp.split_bytes;
+                reqs[n_req] = { it.msp.direct_fd, it.msp.offset, it.msp.split_bytes,
+                                static_cast<uint16_t>(sl * 2u), (static_cast<uint64_t>(sl) << 1) | 0u };
                 boffs[n_req++] = 0u;
-                reqs[n_req] = { it.msp.mirror_fd, it.msp.offset + it.msp.split_bytes, it.msp.bytes - it.msp.split_bytes, static_cast<uint16_t>(sl * 2u + 1u), sl };
+                reqs[n_req] = { it.msp.mirror_fd, it.msp.offset + it.msp.split_bytes, it.msp.bytes - it.msp.split_bytes,
+                                static_cast<uint16_t>(sl * 2u + 1u), (static_cast<uint64_t>(sl) << 1) | 1u };
                 boffs[n_req++] = it.msp.split_bytes;
             } else {
                 pm.expected_sqes = 1u;
-                reqs[n_req] = { it.msp.direct_fd, it.msp.offset, it.msp.bytes, static_cast<uint16_t>(sl * 2u), sl };
+                pm.min_bytes[0] = it.msp.bytes;
+                pm.min_bytes[1] = 0u;
+                reqs[n_req] = { it.msp.direct_fd, it.msp.offset, it.msp.bytes,
+                                static_cast<uint16_t>(sl * 2u), (static_cast<uint64_t>(sl) << 1) | 0u };
                 boffs[n_req++] = 0u;
             }
         } else {
@@ -2836,13 +2861,19 @@ static bool submit_prefill_miss_ring(nc5f_worker           *w,
             const uint64_t up_al = it.esp.up_offset & ~UINT64_C(4095);
             pm.raw_up_pad = it.esp.up_offset - up_al;
             const uint64_t up_len = align_up(pm.raw_up_pad + it.esp.up_bytes, 4096u);
+            pm.min_bytes[0] = static_cast<uint32_t>(pm.raw_up_pad + it.esp.up_bytes);
             const uint64_t dn_al = it.esp.down_offset & ~UINT64_C(4095);
             pm.raw_dn_pad = it.esp.down_offset - dn_al;
             const uint64_t dn_len = align_up(pm.raw_dn_pad + it.esp.down_bytes, 4096u);
+            pm.min_bytes[1] = static_cast<uint32_t>(pm.raw_dn_pad + it.esp.down_bytes);
 
-            reqs[n_req] = { (it.esp.up_direct_fd >= 0) ? it.esp.up_direct_fd : it.esp.up_fd, up_al, static_cast<uint32_t>(up_len), static_cast<uint16_t>(sl * 2u), sl };
+            reqs[n_req] = { (it.esp.up_direct_fd >= 0) ? it.esp.up_direct_fd : it.esp.up_fd, up_al,
+                            static_cast<uint32_t>(up_len), static_cast<uint16_t>(sl * 2u),
+                            (static_cast<uint64_t>(sl) << 1) | 0u };
             boffs[n_req++] = 0u;
-            reqs[n_req] = { (it.esp.down_direct_fd >= 0) ? it.esp.down_direct_fd : it.esp.down_fd, dn_al, static_cast<uint32_t>(dn_len), static_cast<uint16_t>(sl * 2u + 1u), sl };
+            reqs[n_req] = { (it.esp.down_direct_fd >= 0) ? it.esp.down_direct_fd : it.esp.down_fd, dn_al,
+                            static_cast<uint32_t>(dn_len), static_cast<uint16_t>(sl * 2u + 1u),
+                            (static_cast<uint64_t>(sl) << 1) | 1u };
             boffs[n_req++] = kRawSubCap;
         }
         slot_state[sl] = 1u; /* IO_INFLIGHT */
@@ -3484,14 +3515,21 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
                 uint32_t ready_slots[kStagingSlots];
                 uint32_t n_ready = 0u;
                 for (uint16_t c = 0u; c < got; ++c) {
-                    if (comps[c].result <= 0) {
+                    const uint32_t sl = static_cast<uint32_t>(comps[c].user_data >> 1);
+                    const uint32_t part = static_cast<uint32_t>(comps[c].user_data & 1u);
+                    PendingMiss &pm = misses[sl];
+                    const uint32_t req_min = pm.min_bytes[part];
+                    const bool short_or_err = (comps[c].result <= 0) ||
+                                              (pm.is_mzg2 ? (static_cast<uint32_t>(comps[c].result) != req_min)
+                                                          : (static_cast<uint32_t>(comps[c].result) < req_min));
+                    if (short_or_err) {
                         drain_remaining_ring_sqes(w, io_inflight_sqes);
                         ergo_expert_cache_abort(w->cache);
-                        set_err(error, error_size, "prefill io_uring read failed L%u res=%d", l, comps[c].result);
+                        set_err(error, error_size,
+                                "short/failed prefill io_uring read L%u E%u part=%u res=%d need=%u",
+                                l, pm.expert_id, part, comps[c].result, req_min);
                         return false;
                     }
-                    const uint32_t sl = static_cast<uint32_t>(comps[c].user_data);
-                    PendingMiss &pm = misses[sl];
                     if (++pm.done_sqes == pm.expected_sqes && !pm.launched) {
                         pm.launched = true;
                         ready_slots[n_ready++] = sl;

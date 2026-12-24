@@ -309,7 +309,7 @@ bool k3_bundle_open_verified_static(const k3_bundle *bundle,
                                     int *static_fd,
                                     char *error,
                                     size_t error_size) {
-    if (error && error_size) error[0] = ' ';
+    if (error && error_size) error[0] = '\0';
     if (static_fd) *static_fd = -1;
     if (!bundle || !static_fd) {
         bundle_error(error, error_size,

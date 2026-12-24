@@ -362,6 +362,116 @@ static bool check_q2k_dot_exact()
     return true;
 }
 
+static bool check_sparse_attn_boundary_exact()
+{
+    constexpr uint32_t D = DS41_ATTN_HEAD_DIM;
+    constexpr uint32_t N = DS41_ATTN_Q_HEADS * D;
+    constexpr uint32_t kRingCap = 2048u;
+    constexpr uint32_t kMaxKV = 640u;
+    constexpr uint32_t kMaxT = 8u;
+
+    uint64_t rng = 0x12141214deadbeefull;
+    auto rf = [&]() -> float {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        int v = static_cast<int>((rng >> 33) % 2049ull) - 1024;
+        return static_cast<float>(v) / 1024.0f;
+    };
+
+    std::vector<float> hkv(kMaxKV * D), hq(kMaxT * N), hnorm(D, 1.0f), hsinks(DS41_ATTN_Q_HEADS, 0.125f);
+    for (float &v : hkv) v = rf();
+    for (float &v : hq)  v = rf();
+
+    uint16_t *d_ring = nullptr;
+    float *d_kv = nullptr, *d_q = nullptr, *d_norm = nullptr, *d_sinks = nullptr;
+    float *d_latent = nullptr, *d_scratch = nullptr, *d_out = nullptr;
+    uint8_t *d_comp_nv = nullptr;
+    uint16_t *d_comp_fp = nullptr;
+    int32_t *d_idx = nullptr;
+
+    (void)hipMalloc(&d_ring, kRingCap * D * sizeof(uint16_t));
+    (void)hipMalloc(&d_kv, kMaxKV * D * sizeof(float));
+    (void)hipMalloc(&d_q, kMaxT * N * sizeof(float));
+    (void)hipMalloc(&d_norm, D * sizeof(float));
+    (void)hipMalloc(&d_sinks, DS41_ATTN_Q_HEADS * sizeof(float));
+    (void)hipMalloc(&d_latent, kMaxKV * D * sizeof(float));
+    (void)hipMalloc(&d_scratch, kMaxT * DS41_ATTN_Q_HEADS * 16u * (D + 2u) * sizeof(float));
+    (void)hipMalloc(&d_out, kMaxT * N * sizeof(float));
+    (void)hipMalloc(&d_comp_nv, kMaxKV * DS41_NVFP4_ROW_BYTES);
+    (void)hipMalloc(&d_comp_fp, kMaxKV * D * sizeof(uint16_t));
+    (void)hipMalloc(&d_idx, kMaxT * DS41_INDEX_TOP_K * sizeof(int32_t));
+
+    (void)hipMemcpy(d_kv, hkv.data(), hkv.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_q, hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_norm, hnorm.data(), hnorm.size() * sizeof(float), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_sinks, hsinks.data(), hsinks.size() * sizeof(float), hipMemcpyHostToDevice);
+
+    bool ok = ds41_rocm_write_raw_kv_f16(d_ring, d_kv, 0u, kMaxKV, kRingCap, nullptr) &&
+              ds41_rocm_compress_ratio1(d_comp_nv, d_latent, d_kv, d_norm, 0u, kMaxKV, DS41_RMS_NORM_EPS, true, nullptr) &&
+              ds41_rocm_compress_ratio1(d_comp_fp, d_latent, d_kv, d_norm, 0u, kMaxKV, DS41_RMS_NORM_EPS, false, nullptr);
+    if (!ok) { fprintf(stderr, "sparse_attn_boundary setup failed\n"); return false; }
+
+    const uint32_t test_pos[] = { 0u, 31u, 63u, 125u, 127u, 128u, 255u, 383u, 510u, 511u, 512u, 520u };
+    const uint32_t test_T[] = { 5u, 8u };
+
+    for (int compact_i = 0; compact_i < 2; ++compact_i) {
+        const bool compact = (compact_i == 1);
+        const void *comp = compact ? static_cast<const void *>(d_comp_nv) : static_cast<const void *>(d_comp_fp);
+        for (uint32_t ratio : { 1u, 2u }) {
+            for (uint32_t pos : test_pos) {
+                for (uint32_t Tb : test_T) {
+                    if (pos + Tb > kMaxKV) continue;
+                    const uint32_t n_comp_b = (pos + Tb) / ratio;
+                    const uint32_t k_b = (n_comp_b < DS41_INDEX_TOP_K) ? n_comp_b : DS41_INDEX_TOP_K;
+                    std::vector<int32_t> idx_b(Tb * k_b, -1);
+                    for (uint32_t t = 0u; t < Tb; ++t) {
+                        const uint32_t nv = (pos + t + 1u) / ratio;
+                        const uint32_t lim = (nv < k_b) ? nv : k_b;
+                        for (uint32_t j = 0u; j < lim; ++j) idx_b[t * k_b + j] = static_cast<int32_t>(j);
+                    }
+                    if (k_b > 0u) (void)hipMemcpy(d_idx, idx_b.data(), idx_b.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+                    if (!ds41_rocm_sparse_attn(d_out, d_scratch, d_q, d_ring, kRingCap, 0u,
+                                               k_b ? comp : nullptr, k_b ? d_idx : nullptr, k_b,
+                                               d_sinks, pos, Tb, ratio, compact, nullptr)) {
+                        fprintf(stderr, "sparse_attn batch failed\n"); return false;
+                    }
+                    std::vector<float> got_b(Tb * N);
+                    (void)hipMemcpy(got_b.data(), d_out, got_b.size() * sizeof(float), hipMemcpyDeviceToHost);
+
+                    /* Compare EVERY row t in [0..Tb) against T=1 single-token attention! */
+                    for (uint32_t t = 0u; t < Tb; ++t) {
+                        const uint32_t pt = pos + t;
+                        const uint32_t nv = (pt + 1u) / ratio;
+                        const uint32_t k_1 = (nv < DS41_INDEX_TOP_K) ? nv : DS41_INDEX_TOP_K;
+                        std::vector<int32_t> idx_1(k_1);
+                        for (uint32_t j = 0u; j < k_1; ++j) idx_1[j] = static_cast<int32_t>(j);
+                        if (k_1 > 0u) (void)hipMemcpy(d_idx, idx_1.data(), idx_1.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+                        if (!ds41_rocm_sparse_attn(d_out, d_scratch, d_q + (size_t)t * N, d_ring, kRingCap, 0u,
+                                                   k_1 ? comp : nullptr, k_1 ? d_idx : nullptr, k_1,
+                                                   d_sinks, pt, 1u, ratio, compact, nullptr)) {
+                            fprintf(stderr, "sparse_attn T=1 failed\n"); return false;
+                        }
+                        std::vector<float> got_1(N);
+                        (void)hipMemcpy(got_1.data(), d_out, N * sizeof(float), hipMemcpyDeviceToHost);
+                        for (uint32_t i = 0u; i < N; ++i) {
+                            if (got_b[t * N + i] != got_1[i]) {
+                                fprintf(stderr, "sparse_attn_boundary MISMATCH compact=%d ratio=%u pos=%u T=%u row=%u elem=%u: %.9g vs %.9g\n",
+                                        compact_i, ratio, pos, Tb, t, i, got_b[t * N + i], got_1[i]);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (void)hipFree(d_ring); (void)hipFree(d_kv); (void)hipFree(d_q); (void)hipFree(d_norm);
+    (void)hipFree(d_sinks); (void)hipFree(d_latent); (void)hipFree(d_scratch); (void)hipFree(d_out);
+    (void)hipFree(d_comp_nv); (void)hipFree(d_comp_fp); (void)hipFree(d_idx);
+    printf("  sparse_attn_boundary_exact: PASS (T=1 vs T=5,8 across 12 boundary positions x FP16/NVFP4 x r1/r2 = 0 diffs)\n");
+    return true;
+}
+
 int main()
 {
     printf("test_ds41_rocm_ops:\n");
@@ -370,6 +480,7 @@ int main()
     if (!check_rope_roundtrip()) return 1;
     if (!check_ratio2_carry_parity()) return 1;
     if (!check_q2k_dot_exact()) return 1;
+    if (!check_sparse_attn_boundary_exact()) return 1;
     printf("test_ds41_rocm_ops: ALL PASS\n");
     return 0;
 }

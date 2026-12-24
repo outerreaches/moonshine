@@ -139,11 +139,20 @@ struct PfSlot {
     bool           in_flight = false;
     bool           ready     = false;
     bool           discard   = false;
+    bool           io_failed = false;
     uint32_t       layer     = 0u;
     uint16_t       expert_id = 0u;
     uint32_t       rem_parts = 0u;
     ds41_mzg2_span span{};
 };
+
+static inline uint32_t mzg2_part_expected_bytes(const ds41_mzg2_span &sp, uint32_t part)
+{
+    if (sp.mirror_fd >= 0 && sp.split_bytes > 0u && sp.split_bytes < sp.bytes) {
+        return (part == 0u) ? sp.split_bytes : (sp.bytes - sp.split_bytes);
+    }
+    return sp.bytes;
+}
 
 struct RlensScreenBucket {
     uint64_t true_all    = 0u;
@@ -180,11 +189,13 @@ struct ds41_worker {
     uint32_t          slots_per_layer = DS41_DEFAULT_SLOTS;
     uint32_t          total_cache_slots = 0u;
     uint32_t          chunk_cap = 512u;
+    uint32_t          scratch_cap = 512u; /* >= max(chunk_cap, DS41_MAX_VERIFY_TOKENS) */
     bool              compact_kv = true;
     bool              enable_yoco_tail_skip = true;
     bool              force_raw_gguf = false;
 
     uint32_t          seq_pos = 0u;
+    uint32_t          raw_ring_valid_from = 0u; /* oldest un-overwritten row in 2048-row raw KV ring */
     uint32_t          raw_valid_from[DS41_LAYER_COUNT]{};
     std::vector<uint32_t> token_history;
 
@@ -713,28 +724,52 @@ static bool launch_decode_miss_unpack(ds41_worker *w, uint32_t layer, const Miss
 
 /* ---- R-Lens Shortcut-MoE Prefetch Helpers (strictly bit-exact; read-only cache lookup) ---- */
 
-static bool poll_pf_ring(ds41_worker *w, char *error, size_t error_size)
+static void drain_outstanding_ring_io(ds41_worker *w)
+{
+    if (!w || !w->ring) return;
+    char derr[128];
+    while (k3_io_uring_outstanding(w->ring) > 0u) {
+        k3_io_completion cqe[32];
+        uint16_t got = 0u;
+        if (!k3_io_uring_wait(w->ring, cqe, 32u, &got, derr, sizeof(derr)) || got == 0u) break;
+    }
+    for (uint32_t p = 0u; p < kPfStagingSlots; ++p) {
+        w->pf[p].in_flight = false;
+        w->pf[p].ready = false;
+        w->pf[p].discard = false;
+        w->pf[p].io_failed = false;
+        w->pf[p].rem_parts = 0u;
+    }
+}
+
+static bool poll_pf_ring(ds41_worker *w, char *error, size_t error_size, ds41_step_stats *stats = nullptr)
 {
     if (!w->ring || w->n_staging_alloc <= kStagingSlots) return true;
     k3_io_completion cqe[32];
     uint16_t got = 0u;
     if (!k3_io_uring_peek(w->ring, cqe, 32u, &got, error, error_size)) return false;
     for (uint16_t ci = 0u; ci < got; ++ci) {
-        if (cqe[ci].result < 0) {
-            set_err(error, error_size, "rlens io_uring read error %d", cqe[ci].result);
-            return false;
-        }
         if ((cqe[ci].user_data & kPfUserTagBit) != 0u) {
             const uint32_t p = static_cast<uint32_t>((cqe[ci].user_data & ~kPfUserTagBit) >> 1);
-            if (p < kPfStagingSlots && w->pf[p].in_flight && --w->pf[p].rem_parts == 0u) {
-                w->pf[p].in_flight = false;
-                if (w->pf[p].discard) {
+            const uint32_t part = static_cast<uint32_t>(cqe[ci].user_data & 1u);
+            if (p < kPfStagingSlots && w->pf[p].in_flight) {
+                const uint32_t exp = mzg2_part_expected_bytes(w->pf[p].span, part);
+                if (cqe[ci].result < 0 || static_cast<uint32_t>(cqe[ci].result) != exp) {
+                    w->pf[p].io_failed = true;
+                } else if (stats) {
+                    stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
+                }
+                if (--w->pf[p].rem_parts == 0u) {
+                    w->pf[p].in_flight = false;
+                    const bool bad = w->pf[p].discard || w->pf[p].io_failed;
                     w->pf[p].discard = false;
-                    w->pf[p].ready = false;
-                } else {
-                    w->pf[p].ready = true;
+                    w->pf[p].io_failed = false;
+                    w->pf[p].ready = !bad;
                 }
             }
+        } else if (cqe[ci].result < 0) {
+            set_err(error, error_size, "rlens io_uring read error %d", cqe[ci].result);
+            return false;
         }
     }
     return true;
@@ -761,6 +796,7 @@ static bool drain_all_pf_io(ds41_worker *w, char *error, size_t error_size)
                 if (p < kPfStagingSlots && w->pf[p].in_flight && --w->pf[p].rem_parts == 0u) {
                     w->pf[p].in_flight = false;
                     w->pf[p].discard = false;
+                    w->pf[p].io_failed = false;
                     w->pf[p].ready = false;
                     pending--;
                 }
@@ -780,7 +816,7 @@ static bool submit_rlens_prefetch(ds41_worker     *w,
                                   size_t           error_size)
 {
     if (!w->ring || !w->mzg2 || w->force_raw_gguf || w->n_staging_alloc <= kStagingSlots) return true;
-    if (!poll_pf_ring(w, error, error_size)) return false;
+    if (!poll_pf_ring(w, error, error_size, stats)) return false;
 
     struct Cand {
         uint16_t       eid;
@@ -851,6 +887,7 @@ static bool submit_rlens_prefetch(ds41_worker     *w,
         w->pf[slot_p].in_flight = true;
         w->pf[slot_p].ready     = false;
         w->pf[slot_p].discard   = false;
+        w->pf[slot_p].io_failed = false;
         w->pf[slot_p].layer     = layer;
         w->pf[slot_p].expert_id = cands[ci].eid;
         w->pf[slot_p].rem_parts = n_parts;
@@ -1025,7 +1062,7 @@ static bool run_moe_decode_layer(ds41_worker     *w,
         }
 
         if (!mzg2_idx.empty()) {
-            if (!poll_pf_ring(w, error, error_size)) {
+            if (!poll_pf_ring(w, error, error_size, stats)) {
                 ergo_expert_cache_abort(w->cache);
                 return false;
             }
@@ -1117,34 +1154,71 @@ static bool run_moe_decode_layer(ds41_worker     *w,
                 }
                 if (stats) stats->io_wait_ms += (now_ms() - t0);
                 for (uint16_t ci = 0u; ci < got; ++ci) {
-                    if (cqe[ci].result < 0) {
-                        ergo_expert_cache_abort(w->cache);
-                        set_err(error, error_size, "io_uring read error %d at L%u", cqe[ci].result, layer);
-                        return false;
-                    }
+                    const uint32_t part = static_cast<uint32_t>(cqe[ci].user_data & 1u);
                     if ((cqe[ci].user_data & kPfUserTagBit) != 0u) {
                         const uint32_t p = static_cast<uint32_t>((cqe[ci].user_data & ~kPfUserTagBit) >> 1);
-                        if (p < kPfStagingSlots && w->pf[p].in_flight && --w->pf[p].rem_parts == 0u) {
-                            w->pf[p].in_flight = false;
-                            if (w->pf[p].discard) {
+                        if (p < kPfStagingSlots && w->pf[p].in_flight) {
+                            const uint32_t exp = mzg2_part_expected_bytes(w->pf[p].span, part);
+                            if (cqe[ci].result < 0 || static_cast<uint32_t>(cqe[ci].result) != exp) {
+                                w->pf[p].io_failed = true;
+                            } else if (stats) {
+                                stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
+                            }
+                            if (--w->pf[p].rem_parts == 0u) {
+                                w->pf[p].in_flight = false;
+                                const bool io_bad = w->pf[p].io_failed;
+                                const bool disc = w->pf[p].discard;
                                 w->pf[p].discard = false;
-                                w->pf[p].ready = false;
-                            } else if (pf_to_m[p] >= 0) {
-                                const uint32_t m = static_cast<uint32_t>(pf_to_m[p]);
-                                pf_to_m[p] = -1;
-                                if (!launch_decode_miss_compute(m, kStagingSlots + p)) {
-                                    ergo_expert_cache_abort(w->cache);
-                                    return false;
+                                w->pf[p].io_failed = false;
+                                if (disc) {
+                                    w->pf[p].ready = false;
+                                } else if (io_bad) {
+                                    w->pf[p].ready = false;
+                                    if (pf_to_m[p] >= 0) {
+                                        /* Incomplete/failed prefetch: discard and retry miss on demand! */
+                                        const uint32_t m = static_cast<uint32_t>(pf_to_m[p]);
+                                        pf_to_m[p] = -1;
+                                        const MissJob &mj = misses[mzg2_idx[m]];
+                                        const uint32_t dst = next_dem_st++ % kStagingSlots;
+                                        st_for_m[m] = dst;
+                                        rem_parts[m] = (mj.mzg2_span.mirror_fd >= 0 && mj.mzg2_span.split_bytes > 0u &&
+                                                        mj.mzg2_span.split_bytes < mj.mzg2_span.bytes) ? 2u : 1u;
+                                        if (!submit_miss_io(w, dst, mj, m, error, error_size)) {
+                                            drain_outstanding_ring_io(w);
+                                            ergo_expert_cache_abort(w->cache);
+                                            return false;
+                                        }
+                                    }
+                                } else if (pf_to_m[p] >= 0) {
+                                    const uint32_t m = static_cast<uint32_t>(pf_to_m[p]);
+                                    pf_to_m[p] = -1;
+                                    if (!launch_decode_miss_compute(m, kStagingSlots + p)) {
+                                        drain_outstanding_ring_io(w);
+                                        ergo_expert_cache_abort(w->cache);
+                                        return false;
+                                    }
+                                    done++;
+                                } else {
+                                    w->pf[p].ready = true;
                                 }
-                                done++;
-                            } else {
-                                w->pf[p].ready = true;
                             }
                         }
                     } else {
                         const uint32_t m = static_cast<uint32_t>(cqe[ci].user_data >> 1);
+                        const MissJob &mj = misses[mzg2_idx[m]];
+                        const uint32_t exp = mzg2_part_expected_bytes(mj.mzg2_span, part);
+                        if (cqe[ci].result < 0 || static_cast<uint32_t>(cqe[ci].result) != exp) {
+                            drain_outstanding_ring_io(w);
+                            ergo_expert_cache_abort(w->cache);
+                            set_err(error, error_size,
+                                    "short/failed decode io_uring read at L%u E%u part=%u (got=%d expected=%u)",
+                                    layer, mj.expert_id, part, cqe[ci].result, exp);
+                            return false;
+                        }
+                        if (stats) stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
                         if (--rem_parts[m] == 0u) {
                             if (!launch_decode_miss_compute(m, st_for_m[m])) {
+                                drain_outstanding_ring_io(w);
                                 ergo_expert_cache_abort(w->cache);
                                 return false;
                             }
@@ -1155,7 +1229,7 @@ static bool run_moe_decode_layer(ds41_worker     *w,
             }
         } else if (w->n_staging_alloc > kStagingSlots) {
             /* No MZG2 misses this layer: release any false-positive prefetches for this layer. */
-            if (!poll_pf_ring(w, error, error_size)) {
+            if (!poll_pf_ring(w, error, error_size, stats)) {
                 ergo_expert_cache_abort(w->cache);
                 return false;
             }
@@ -1410,12 +1484,19 @@ static bool run_moe_prefill_layer(ds41_worker     *w,
 
                 ready_slots.clear();
                 for (uint16_t ci = 0u; ci < got; ++ci) {
-                    if (cqe[ci].result < 0) {
+                    const uint32_t part = static_cast<uint32_t>(cqe[ci].user_data & 1u);
+                    const uint32_t st = static_cast<uint32_t>(cqe[ci].user_data >> 1);
+                    const MissJob &mj = misses[inflight[st].miss_i];
+                    const uint32_t exp = mzg2_part_expected_bytes(mj.mzg2_span, part);
+                    if (cqe[ci].result < 0 || static_cast<uint32_t>(cqe[ci].result) != exp) {
+                        drain_outstanding_ring_io(w);
                         ergo_expert_cache_abort(w->cache);
-                        set_err(error, error_size, "prefill io_uring read error %d at L%u", cqe[ci].result, layer);
+                        set_err(error, error_size,
+                                "short/failed prefill io_uring read at L%u E%u part=%u (got=%d expected=%u)",
+                                layer, mj.expert_id, part, cqe[ci].result, exp);
                         return false;
                     }
-                    const uint32_t st = static_cast<uint32_t>(cqe[ci].user_data >> 1);
+                    if (stats) stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
                     if (--inflight[st].rem_parts == 0u) {
                         ready_slots.push_back(st);
                     }
@@ -1612,7 +1693,7 @@ static bool run_moe_verify_layer(ds41_worker     *w,
 
     /* 2. Consume R-Lens prefetched misses + pipeline remaining misses via io_uring + MZG2 + F32 verify! */
     if (!misses.empty()) {
-        if (!poll_pf_ring(w, error, error_size)) {
+        if (!poll_pf_ring(w, error, error_size, stats)) {
             ergo_expert_cache_abort(w->cache);
             return false;
         }
@@ -1741,10 +1822,9 @@ static bool run_moe_verify_layer(ds41_worker     *w,
             }
         }
 
-        const size_t n_dem = dem_list.size();
         size_t next_sub = 0u;
         size_t done_cnt = 0u;
-        const size_t need_done = n_dem + pf_inflight_cnt;
+        const size_t need_done = dem_list.size() + pf_inflight_cnt;
         struct InFlight {
             bool     active = false;
             size_t   miss_i = 0u;
@@ -1756,7 +1836,7 @@ static bool run_moe_verify_layer(ds41_worker     *w,
         ready_batch.reserve(kTotalStagingSlots);
 
         while (done_cnt < need_done) {
-            while (next_sub < n_dem && inflight_cnt < kStagingSlots && misses[dem_list[next_sub]].use_mzg2) {
+            while (next_sub < dem_list.size() && inflight_cnt < kStagingSlots && misses[dem_list[next_sub]].use_mzg2) {
                 const size_t cur_mi = dem_list[next_sub];
                 bool slot_busy = false;
                 if (misses[cur_mi].dst_slot >= w->total_cache_slots) {
@@ -1806,29 +1886,55 @@ static bool run_moe_verify_layer(ds41_worker     *w,
 
                 ready_batch.clear();
                 for (uint16_t ci = 0u; ci < got; ++ci) {
-                    if (cqe[ci].result < 0) {
-                        ergo_expert_cache_abort(w->cache);
-                        set_err(error, error_size, "verify io_uring read error %d at L%u", cqe[ci].result, layer);
-                        return false;
-                    }
+                    const uint32_t part = static_cast<uint32_t>(cqe[ci].user_data & 1u);
                     if ((cqe[ci].user_data & kPfUserTagBit) != 0u) {
                         const uint32_t p = static_cast<uint32_t>((cqe[ci].user_data & ~kPfUserTagBit) >> 1);
-                        if (p < kPfStagingSlots && w->pf[p].in_flight && --w->pf[p].rem_parts == 0u) {
-                            w->pf[p].in_flight = false;
-                            if (w->pf[p].discard) {
+                        if (p < kPfStagingSlots && w->pf[p].in_flight) {
+                            const uint32_t exp = mzg2_part_expected_bytes(w->pf[p].span, part);
+                            if (cqe[ci].result < 0 || static_cast<uint32_t>(cqe[ci].result) != exp) {
+                                w->pf[p].io_failed = true;
+                            } else if (stats) {
+                                stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
+                            }
+                            if (--w->pf[p].rem_parts == 0u) {
+                                w->pf[p].in_flight = false;
+                                const bool io_bad = w->pf[p].io_failed;
+                                const bool disc = w->pf[p].discard;
                                 w->pf[p].discard = false;
-                                w->pf[p].ready = false;
-                            } else if (pf_to_miss[p] >= 0) {
-                                ready_batch.push_back({ kStagingSlots + p, static_cast<size_t>(pf_to_miss[p]) });
-                                pf_to_miss[p] = -1;
-                                pf_inflight_cnt--;
-                                done_cnt++;
-                            } else {
-                                w->pf[p].ready = true;
+                                w->pf[p].io_failed = false;
+                                if (disc) {
+                                    w->pf[p].ready = false;
+                                } else if (io_bad) {
+                                    w->pf[p].ready = false;
+                                    if (pf_to_miss[p] >= 0) {
+                                        /* Incomplete/failed prefetch: discard and retry miss on demand! */
+                                        dem_list.push_back(static_cast<size_t>(pf_to_miss[p]));
+                                        pf_to_miss[p] = -1;
+                                        pf_inflight_cnt--;
+                                    }
+                                } else if (pf_to_miss[p] >= 0) {
+                                    ready_batch.push_back({ kStagingSlots + p, static_cast<size_t>(pf_to_miss[p]) });
+                                    pf_to_miss[p] = -1;
+                                    pf_inflight_cnt--;
+                                    done_cnt++;
+                                } else {
+                                    w->pf[p].ready = true;
+                                }
                             }
                         }
                     } else {
                         const uint32_t st = static_cast<uint32_t>(cqe[ci].user_data >> 1);
+                        const MissJob &mj = misses[inflight[st].miss_i];
+                        const uint32_t exp = mzg2_part_expected_bytes(mj.mzg2_span, part);
+                        if (cqe[ci].result < 0 || static_cast<uint32_t>(cqe[ci].result) != exp) {
+                            drain_outstanding_ring_io(w);
+                            ergo_expert_cache_abort(w->cache);
+                            set_err(error, error_size,
+                                    "short/failed verify io_uring read at L%u E%u part=%u (got=%d expected=%u)",
+                                    layer, mj.expert_id, part, cqe[ci].result, exp);
+                            return false;
+                        }
+                        if (stats) stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
                         if (--inflight[st].rem_parts == 0u) {
                             ready_batch.push_back({ st, inflight[st].miss_i });
                             inflight[st].active = false;
@@ -1839,11 +1945,12 @@ static bool run_moe_verify_layer(ds41_worker     *w,
                 }
                 if (!ready_batch.empty()) {
                     if (!flush_verify_ready(ready_batch)) {
+                        drain_outstanding_ring_io(w);
                         ergo_expert_cache_abort(w->cache);
                         return false;
                     }
                 }
-            } else if (next_sub < n_dem && !misses[dem_list[next_sub]].use_mzg2) {
+            } else if (next_sub < dem_list.size() && !misses[dem_list[next_sub]].use_mzg2) {
                 const MissJob &mj = misses[dem_list[next_sub++]];
                 const uint32_t st = 0u;
                 const double t0 = now_ms();
@@ -1870,7 +1977,7 @@ static bool run_moe_verify_layer(ds41_worker     *w,
             }
         }
     } else if (w->n_staging_alloc > kStagingSlots) {
-        if (!poll_pf_ring(w, error, error_size)) {
+        if (!poll_pf_ring(w, error, error_size, stats)) {
             ergo_expert_cache_abort(w->cache);
             return false;
         }
@@ -1892,6 +1999,7 @@ static bool step_chunk_internal(ds41_worker     *w,
                                 bool             tail_skip,
                                 bool             exact_verify,
                                 bool             compute_logits,
+                                bool             all_chunk_logits,
                                 float           *out_logits_f32_opt,
                                 uint32_t         feat_src_start,
                                 uint32_t         feat_dst_start,
@@ -1900,8 +2008,8 @@ static bool step_chunk_internal(ds41_worker     *w,
                                 char            *error,
                                 size_t           error_size)
 {
-    if (T == 0u || T > w->chunk_cap) {
-        set_err(error, error_size, "invalid chunk size T=%u (cap=%u)", T, w->chunk_cap);
+    if (T == 0u || T > w->scratch_cap) {
+        set_err(error, error_size, "invalid chunk size T=%u (cap=%u)", T, w->scratch_cap);
         return false;
     }
     if (w->seq_pos + T > w->max_context) {
@@ -1912,6 +2020,12 @@ static bool step_chunk_internal(ds41_worker     *w,
 
     const double t_start = now_ms();
     const uint32_t pos0 = w->seq_pos;
+    /* Advance monotone oldest-valid raw KV ring bound across ALL writes (including
+     * speculative verify rows that are later rolled back). */
+    if (pos0 + T > kRawRingCap) {
+        const uint32_t oldest = (pos0 + T) - kRawRingCap;
+        if (oldest > w->raw_ring_valid_from) w->raw_ring_valid_from = oldest;
+    }
     const bool is_image_batch = (image_embd_f32_opt != nullptr);
     w->mzg2_dirty_err.clear();
 
@@ -2412,8 +2526,28 @@ static bool step_chunk_internal(ds41_worker     *w,
 
     w->engram_pf.join_if_active();
 
-    /* ---- Output Head (all T tokens when exact_verify, else last token only) ---- */
-    if (!tail_skip && compute_logits) {
+    /* ---- Output Head (all T tokens when exact_verify or all_chunk_logits, else last token only) ---- */
+    if (!tail_skip && compute_logits && all_chunk_logits && out_logits_f32_opt) {
+        if (!ds41_rocm_hc_pre(w->cur_f32, w->inpL[cur_buf], w->pre_mix_cur, T, DS41_HIDDEN_SIZE, w->stream) ||
+            !ds41_rocm_rmsnorm_f32(w->cur_f32, w->cur_f32, w->output_norm_f32, T, DS41_HIDDEN_SIZE,
+                                   DS41_RMS_NORM_EPS, w->stream)) {
+            set_err(error, error_size, "chunk output norm failed");
+            return false;
+        }
+        for (uint32_t i = 0u; i < T; i += DS41_MAX_VERIFY_TOKENS) {
+            const uint32_t b = (T - i < DS41_MAX_VERIFY_TOKENS) ? (T - i) : DS41_MAX_VERIFY_TOKENS;
+            if (!ds41_rocm_bf16_matmul_f32(w->logits_d, w->output_bf16,
+                                           w->cur_f32 + static_cast<size_t>(i) * DS41_HIDDEN_SIZE,
+                                           b, DS41_VOCAB_SIZE, DS41_HIDDEN_SIZE, true, w->stream) ||
+                hipStreamSynchronize(w->stream) != hipSuccess ||
+                hipMemcpy(out_logits_f32_opt + static_cast<size_t>(i) * DS41_VOCAB_SIZE,
+                          w->logits_d, static_cast<size_t>(b) * DS41_VOCAB_SIZE * sizeof(float),
+                          hipMemcpyDeviceToHost) != hipSuccess) {
+                set_err(error, error_size, "chunk all-logits output head failed at row %u", i);
+                return false;
+            }
+        }
+    } else if (!tail_skip && compute_logits) {
         const uint32_t out_n = exact_verify ? T : 1u;
         const float *out_inpL = exact_verify ? w->inpL[cur_buf] : (w->inpL[cur_buf] + (size_t)(T - 1u) * DS41_HC_DIM);
         const float *out_pre  = exact_verify ? w->pre_mix_cur   : (w->pre_mix_cur   + (size_t)(T - 1u) * DS41_HC_MULT);
@@ -2507,6 +2641,9 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     w->total_cache_slots = w->slots_per_layer * DS41_LAYER_COUNT;
     w->chunk_cap = cfg->prefill_chunk_size ? cfg->prefill_chunk_size : 512u;
     if (w->chunk_cap > kMaxChunkCap) w->chunk_cap = kMaxChunkCap;
+    /* Always reserve at least DS41_MAX_VERIFY_TOKENS scratch rows so verify_tokens works
+     * even when --prefill-chunk < draft_max + 1 (e.g. --prefill-chunk 1). */
+    w->scratch_cap = (w->chunk_cap < DS41_MAX_VERIFY_TOKENS) ? DS41_MAX_VERIFY_TOKENS : w->chunk_cap;
     w->compact_kv = cfg->compact_kv;
     w->enable_yoco_tail_skip = cfg->enable_yoco_tail_skip;
     w->force_raw_gguf = cfg->force_raw_gguf;
@@ -2688,7 +2825,7 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     }
 
     /* 9. Allocate activation scratch & mapped control buffers. */
-    const size_t cc = w->chunk_cap;
+    const size_t cc = w->scratch_cap;
     const size_t cc_assign = cc * DS41_EXPERTS_PER_TOKEN;
     auto alloc_d = [&](auto **ptr, size_t bytes) -> bool {
         return hipMalloc(reinterpret_cast<void **>(ptr), bytes) == hipSuccess;
@@ -2856,6 +2993,7 @@ extern "C" bool ds41_worker_reset_state(ds41_worker *w, bool reset_cache, char *
     if (!w) { set_err(error, error_size, "null worker"); return false; }
     if (!drain_all_pf_io(w, error, error_size)) return false;
     w->seq_pos = 0u;
+    w->raw_ring_valid_from = 0u;
     w->verify_pos0 = 0u;
     w->verify_B = 0u;
     w->verify_rollback_valid = false;
@@ -2881,7 +3019,7 @@ extern "C" bool ds41_worker_step_token(ds41_worker     *w,
     if (stats) memset(stats, 0, sizeof(*stats));
     const uint32_t pos0 = w->seq_pos;
     const uint32_t n_feat = (w->capture_dspark_features && w->dspark_feat_d != nullptr) ? 1u : 0u;
-    if (!step_chunk_internal(w, &token_id, nullptr, 1u, false, false, compute_logits, out_logits_f32_opt,
+    if (!step_chunk_internal(w, &token_id, nullptr, 1u, false, false, compute_logits, false, out_logits_f32_opt,
                              0u, 0u, n_feat, stats, error, error_size)) {
         return false;
     }
@@ -2909,7 +3047,7 @@ extern "C" bool ds41_worker_verify_tokens(ds41_worker     *w,
     if (stats) memset(stats, 0, sizeof(*stats));
     const uint32_t pos0 = w->seq_pos;
     const uint32_t n_feat = (w->capture_dspark_features && w->dspark_feat_d != nullptr) ? B : 0u;
-    if (!step_chunk_internal(w, token_ids, nullptr, B, false, true, true, out_all_logits_f32_opt,
+    if (!step_chunk_internal(w, token_ids, nullptr, B, false, true, true, false, out_all_logits_f32_opt,
                              0u, 0u, n_feat, stats, error, error_size)) {
         return false;
     }
@@ -3068,7 +3206,7 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
             }
             const uint32_t *tids_ptr = sp.token_ids ? (sp.token_ids + local_off) : nullptr;
             const float    *embd_ptr = sp.embd_f32  ? (sp.embd_f32 + local_off * DS41_HIDDEN_SIZE) : nullptr;
-            if (!step_chunk_internal(w, tids_ptr, embd_ptr, T, in_skip, false, want_logits,
+            if (!step_chunk_internal(w, tids_ptr, embd_ptr, T, in_skip, false, want_logits, false,
                                      is_last ? out_last_logits_f32_opt : nullptr,
                                      f_src, f_dst, f_cnt, stats, error, error_size)) {
                 return false;
@@ -3085,6 +3223,22 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
     if (out_first_token) *out_first_token = w->argmax_id_h[0];
     if (out_first_logit) *out_first_logit = w->argmax_val_h[0];
     return true;
+}
+
+extern "C" bool ds41_worker_prefill_chunk_logits(ds41_worker     *w,
+                                                 const uint32_t  *token_ids,
+                                                 uint32_t         T,
+                                                 float           *out_all_logits_f32,
+                                                 ds41_step_stats *stats,
+                                                 char            *error,
+                                                 size_t           error_size)
+{
+    if (!w || !token_ids || T == 0u || !out_all_logits_f32) {
+        set_err(error, error_size, "invalid prefill_chunk_logits arguments");
+        return false;
+    }
+    return step_chunk_internal(w, token_ids, nullptr, T, false, false, true, true,
+                               out_all_logits_f32, 0u, 0u, 0u, stats, error, error_size);
 }
 
 extern "C" bool ds41_worker_prefill(ds41_worker     *w,
@@ -3106,17 +3260,27 @@ extern "C" bool ds41_worker_prefill(ds41_worker     *w,
                                      out_last_logits_f32_opt, stats, error, error_size);
 }
 
+static inline uint32_t ds41_oldest_valid_raw_row(const ds41_worker *w)
+{
+    const uint32_t from_cur = (w->seq_pos > kRawRingCap) ? (w->seq_pos - kRawRingCap) : 0u;
+    return (w->raw_ring_valid_from > from_cur) ? w->raw_ring_valid_from : from_cur;
+}
+
 extern "C" bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_pos)
 {
     if (!w) return false;
     if (new_seq_pos == 0u || new_seq_pos > w->seq_pos) return false;
     if ((new_seq_pos & 1u) != 0u) return false; /* even boundary -> zero ratio-2 carry needed! */
-    const uint32_t max_rewind = kRawRingCap - DS41_ATTN_SWA_WINDOW;
-    if (w->seq_pos - new_seq_pos > max_rewind) return false;
-    /* Every layer's SWA window [new_seq_pos - 128 .. new_seq_pos - 1] must be valid (past YOCO skip). */
+    /* Next query at position `new_seq_pos` attends to SWA raw rows starting at
+     * max(0, new_seq_pos - DS41_ATTN_SWA_WINDOW). Require every needed row to be
+     * >= both the monotone raw KV ring overwrite bound and every layer's YOCO bound. */
+    const uint32_t swa_first_needed =
+        (new_seq_pos > DS41_ATTN_SWA_WINDOW) ? (new_seq_pos - DS41_ATTN_SWA_WINDOW) : 0u;
+    const uint32_t ring_floor = ds41_oldest_valid_raw_row(w);
+    if (ring_floor > 0u && swa_first_needed < ring_floor) return false;
     for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
-        if (w->raw_valid_from[l] > 0u &&
-            new_seq_pos < w->raw_valid_from[l] + DS41_ATTN_SWA_WINDOW) {
+        const uint32_t layer_floor = (w->raw_valid_from[l] > ring_floor) ? w->raw_valid_from[l] : ring_floor;
+        if (layer_floor > 0u && swa_first_needed < layer_floor) {
             return false;
         }
     }
@@ -3131,6 +3295,9 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
         return false;
     }
     if (!drain_all_pf_io(w, error, error_size)) return false;
+    /* Preserve monotone raw ring overwrite bound across truncation. */
+    const uint32_t ring_floor = ds41_oldest_valid_raw_row(w);
+    if (ring_floor > w->raw_ring_valid_from) w->raw_ring_valid_from = ring_floor;
     w->seq_pos = new_seq_pos;
     w->token_history.resize(new_seq_pos);
     w->verify_pos0 = 0u;

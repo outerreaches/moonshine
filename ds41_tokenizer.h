@@ -128,11 +128,24 @@ bool ds41_chat_render_mm(const ds41_tokenizer    *tok,
                          char                    *error,
                          size_t                   error_size);
 
-/* Parse generated token IDs produced after <｜Assistant｜><think> (thinking_open=true)
- * or <｜Assistant｜></think> (thinking_open=false):
+/* Token-aware response parser for tokens generated after <｜Assistant｜><think>
+ * (thinking_open=true) or <｜Assistant｜></think> (thinking_open=false):
  *   - splits on </think> (128822) when thinking_open=true -> reasoning / content
- *   - parses <｜DSML｜ calls> ... </｜DSML｜ calls> -> tool_call_jsons[]
+ *   - when parse_tools=true, parses <｜DSML｜ calls> ... </｜DSML｜ calls> ONLY when
+ *     delimited by real DS41_TOKEN_DSML (128825) control tokens (never ordinary text
+ *     spelling), requiring a closed calls block, closed invocations/parameters, and
+ *     valid JSON arguments before emitting executable tool calls
  *   - stops at <｜end▁of▁sentence｜> (1) or <|EOT|> (128805). */
+bool ds41_response_parse_ex(const ds41_tokenizer *tok,
+                            const uint32_t       *ids,
+                            size_t                count,
+                            bool                  thinking_open,
+                            bool                  parse_tools,
+                            ergo_parsed_response *out,
+                            char                 *error,
+                            size_t                error_size);
+
+/* Shorthand for ds41_response_parse_ex(..., parse_tools=true, ...). */
 bool ds41_response_parse(const ds41_tokenizer *tok,
                          const uint32_t       *ids,
                          size_t                count,
