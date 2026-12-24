@@ -202,14 +202,29 @@ static bool run_paged_kv_exact_test(nc5f_worker    *w,
     printf("\n=== PAGED KV FRAGMENTATION, PREEMPTION & MULTI-SLOT ISOLATION GATE (n=%zu tile=%u K=%u) ===\n",
            n_prompt, tile_kv_pos, mtp_k);
 
-    /* 1. Reference arm: ascending contiguous pages (default order) */
+    /* 1. Reference arm: ascending contiguous pages (exact same chunk_sz as fragmented arm!) */
     uint32_t ref_tok0 = 0u, ref_ids[16]{};
     float dummy_l = 0.0f;
-    if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
-        !nc5f_worker_prefill(w, prompt, n_prompt, true, &ref_tok0, &dummy_l, nullptr, err, sizeof err) ||
-        !nc5f_worker_copy_last_logits_f32(w, l_ref_pf, err, sizeof err) ||
+    if (!nc5f_worker_reset_state(w, false, err, sizeof err)) {
+        fprintf(stderr, "paged-kv ref reset failed: %s\n", err);
+        free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+        return false;
+    }
+    for (size_t rpos = 0u; rpos < n_prompt; ) {
+        const uint32_t c = (n_prompt - rpos > chunk_sz) ? chunk_sz : static_cast<uint32_t>(n_prompt - rpos);
+        const bool is_last = (rpos + c == n_prompt);
+        if (!nc5f_worker_prefill_chunk_step(w, prompt + rpos, nullptr, c, is_last,
+                                            is_last ? &ref_tok0 : nullptr,
+                                            is_last ? &dummy_l : nullptr, nullptr, err, sizeof err)) {
+            fprintf(stderr, "paged-kv ref chunk failed: %s\n", err);
+            free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+            return false;
+        }
+        rpos += c;
+    }
+    if (!nc5f_worker_copy_last_logits_f32(w, l_ref_pf, err, sizeof err) ||
         !decode_steps(ref_tok0, ref_ids)) {
-        fprintf(stderr, "paged-kv ref arm failed: %s\n", err);
+        fprintf(stderr, "paged-kv ref decode failed: %s\n", err);
         free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
         return false;
     }
