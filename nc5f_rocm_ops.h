@@ -166,6 +166,19 @@ bool nc5f_rocm_layernorm_bf16_to_bf16(uint16_t       *out_bf16,
                                       void           *stream);
 
 /* Append BF16 K[256], V[256], and LayerNorm'd indexer K[128] at slot `pos` in DSA caches. */
+bool nc5f_rocm_dsa_kv_append_paged(uint16_t       *k_cache_bf16,
+                                   uint16_t       *v_cache_bf16,
+                                   uint16_t       *idx_k_cache_bf16,
+                                   const uint16_t *k_bf16,
+                                   const uint16_t *v_bf16,
+                                   const uint16_t *idx_k_raw_bf16,
+                                   const float    *idx_k_norm_w_f32,
+                                   const float    *idx_k_norm_b_f32,
+                                   uint32_t        pos,
+                                   float           ln_eps,
+                                   const int32_t  *block_table_or_null,
+                                   void           *stream);
+
 bool nc5f_rocm_dsa_kv_append(uint16_t       *k_cache_bf16,
                              uint16_t       *v_cache_bf16,
                              uint16_t       *idx_k_cache_bf16,
@@ -182,6 +195,16 @@ bool nc5f_rocm_dsa_kv_append(uint16_t       *k_cache_bf16,
  * DSA Lightning Indexer score computation (4/8 heads x 128 dim, ReLU(q . k) weighted by proj/sqrt(H*128))
  * followed by exact 4-pass 8-bit radix top-K selection (top_k=2048) when n_kv > top_k.
  */
+bool nc5f_rocm_dsa_indexer_top_k_paged(int32_t        *out_indices,
+                                       float          *scratch_scores_f32,
+                                       const uint16_t *q_idx_bf16,
+                                       const uint16_t *k_idx_cache_bf16,
+                                       const float    *w_idx_f32,
+                                       uint32_t        n_kv,
+                                       uint32_t        top_k,
+                                       const int32_t  *block_table_or_null,
+                                       void           *stream);
+
 bool nc5f_rocm_dsa_indexer_top_k(int32_t        *out_indices,
                                  float          *scratch_scores_f32,
                                  const uint16_t *q_idx_bf16,
@@ -196,6 +219,19 @@ bool nc5f_rocm_dsa_indexer_top_k(int32_t        *out_indices,
  * Reads k_idx_cache ONCE per tile (up to 16 tokens on Nano / 8 on Flash) and runs top-K
  * in parallel across all CUs. Tokens with (pos0 + t + 1) <= top_k are skipped (dense path).
  */
+bool nc5f_rocm_dsa_indexer_top_k_batch_paged(int32_t        *out_indices_TxTopK,
+                                             float          *scratch_scores_BxCtx,
+                                             uint32_t        score_stride,
+                                             uint32_t        score_batch_cap,
+                                             const uint16_t *q_idx_TxHx128,
+                                             const uint16_t *k_idx_cache_bf16,
+                                             const float    *w_idx_TxH,
+                                             uint32_t        pos0,
+                                             uint32_t        T,
+                                             uint32_t        top_k,
+                                             const int32_t  *block_table_or_null,
+                                             void           *stream);
+
 bool nc5f_rocm_dsa_indexer_top_k_batch(int32_t        *out_indices_TxTopK,
                                        float          *scratch_scores_BxCtx,
                                        uint32_t        score_stride,
@@ -213,6 +249,15 @@ bool nc5f_rocm_dsa_indexer_top_k_batch(int32_t        *out_indices_TxTopK,
  * If indices_or_null == NULL, attends densely over [0, n_kv).
  * Otherwise attends over `n_active` positions listed in indices_or_null[0..n_active-1].
  */
+bool nc5f_rocm_dsa_mqa_decode_paged_bf16(uint16_t       *out_bf16,
+                                         const uint16_t *q_bf16,
+                                         const uint16_t *k_cache_bf16,
+                                         const uint16_t *v_cache_bf16,
+                                         const int32_t  *indices_or_null,
+                                         uint32_t        n_active,
+                                         const int32_t  *block_table_or_null,
+                                         void           *stream);
+
 bool nc5f_rocm_dsa_mqa_decode_bf16(uint16_t       *out_bf16,
                                    const uint16_t *q_bf16,
                                    const uint16_t *k_cache_bf16,
@@ -227,6 +272,18 @@ bool nc5f_rocm_dsa_mqa_decode_bf16(uint16_t       *out_bf16,
  * indices_TxTopK_or_null may be NULL (dense), or point to [B, top_k] where per-token b uses
  * indices + b * top_k whenever (pos0 + b + 1) > top_k.
  */
+bool nc5f_rocm_dsa_mqa_decode_batch_paged_bf16(uint16_t       *out_BxQdim,
+                                               float          *splitk_scratch_f32,
+                                               const uint16_t *q_BxQdim,
+                                               const uint16_t *k_cache_bf16,
+                                               const uint16_t *v_cache_bf16,
+                                               const int32_t  *indices_BxTopK_or_null,
+                                               uint32_t        pos0,
+                                               uint32_t        B,
+                                               uint32_t        top_k_limit,
+                                               const int32_t  *block_table_or_null,
+                                               void           *stream);
+
 bool nc5f_rocm_dsa_mqa_decode_batch_bf16(uint16_t       *out_BxQdim,
                                          float          *splitk_scratch_f32,
                                          const uint16_t *q_BxQdim,

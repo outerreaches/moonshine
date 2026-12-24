@@ -4,7 +4,9 @@
 #include "ergo_expert_cache.h"
 #include "nc5f_architecture.h"
 #include "nc5f_batch_ops.h"
+#include "nc5f_kv_pool.h"
 #include "nc5f_prefill_ops.h"
+#include "nc5f_scheduler.h"
 #include "nc5f_spec_sample.h"
 
 #include <stdbool.h>
@@ -35,7 +37,19 @@ typedef struct {
     bool               force_raw_gguf;     /* Ignore mzg2_dir even if provided (for A/B) */
     bool               enable_rollback;    /* Allocate 3 GDP rollback snapshots even without MTP */
     uint32_t           prefill_chunk_size; /* 0 -> default 64 (max NC5F_MAX_PREFILL_CHUNK=1024) */
+    uint32_t           kv_slots;           /* Max concurrent session slots (0 -> 1, max NC5F_SCHED_MAX_SLOTS) */
+    bool               gdp_host_park;      /* Park inactive slot GDP state & checkpoints in host RAM (0 B GTT) */
+    uint32_t           protect_min_tokens; /* Size-aware LRU shield threshold (0 -> 2048) */
 } nc5f_worker_config;
+
+typedef struct {
+    uint32_t kv_slots_total;
+    uint32_t kv_slots_active;
+    uint32_t kv_slots_parked;
+    uint32_t kv_pages_used;
+    uint32_t kv_pages_total;
+    uint64_t slot_evictions;
+} nc5f_kv_stats;
 
 typedef struct {
     double   total_ms;
@@ -239,6 +253,58 @@ bool nc5f_worker_prefill_embd_ex(nc5f_worker              *w,
                                  nc5f_step_stats          *stats,
                                  char                     *error,
                                  size_t                    error_size);
+
+/*
+ * Execute ONE prefill chunk (chunk_len <= prefill_chunk_size) on the currently active slot,
+ * advancing seq_pos and MTP KV catch-up. Used by both nc5f_worker_prefill_embd_ex and
+ * chunk-boundary-preemptive multi-slot server scheduling.
+ */
+bool nc5f_worker_prefill_chunk_step(nc5f_worker           *w,
+                                    const uint32_t        *chunk_ids,
+                                    const uint16_t *const *chunk_embd_overrides_opt,
+                                    uint32_t               chunk_len,
+                                    bool                   is_last_chunk,
+                                    uint32_t              *out_first_token,
+                                    float                 *out_first_logit,
+                                    nc5f_step_stats       *stats,
+                                    char                  *error,
+                                    size_t                 error_size);
+
+/*
+ * Multi-slot paged KV session isolation API:
+ * - acquire_slot_for_prompt: finds best prefix match across PARKED slots (or empty/victim),
+ *   reclaims pages if needed, activates the slot, restores prefix state, and reserves pages
+ *   for n_prompt. Returns NC5F_SELECT_DEFER_* cleanly when active slots hold needed resources.
+ * - activate_slot: swaps live GPU GDP working set to slot_id (parking outgoing slot to host/GPU).
+ * - release_slot: transitions ACTIVE slot to PARKED (if keep_parked && non-vision) or EMPTY.
+ */
+bool nc5f_worker_acquire_slot_for_prompt(nc5f_worker        *w,
+                                         const uint32_t     *prompt_ids,
+                                         size_t              n_prompt,
+                                         bool                allow_prefix_reuse,
+                                         nc5f_select_status *out_status,
+                                         uint32_t           *out_slot_id,
+                                         uint32_t           *out_reused_len,
+                                         char               *error,
+                                         size_t              error_size);
+
+bool nc5f_worker_activate_slot(nc5f_worker *w,
+                               uint32_t     slot_id,
+                               char        *error,
+                               size_t       error_size);
+
+bool nc5f_worker_release_slot(nc5f_worker *w,
+                              uint32_t     slot_id,
+                              bool         keep_parked,
+                              char        *error,
+                              size_t       error_size);
+
+void nc5f_worker_get_kv_stats(const nc5f_worker *w, nc5f_kv_stats *out);
+void nc5f_worker_get_reclaimable(const nc5f_worker *w, uint32_t *out_slots, uint32_t *out_pages);
+uint32_t nc5f_worker_active_slot(const nc5f_worker *w);
+
+/* Reset all slots and deterministically shuffle the KV page free stack (for fragmented-page tests). */
+bool nc5f_worker_shuffle_kv_pool(nc5f_worker *w, uint64_t seed, char *error, size_t error_size);
 
 uint64_t nc5f_worker_vm_swap_kib(void);
 uint64_t nc5f_worker_vm_rss_kib(void);

@@ -280,6 +280,12 @@ __global__ void layernorm_bf16_chunk_kernel(uint16_t       *out,
     }
 }
 
+static __device__ __forceinline__ uint32_t prefill_dsa_phys_pos(const int32_t *block_table, uint32_t pos)
+{
+    if (!block_table) return pos;
+    return (static_cast<uint32_t>(block_table[pos >> 8u]) << 8u) | (pos & 255u);
+}
+
 __global__ void dsa_kv_append_chunk_kernel(uint16_t       *k_cache,
                                            uint16_t       *v_cache,
                                            uint16_t       *idx_k_cache,
@@ -289,13 +295,15 @@ __global__ void dsa_kv_append_chunk_kernel(uint16_t       *k_cache,
                                            const float    *idx_k_w,
                                            const float    *idx_k_b,
                                            uint32_t        pos0,
-                                           float           ln_eps)
+                                           float           ln_eps,
+                                           const int32_t  *block_table)
 {
     const uint32_t t = blockIdx.x;
     const uint32_t pos = pos0 + t;
+    const uint32_t phys = prefill_dsa_phys_pos(block_table, pos);
     const uint32_t tid = threadIdx.x;
-    k_cache[static_cast<uint64_t>(pos) * 256u + tid] = k_in[static_cast<uint64_t>(t) * 256u + tid];
-    v_cache[static_cast<uint64_t>(pos) * 256u + tid] = v_in[static_cast<uint64_t>(t) * 256u + tid];
+    k_cache[static_cast<uint64_t>(phys) * 256u + tid] = k_in[static_cast<uint64_t>(t) * 256u + tid];
+    v_cache[static_cast<uint64_t>(phys) * 256u + tid] = v_in[static_cast<uint64_t>(t) * 256u + tid];
 
     __shared__ float s_sum[4];
     __shared__ float s_sq[4];
@@ -312,7 +320,7 @@ __global__ void dsa_kv_append_chunk_kernel(uint16_t       *k_cache,
         if (var < 0.0f) var = 0.0f;
         const float inv = rsqrtf(var + ln_eps);
         const float v = bf16_to_f32(idx_k_raw[static_cast<uint64_t>(t) * 128u + tid]);
-        idx_k_cache[static_cast<uint64_t>(pos) * 128u + tid] =
+        idx_k_cache[static_cast<uint64_t>(phys) * 128u + tid] =
             f32_to_bf16_rne((v - mean) * inv * idx_k_w[tid] + idx_k_b[tid]);
     }
 }
@@ -330,7 +338,8 @@ void dsa_mqa_prefill_kernel(uint16_t       *out_all,
                             const uint16_t *v_cache,
                             const int32_t  *topk_all,
                             uint32_t        pos0,
-                            uint32_t        top_k_limit)
+                            uint32_t        top_k_limit,
+                            const int32_t  *block_table)
 {
     const uint32_t h_base = blockIdx.x * 16u;
     const uint32_t t = blockIdx.y; /* 0..T-1 */
@@ -377,8 +386,9 @@ void dsa_mqa_prefill_kernel(uint16_t       *out_all,
         const uint32_t cnt = (base + 8u <= n_active) ? 8u : (n_active - base);
         if (wid < cnt) {
             const uint32_t pos = indices ? static_cast<uint32_t>(indices[base + wid]) : (base + wid);
-            const uint4 *kp = reinterpret_cast<const uint4 *>(k_cache + static_cast<uint64_t>(pos) * 256u);
-            const uint4 *vp = reinterpret_cast<const uint4 *>(v_cache + static_cast<uint64_t>(pos) * 256u);
+            const uint32_t phys = prefill_dsa_phys_pos(block_table, pos);
+            const uint4 *kp = reinterpret_cast<const uint4 *>(k_cache + static_cast<uint64_t>(phys) * 256u);
+            const uint4 *vp = reinterpret_cast<const uint4 *>(v_cache + static_cast<uint64_t>(phys) * 256u);
             s_k[wid][lane] = kp[lane];
             s_v[wid][lane] = vp[lane];
         }
@@ -667,14 +677,37 @@ extern "C" bool nc5f_rocm_layernorm_bf16_chunk(uint16_t *out, const uint16_t *x,
     return hipGetLastError() == hipSuccess;
 }
 
+extern "C" bool nc5f_rocm_dsa_kv_append_chunk_paged(uint16_t *k_cache, uint16_t *v_cache, uint16_t *idx_k_cache,
+                                                    const uint16_t *k_in, const uint16_t *v_in, const uint16_t *idx_k_raw,
+                                                    const float *idx_k_w, const float *idx_k_b,
+                                                    uint32_t pos0, uint32_t T, float ln_eps,
+                                                    const int32_t *block_table_or_null, void *stream)
+{
+    hipLaunchKernelGGL(dsa_kv_append_chunk_kernel, dim3(T), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream), k_cache, v_cache, idx_k_cache,
+                       k_in, v_in, idx_k_raw, idx_k_w, idx_k_b, pos0, ln_eps, block_table_or_null);
+    return hipGetLastError() == hipSuccess;
+}
+
 extern "C" bool nc5f_rocm_dsa_kv_append_chunk(uint16_t *k_cache, uint16_t *v_cache, uint16_t *idx_k_cache,
                                               const uint16_t *k_in, const uint16_t *v_in, const uint16_t *idx_k_raw,
                                               const float *idx_k_w, const float *idx_k_b,
                                               uint32_t pos0, uint32_t T, float ln_eps, void *stream)
 {
-    hipLaunchKernelGGL(dsa_kv_append_chunk_kernel, dim3(T), dim3(256u), 0,
-                       static_cast<hipStream_t>(stream), k_cache, v_cache, idx_k_cache,
-                       k_in, v_in, idx_k_raw, idx_k_w, idx_k_b, pos0, ln_eps);
+    return nc5f_rocm_dsa_kv_append_chunk_paged(k_cache, v_cache, idx_k_cache, k_in, v_in, idx_k_raw,
+                                               idx_k_w, idx_k_b, pos0, T, ln_eps, nullptr, stream);
+}
+
+extern "C" bool nc5f_rocm_dsa_mqa_prefill_paged_bf16(uint16_t *out, const uint16_t *q,
+                                                     const uint16_t *k_cache, const uint16_t *v_cache,
+                                                     const int32_t *topk_all, uint32_t pos0, uint32_t T,
+                                                     uint32_t top_k_limit, const int32_t *block_table_or_null,
+                                                     void *stream)
+{
+    const uint32_t head_groups = NC5F_DSA_Q_HEADS / 16u;
+    hipLaunchKernelGGL(dsa_mqa_prefill_kernel, dim3(head_groups, T), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream), out, q, k_cache, v_cache, topk_all, pos0, top_k_limit,
+                       block_table_or_null);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -683,10 +716,8 @@ extern "C" bool nc5f_rocm_dsa_mqa_prefill_bf16(uint16_t *out, const uint16_t *q,
                                                const int32_t *topk_all, uint32_t pos0, uint32_t T,
                                                uint32_t top_k_limit, void *stream)
 {
-    const uint32_t head_groups = NC5F_DSA_Q_HEADS / 16u;
-    hipLaunchKernelGGL(dsa_mqa_prefill_kernel, dim3(head_groups, T), dim3(256u), 0,
-                       static_cast<hipStream_t>(stream), out, q, k_cache, v_cache, topk_all, pos0, top_k_limit);
-    return hipGetLastError() == hipSuccess;
+    return nc5f_rocm_dsa_mqa_prefill_paged_bf16(out, q, k_cache, v_cache, topk_all, pos0, T, top_k_limit,
+                                                nullptr, stream);
 }
 
 extern "C" bool nc5f_rocm_f32_gemm_chunk_bf16_in(float *out, const float *w, const uint16_t *in,

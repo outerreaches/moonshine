@@ -60,7 +60,21 @@ bool nc5f_rocm_layernorm_bf16_chunk(uint16_t       *out_TxD,
                                     float           eps,
                                     void           *stream);
 
-/* T-token DSA KV + LayerNorm(idx_k) append at positions [pos0 .. pos0 + T - 1]. */
+/* T-token DSA KV + LayerNorm(idx_k) append at positions [pos0 .. pos0 + T - 1] (optional paged block_table). */
+bool nc5f_rocm_dsa_kv_append_chunk_paged(uint16_t       *k_cache,
+                                         uint16_t       *v_cache,
+                                         uint16_t       *idx_k_cache,
+                                         const uint16_t *k_Tx256,
+                                         const uint16_t *v_Tx256,
+                                         const uint16_t *idx_k_raw_Tx128,
+                                         const float    *idx_k_w,
+                                         const float    *idx_k_b,
+                                         uint32_t        pos0,
+                                         uint32_t        T,
+                                         float           ln_eps,
+                                         const int32_t  *block_table_or_null,
+                                         void           *stream);
+
 bool nc5f_rocm_dsa_kv_append_chunk(uint16_t       *k_cache,
                                    uint16_t       *v_cache,
                                    uint16_t       *idx_k_cache,
@@ -75,6 +89,17 @@ bool nc5f_rocm_dsa_kv_append_chunk(uint16_t       *k_cache,
                                    void           *stream);
 
 /* T-token causal DSA NoPE MQA attention (supports dense causal <=2048 & per-token top-2048 >2048). */
+bool nc5f_rocm_dsa_mqa_prefill_paged_bf16(uint16_t       *out_Tx8192,
+                                          const uint16_t *q_Tx8192,
+                                          const uint16_t *k_cache,
+                                          const uint16_t *v_cache,
+                                          const int32_t  *topk_indices_Tx2048_or_null,
+                                          uint32_t        pos0,
+                                          uint32_t        T,
+                                          uint32_t        top_k_limit,
+                                          const int32_t  *block_table_or_null,
+                                          void           *stream);
+
 bool nc5f_rocm_dsa_mqa_prefill_bf16(uint16_t       *out_Tx8192,
                                     const uint16_t *q_Tx8192,
                                     const uint16_t *k_cache,

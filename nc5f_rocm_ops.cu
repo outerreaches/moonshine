@@ -651,7 +651,13 @@ __global__ void layernorm_bf16_kernel(uint16_t       *out,
     }
 }
 
-/* 15. DSA KV + Indexer-K append at `pos`. */
+static __device__ __forceinline__ uint32_t dsa_phys_pos(const int32_t *block_table, uint32_t pos)
+{
+    if (!block_table) return pos;
+    return (static_cast<uint32_t>(block_table[pos >> 8u]) << 8u) | (pos & 255u);
+}
+
+/* 15. DSA KV + Indexer-K append at `pos` (optional 256-tok paged block_table). */
 __global__ void dsa_kv_append_kernel(uint16_t       *k_cache,
                                      uint16_t       *v_cache,
                                      uint16_t       *idx_k_cache,
@@ -661,11 +667,13 @@ __global__ void dsa_kv_append_kernel(uint16_t       *k_cache,
                                      const float    *idx_k_w,
                                      const float    *idx_k_b,
                                      uint32_t        pos,
-                                     float           ln_eps)
+                                     float           ln_eps,
+                                     const int32_t  *block_table)
 {
     const uint32_t tid = threadIdx.x; /* 256 threads */
-    k_cache[static_cast<uint64_t>(pos) * 256u + tid] = k_in[tid];
-    v_cache[static_cast<uint64_t>(pos) * 256u + tid] = v_in[tid];
+    const uint32_t phys = dsa_phys_pos(block_table, pos);
+    k_cache[static_cast<uint64_t>(phys) * 256u + tid] = k_in[tid];
+    v_cache[static_cast<uint64_t>(phys) * 256u + tid] = v_in[tid];
 
     /* Compute LayerNorm over 128-dim idx_k using first 128 threads. */
     __shared__ float s_sum[4];
@@ -684,7 +692,7 @@ __global__ void dsa_kv_append_kernel(uint16_t       *k_cache,
         const float inv = rsqrtf(var + ln_eps);
         const float v = bf16_to_f32(idx_k_raw[tid]);
         const float y = (v - mean) * inv * idx_k_w[tid] + idx_k_b[tid];
-        idx_k_cache[static_cast<uint64_t>(pos) * 128u + tid] = f32_to_bf16_rne(y);
+        idx_k_cache[static_cast<uint64_t>(phys) * 128u + tid] = f32_to_bf16_rne(y);
     }
 }
 
@@ -735,7 +743,8 @@ void dsa_indexer_scores_tile_kernel(float          *scores_tile,
                                     const uint16_t *k_cache,
                                     const float    *w_idx_sub,
                                     uint32_t        n_kv_first,
-                                    uint32_t        tile)
+                                    uint32_t        tile,
+                                    const int32_t  *block_table)
 {
     constexpr uint32_t kIdxH = NC5F_DSA_INDEXER_HEADS;
     constexpr uint32_t kIdxQElems = kIdxH * NC5F_DSA_INDEXER_HEAD_DIM;
@@ -758,11 +767,17 @@ void dsa_indexer_scores_tile_kernel(float          *scores_tile,
 
     const uint32_t lane4 = tid & 3u;
     const uint32_t kv_local = tid >> 2;
-    const uint32_t kv = blockIdx.x * 64u + kv_local;
+    const uint32_t kv_base = blockIdx.x * 64u;
+    const uint32_t kv = kv_base + kv_local;
     const uint32_t n_kv_max = n_kv_first + tile - 1u;
     if (kv >= n_kv_max) return;
 
-    const uint4 *kp4 = reinterpret_cast<const uint4 *>(k_cache + static_cast<uint64_t>(kv) * 128u);
+    /* 256-token page aligns with 64-KV threadblock: 1 uniform page lookup per block! */
+    const uint32_t phys_base = block_table
+        ? ((static_cast<uint32_t>(block_table[kv_base >> 8u]) << 8u) | (kv_base & 255u))
+        : kv_base;
+    const uint32_t phys_kv = phys_base + kv_local;
+    const uint4 *kp4 = reinterpret_cast<const uint4 *>(k_cache + static_cast<uint64_t>(phys_kv) * 128u);
     const uint4 k0 = kp4[lane4 + 0u];
     const uint4 k1 = kp4[lane4 + 4u];
     const uint4 k2 = kp4[lane4 + 8u];
@@ -900,7 +915,8 @@ void dsa_mqa_decode_splitk_kernel(float          *splitk_buf,
                                   const uint16_t *v_cache,
                                   const int32_t  *indices_all,
                                   uint32_t        pos0,
-                                  uint32_t        top_k_limit)
+                                  uint32_t        top_k_limit,
+                                  const int32_t  *block_table)
 {
     constexpr uint32_t kHeadGroups = NC5F_DSA_Q_HEADS / 16u;
     const uint32_t sp = blockIdx.x;
@@ -951,8 +967,9 @@ void dsa_mqa_decode_splitk_kernel(float          *splitk_buf,
         const uint32_t cnt = (base + 8u <= end) ? 8u : (end - base);
         if (wid < cnt) {
             const uint32_t pos = indices ? static_cast<uint32_t>(indices[base + wid]) : (base + wid);
-            const uint32_t *kp = reinterpret_cast<const uint32_t *>(k_cache + static_cast<uint64_t>(pos) * 256u);
-            const uint32_t *vp = reinterpret_cast<const uint32_t *>(v_cache + static_cast<uint64_t>(pos) * 256u);
+            const uint32_t phys = dsa_phys_pos(block_table, pos);
+            const uint32_t *kp = reinterpret_cast<const uint32_t *>(k_cache + static_cast<uint64_t>(phys) * 256u);
+            const uint32_t *vp = reinterpret_cast<const uint32_t *>(v_cache + static_cast<uint64_t>(phys) * 256u);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const uint32_t idx = static_cast<uint32_t>(j) * 32u + lane;
@@ -1062,7 +1079,8 @@ void dsa_mqa_decode_kernel(uint16_t       *out_bf16,
                            const uint16_t *k_cache,
                            const uint16_t *v_cache,
                            const int32_t  *indices,
-                           uint32_t        n_active)
+                           uint32_t        n_active,
+                           const int32_t  *block_table)
 {
     const uint32_t h = blockIdx.x; /* 0..31 */
     const uint32_t tid = threadIdx.x;
@@ -1083,8 +1101,9 @@ void dsa_mqa_decode_kernel(uint16_t       *out_bf16,
 
     for (uint32_t step = wid; step < n_active; step += 8u) {
         const uint32_t pos = indices ? static_cast<uint32_t>(indices[step]) : step;
-        const uint16_t *kp = k_cache + static_cast<uint64_t>(pos) * 256u;
-        const uint16_t *vp = v_cache + static_cast<uint64_t>(pos) * 256u;
+        const uint32_t phys = dsa_phys_pos(block_table, pos);
+        const uint16_t *kp = k_cache + static_cast<uint64_t>(phys) * 256u;
+        const uint16_t *vp = v_cache + static_cast<uint64_t>(phys) * 256u;
         float dot = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -1340,6 +1359,27 @@ extern "C" bool nc5f_rocm_layernorm_bf16_to_bf16(uint16_t       *out_bf16,
     return hipGetLastError() == hipSuccess;
 }
 
+extern "C" bool nc5f_rocm_dsa_kv_append_paged(uint16_t       *k_cache_bf16,
+                                              uint16_t       *v_cache_bf16,
+                                              uint16_t       *idx_k_cache_bf16,
+                                              const uint16_t *k_bf16,
+                                              const uint16_t *v_bf16,
+                                              const uint16_t *idx_k_raw_bf16,
+                                              const float    *idx_k_norm_w_f32,
+                                              const float    *idx_k_norm_b_f32,
+                                              uint32_t        pos,
+                                              float           ln_eps,
+                                              const int32_t  *block_table_or_null,
+                                              void           *stream)
+{
+    hipLaunchKernelGGL(dsa_kv_append_kernel, dim3(1u), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       k_cache_bf16, v_cache_bf16, idx_k_cache_bf16,
+                       k_bf16, v_bf16, idx_k_raw_bf16, idx_k_norm_w_f32, idx_k_norm_b_f32,
+                       pos, ln_eps, block_table_or_null);
+    return hipGetLastError() == hipSuccess;
+}
+
 extern "C" bool nc5f_rocm_dsa_kv_append(uint16_t       *k_cache_bf16,
                                         uint16_t       *v_cache_bf16,
                                         uint16_t       *idx_k_cache_bf16,
@@ -1352,11 +1392,30 @@ extern "C" bool nc5f_rocm_dsa_kv_append(uint16_t       *k_cache_bf16,
                                         float           ln_eps,
                                         void           *stream)
 {
-    hipLaunchKernelGGL(dsa_kv_append_kernel, dim3(1u), dim3(256u), 0,
-                       static_cast<hipStream_t>(stream),
-                       k_cache_bf16, v_cache_bf16, idx_k_cache_bf16,
-                       k_bf16, v_bf16, idx_k_raw_bf16, idx_k_norm_w_f32, idx_k_norm_b_f32,
-                       pos, ln_eps);
+    return nc5f_rocm_dsa_kv_append_paged(k_cache_bf16, v_cache_bf16, idx_k_cache_bf16,
+                                         k_bf16, v_bf16, idx_k_raw_bf16,
+                                         idx_k_norm_w_f32, idx_k_norm_b_f32,
+                                         pos, ln_eps, nullptr, stream);
+}
+
+extern "C" bool nc5f_rocm_dsa_indexer_top_k_paged(int32_t        *out_indices,
+                                                  float          *scratch_scores_f32,
+                                                  const uint16_t *q_idx_bf16,
+                                                  const uint16_t *k_idx_cache_bf16,
+                                                  const float    *w_idx_f32,
+                                                  uint32_t        n_kv,
+                                                  uint32_t        top_k,
+                                                  const int32_t  *block_table_or_null,
+                                                  void           *stream)
+{
+    const uint32_t blocks = (n_kv + 63u) / 64u;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(dsa_indexer_scores_tile_kernel, dim3(blocks), dim3(256u), 0, s,
+                       scratch_scores_f32, n_kv, q_idx_bf16, k_idx_cache_bf16, w_idx_f32, n_kv, 1u,
+                       block_table_or_null);
+    if (hipGetLastError() != hipSuccess) return false;
+    hipLaunchKernelGGL(dsa_topk_select_radix_batch_kernel, dim3(1u), dim3(256u), 0, s,
+                       out_indices, scratch_scores_f32, n_kv, n_kv, top_k);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -1369,27 +1428,22 @@ extern "C" bool nc5f_rocm_dsa_indexer_top_k(int32_t        *out_indices,
                                             uint32_t        top_k,
                                             void           *stream)
 {
-    const uint32_t blocks = (n_kv + 63u) / 64u;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    hipLaunchKernelGGL(dsa_indexer_scores_tile_kernel, dim3(blocks), dim3(256u), 0, s,
-                       scratch_scores_f32, n_kv, q_idx_bf16, k_idx_cache_bf16, w_idx_f32, n_kv, 1u);
-    if (hipGetLastError() != hipSuccess) return false;
-    hipLaunchKernelGGL(dsa_topk_select_radix_batch_kernel, dim3(1u), dim3(256u), 0, s,
-                       out_indices, scratch_scores_f32, n_kv, n_kv, top_k);
-    return hipGetLastError() == hipSuccess;
+    return nc5f_rocm_dsa_indexer_top_k_paged(out_indices, scratch_scores_f32, q_idx_bf16,
+                                             k_idx_cache_bf16, w_idx_f32, n_kv, top_k, nullptr, stream);
 }
 
-extern "C" bool nc5f_rocm_dsa_indexer_top_k_batch(int32_t        *out_indices_TxTopK,
-                                                  float          *scratch_scores_BxCtx,
-                                                  uint32_t        score_stride,
-                                                  uint32_t        score_batch_cap,
-                                                  const uint16_t *q_idx_TxHx128,
-                                                  const uint16_t *k_idx_cache_bf16,
-                                                  const float    *w_idx_TxH,
-                                                  uint32_t        pos0,
-                                                  uint32_t        T,
-                                                  uint32_t        top_k,
-                                                  void           *stream)
+extern "C" bool nc5f_rocm_dsa_indexer_top_k_batch_paged(int32_t        *out_indices_TxTopK,
+                                                        float          *scratch_scores_BxCtx,
+                                                        uint32_t        score_stride,
+                                                        uint32_t        score_batch_cap,
+                                                        const uint16_t *q_idx_TxHx128,
+                                                        const uint16_t *k_idx_cache_bf16,
+                                                        const float    *w_idx_TxH,
+                                                        uint32_t        pos0,
+                                                        uint32_t        T,
+                                                        uint32_t        top_k,
+                                                        const int32_t  *block_table_or_null,
+                                                        void           *stream)
 {
     if (T == 0u || score_batch_cap == 0u) return true;
     hipStream_t s = static_cast<hipStream_t>(stream);
@@ -1412,7 +1466,7 @@ extern "C" bool nc5f_rocm_dsa_indexer_top_k_batch(int32_t        *out_indices_Tx
                            q_idx_TxHx128 + static_cast<uint64_t>(t) * kIdxQStride,
                            k_idx_cache_bf16,
                            w_idx_TxH + static_cast<uint64_t>(t) * NC5F_DSA_INDEXER_HEADS,
-                           n_kv_first, tile);
+                           n_kv_first, tile, block_table_or_null);
         if (hipGetLastError() != hipSuccess) return false;
         hipLaunchKernelGGL(dsa_topk_select_radix_batch_kernel, dim3(tile), dim3(256u), 0, s,
                            out_indices_TxTopK + static_cast<uint64_t>(t) * top_k,
@@ -1420,6 +1474,39 @@ extern "C" bool nc5f_rocm_dsa_indexer_top_k_batch(int32_t        *out_indices_Tx
         if (hipGetLastError() != hipSuccess) return false;
     }
     return true;
+}
+
+extern "C" bool nc5f_rocm_dsa_indexer_top_k_batch(int32_t        *out_indices_TxTopK,
+                                                  float          *scratch_scores_BxCtx,
+                                                  uint32_t        score_stride,
+                                                  uint32_t        score_batch_cap,
+                                                  const uint16_t *q_idx_TxHx128,
+                                                  const uint16_t *k_idx_cache_bf16,
+                                                  const float    *w_idx_TxH,
+                                                  uint32_t        pos0,
+                                                  uint32_t        T,
+                                                  uint32_t        top_k,
+                                                  void           *stream)
+{
+    return nc5f_rocm_dsa_indexer_top_k_batch_paged(
+        out_indices_TxTopK, scratch_scores_BxCtx, score_stride, score_batch_cap,
+        q_idx_TxHx128, k_idx_cache_bf16, w_idx_TxH, pos0, T, top_k, nullptr, stream);
+}
+
+extern "C" bool nc5f_rocm_dsa_mqa_decode_paged_bf16(uint16_t       *out_bf16,
+                                                    const uint16_t *q_bf16,
+                                                    const uint16_t *k_cache_bf16,
+                                                    const uint16_t *v_cache_bf16,
+                                                    const int32_t  *indices_or_null,
+                                                    uint32_t        n_active,
+                                                    const int32_t  *block_table_or_null,
+                                                    void           *stream)
+{
+    hipLaunchKernelGGL(dsa_mqa_decode_kernel, dim3(NC5F_DSA_Q_HEADS), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_bf16, q_bf16, k_cache_bf16, v_cache_bf16, indices_or_null, n_active,
+                       block_table_or_null);
+    return hipGetLastError() == hipSuccess;
 }
 
 extern "C" bool nc5f_rocm_dsa_mqa_decode_bf16(uint16_t       *out_bf16,
@@ -1430,9 +1517,45 @@ extern "C" bool nc5f_rocm_dsa_mqa_decode_bf16(uint16_t       *out_bf16,
                                               uint32_t        n_active,
                                               void           *stream)
 {
-    hipLaunchKernelGGL(dsa_mqa_decode_kernel, dim3(NC5F_DSA_Q_HEADS), dim3(256u), 0,
-                       static_cast<hipStream_t>(stream),
-                       out_bf16, q_bf16, k_cache_bf16, v_cache_bf16, indices_or_null, n_active);
+    return nc5f_rocm_dsa_mqa_decode_paged_bf16(out_bf16, q_bf16, k_cache_bf16, v_cache_bf16,
+                                               indices_or_null, n_active, nullptr, stream);
+}
+
+extern "C" bool nc5f_rocm_dsa_mqa_decode_batch_paged_bf16(uint16_t       *out_BxQdim,
+                                                          float          *splitk_scratch_f32,
+                                                          const uint16_t *q_BxQdim,
+                                                          const uint16_t *k_cache_bf16,
+                                                          const uint16_t *v_cache_bf16,
+                                                          const int32_t  *indices_BxTopK_or_null,
+                                                          uint32_t        pos0,
+                                                          uint32_t        B,
+                                                          uint32_t        top_k_limit,
+                                                          const int32_t  *block_table_or_null,
+                                                          void           *stream)
+{
+    if (B == 0u) return true;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if (!splitk_scratch_f32 || (pos0 + B) <= 128u) {
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t n_kv = pos0 + b + 1u;
+            const bool use_idx = (indices_BxTopK_or_null != nullptr) && (n_kv > top_k_limit);
+            const int32_t *idx_ptr = use_idx ? (indices_BxTopK_or_null + static_cast<uint64_t>(b) * top_k_limit) : nullptr;
+            const uint32_t n_active = use_idx ? top_k_limit : n_kv;
+            hipLaunchKernelGGL(dsa_mqa_decode_kernel, dim3(NC5F_DSA_Q_HEADS), dim3(256u), 0, s,
+                               out_BxQdim + static_cast<uint64_t>(b) * NC5F_DSA_Q_DIM,
+                               q_BxQdim + static_cast<uint64_t>(b) * NC5F_DSA_Q_DIM,
+                               k_cache_bf16, v_cache_bf16, idx_ptr, n_active, block_table_or_null);
+            if (hipGetLastError() != hipSuccess) return false;
+        }
+        return true;
+    }
+    const uint32_t h_groups = NC5F_DSA_Q_HEADS / 16u;
+    hipLaunchKernelGGL(dsa_mqa_decode_splitk_kernel, dim3(kDsaDecodeSplitK, B * h_groups), dim3(256u), 0, s,
+                       splitk_scratch_f32, q_BxQdim, k_cache_bf16, v_cache_bf16,
+                       indices_BxTopK_or_null, pos0, top_k_limit, block_table_or_null);
+    if (hipGetLastError() != hipSuccess) return false;
+    hipLaunchKernelGGL(dsa_mqa_splitk_merge_kernel, dim3(NC5F_DSA_Q_HEADS, B), dim3(256u), 0, s,
+                       out_BxQdim, splitk_scratch_f32);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -1447,30 +1570,9 @@ extern "C" bool nc5f_rocm_dsa_mqa_decode_batch_bf16(uint16_t       *out_BxQdim,
                                                     uint32_t        top_k_limit,
                                                     void           *stream)
 {
-    if (B == 0u) return true;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    if (!splitk_scratch_f32 || (pos0 + B) <= 128u) {
-        for (uint32_t b = 0u; b < B; ++b) {
-            const uint32_t n_kv = pos0 + b + 1u;
-            const bool use_idx = (indices_BxTopK_or_null != nullptr) && (n_kv > top_k_limit);
-            const int32_t *idx_ptr = use_idx ? (indices_BxTopK_or_null + static_cast<uint64_t>(b) * top_k_limit) : nullptr;
-            const uint32_t n_active = use_idx ? top_k_limit : n_kv;
-            hipLaunchKernelGGL(dsa_mqa_decode_kernel, dim3(NC5F_DSA_Q_HEADS), dim3(256u), 0, s,
-                               out_BxQdim + static_cast<uint64_t>(b) * NC5F_DSA_Q_DIM,
-                               q_BxQdim + static_cast<uint64_t>(b) * NC5F_DSA_Q_DIM,
-                               k_cache_bf16, v_cache_bf16, idx_ptr, n_active);
-            if (hipGetLastError() != hipSuccess) return false;
-        }
-        return true;
-    }
-    const uint32_t h_groups = NC5F_DSA_Q_HEADS / 16u;
-    hipLaunchKernelGGL(dsa_mqa_decode_splitk_kernel, dim3(kDsaDecodeSplitK, B * h_groups), dim3(256u), 0, s,
-                       splitk_scratch_f32, q_BxQdim, k_cache_bf16, v_cache_bf16,
-                       indices_BxTopK_or_null, pos0, top_k_limit);
-    if (hipGetLastError() != hipSuccess) return false;
-    hipLaunchKernelGGL(dsa_mqa_splitk_merge_kernel, dim3(NC5F_DSA_Q_HEADS, B), dim3(256u), 0, s,
-                       out_BxQdim, splitk_scratch_f32);
-    return hipGetLastError() == hipSuccess;
+    return nc5f_rocm_dsa_mqa_decode_batch_paged_bf16(
+        out_BxQdim, splitk_scratch_f32, q_BxQdim, k_cache_bf16, v_cache_bf16,
+        indices_BxTopK_or_null, pos0, B, top_k_limit, nullptr, stream);
 }
 
 namespace {

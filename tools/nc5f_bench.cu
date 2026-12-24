@@ -151,10 +151,231 @@ static float max_abs_diff_f32(const float *a, const float *b, uint32_t n)
 {
     float m = 0.0f;
     for (uint32_t i = 0u; i < n; ++i) {
+        if (!isfinite(a[i]) || !isfinite(b[i])) return NAN;
         float d = fabsf(a[i] - b[i]);
+        if (!isfinite(d)) return NAN;
         if (d > m) m = d;
     }
     return m;
+}
+
+static bool run_paged_kv_exact_test(nc5f_worker    *w,
+                                    const uint32_t *prompt,
+                                    size_t          n_prompt,
+                                    uint32_t        tile_kv_pos,
+                                    uint32_t        mtp_k)
+{
+    if (n_prompt < 128u) {
+        fprintf(stderr, "--paged-kv-check requires prompt >= 128 tokens (got %zu)\n", n_prompt);
+        return false;
+    }
+    char err[512];
+    const uint32_t n_dec = 8u;
+    const uint32_t chunk_sz = 64u;
+    float *l_ref_pf = static_cast<float *>(malloc(NC5F_VOCAB_SIZE * sizeof(float)));
+    float *l_got_pf = static_cast<float *>(malloc(NC5F_VOCAB_SIZE * sizeof(float)));
+    float *l_ref_sp = static_cast<float *>(malloc(NC5F_VOCAB_SIZE * sizeof(float)));
+    float *l_got_sp = static_cast<float *>(malloc(NC5F_VOCAB_SIZE * sizeof(float)));
+    if (!l_ref_pf || !l_got_pf || !l_ref_sp || !l_got_sp) return false;
+
+    auto decode_steps = [&](uint32_t first_tok, uint32_t *ids) -> bool {
+        ids[0] = first_tok;
+        uint32_t produced = 1u;
+        while (produced < n_dec) {
+            if (mtp_k > 0u && nc5f_worker_has_mtp(w) && (n_dec - produced) > 1u) {
+                uint32_t k = mtp_k;
+                if (k > n_dec - produced) k = n_dec - produced;
+                nc5f_spec_stats ss{};
+                if (!nc5f_worker_speculate_step(w, ids[produced - 1u], k, &ss, err, sizeof err)) return false;
+                for (uint32_t e = 0u; e < ss.emitted_tokens && produced < n_dec; ++e) {
+                    ids[produced++] = ss.emitted_ids[e];
+                }
+            } else {
+                nc5f_step_stats st{};
+                if (!nc5f_worker_step_token(w, ids[produced - 1u], true, nullptr, &st, err, sizeof err)) return false;
+                ids[produced++] = st.next_token_id;
+            }
+        }
+        return true;
+    };
+
+    printf("\n=== PAGED KV FRAGMENTATION, PREEMPTION & MULTI-SLOT ISOLATION GATE (n=%zu tile=%u K=%u) ===\n",
+           n_prompt, tile_kv_pos, mtp_k);
+
+    /* 1. Reference arm: ascending contiguous pages (default order) */
+    uint32_t ref_tok0 = 0u, ref_ids[16]{};
+    float dummy_l = 0.0f;
+    if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+        !nc5f_worker_prefill(w, prompt, n_prompt, true, &ref_tok0, &dummy_l, nullptr, err, sizeof err) ||
+        !nc5f_worker_copy_last_logits_f32(w, l_ref_pf, err, sizeof err) ||
+        !decode_steps(ref_tok0, ref_ids)) {
+        fprintf(stderr, "paged-kv ref arm failed: %s\n", err);
+        free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+        return false;
+    }
+
+    /* 2. Fragmented arm: shuffle KV free stack + pause Slot 0 mid-prefill + run rogue probe in Slot 1 + resume! */
+    if (!nc5f_worker_shuffle_kv_pool(w, UINT64_C(0x55AA1234DEADBEEF), err, sizeof err)) {
+        fprintf(stderr, "shuffle_kv_pool failed: %s\n", err);
+        free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+        return false;
+    }
+    nc5f_select_status st_sel = NC5F_SELECT_DEFER_SLOTS;
+    uint32_t slot0 = 0u, reused0 = 0u;
+    if (!nc5f_worker_acquire_slot_for_prompt(w, prompt, n_prompt, true, &st_sel, &slot0, &reused0, err, sizeof err) ||
+        st_sel != NC5F_SELECT_OK || reused0 != 0u) {
+        fprintf(stderr, "acquire slot0 failed (st=%d): %s\n", (int)st_sel, err);
+        free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+        return false;
+    }
+
+    /* Prefill first half in 64-tok chunks, then pause! */
+    const size_t split_pos = ((n_prompt / 2u) / chunk_sz) * chunk_sz;
+    size_t pos = 0u;
+    while (pos < split_pos) {
+        const uint32_t c = (split_pos - pos > chunk_sz) ? chunk_sz : static_cast<uint32_t>(split_pos - pos);
+        if (!nc5f_worker_prefill_chunk_step(w, prompt + pos, nullptr, c, false, nullptr, nullptr, nullptr, err, sizeof err)) {
+            fprintf(stderr, "slot0 pre-pause chunk failed: %s\n", err);
+            free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+            return false;
+        }
+        pos += c;
+    }
+
+    /* Preempt with a 20-token rogue probe in another slot! */
+    uint32_t probe[20];
+    for (uint32_t i = 0u; i < 20u; ++i) probe[i] = 100u + i * 7u;
+    uint32_t slot1 = 0u, reused1 = 0u, ptok = 0u;
+    if (!nc5f_worker_acquire_slot_for_prompt(w, probe, 20u, true, &st_sel, &slot1, &reused1, err, sizeof err) ||
+        st_sel != NC5F_SELECT_OK || slot1 == slot0) {
+        fprintf(stderr, "preempt probe acquire failed (st=%d s1=%u s0=%u): %s\n", (int)st_sel, slot1, slot0, err);
+        free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+        return false;
+    }
+    if (!nc5f_worker_prefill(w, probe, 20u, true, &ptok, &dummy_l, nullptr, err, sizeof err) ||
+        !nc5f_worker_step_token(w, ptok, true, nullptr, nullptr, err, sizeof err) ||
+        !nc5f_worker_release_slot(w, slot1, true, err, sizeof err)) {
+        fprintf(stderr, "preempt probe exec failed: %s\n", err);
+        free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+        return false;
+    }
+
+    /* Resume Slot 0 and finish prefill + checkpoint + decode! */
+    uint32_t got_tok0 = 0u, got_ids[16]{};
+    if (!nc5f_worker_activate_slot(w, slot0, err, sizeof err)) {
+        fprintf(stderr, "resume slot0 failed: %s\n", err);
+        free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+        return false;
+    }
+    while (pos < n_prompt) {
+        const uint32_t c = (n_prompt - pos > chunk_sz) ? chunk_sz : static_cast<uint32_t>(n_prompt - pos);
+        const bool is_last = (pos + c == n_prompt);
+        if (!nc5f_worker_prefill_chunk_step(w, prompt + pos, nullptr, c, is_last,
+                                            is_last ? &got_tok0 : nullptr,
+                                            is_last ? &dummy_l : nullptr, nullptr, err, sizeof err)) {
+            fprintf(stderr, "slot0 post-resume chunk failed: %s\n", err);
+            free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+            return false;
+        }
+        pos += c;
+    }
+    if (!nc5f_worker_copy_last_logits_f32(w, l_got_pf, err, sizeof err) ||
+        !nc5f_worker_save_prefix_checkpoint(w, err, sizeof err) ||
+        !decode_steps(got_tok0, got_ids) ||
+        !nc5f_worker_release_slot(w, slot0, true, err, sizeof err)) {
+        fprintf(stderr, "slot0 decode/release failed: %s\n", err);
+        free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+        return false;
+    }
+
+    const float diff_pf = max_abs_diff_f32(l_ref_pf, l_got_pf, NC5F_VOCAB_SIZE);
+    bool ids_ok = true;
+    for (uint32_t i = 0u; i < n_dec; ++i) {
+        if (got_ids[i] != ref_ids[i]) ids_ok = false;
+    }
+    printf("  Fragmented + preempted (%zu tok): max_abs=%.9g ids=%s\n",
+           n_prompt, diff_pf, ids_ok ? "EXACT" : "MISMATCH");
+
+    /* 3. Rogue-probe isolation check: run 2nd probe, then Turn 2 of Slot 0 MUST hit prefix reuse == n_prompt! */
+    uint32_t probe2[24];
+    for (uint32_t i = 0u; i < 24u; ++i) probe2[i] = 500u + i * 11u;
+    uint32_t slot2 = 0u, reused2 = 0u;
+    bool iso_ok = true;
+    if (!nc5f_worker_acquire_slot_for_prompt(w, probe2, 24u, true, &st_sel, &slot2, &reused2, err, sizeof err) ||
+        st_sel != NC5F_SELECT_OK || slot2 == slot0 ||
+        !nc5f_worker_prefill(w, probe2, 24u, true, &ptok, &dummy_l, nullptr, err, sizeof err) ||
+        !nc5f_worker_release_slot(w, slot2, true, err, sizeof err)) {
+        fprintf(stderr, "probe2 isolation failed: %s\n", err);
+        iso_ok = false;
+    }
+    if (iso_ok) {
+        uint32_t *turn2 = static_cast<uint32_t *>(malloc((n_prompt + 16u) * sizeof(uint32_t)));
+        memcpy(turn2, prompt, n_prompt * sizeof(uint32_t));
+        for (uint32_t i = 0u; i < 16u; ++i) turn2[n_prompt + i] = prompt[i];
+        uint32_t t2_slot = 0u, t2_reused = 0u;
+        if (!nc5f_worker_acquire_slot_for_prompt(w, turn2, n_prompt + 16u, true,
+                                                 &st_sel, &t2_slot, &t2_reused, err, sizeof err) ||
+            st_sel != NC5F_SELECT_OK || t2_slot != slot0 || t2_reused != n_prompt) {
+            fprintf(stderr, "Turn 2 isolation failed (st=%d slot=%u exp=%u reused=%u exp=%zu): %s\n",
+                    (int)st_sel, t2_slot, slot0, t2_reused, n_prompt, err);
+            iso_ok = false;
+        } else {
+            printf("  Rogue-probe isolation (Turn 2): PASS (slot=%u, reused=%u/%zu tokens after 2 probes!)\n",
+                   t2_slot, t2_reused, n_prompt);
+            (void)nc5f_worker_release_slot(w, t2_slot, false, err, sizeof err);
+        }
+        free(turn2);
+    }
+
+    /* 4. Optional sparse >2048 fragmented tiled KV check (--tile-kv-pos > 2048) */
+    bool sparse_ok = true;
+    if (tile_kv_pos > NC5F_DSA_INDEXER_TOP_K) {
+        uint32_t sp_ref_tok = 0u, sp_got_tok = 0u;
+        uint32_t sp_ref_ids[16]{}, sp_got_ids[16]{};
+        const size_t suf = 64u;
+        /* Contiguous reference */
+        if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+            !nc5f_worker_prefill(w, prompt, n_prompt, true, &sp_ref_tok, &dummy_l, nullptr, err, sizeof err) ||
+            !nc5f_worker_tile_kv_to_pos(w, tile_kv_pos, err, sizeof err) ||
+            !nc5f_worker_prefill(w, prompt, suf, true, &sp_ref_tok, &dummy_l, nullptr, err, sizeof err) ||
+            !nc5f_worker_copy_last_logits_f32(w, l_ref_sp, err, sizeof err) ||
+            !decode_steps(sp_ref_tok, sp_ref_ids)) {
+            fprintf(stderr, "sparse ref failed: %s\n", err);
+            sparse_ok = false;
+        }
+        /* Shuffled fragmented sparse check */
+        if (sparse_ok &&
+            (!nc5f_worker_shuffle_kv_pool(w, UINT64_C(0x1337C0DE87654321), err, sizeof err) ||
+             !nc5f_worker_prefill(w, prompt, n_prompt, true, &sp_got_tok, &dummy_l, nullptr, err, sizeof err) ||
+             !nc5f_worker_tile_kv_to_pos(w, tile_kv_pos, err, sizeof err) ||
+             !nc5f_worker_prefill(w, prompt, suf, true, &sp_got_tok, &dummy_l, nullptr, err, sizeof err) ||
+             !nc5f_worker_copy_last_logits_f32(w, l_got_sp, err, sizeof err) ||
+             !decode_steps(sp_got_tok, sp_got_ids))) {
+            fprintf(stderr, "sparse shuffled failed: %s\n", err);
+            sparse_ok = false;
+        }
+        if (sparse_ok) {
+            const float diff_sp = max_abs_diff_f32(l_ref_sp, l_got_sp, NC5F_VOCAB_SIZE);
+            bool sp_ids = true;
+            for (uint32_t i = 0u; i < n_dec; ++i) {
+                if (sp_got_ids[i] != sp_ref_ids[i]) sp_ids = false;
+            }
+            sparse_ok = isfinite(diff_sp) && diff_sp == 0.0f && sp_ids;
+            printf("  Sparse fragmented @%u (+%zu prefill + %u dec): max_abs=%.9g ids=%s\n",
+                   tile_kv_pos, suf, n_dec, diff_sp, sp_ids ? "EXACT" : "MISMATCH");
+        }
+    }
+
+    nc5f_kv_stats kvs{};
+    nc5f_worker_get_kv_stats(w, &kvs);
+    printf("  KV stats: slots=%u(act=%u,park=%u) pages=%u/%u evictions=%llu VmSwap=%llu KiB\n",
+           kvs.kv_slots_total, kvs.kv_slots_active, kvs.kv_slots_parked,
+           kvs.kv_pages_used, kvs.kv_pages_total, (unsigned long long)kvs.slot_evictions,
+           (unsigned long long)nc5f_worker_vm_swap_kib());
+    fflush(stdout);
+
+    free(l_ref_pf); free(l_got_pf); free(l_ref_sp); free(l_got_sp);
+    return isfinite(diff_pf) && diff_pf == 0.0f && ids_ok && iso_ok && sparse_ok;
 }
 
 static bool run_prefix_reuse_exact_test(nc5f_worker *w, const uint32_t *prompt, size_t n_prompt)
@@ -517,6 +738,7 @@ int main(int argc, char **argv)
     uint32_t n_gen = 40u, warm_gen = 64u, mtp_k = 0u;
     nc5f_sample_params sparams{ 0.0f, 1.0f, 0u, UINT64_C(42) };
     bool test_prefix_reuse = false;
+    bool test_paged_kv = false;
     bool ab_shortcut = false, batch_prefill = false, mtp_sweep = false, test_batch_exact = false;
     uint32_t tile_kv_pos = 0u;
 
@@ -543,6 +765,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--force-raw") == 0) cfg.force_raw_gguf = true;
         else if (strcmp(argv[i], "--ab-shortcut") == 0) ab_shortcut = true;
         else if (strcmp(argv[i], "--test-prefix-reuse") == 0) test_prefix_reuse = true;
+        else if (strcmp(argv[i], "--paged-kv-check") == 0) { test_paged_kv = true; if (cfg.kv_slots < 4u) cfg.kv_slots = 4u; cfg.gdp_host_park = true; }
+        else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc) cfg.kv_slots = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        else if (strcmp(argv[i], "--gdp-host-park") == 0) cfg.gdp_host_park = true;
+        else if (strcmp(argv[i], "--no-gdp-host-park") == 0) cfg.gdp_host_park = false;
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) sparams.temperature = strtof(argv[++i], nullptr);
         else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) sparams.top_p = strtof(argv[++i], nullptr);
         else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) sparams.top_k = (uint32_t)strtoul(argv[++i], nullptr, 10);
@@ -586,6 +812,13 @@ int main(int argc, char **argv)
     }
     if (ok && test_prefix_reuse) {
         ok = run_prefix_reuse_exact_test(w, prompt, n_prompt);
+        nc5f_worker_destroy(w);
+        free(prompt);
+        free(warm_p);
+        return ok ? 0 : 1;
+    }
+    if (ok && test_paged_kv) {
+        ok = run_paged_kv_exact_test(w, prompt, n_prompt, tile_kv_pos, mtp_k);
         nc5f_worker_destroy(w);
         free(prompt);
         free(warm_p);
