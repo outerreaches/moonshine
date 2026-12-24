@@ -142,6 +142,8 @@ void nc5f_scheduler_config_init(nc5f_scheduler_config *cfg)
     if (!cfg) return;
     memset(cfg, 0, sizeof *cfg);
     cfg->max_queue = 16u;
+    cfg->max_batch = 1u;
+    cfg->decode_per_prefill_chunk = 4u;
     cfg->preempt_enabled = true;
     cfg->preempt_min_rem_tokens = 512u;
     cfg->preempt_max_short_tokens = 1024u;
@@ -156,6 +158,8 @@ void nc5f_scheduler_init(nc5f_scheduler *sched, const nc5f_scheduler_config *cfg
     else nc5f_scheduler_config_init(&sched->cfg);
     if (sched->cfg.max_queue == 0u) sched->cfg.max_queue = 16u;
     if (sched->cfg.max_queue > NC5F_SCHED_MAX_QUEUE) sched->cfg.max_queue = NC5F_SCHED_MAX_QUEUE;
+    if (sched->cfg.max_batch == 0u) sched->cfg.max_batch = 1u;
+    if (sched->cfg.max_batch > NC5F_SCHED_MAX_BATCH) sched->cfg.max_batch = NC5F_SCHED_MAX_BATCH;
     sched->next_admit_seq = 1u;
 }
 
@@ -231,6 +235,20 @@ static nc5f_sched_req *find_waiting_fifo(nc5f_scheduler *sched,
     return best;
 }
 
+static void emit_decode_batch(nc5f_sched_req   **dec,
+                              uint32_t           n_dec,
+                              nc5f_sched_action *out_action)
+{
+    out_action->kind = NC5F_ACTION_RUN_DECODE;
+    out_action->batch_count = n_dec;
+    out_action->req_id = dec[0]->req_id;
+    out_action->slot_id = dec[0]->slot_id;
+    for (uint32_t i = 0u; i < n_dec; ++i) {
+        out_action->batch_req_ids[i] = dec[i]->req_id;
+        out_action->batch_slot_ids[i] = dec[i]->slot_id;
+    }
+}
+
 void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
                               uint32_t           reclaimable_slots,
                               uint32_t           reclaimable_pages,
@@ -252,25 +270,82 @@ void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
         }
     }
 
-    /* 1. Continue any currently DECODING request. */
+    /* Gather all currently DECODING requests (sorted by admit_seq ascending, capped to max_batch). */
+    nc5f_sched_req *dec[NC5F_SCHED_MAX_BATCH];
+    uint32_t n_dec = 0u;
     for (uint32_t i = 0u; i < sched->cfg.max_queue; ++i) {
         nc5f_sched_req *r = &sched->reqs[i];
-        if (r->in_use && r->state == NC5F_REQ_DECODING) {
-            out_action->kind = NC5F_ACTION_RUN_DECODE;
-            out_action->req_id = r->req_id;
-            out_action->slot_id = r->slot_id;
-            return;
+        if (!r->in_use || r->state != NC5F_REQ_DECODING) continue;
+        if (n_dec < sched->cfg.max_batch) {
+            uint32_t pos = n_dec++;
+            while (pos > 0u && dec[pos - 1u]->admit_seq > r->admit_seq) {
+                dec[pos] = dec[pos - 1u];
+                pos--;
+            }
+            dec[pos] = r;
+        } else if (r->admit_seq < dec[n_dec - 1u]->admit_seq) {
+            uint32_t pos = n_dec - 1u;
+            while (pos > 0u && dec[pos - 1u]->admit_seq > r->admit_seq) {
+                dec[pos] = dec[pos - 1u];
+                pos--;
+            }
+            dec[pos] = r;
         }
     }
 
-    /* 2. Check currently PREFILLING request (with optional short-request chunk-boundary preemption). */
+    /* Inspect any PREFILLING or oldest PAUSED request. */
     nc5f_sched_req *pf = NULL;
+    nc5f_sched_req *paused = NULL;
     for (uint32_t i = 0u; i < sched->cfg.max_queue; ++i) {
-        if (sched->reqs[i].in_use && sched->reqs[i].state == NC5F_REQ_PREFILLING) {
-            pf = &sched->reqs[i];
-            break;
+        nc5f_sched_req *r = &sched->reqs[i];
+        if (!r->in_use) continue;
+        if (r->state == NC5F_REQ_PREFILLING && !pf) pf = r;
+        if (r->state == NC5F_REQ_PAUSED) {
+            if (!paused || r->admit_seq < paused->admit_seq) paused = r;
         }
     }
+
+    /* 1. Active decoding batch handling:
+     * - If max_batch == 1 OR batch is already full (n_dec >= max_batch): decode immediately.
+     * - If n_dec < max_batch and a newcomer can join the decode batch:
+     *   * Short newcomer (rem <= preempt_max_short_tokens): prefill/admit right away so concurrent
+     *     short/medium prompts join the batch immediately.
+     *   * Long newcomer: interleave 1 prefill chunk every decode_per_prefill_chunk decode steps so
+     *     existing decoders stream smoothly while the newcomer prefills and joins the batch. */
+    if (n_dec > 0u) {
+        if (n_dec >= sched->cfg.max_batch) {
+            sched->decodes_since_prefill = 0u;
+            emit_decode_batch(dec, n_dec, out_action);
+            return;
+        }
+
+        nc5f_sched_req *wait_any = find_waiting_fifo(sched, false, reclaimable_slots, reclaimable_pages);
+        nc5f_sched_req *wait_short = find_waiting_fifo(sched, true, reclaimable_slots, reclaimable_pages);
+        const bool has_growth_work = (pf != NULL) || (paused != NULL) || (wait_any != NULL);
+        if (!has_growth_work) {
+            sched->decodes_since_prefill = 0u;
+            emit_decode_batch(dec, n_dec, out_action);
+            return;
+        }
+
+        const uint32_t pf_rem = (pf && pf->prompt_len > pf->done_tokens) ? (pf->prompt_len - pf->done_tokens) : 0u;
+        const uint32_t pa_rem = (paused && paused->prompt_len > paused->done_tokens) ? (paused->prompt_len - paused->done_tokens) : 0u;
+        const bool short_growth =
+            (pf != NULL && pf_rem <= sched->cfg.preempt_max_short_tokens) ||
+            (pf == NULL && wait_short != NULL) ||
+            (pf == NULL && paused != NULL && pa_rem <= sched->cfg.preempt_max_short_tokens);
+
+        if (!short_growth &&
+            sched->cfg.decode_per_prefill_chunk > 0u &&
+            sched->decodes_since_prefill < sched->cfg.decode_per_prefill_chunk) {
+            sched->decodes_since_prefill++;
+            emit_decode_batch(dec, n_dec, out_action);
+            return;
+        }
+        /* Fall through to advance/start 1 prefill step to grow the decode batch! */
+    }
+
+    /* 2. Check currently PREFILLING request (with optional short-request chunk-boundary preemption). */
     if (pf) {
         const uint32_t rem = (pf->prompt_len > pf->done_tokens) ? (pf->prompt_len - pf->done_tokens) : 0u;
         if (sched->cfg.preempt_enabled &&
@@ -287,22 +362,14 @@ void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
                 return;
             }
         }
+        sched->decodes_since_prefill = 0u;
         out_action->kind = NC5F_ACTION_RUN_PREFILL_CHUNK;
         out_action->req_id = pf->req_id;
         out_action->slot_id = pf->slot_id;
         return;
     }
 
-    /* 3. Find oldest PAUSED prefill (already holds its slot & pages). */
-    nc5f_sched_req *paused = NULL;
-    for (uint32_t i = 0u; i < sched->cfg.max_queue; ++i) {
-        nc5f_sched_req *r = &sched->reqs[i];
-        if (r->in_use && r->state == NC5F_REQ_PAUSED) {
-            if (!paused || r->admit_seq < paused->admit_seq) paused = r;
-        }
-    }
-
-    /* 4. If a short waiting request fits (and won't starve a capped PAUSED prefill), run it first. */
+    /* 3. If a short waiting request fits (and won't starve a capped PAUSED prefill), run it first. */
     const bool paused_capped = (paused && paused->preempt_count >= sched->cfg.max_preemptions_per_req);
     if (sched->cfg.preempt_enabled && !paused_capped) {
         nc5f_sched_req *sh = find_waiting_fifo(sched, true, reclaimable_slots, reclaimable_pages);
@@ -317,21 +384,28 @@ void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
         }
     }
 
-    /* 5. Resume oldest PAUSED prefill. */
+    /* 4. Resume oldest PAUSED prefill. */
     if (paused) {
         paused->state = NC5F_REQ_PREFILLING;
+        sched->decodes_since_prefill = 0u;
         out_action->kind = NC5F_ACTION_RESUME_PAUSED;
         out_action->req_id = paused->req_id;
         out_action->slot_id = paused->slot_id;
         return;
     }
 
-    /* 6. Admit oldest WAITING request that fits in available slots + pages. */
+    /* 5. Admit oldest WAITING request that fits in available slots + pages. */
     nc5f_sched_req *w = find_waiting_fifo(sched, false, reclaimable_slots, reclaimable_pages);
     if (w) {
         out_action->kind = NC5F_ACTION_START_WAITING;
         out_action->req_id = w->req_id;
         return;
+    }
+
+    /* Fallback: if we fell through with active decoders (e.g. waiter no longer fits), decode them! */
+    if (n_dec > 0u) {
+        sched->decodes_since_prefill = 0u;
+        emit_decode_batch(dec, n_dec, out_action);
     }
 }
 
@@ -343,6 +417,15 @@ bool nc5f_scheduler_on_started(nc5f_scheduler *sched, uint64_t req_id, uint32_t 
     r->slot_id = slot_id;
     r->has_slot = true;
     r->done_tokens = (reused_len <= r->prompt_len) ? reused_len : r->prompt_len;
+    return true;
+}
+
+bool nc5f_scheduler_update_prompt_len(nc5f_scheduler *sched, uint64_t req_id, uint32_t prompt_len)
+{
+    nc5f_sched_req *r = find_req(sched, req_id);
+    if (!r) return false;
+    r->prompt_len = prompt_len;
+    if (r->done_tokens > prompt_len) r->done_tokens = prompt_len;
     return true;
 }
 
@@ -389,6 +472,16 @@ uint32_t nc5f_scheduler_active_count(const nc5f_scheduler *sched)
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < sched->cfg.max_queue; ++i) {
         if (sched->reqs[i].in_use && sched->reqs[i].state != NC5F_REQ_WAITING) n++;
+    }
+    return n;
+}
+
+uint32_t nc5f_scheduler_decoding_count(const nc5f_scheduler *sched)
+{
+    if (!sched) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < sched->cfg.max_queue; ++i) {
+        if (sched->reqs[i].in_use && sched->reqs[i].state == NC5F_REQ_DECODING) n++;
     }
     return n;
 }

@@ -2408,6 +2408,224 @@ void gdp_delta_batch_snap_kernel(uint16_t       *out_all,
     }
 }
 
+/* Multi-slot parallel GDP Conv1d + SiLU across B=1..4 independent sequences (exact B=1 math). */
+__global__ __launch_bounds__(256)
+void gdp_conv1d_silu_multislot_kernel(float                   *conv_out_all,
+                                      nc5f_multislot_gdp_desc  desc,
+                                      const uint16_t          *q_all,
+                                      const uint16_t          *k_all,
+                                      const uint16_t          *v_all,
+                                      const float             *conv_w)
+{
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t b = blockIdx.y;
+    if (c >= NC5F_GDP_CONV_CHANNELS || b >= desc.B) return;
+
+    float *conv_state = desc.conv_state[b];
+    const float h0 = conv_state[c];
+    const float h1 = conv_state[NC5F_GDP_CONV_CHANNELS + c];
+    const float h2 = conv_state[2u * NC5F_GDP_CONV_CHANNELS + c];
+    const float *w = conv_w + static_cast<uint64_t>(c) * 4u;
+    float cur;
+    if (c < NC5F_GDP_Q_DIM) {
+        cur = bf16_to_f32(q_all[static_cast<uint64_t>(b) * NC5F_GDP_Q_DIM + c]);
+    } else if (c < NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM) {
+        cur = bf16_to_f32(k_all[static_cast<uint64_t>(b) * NC5F_GDP_K_DIM + (c - NC5F_GDP_Q_DIM)]);
+    } else {
+        cur = bf16_to_f32(v_all[static_cast<uint64_t>(b) * NC5F_GDP_V_DIM + (c - NC5F_GDP_Q_DIM - NC5F_GDP_K_DIM)]);
+    }
+    const float sum = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * cur;
+    conv_out_all[static_cast<uint64_t>(b) * NC5F_GDP_CONV_CHANNELS + c] = silu_f32(sum);
+    conv_state[c] = h1;
+    conv_state[NC5F_GDP_CONV_CHANNELS + c] = h2;
+    conv_state[2u * NC5F_GDP_CONV_CHANNELS + c] = cur;
+}
+
+/* Multi-slot parallel GDP Delta-Net step across B=1..4 independent sequences (dim3(H, B), bit-exact vs B=1!). */
+__global__ __launch_bounds__(256)
+void gdp_delta_multislot_kernel(uint16_t                *out_all,
+                                nc5f_multislot_gdp_desc  desc,
+                                const float             *conv_out_all,
+                                const uint16_t          *alpha_all,
+                                const uint16_t          *beta_all,
+                                const uint16_t          *gate_all,
+                                const float             *ssm_a,
+                                const float             *ssm_dt_bias,
+                                const float             *ssm_norm,
+                                float                    decay_min,
+                                float                    rms_eps)
+{
+    const uint32_t h = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    if (b >= desc.B) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t col = tid >> 2;
+    const uint32_t sub = tid & 3u;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ float sq[128];
+    __shared__ float sk[3][128];
+    __shared__ float sv[3][64];
+    __shared__ float s_g0;
+    __shared__ float s_beta[3];
+    __shared__ float s_out[64];
+    __shared__ float s_sum2[2];
+
+    const uint64_t col_off = (static_cast<uint64_t>(h) * 64u + col) * 128u;
+    float4 *scol4 = reinterpret_cast<float4 *>(desc.ssm_state[b] + col_off);
+    float4 sr4[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        sr4[r] = scol4[r * 4 + static_cast<int>(sub)];
+    }
+
+    const float a_h = ssm_a[h];
+    const float dt_b_h = ssm_dt_bias[h];
+    const float norm_val = (tid < 64u) ? ssm_norm[h * 64u + tid] : 0.0f;
+
+    auto reduce4 = [](float v) -> float {
+        v += __shfl_xor(v, 1, 32);
+        v += __shfl_xor(v, 2, 32);
+        return v;
+    };
+
+    const float *conv_out = conv_out_all + static_cast<uint64_t>(b) * NC5F_GDP_CONV_CHANNELS;
+    const uint16_t *alpha_bf16 = alpha_all + static_cast<uint64_t>(b) * NC5F_GDP_HEAD_COUNT;
+    const uint16_t *beta_bf16 = beta_all + static_cast<uint64_t>(b) * (NC5F_GDP_HEAD_COUNT * NC5F_GDP_HOUSEHOLDER_R);
+    const uint16_t *gate_bf16 = gate_all + static_cast<uint64_t>(b) * NC5F_GDP_INNER_SIZE;
+    uint16_t *out_bf16 = out_all + static_cast<uint64_t>(b) * NC5F_GDP_INNER_SIZE;
+
+    if (wid < 4u) {
+        const float *q_src  = conv_out + h * 128u;
+        const float *k0_src = conv_out + NC5F_GDP_Q_DIM + (0u * NC5F_GDP_HEAD_COUNT + h) * 128u;
+        const float *k1_src = conv_out + NC5F_GDP_Q_DIM + (1u * NC5F_GDP_HEAD_COUNT + h) * 128u;
+        const float *k2_src = conv_out + NC5F_GDP_Q_DIM + (2u * NC5F_GDP_HEAD_COUNT + h) * 128u;
+        const float *src = (wid == 0u) ? q_src : (wid == 1u ? k0_src : (wid == 2u ? k1_src : k2_src));
+        float *dst = (wid == 0u) ? sq : sk[wid - 1u];
+        const float v0 = src[lane], v1 = src[lane + 32u], v2 = src[lane + 64u], v3 = src[lane + 96u];
+        const float ss = warp_sum32(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+        const float inv = rsqrtf(ss + 1e-6f);
+        dst[lane]       = v0 * inv;
+        dst[lane + 32u] = v1 * inv;
+        dst[lane + 64u] = v2 * inv;
+        dst[lane + 96u] = v3 * inv;
+    }
+    if (tid < 64u) {
+        sv[0][tid] = conv_out[NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (0u * NC5F_GDP_HEAD_COUNT + h) * 64u + tid];
+        sv[1][tid] = conv_out[NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (1u * NC5F_GDP_HEAD_COUNT + h) * 64u + tid];
+        sv[2][tid] = conv_out[NC5F_GDP_Q_DIM + NC5F_GDP_K_DIM + (2u * NC5F_GDP_HEAD_COUNT + h) * 64u + tid];
+    }
+    if (tid == 0u) {
+        float g = softplus_f32(bf16_to_f32(alpha_bf16[h]) + dt_b_h) * a_h;
+        if (decay_min < 0.0f) {
+            if (g < decay_min) g = decay_min;
+            if (g > 0.0f) g = 0.0f;
+        }
+        s_g0 = expf(g);
+        s_beta[0] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[0u * NC5F_GDP_HEAD_COUNT + h])));
+        s_beta[1] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[1u * NC5F_GDP_HEAD_COUNT + h])));
+        s_beta[2] = 1.0f / (1.0f + expf(-bf16_to_f32(beta_bf16[2u * NC5F_GDP_HEAD_COUNT + h])));
+    }
+    __syncthreads();
+
+    const float4 *sk0_4 = reinterpret_cast<const float4 *>(sk[0]);
+    const float4 *sk1_4 = reinterpret_cast<const float4 *>(sk[1]);
+    const float4 *sk2_4 = reinterpret_cast<const float4 *>(sk[2]);
+    const float4 *sq4   = reinterpret_cast<const float4 *>(sq);
+
+    {
+        const float g0 = s_g0, b0 = s_beta[0];
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float4 k = sk0_4[r * 4 + static_cast<int>(sub)];
+            kv = fmaf(sr4[r].x, k.x, kv); kv = fmaf(sr4[r].y, k.y, kv);
+            kv = fmaf(sr4[r].z, k.z, kv); kv = fmaf(sr4[r].w, k.w, kv);
+        }
+        kv = reduce4(kv);
+        const float delta = (sv[0][col] - g0 * kv) * b0;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float4 k = sk0_4[r * 4 + static_cast<int>(sub)];
+            sr4[r].x = fmaf(k.x, delta, g0 * sr4[r].x);
+            sr4[r].y = fmaf(k.y, delta, g0 * sr4[r].y);
+            sr4[r].z = fmaf(k.z, delta, g0 * sr4[r].z);
+            sr4[r].w = fmaf(k.w, delta, g0 * sr4[r].w);
+        }
+    }
+    {
+        const float b1 = s_beta[1];
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float4 k = sk1_4[r * 4 + static_cast<int>(sub)];
+            kv = fmaf(sr4[r].x, k.x, kv); kv = fmaf(sr4[r].y, k.y, kv);
+            kv = fmaf(sr4[r].z, k.z, kv); kv = fmaf(sr4[r].w, k.w, kv);
+        }
+        kv = reduce4(kv);
+        const float delta = (sv[1][col] - kv) * b1;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float4 k = sk1_4[r * 4 + static_cast<int>(sub)];
+            sr4[r].x = fmaf(k.x, delta, sr4[r].x);
+            sr4[r].y = fmaf(k.y, delta, sr4[r].y);
+            sr4[r].z = fmaf(k.z, delta, sr4[r].z);
+            sr4[r].w = fmaf(k.w, delta, sr4[r].w);
+        }
+    }
+    float attn_out = 0.0f;
+    {
+        const float b2 = s_beta[2];
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float4 k = sk2_4[r * 4 + static_cast<int>(sub)];
+            kv = fmaf(sr4[r].x, k.x, kv); kv = fmaf(sr4[r].y, k.y, kv);
+            kv = fmaf(sr4[r].z, k.z, kv); kv = fmaf(sr4[r].w, k.w, kv);
+        }
+        kv = reduce4(kv);
+        const float delta = (sv[2][col] - kv) * b2;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int idx = r * 4 + static_cast<int>(sub);
+            const float4 k = sk2_4[idx];
+            const float4 q = sq4[idx];
+            sr4[r].x = fmaf(k.x, delta, sr4[r].x);
+            sr4[r].y = fmaf(k.y, delta, sr4[r].y);
+            sr4[r].z = fmaf(k.z, delta, sr4[r].z);
+            sr4[r].w = fmaf(k.w, delta, sr4[r].w);
+            attn_out = fmaf(sr4[r].x, q.x, attn_out);
+            attn_out = fmaf(sr4[r].y, q.y, attn_out);
+            attn_out = fmaf(sr4[r].z, q.z, attn_out);
+            attn_out = fmaf(sr4[r].w, q.w, attn_out);
+        }
+        attn_out = reduce4(attn_out) * 0.08838834764831845f;
+    }
+
+    if (sub == 0u) {
+        s_out[col] = attn_out * silu_f32(bf16_to_f32(gate_bf16[h * 64u + col]));
+    }
+    __syncthreads();
+
+    if (tid < 64u) {
+        const float val = s_out[tid];
+        const float wsum = warp_sum32(val * val);
+        if ((tid & 31u) == 0u) s_sum2[tid >> 5] = wsum;
+    }
+    __syncthreads();
+    if (tid < 64u) {
+        const float inv_rms = rsqrtf((s_sum2[0] + s_sum2[1]) * (1.0f / 64.0f) + rms_eps);
+        out_bf16[h * 64u + tid] = f32_to_bf16_rne(s_out[tid] * inv_rms * norm_val);
+    }
+
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        scol4[r * 4 + static_cast<int>(sub)] = sr4[r];
+    }
+}
+
 /* MTP concat(RMSNorm(embd[tok], enorm), RMSNorm(h, hnorm)) -> BF16[2 * hidden]. */
 __global__ void mtp_concat_enorm_hnorm_kernel(uint16_t       *out_2H,
                                               const uint16_t *embd,
@@ -2995,6 +3213,43 @@ extern "C" bool nc5f_rocm_gdp_delta_batch_snap(uint16_t       *out_BxInner,
                        out_BxInner, state_Hx64x128, snap0_or_null, snap1_or_null, snap2_or_null,
                        conv_out_BxC, alpha_BxH, beta_Bx3H, gate_BxInner,
                        ssm_a_H, ssm_dt_bias_H, ssm_norm_Inner, B, decay_min, rms_eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_gdp_conv1d_silu_multislot(float                         *conv_out_BxC,
+                                                    const nc5f_multislot_gdp_desc *desc,
+                                                    const uint16_t                *q_BxQ,
+                                                    const uint16_t                *k_BxK,
+                                                    const uint16_t                *v_BxV,
+                                                    const float                   *conv_w_Cx4,
+                                                    void                          *stream)
+{
+    if (!desc || desc->B == 0u || desc->B > NC5F_MAX_VERIFY_BATCH) return false;
+    const uint32_t blocks = (NC5F_GDP_CONV_CHANNELS + 255u) / 256u;
+    hipLaunchKernelGGL(gdp_conv1d_silu_multislot_kernel, dim3(blocks, desc->B), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       conv_out_BxC, *desc, q_BxQ, k_BxK, v_BxV, conv_w_Cx4);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool nc5f_rocm_gdp_delta_multislot(uint16_t                      *out_BxInner,
+                                              const nc5f_multislot_gdp_desc *desc,
+                                              const float                   *conv_out_BxC,
+                                              const uint16_t                *alpha_BxH,
+                                              const uint16_t                *beta_Bx3H,
+                                              const uint16_t                *gate_BxInner,
+                                              const float                   *ssm_a_H,
+                                              const float                   *ssm_dt_bias_H,
+                                              const float                   *ssm_norm_Inner,
+                                              float                          decay_min,
+                                              float                          rms_eps,
+                                              void                          *stream)
+{
+    if (!desc || desc->B == 0u || desc->B > NC5F_MAX_VERIFY_BATCH) return false;
+    hipLaunchKernelGGL(gdp_delta_multislot_kernel, dim3(NC5F_GDP_HEAD_COUNT, desc->B), dim3(256u), 0,
+                       static_cast<hipStream_t>(stream),
+                       out_BxInner, *desc, conv_out_BxC, alpha_BxH, beta_Bx3H, gate_BxInner,
+                       ssm_a_H, ssm_dt_bias_H, ssm_norm_Inner, decay_min, rms_eps);
     return hipGetLastError() == hipSuccess;
 }
 

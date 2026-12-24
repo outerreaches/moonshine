@@ -393,6 +393,356 @@ static bool run_paged_kv_exact_test(nc5f_worker    *w,
     return isfinite(diff_pf) && diff_pf == 0.0f && ids_ok && iso_ok && sparse_ok;
 }
 
+static bool run_batch_decode_check(nc5f_worker *w, const uint32_t *prompt, size_t n_prompt,
+                                   uint32_t tile_kv_pos, uint32_t n_bench_steps, uint32_t mtp_k)
+{
+    if (n_prompt < 64u) {
+        fprintf(stderr, "batch-decode-check requires prompt >= 64 tokens (got %zu)\n", n_prompt);
+        return false;
+    }
+    if (nc5f_worker_max_batch(w) < 4u) {
+        fprintf(stderr, "batch-decode-check requires --max-batch 4 (got %u)\n", nc5f_worker_max_batch(w));
+        return false;
+    }
+    char err[512];
+    const uint32_t max_ctx = nc5f_worker_max_context(w);
+    const uint32_t n_check = 12u;
+    const uint32_t n_mtp_tail = 8u;
+    uint32_t sp_pos = tile_kv_pos;
+    if (sp_pos == 0u) {
+        sp_pos = (max_ctx >= 12288u) ? 4096u : ((max_ctx >= 6144u) ? 2304u : 0u);
+    }
+    const bool do_sparse = (sp_pos > NC5F_DSA_INDEXER_TOP_K) && (sp_pos * 2u + 1024u < max_ctx);
+
+    printf("\n=== CONTINUOUS BATCHED DECODE BIT-EXACT + SCALING GATE (B=1,2,4 | sparse=%s@%u | mtp=%s) ===\n",
+           do_sparse ? "ON" : "OFF", sp_pos, nc5f_worker_has_mtp(w) ? "ON" : "OFF");
+
+    /* Construct 4 distinct prompts spanning all 3 DSA regimes (short<=128, med>128, sparse>2048 x2). */
+    const uint32_t base_lens[4]   = { 80u, 288u, 64u, 80u };
+    const uint32_t tile_targets[4]= { 0u,  0u,   do_sparse ? sp_pos : 0u, do_sparse ? (sp_pos + 320u) : 0u };
+    const uint32_t suf_lens[4]    = { 0u,  0u,   do_sparse ? 32u : 0u,    do_sparse ? 48u : 0u };
+
+    uint32_t pbuf[4][320];
+    uint32_t sbuf[4][64];
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const size_t shift = (s * 19u) % n_prompt;
+        for (uint32_t i = 0u; i < base_lens[s]; ++i) {
+            uint32_t tok = prompt[(shift + i) % n_prompt];
+            if (i == 1u) tok = (tok + s + 1u) % NC5F_VOCAB_SIZE; /* guarantee distinct prefix per slot */
+            pbuf[s][i] = tok;
+        }
+        for (uint32_t i = 0u; i < suf_lens[s]; ++i) {
+            sbuf[s][i] = prompt[(shift + 37u + i) % n_prompt];
+        }
+    }
+
+    auto populate_active_slot = [&](uint32_t s, uint32_t *out_first) -> bool {
+        float fl = 0.0f;
+        if (!nc5f_worker_prefill(w, pbuf[s], base_lens[s], true, out_first, &fl, nullptr, err, sizeof err)) {
+            return false;
+        }
+        if (tile_targets[s] > 0u) {
+            if (!nc5f_worker_tile_kv_to_pos(w, tile_targets[s], err, sizeof err) ||
+                !nc5f_worker_prefill(w, sbuf[s], suf_lens[s], true, out_first, &fl, nullptr, err, sizeof err)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    /* 1. Serial B=1 reference for all 4 sessions. */
+    uint32_t ref_first[4]{};
+    uint32_t ref_ids[4][16]{};
+    uint32_t ref_mtp_tail[16]{};
+    float *ref_logits[4]{};
+    float *got_logits_all = static_cast<float *>(malloc(4u * NC5F_VOCAB_SIZE * sizeof(float)));
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        ref_logits[s] = static_cast<float *>(malloc(NC5F_VOCAB_SIZE * sizeof(float)));
+        if (!ref_logits[s] || !got_logits_all) {
+            fprintf(stderr, "OOM allocating batch-decode-check logits\n");
+            for (uint32_t k = 0u; k <= s; ++k) free(ref_logits[k]);
+            free(got_logits_all);
+            return false;
+        }
+    }
+
+    bool ok = true;
+    for (uint32_t s = 0u; s < 4u && ok; ++s) {
+        if (!nc5f_worker_reset_state(w, false, err, sizeof err) ||
+            !populate_active_slot(s, &ref_first[s])) {
+            fprintf(stderr, "serial ref slot %u prefill failed: %s\n", s, err);
+            ok = false;
+            break;
+        }
+        uint32_t cur = ref_first[s];
+        for (uint32_t step = 0u; step < n_check; ++step) {
+            nc5f_step_stats st{};
+            float *lopt = (step + 1u == n_check) ? ref_logits[s] : nullptr;
+            if (!nc5f_worker_step_token(w, cur, true, lopt, &st, err, sizeof err)) {
+                fprintf(stderr, "serial ref slot %u step %u failed: %s\n", s, step, err);
+                ok = false;
+                break;
+            }
+            cur = st.next_token_id;
+            ref_ids[s][step] = cur;
+        }
+        if (ok && s == 0u) {
+            for (uint32_t step = 0u; step < n_mtp_tail; ++step) {
+                nc5f_step_stats st{};
+                if (!nc5f_worker_step_token(w, cur, true, nullptr, &st, err, sizeof err)) {
+                    fprintf(stderr, "serial ref mtp tail step %u failed: %s\n", step, err);
+                    ok = false;
+                    break;
+                }
+                cur = st.next_token_id;
+                ref_mtp_tail[step] = cur;
+            }
+        }
+    }
+
+    auto acquire_and_populate_set = [&](const uint32_t *sess_idx, uint32_t B, uint64_t seed,
+                                        uint32_t *out_sids, uint32_t *out_cur) -> bool {
+        if (!nc5f_worker_shuffle_kv_pool(w, seed, err, sizeof err)) return false;
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t s = sess_idx[b];
+            nc5f_select_status sel = NC5F_SELECT_DEFER_SLOTS;
+            uint32_t sid = 0u, reused = 0u;
+            if (!nc5f_worker_acquire_slot_for_prompt(w, pbuf[s], base_lens[s], false,
+                                                     &sel, &sid, &reused, err, sizeof err) ||
+                sel != NC5F_SELECT_OK) {
+                fprintf(stderr, "acquire slot failed b=%u (sel=%d): %s\n", b, (int)sel, err);
+                return false;
+            }
+            if (!populate_active_slot(s, &out_cur[b])) {
+                fprintf(stderr, "populate slot %u (sess %u) failed: %s\n", sid, s, err);
+                return false;
+            }
+            out_sids[b] = sid;
+        }
+        return true;
+    };
+
+    /* 2. Verify B_req = 2 (mixed short dense <=128 + sparse >2048) on fragmented pages! */
+    bool b2_ok = ok;
+    if (ok) {
+        const uint32_t sess2[2] = { 0u, 2u };
+        uint32_t sids2[2]{}, cur2[2]{};
+        uint32_t got2[2][16]{};
+        if (!acquire_and_populate_set(sess2, 2u, UINT64_C(0xB2B2123456789ABC), sids2, cur2)) {
+            b2_ok = false;
+        } else {
+            for (uint32_t step = 0u; step < n_check; ++step) {
+                uint32_t nids[2]{};
+                float nlogs[2]{};
+                float *lopt = (step + 1u == n_check) ? got_logits_all : nullptr;
+                if (!nc5f_worker_step_multislot(w, sids2, cur2, 2u, nids, nlogs, lopt, nullptr, err, sizeof err)) {
+                    fprintf(stderr, "B=2 multislot step %u failed: %s\n", step, err);
+                    b2_ok = false;
+                    break;
+                }
+                for (uint32_t b = 0u; b < 2u; ++b) {
+                    cur2[b] = nids[b];
+                    got2[b][step] = nids[b];
+                }
+            }
+        }
+        if (b2_ok) {
+            float worst = 0.0f;
+            bool ids_exact = true;
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                const uint32_t s = sess2[b];
+                const float d = max_abs_diff_f32(ref_logits[s], got_logits_all + (size_t)b * NC5F_VOCAB_SIZE, NC5F_VOCAB_SIZE);
+                if (!isfinite(d) || d > worst) worst = d;
+                for (uint32_t step = 0u; step < n_check; ++step) {
+                    if (got2[b][step] != ref_ids[s][step]) ids_exact = false;
+                }
+            }
+            b2_ok = isfinite(worst) && worst == 0.0f && ids_exact;
+            printf("  [B=2] Mixed short(%u)+sparse(%u) fragmented (%u steps): max_abs=%.9g ids=%s\n",
+                   nc5f_worker_slot_seq_pos(w, sids2[0]), nc5f_worker_slot_seq_pos(w, sids2[1]),
+                   n_check, worst, ids_exact ? "EXACT" : "MISMATCH");
+        }
+    }
+
+    /* 3. Verify B_req = 4 (all 4 mixed regimes simultaneously) + instant MTP K=2 drop-to-1! */
+    bool b4_ok = ok;
+    bool drop_mtp_ok = true;
+    uint32_t sids4[4]{}, cur4[4]{};
+    if (ok) {
+        const uint32_t sess4[4] = { 0u, 1u, 2u, 3u };
+        uint32_t got4[4][16]{};
+        if (!acquire_and_populate_set(sess4, 4u, UINT64_C(0xB4B4CAFEBABE1337), sids4, cur4)) {
+            b4_ok = false;
+        } else {
+            for (uint32_t step = 0u; step < n_check; ++step) {
+                uint32_t nids[4]{};
+                float nlogs[4]{};
+                float *lopt = (step + 1u == n_check) ? got_logits_all : nullptr;
+                if (!nc5f_worker_step_multislot(w, sids4, cur4, 4u, nids, nlogs, lopt, nullptr, err, sizeof err)) {
+                    fprintf(stderr, "B=4 multislot step %u failed: %s\n", step, err);
+                    b4_ok = false;
+                    break;
+                }
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    cur4[b] = nids[b];
+                    got4[b][step] = nids[b];
+                }
+            }
+        }
+        if (b4_ok) {
+            float worst = 0.0f;
+            bool ids_exact = true;
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                const float d = max_abs_diff_f32(ref_logits[b], got_logits_all + (size_t)b * NC5F_VOCAB_SIZE, NC5F_VOCAB_SIZE);
+                if (!isfinite(d) || d > worst) worst = d;
+                for (uint32_t step = 0u; step < n_check; ++step) {
+                    if (got4[b][step] != ref_ids[b][step]) ids_exact = false;
+                }
+            }
+            b4_ok = isfinite(worst) && worst == 0.0f && ids_exact;
+            printf("  [B=4] All-4 mixed (%u,%u,%u,%u) fragmented (%u steps): max_abs=%.9g ids=%s\n",
+                   nc5f_worker_slot_seq_pos(w, sids4[0]), nc5f_worker_slot_seq_pos(w, sids4[1]),
+                   nc5f_worker_slot_seq_pos(w, sids4[2]), nc5f_worker_slot_seq_pos(w, sids4[3]),
+                   n_check, worst, ids_exact ? "EXACT" : "MISMATCH");
+
+            /* Instant drop B=4 -> B=1 with MTP K=2 re-engagement on Slot 0! */
+            if (b4_ok && nc5f_worker_has_mtp(w)) {
+                const uint32_t use_k = (mtp_k > 0u) ? mtp_k : 2u;
+                for (uint32_t b = 1u; b < 4u; ++b) {
+                    (void)nc5f_worker_release_slot(w, sids4[b], false, err, sizeof err);
+                }
+                if (!nc5f_worker_activate_slot(w, sids4[0], err, sizeof err)) {
+                    fprintf(stderr, "activate slot 0 after B=4 drop failed: %s\n", err);
+                    drop_mtp_ok = false;
+                } else {
+                    uint32_t tail_got[16]{};
+                    uint32_t emitted = 0u, cur = cur4[0];
+                    uint64_t drafted = 0u, accepted = 0u;
+                    while (emitted < n_mtp_tail) {
+                        nc5f_spec_stats sp{};
+                        if (!nc5f_worker_speculate_step(w, cur, use_k, &sp, err, sizeof err)) {
+                            fprintf(stderr, "MTP K=%u re-engage failed: %s\n", use_k, err);
+                            drop_mtp_ok = false;
+                            break;
+                        }
+                        drafted += sp.k_drafted;
+                        accepted += sp.accepted_drafts;
+                        for (uint32_t j = 0u; j < sp.emitted_tokens && emitted < n_mtp_tail; ++j) {
+                            tail_got[emitted++] = sp.emitted_ids[j];
+                        }
+                        cur = sp.emitted_ids[sp.emitted_tokens - 1u];
+                    }
+                    bool tail_exact = drop_mtp_ok;
+                    for (uint32_t i = 0u; i < n_mtp_tail && tail_exact; ++i) {
+                        if (tail_got[i] != ref_mtp_tail[i]) tail_exact = false;
+                    }
+                    drop_mtp_ok = tail_exact;
+                    printf("  [B=4->1 MTP K=%u] Instant re-engage (%u tok): ids=%s acc=%llu/%llu (%.1f%%)\n",
+                           use_k, n_mtp_tail, tail_exact ? "EXACT" : "MISMATCH",
+                           (unsigned long long)accepted, (unsigned long long)drafted,
+                           drafted ? (100.0 * (double)accepted / (double)drafted) : 0.0);
+                }
+            }
+        }
+    }
+
+    /* 4. Aggregate Throughput Scaling Sweep: B=1(K=0), B=1(K=2), B=2(K=0), B=4(K=0) on warm cache! */
+    const uint32_t bench_steps = (n_bench_steps >= 16u) ? n_bench_steps : 32u;
+    if (ok && b2_ok && b4_ok && drop_mtp_ok) {
+        printf("\n=== CONTINUOUS BATCHING SCALING SWEEP (%u steady steps, warm cache) ===\n", bench_steps);
+        double b1_k0_tps = 0.0;
+        const uint32_t bs[3] = { 1u, 2u, 4u };
+        for (uint32_t bi = 0u; bi < 3u; ++bi) {
+            const uint32_t B = bs[bi];
+            const uint32_t sidx[4] = { 0u, 1u, 2u, 3u };
+            uint32_t sids[4]{}, cur[4]{};
+            /* Use dense 128-token distinct prompts for apples-to-apples scaling across B=1,2,4 */
+            if (!nc5f_worker_shuffle_kv_pool(w, UINT64_C(0x5CA1E000) + B, err, sizeof err)) { ok = false; break; }
+            for (uint32_t b = 0u; b < B; ++b) {
+                nc5f_select_status sel = NC5F_SELECT_DEFER_SLOTS;
+                uint32_t sid = 0u, reused = 0u;
+                float fl = 0.0f;
+                const uint32_t plen = 128u;
+                if (!nc5f_worker_acquire_slot_for_prompt(w, pbuf[sidx[b]], base_lens[sidx[b]] < plen ? base_lens[sidx[b]] : plen,
+                                                         false, &sel, &sid, &reused, err, sizeof err) ||
+                    sel != NC5F_SELECT_OK ||
+                    !nc5f_worker_prefill(w, pbuf[sidx[b]], base_lens[sidx[b]] < plen ? base_lens[sidx[b]] : plen,
+                                         true, &cur[b], &fl, nullptr, err, sizeof err)) {
+                    fprintf(stderr, "scaling setup B=%u failed: %s\n", B, err);
+                    ok = false;
+                    break;
+                }
+                sids[b] = sid;
+            }
+            if (!ok) break;
+            /* 4 warmup steps */
+            for (uint32_t stp = 0u; stp < 4u; ++stp) {
+                uint32_t nids[4]{};
+                if (!nc5f_worker_step_multislot(w, sids, cur, B, nids, nullptr, nullptr, nullptr, err, sizeof err)) {
+                    ok = false; break;
+                }
+                for (uint32_t b = 0u; b < B; ++b) cur[b] = nids[b];
+            }
+            if (!ok) break;
+            double tot_ms = 0.0, io_ms = 0.0;
+            uint64_t hits = 0u, misses = 0u, uniq = 0u;
+            for (uint32_t stp = 0u; stp < bench_steps; ++stp) {
+                uint32_t nids[4]{};
+                nc5f_step_stats st{};
+                if (!nc5f_worker_step_multislot(w, sids, cur, B, nids, nullptr, nullptr, &st, err, sizeof err)) {
+                    ok = false; break;
+                }
+                for (uint32_t b = 0u; b < B; ++b) cur[b] = nids[b];
+                tot_ms += st.total_ms;
+                io_ms += st.io_wait_ms;
+                hits += st.cache_hits;
+                misses += st.cache_misses;
+                uniq += st.unique_experts;
+            }
+            if (!ok) break;
+            const double agg_tps = 1000.0 * (double)(bench_steps * B) / tot_ms;
+            const double usr_tps = agg_tps / (double)B;
+            if (B == 1u) b1_k0_tps = agg_tps;
+            printf("  B=%u (K=0): agg=%6.2f t/s (%5.2f t/s/usr, %.2fx vs B=1 K=0) | %5.1f ms/step (io=%4.1f ms) | hit=%5.2f%% uniq=%4.1f/L | VmRSS=%.2f GiB VmSwap=%llu KiB\n",
+                   B, agg_tps, usr_tps, b1_k0_tps > 0.0 ? (agg_tps / b1_k0_tps) : 1.0,
+                   tot_ms / (double)bench_steps, io_ms / (double)bench_steps,
+                   100.0 * (double)hits / (double)(hits + misses + 1u),
+                   (double)uniq / ((double)bench_steps * NC5F_MOE_LAYER_COUNT),
+                   (double)nc5f_worker_vm_rss_kib() / (1024.0 * 1024.0),
+                   (unsigned long long)nc5f_worker_vm_swap_kib());
+            if (B == 1u && nc5f_worker_has_mtp(w)) {
+                const uint32_t use_k = (mtp_k > 0u) ? mtp_k : 2u;
+                double sm_ms = 0.0, sm_io = 0.0;
+                uint64_t sm_em = 0u, sm_dr = 0u, sm_ac = 0u, sm_h = 0u, sm_m = 0u;
+                uint32_t ssteps = 0u;
+                uint32_t ctok = cur[0];
+                while (sm_em < bench_steps) {
+                    nc5f_spec_stats sp{};
+                    if (!nc5f_worker_speculate_step(w, ctok, use_k, &sp, err, sizeof err)) { ok = false; break; }
+                    sm_ms += sp.total_ms; sm_io += sp.verify_io_wait_ms;
+                    sm_em += sp.emitted_tokens; sm_dr += sp.k_drafted; sm_ac += sp.accepted_drafts;
+                    sm_h += sp.cache_hits; sm_m += sp.cache_misses;
+                    ssteps++;
+                    ctok = sp.emitted_ids[sp.emitted_tokens - 1u];
+                }
+                if (ok && sm_ms > 0.0) {
+                    const double mtp_tps = 1000.0 * (double)sm_em / sm_ms;
+                    printf("  B=1 (K=%u): agg=%6.2f t/s (%5.2f t/s/usr, %.2fx vs B=1 K=0) | %5.1f ms/step (io=%4.1f ms) | acc=%4.1f%% hit=%5.2f%%\n",
+                           use_k, mtp_tps, mtp_tps, b1_k0_tps > 0.0 ? (mtp_tps / b1_k0_tps) : 1.0,
+                           sm_ms / (double)ssteps, sm_io / (double)ssteps,
+                           sm_dr ? (100.0 * (double)sm_ac / (double)sm_dr) : 0.0,
+                           100.0 * (double)sm_h / (double)(sm_h + sm_m + 1u));
+                }
+            }
+            fflush(stdout);
+        }
+    }
+
+    for (uint32_t s = 0u; s < 4u; ++s) free(ref_logits[s]);
+    free(got_logits_all);
+    return ok && b2_ok && b4_ok && drop_mtp_ok;
+}
+
 static bool run_prefix_reuse_exact_test(nc5f_worker *w, const uint32_t *prompt, size_t n_prompt)
 {
     if (n_prompt < 80u) return true;
@@ -754,6 +1104,7 @@ int main(int argc, char **argv)
     nc5f_sample_params sparams{ 0.0f, 1.0f, 0u, UINT64_C(42) };
     bool test_prefix_reuse = false;
     bool test_paged_kv = false;
+    bool test_batch_decode = false;
     bool ab_shortcut = false, batch_prefill = false, mtp_sweep = false, test_batch_exact = false;
     uint32_t tile_kv_pos = 0u;
 
@@ -781,7 +1132,9 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--ab-shortcut") == 0) ab_shortcut = true;
         else if (strcmp(argv[i], "--test-prefix-reuse") == 0) test_prefix_reuse = true;
         else if (strcmp(argv[i], "--paged-kv-check") == 0) { test_paged_kv = true; if (cfg.kv_slots < 4u) cfg.kv_slots = 4u; cfg.gdp_host_park = true; }
+        else if (strcmp(argv[i], "--batch-decode-check") == 0) { test_batch_decode = true; if (cfg.kv_slots < 4u) cfg.kv_slots = 4u; if (cfg.max_batch < 4u) cfg.max_batch = 4u; cfg.gdp_host_park = true; }
         else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc) cfg.kv_slots = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) cfg.max_batch = (uint32_t)strtoul(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--gdp-host-park") == 0) cfg.gdp_host_park = true;
         else if (strcmp(argv[i], "--no-gdp-host-park") == 0) cfg.gdp_host_park = false;
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) sparams.temperature = strtof(argv[++i], nullptr);
@@ -834,6 +1187,13 @@ int main(int argc, char **argv)
     }
     if (ok && test_paged_kv) {
         ok = run_paged_kv_exact_test(w, prompt, n_prompt, tile_kv_pos, mtp_k);
+        nc5f_worker_destroy(w);
+        free(prompt);
+        free(warm_p);
+        return ok ? 0 : 1;
+    }
+    if (ok && test_batch_decode) {
+        ok = run_batch_decode_check(w, prompt, n_prompt, tile_kv_pos, n_gen, mtp_k);
         nc5f_worker_destroy(w);
         free(prompt);
         free(warm_p);

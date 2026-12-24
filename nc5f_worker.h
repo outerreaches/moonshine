@@ -38,6 +38,7 @@ typedef struct {
     bool               enable_rollback;    /* Allocate 3 GDP rollback snapshots even without MTP */
     uint32_t           prefill_chunk_size; /* 0 -> default 64 (max NC5F_MAX_PREFILL_CHUNK=1024) */
     uint32_t           kv_slots;           /* Max concurrent session slots (0 -> 1, max NC5F_SCHED_MAX_SLOTS) */
+    uint32_t           max_batch;          /* Max continuous-batch decode lanes (0 -> 1, max NC5F_MAX_VERIFY_BATCH=4) */
     bool               gdp_host_park;      /* Park inactive slot GDP state & checkpoints in host RAM (0 B GTT) */
     uint32_t           protect_min_tokens; /* Size-aware LRU shield threshold (0 -> 2048) */
 } nc5f_worker_config;
@@ -172,8 +173,36 @@ bool nc5f_worker_prefill_ex(nc5f_worker             *w,
                             char                    *error,
                             size_t                   error_size);
 
+/*
+ * Execute ONE continuous-batched decode step across B in [1..max_batch] distinct active session slots
+ * in a single trunk forward pass (reading static weights once across all B sessions) + batched MTP KV
+ * catch-up so single-user MTP K>=1 re-engages instantaneously when B drops back to 1.
+ * Advances each slot's seq_pos and mtp_kv_pos by 1, and populates w->logits_f32[0..B-1] for
+ * nc5f_worker_sample_logits_row().
+ */
+bool nc5f_worker_step_multislot(nc5f_worker     *w,
+                                const uint32_t  *slot_ids,
+                                const uint32_t  *token_ids,
+                                uint32_t         B,
+                                uint32_t        *out_next_ids,
+                                float           *out_next_logits,
+                                float           *out_all_logits_f32_opt,
+                                nc5f_step_stats *stats,
+                                char            *error,
+                                size_t           error_size);
+
+/* Fast GPU-threshold-compacted sampling from row_idx in [0..B-1] of the most recent batch logits. */
+bool nc5f_worker_sample_logits_row(nc5f_worker        *w,
+                                   uint32_t            row_idx,
+                                   nc5f_sample_params *params,
+                                   uint32_t           *out_token_id,
+                                   char               *error,
+                                   size_t              error_size);
+
 uint32_t nc5f_worker_max_context(const nc5f_worker *w);
 uint32_t nc5f_worker_seq_pos(const nc5f_worker *w);
+uint32_t nc5f_worker_slot_seq_pos(const nc5f_worker *w, uint32_t slot_id);
+uint32_t nc5f_worker_max_batch(const nc5f_worker *w);
 bool     nc5f_worker_using_mzg2(const nc5f_worker *w);
 bool     nc5f_worker_is_static_q8(const nc5f_worker *w);
 

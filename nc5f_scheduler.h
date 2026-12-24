@@ -17,6 +17,7 @@ extern "C" {
  */
 #define NC5F_SCHED_MAX_SLOTS 64u
 #define NC5F_SCHED_MAX_QUEUE 64u
+#define NC5F_SCHED_MAX_BATCH 4u
 
 typedef enum {
     NC5F_SLOT_EMPTY = 0,
@@ -108,10 +109,15 @@ typedef struct {
     uint64_t               req_id;
     uint64_t               preempt_req_id; /* Valid for NC5F_ACTION_PREEMPT_AND_START */
     uint32_t               slot_id;        /* Assigned slot if already bound */
+    uint32_t               batch_count;    /* Valid for NC5F_ACTION_RUN_DECODE (1..NC5F_SCHED_MAX_BATCH) */
+    uint64_t               batch_req_ids[NC5F_SCHED_MAX_BATCH];
+    uint32_t               batch_slot_ids[NC5F_SCHED_MAX_BATCH];
 } nc5f_sched_action;
 
 typedef struct {
     uint32_t max_queue;                /* Default 16, cap NC5F_SCHED_MAX_QUEUE */
+    uint32_t max_batch;                /* Default 1, cap NC5F_SCHED_MAX_BATCH (4) */
+    uint32_t decode_per_prefill_chunk; /* Interleave N decode steps per long prefill chunk when max_batch>1 (default 4) */
     bool     preempt_enabled;          /* Default true */
     uint32_t preempt_min_rem_tokens;   /* Default 512 */
     uint32_t preempt_max_short_tokens; /* Default 1024 */
@@ -136,6 +142,7 @@ typedef struct {
     nc5f_scheduler_config cfg;
     nc5f_sched_req        reqs[NC5F_SCHED_MAX_QUEUE];
     uint64_t              next_admit_seq;
+    uint32_t              decodes_since_prefill;
     bool                  stopping;
     bool                  quarantined;
     uint64_t              total_preemptions;
@@ -166,12 +173,14 @@ void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
                               nc5f_sched_action *out_action);
 
 bool nc5f_scheduler_on_started(nc5f_scheduler *sched, uint64_t req_id, uint32_t slot_id, uint32_t reused_len);
+bool nc5f_scheduler_update_prompt_len(nc5f_scheduler *sched, uint64_t req_id, uint32_t prompt_len);
 bool nc5f_scheduler_on_prefill_progress(nc5f_scheduler *sched, uint64_t req_id, uint32_t done_tokens);
 bool nc5f_scheduler_on_prefill_done(nc5f_scheduler *sched, uint64_t req_id);
 bool nc5f_scheduler_on_finish(nc5f_scheduler *sched, uint64_t req_id, bool cancelled);
 
 uint32_t nc5f_scheduler_queue_depth(const nc5f_scheduler *sched);
 uint32_t nc5f_scheduler_active_count(const nc5f_scheduler *sched);
+uint32_t nc5f_scheduler_decoding_count(const nc5f_scheduler *sched);
 const char *nc5f_scheduler_phase_name(const nc5f_scheduler *sched);
 
 #ifdef __cplusplus

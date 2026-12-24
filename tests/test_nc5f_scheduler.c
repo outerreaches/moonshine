@@ -155,6 +155,107 @@ int main(void)
         CHECK(act.kind == NC5F_ACTION_IDLE, "quarantined scheduler emits IDLE");
     }
 
+    /* 4. Continuous batching (max_batch = 4): immediate short join, long prefill interleaving, full cap, drop-to-1 */
+    {
+        nc5f_scheduler_config cfg;
+        nc5f_scheduler_config_init(&cfg);
+        cfg.max_queue = 8u;
+        cfg.max_batch = 4u;
+        cfg.decode_per_prefill_chunk = 2u;
+
+        nc5f_scheduler sched;
+        nc5f_scheduler_init(&sched, &cfg);
+
+        /* Admit 3 short prompts simultaneously (100 tok each) */
+        CHECK(nc5f_scheduler_admit(&sched, 10u, 100u, false) == NC5F_ADMIT_OK, "admit 10");
+        CHECK(nc5f_scheduler_admit(&sched, 11u, 100u, false) == NC5F_ADMIT_OK, "admit 11");
+        CHECK(nc5f_scheduler_admit(&sched, 12u, 100u, false) == NC5F_ADMIT_OK, "admit 12");
+
+        nc5f_sched_action act;
+        /* Req 10 starts & prefills into DECODING */
+        nc5f_scheduler_pick_next(&sched, 8u, 512u, &act);
+        CHECK(act.kind == NC5F_ACTION_START_WAITING && act.req_id == 10u, "start 10");
+        CHECK(nc5f_scheduler_on_started(&sched, 10u, 0u, 0u), "10 slot 0");
+        CHECK(nc5f_scheduler_on_prefill_done(&sched, 10u), "10 decoding");
+
+        /* Short Req 11 joins immediately ahead of decoding Req 10 alone */
+        nc5f_scheduler_pick_next(&sched, 7u, 500u, &act);
+        CHECK(act.kind == NC5F_ACTION_START_WAITING && act.req_id == 11u, "start short 11");
+        CHECK(nc5f_scheduler_on_started(&sched, 11u, 1u, 0u), "11 slot 1");
+        nc5f_scheduler_pick_next(&sched, 6u, 490u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_PREFILL_CHUNK && act.req_id == 11u, "prefill short 11");
+        CHECK(nc5f_scheduler_on_prefill_done(&sched, 11u), "11 decoding");
+
+        /* Short Req 12 joins immediately too */
+        nc5f_scheduler_pick_next(&sched, 6u, 490u, &act);
+        CHECK(act.kind == NC5F_ACTION_START_WAITING && act.req_id == 12u, "start short 12");
+        CHECK(nc5f_scheduler_on_started(&sched, 12u, 2u, 0u), "12 slot 2");
+        CHECK(nc5f_scheduler_on_prefill_done(&sched, 12u), "12 decoding");
+
+        /* All 3 now decode together in ONE B=3 batch! */
+        nc5f_scheduler_pick_next(&sched, 5u, 480u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count == 3u, "batch B=3 decode");
+        CHECK(act.batch_req_ids[0] == 10u && act.batch_req_ids[1] == 11u && act.batch_req_ids[2] == 12u, "batch req ids sorted");
+        CHECK(act.batch_slot_ids[0] == 0u && act.batch_slot_ids[1] == 1u && act.batch_slot_ids[2] == 2u, "batch slot ids");
+        CHECK(nc5f_scheduler_decoding_count(&sched) == 3u, "decoding count 3");
+
+        /* Now a LONG prompt (4096 tok) arrives while B=3 is decoding:
+         * decode_per_prefill_chunk=2 -> 2 batched decode steps FIRST, then start & run 1 prefill chunk! */
+        CHECK(nc5f_scheduler_admit(&sched, 13u, 4096u, false) == NC5F_ADMIT_OK, "admit long 13");
+        nc5f_scheduler_pick_next(&sched, 5u, 480u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count == 3u, "interleave decode 1/2");
+        nc5f_scheduler_pick_next(&sched, 5u, 480u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count == 3u, "interleave decode 2/2");
+        nc5f_scheduler_pick_next(&sched, 5u, 480u, &act);
+        CHECK(act.kind == NC5F_ACTION_START_WAITING && act.req_id == 13u, "start long 13 after 2 decodes");
+        CHECK(nc5f_scheduler_on_started(&sched, 13u, 3u, 0u), "13 slot 3");
+        nc5f_scheduler_pick_next(&sched, 4u, 464u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_PREFILL_CHUNK && act.req_id == 13u, "run 1 prefill chunk of long 13");
+        CHECK(nc5f_scheduler_on_prefill_progress(&sched, 13u, 64u), "13 progress 64");
+
+        /* Immediately back to 2 B=3 decode steps before next chunk of 13! */
+        nc5f_scheduler_pick_next(&sched, 4u, 464u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count == 3u, "resume B=3 decode 1/2 after chunk");
+        nc5f_scheduler_pick_next(&sched, 4u, 464u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count == 3u, "resume B=3 decode 2/2 after chunk");
+        nc5f_scheduler_pick_next(&sched, 4u, 464u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_PREFILL_CHUNK && act.req_id == 13u, "second chunk of long 13");
+        CHECK(nc5f_scheduler_on_prefill_done(&sched, 13u), "13 joins decoding");
+
+        /* Now batch is FULL (B=4). Admit 5th request 14 -> must WAIT while B=4 decodes! */
+        CHECK(nc5f_scheduler_admit(&sched, 14u, 32u, false) == NC5F_ADMIT_OK, "admit 5th req 14");
+        nc5f_scheduler_pick_next(&sched, 4u, 440u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count == 4u, "full B=4 decode blocks 5th");
+
+        /* Mid-batch cancellation of 11 -> reaped immediately, then 14 joins into B=4! */
+        CHECK(nc5f_scheduler_mark_cancel(&sched, 11u), "cancel 11 mid-batch");
+        nc5f_scheduler_pick_next(&sched, 4u, 440u, &act);
+        CHECK(act.kind == NC5F_ACTION_DROP_CANCELLED && act.req_id == 11u, "reap cancelled 11");
+        CHECK(nc5f_scheduler_on_finish(&sched, 11u, true), "finish cancelled 11");
+
+        /* Short waiter 14 now immediately starts & joins B=4! */
+        nc5f_scheduler_pick_next(&sched, 5u, 450u, &act);
+        CHECK(act.kind == NC5F_ACTION_START_WAITING && act.req_id == 14u, "14 fills freed batch slot");
+        CHECK(nc5f_scheduler_on_started(&sched, 14u, 1u, 0u), "14 slot 1");
+        CHECK(nc5f_scheduler_on_prefill_done(&sched, 14u), "14 decoding");
+
+        /* Finish 10, 12, 13 -> drop smoothly to B=1 (req 14 alone)! */
+        CHECK(nc5f_scheduler_on_finish(&sched, 10u, false), "finish 10");
+        CHECK(nc5f_scheduler_on_finish(&sched, 12u, false), "finish 12");
+        CHECK(nc5f_scheduler_on_finish(&sched, 13u, false), "finish 13");
+        nc5f_scheduler_pick_next(&sched, 7u, 500u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count == 1u && act.req_id == 14u,
+              "seamless drop to B=1");
+
+        /* Update prompt len helper works cleanly */
+        CHECK(nc5f_scheduler_admit(&sched, 15u, 2048u, true) == NC5F_ADMIT_OK, "admit vision 15");
+        CHECK(nc5f_scheduler_update_prompt_len(&sched, 15u, 6000u), "update vision prompt len");
+        /* With only 10 pages free (< 24 needed for 6000 tok), 15 is skipped and 14 decodes! */
+        nc5f_scheduler_pick_next(&sched, 7u, 10u, &act);
+        CHECK(act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count == 1u && act.req_id == 14u,
+              "oversized updated vision waiter skipped so decoder continues");
+    }
+
     printf("test_nc5f_scheduler: OK\n");
     return 0;
 }

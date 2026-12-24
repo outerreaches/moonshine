@@ -212,6 +212,34 @@ bool nc5f_rocm_gdp_delta_batch_snap(uint16_t       *out_BxInner,
                                     float           rms_eps,
                                     void           *stream);
 
+/* Multi-slot continuous batched decode (B = 1..4 independent sequences with per-slot GDP states). */
+typedef struct {
+    float   *conv_state[NC5F_MAX_VERIFY_BATCH]; /* per-seq F32 [3, NC5F_GDP_CONV_CHANNELS] */
+    float   *ssm_state[NC5F_MAX_VERIFY_BATCH];  /* per-seq F32 [H, 64, 128] */
+    uint32_t B;                                 /* 1..NC5F_MAX_VERIFY_BATCH */
+} nc5f_multislot_gdp_desc;
+
+bool nc5f_rocm_gdp_conv1d_silu_multislot(float                         *conv_out_BxC,
+                                         const nc5f_multislot_gdp_desc *desc,
+                                         const uint16_t                *q_BxQ,
+                                         const uint16_t                *k_BxK,
+                                         const uint16_t                *v_BxV,
+                                         const float                   *conv_w_Cx4,
+                                         void                          *stream);
+
+bool nc5f_rocm_gdp_delta_multislot(uint16_t                      *out_BxInner,
+                                   const nc5f_multislot_gdp_desc *desc,
+                                   const float                   *conv_out_BxC,
+                                   const uint16_t                *alpha_BxH,
+                                   const uint16_t                *beta_Bx3H,
+                                   const uint16_t                *gate_BxInner,
+                                   const float                   *ssm_a_H,
+                                   const float                   *ssm_dt_bias_H,
+                                   const float                   *ssm_norm_Inner,
+                                   float                          decay_min,
+                                   float                          rms_eps,
+                                   void                          *stream);
+
 /* MTP blk.52 helpers */
 bool nc5f_rocm_mtp_concat_enorm_hnorm_bf16(uint16_t       *out_2H_bf16,
                                            const uint16_t *token_embd_bf16,

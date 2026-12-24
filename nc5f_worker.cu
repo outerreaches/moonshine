@@ -193,9 +193,17 @@ struct PendingMiss {
     bool     launched;
 };
 
+struct GdpLane {
+    int32_t bound_slot = -1; /* -1 = unbound, else slot_id [0..num_kv_slots-1] */
+    float  *conv_state[NC5F_GDP_LAYER_COUNT]{};
+    float  *ssm_state[NC5F_GDP_LAYER_COUNT]{};
+    float  *mtp_pending_h_f32 = nullptr;
+};
+
 struct SessionSlot {
     uint32_t              slot_id = 0u;
     nc5f_slot_state       state = NC5F_SLOT_EMPTY;
+    int32_t               gdp_lane = -1; /* >=0 if live GDP state is resident in w->gdp_lanes[gdp_lane] */
     uint64_t              last_used_seq = 0u;
     uint32_t              seq_pos = 0u;
     uint32_t              mtp_kv_pos = 0u;
@@ -735,17 +743,19 @@ struct nc5f_worker {
     /* Optional BF16 [kMaxChunk, H] scratch for multimodal vision embedding overrides. */
     uint16_t *vision_chunk_embd_bf16 = nullptr;
 
-    /* Multi-slot paged DSA KV pool + per-slot session state + host-RAM GDP parking. */
+    /* Multi-slot paged DSA KV pool + per-slot session state + host-RAM GDP parking + GPU GDP lanes. */
     bool                     gdp_host_park = false;
     uint32_t                 kv_pool_pages = 0u;
     uint32_t                 kv_pool_capacity = 0u;
     uint32_t                 num_kv_slots = 1u;
+    uint32_t                 max_batch = 1u;
     uint32_t                 active_slot_id = 0u;
     uint32_t                 protect_min_tokens = 2048u;
     uint64_t                 slot_use_seq = 0u;
     uint64_t                 slot_evictions = 0u;
     nc5f_kv_pool             kv_pool{};
     std::vector<SessionSlot> slots;
+    GdpLane                  gdp_lanes[kMaxBatch]{};
     uint32_t *prefill_tids_h = nullptr;
     uint32_t *prefill_tids_d = nullptr;
     uint32_t *prefill_tok_idx_h = nullptr;
@@ -821,8 +831,34 @@ static void free_gdp_blob(const nc5f_worker *w, uint8_t *&blob)
     blob = nullptr;
 }
 
-static bool save_gpu_gdp_to_blob(nc5f_worker *w, uint8_t **blob_ptr, char *error, size_t error_size)
+enum LaneLoadMode : uint8_t {
+    LANE_LOAD_RESTORE = 0,
+    LANE_LOAD_ZERO,
+    LANE_LOAD_UNINIT,
+};
+
+static inline void sync_active_slot_meta(nc5f_worker *w)
 {
+    if (!w || w->slots.empty()) return;
+    SessionSlot &sl = w->slots[w->active_slot_id];
+    sl.seq_pos = w->seq_pos;
+    sl.mtp_kv_pos = w->mtp.kv_pos;
+}
+
+static inline void bind_active_pointers_to_lane(nc5f_worker *w, uint32_t lane)
+{
+    for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
+        w->gdp_conv_state[i] = w->gdp_lanes[lane].conv_state[i];
+        w->gdp_ssm_state[i]  = w->gdp_lanes[lane].ssm_state[i];
+    }
+    if (w->mtp.loaded) {
+        w->mtp.pending_h_f32 = w->gdp_lanes[lane].mtp_pending_h_f32;
+    }
+}
+
+static bool save_gdp_lane_to_blob(nc5f_worker *w, uint32_t lane, uint8_t **blob_ptr, char *error, size_t error_size)
+{
+    const GdpLane &gl = w->gdp_lanes[lane];
     const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
     const size_t ssm_bytes  = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
     const size_t total = gdp_blob_total_bytes();
@@ -840,19 +876,19 @@ static bool save_gpu_gdp_to_blob(nc5f_worker *w, uint8_t **blob_ptr, char *error
     const hipMemcpyKind kind = w->gdp_host_park ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice;
     size_t off = 0u;
     for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
-        if (hipMemcpyAsync(*blob_ptr + off, w->gdp_conv_state[i], conv_bytes, kind, w->stream) != hipSuccess) {
+        if (hipMemcpyAsync(*blob_ptr + off, gl.conv_state[i], conv_bytes, kind, w->stream) != hipSuccess) {
             set_err(error, error_size, "GDP conv save copy failed L%u", i);
             return false;
         }
         off += conv_bytes;
-        if (hipMemcpyAsync(*blob_ptr + off, w->gdp_ssm_state[i], ssm_bytes, kind, w->stream) != hipSuccess) {
+        if (hipMemcpyAsync(*blob_ptr + off, gl.ssm_state[i], ssm_bytes, kind, w->stream) != hipSuccess) {
             set_err(error, error_size, "GDP ssm save copy failed L%u", i);
             return false;
         }
         off += ssm_bytes;
     }
-    if (w->mtp.loaded) {
-        if (hipMemcpyAsync(*blob_ptr + off, w->mtp.pending_h_f32,
+    if (w->mtp.loaded && gl.mtp_pending_h_f32) {
+        if (hipMemcpyAsync(*blob_ptr + off, gl.mtp_pending_h_f32,
                            NC5F_HIDDEN_SIZE * sizeof(float), kind, w->stream) != hipSuccess) {
             set_err(error, error_size, "MTP pending_h save copy failed");
             return false;
@@ -865,27 +901,28 @@ static bool save_gpu_gdp_to_blob(nc5f_worker *w, uint8_t **blob_ptr, char *error
     return true;
 }
 
-static bool restore_blob_to_gpu_gdp(nc5f_worker *w, const uint8_t *blob, char *error, size_t error_size)
+static bool restore_blob_to_gdp_lane(nc5f_worker *w, uint32_t lane, const uint8_t *blob, char *error, size_t error_size)
 {
     if (!blob) { set_err(error, error_size, "null GDP blob"); return false; }
+    const GdpLane &gl = w->gdp_lanes[lane];
     const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
     const size_t ssm_bytes  = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
     const hipMemcpyKind kind = w->gdp_host_park ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice;
     size_t off = 0u;
     for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
-        if (hipMemcpyAsync(w->gdp_conv_state[i], blob + off, conv_bytes, kind, w->stream) != hipSuccess) {
+        if (hipMemcpyAsync(gl.conv_state[i], blob + off, conv_bytes, kind, w->stream) != hipSuccess) {
             set_err(error, error_size, "GDP conv restore copy failed L%u", i);
             return false;
         }
         off += conv_bytes;
-        if (hipMemcpyAsync(w->gdp_ssm_state[i], blob + off, ssm_bytes, kind, w->stream) != hipSuccess) {
+        if (hipMemcpyAsync(gl.ssm_state[i], blob + off, ssm_bytes, kind, w->stream) != hipSuccess) {
             set_err(error, error_size, "GDP ssm restore copy failed L%u", i);
             return false;
         }
         off += ssm_bytes;
     }
-    if (w->mtp.loaded) {
-        if (hipMemcpyAsync(w->mtp.pending_h_f32, blob + off,
+    if (w->mtp.loaded && gl.mtp_pending_h_f32) {
+        if (hipMemcpyAsync(gl.mtp_pending_h_f32, blob + off,
                            NC5F_HIDDEN_SIZE * sizeof(float), kind, w->stream) != hipSuccess) {
             set_err(error, error_size, "MTP pending_h restore copy failed");
             return false;
@@ -898,11 +935,12 @@ static bool restore_blob_to_gpu_gdp(nc5f_worker *w, const uint8_t *blob, char *e
     return true;
 }
 
-static bool zero_gpu_gdp_state(nc5f_worker *w, char *error, size_t error_size)
+static bool zero_gdp_lane(nc5f_worker *w, uint32_t lane, char *error, size_t error_size)
 {
+    const GdpLane &gl = w->gdp_lanes[lane];
     for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
-        if (hipMemsetAsync(w->gdp_conv_state[i], 0, 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float), w->stream) != hipSuccess ||
-            hipMemsetAsync(w->gdp_ssm_state[i], 0, NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float), w->stream) != hipSuccess) {
+        if (hipMemsetAsync(gl.conv_state[i], 0, 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float), w->stream) != hipSuccess ||
+            hipMemsetAsync(gl.ssm_state[i], 0, NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float), w->stream) != hipSuccess) {
             set_err(error, error_size, "GDP state memset failed");
             return false;
         }
@@ -911,6 +949,128 @@ static bool zero_gpu_gdp_state(nc5f_worker *w, char *error, size_t error_size)
         set_err(error, error_size, "GDP zero sync failed");
         return false;
     }
+    return true;
+}
+
+static bool save_gpu_gdp_to_blob(nc5f_worker *w, uint8_t **blob_ptr, char *error, size_t error_size)
+{
+    const int32_t lane = w->slots[w->active_slot_id].gdp_lane;
+    if (lane < 0) { set_err(error, error_size, "active slot %u not bound to GDP lane", w->active_slot_id); return false; }
+    return save_gdp_lane_to_blob(w, static_cast<uint32_t>(lane), blob_ptr, error, error_size);
+}
+
+static bool restore_blob_to_gpu_gdp(nc5f_worker *w, const uint8_t *blob, char *error, size_t error_size)
+{
+    const int32_t lane = w->slots[w->active_slot_id].gdp_lane;
+    if (lane < 0) { set_err(error, error_size, "active slot %u not bound to GDP lane", w->active_slot_id); return false; }
+    return restore_blob_to_gdp_lane(w, static_cast<uint32_t>(lane), blob, error, error_size);
+}
+
+static bool zero_gpu_gdp_state(nc5f_worker *w, char *error, size_t error_size)
+{
+    const int32_t lane = w->slots[w->active_slot_id].gdp_lane;
+    if (lane < 0) { set_err(error, error_size, "active slot %u not bound to GDP lane", w->active_slot_id); return false; }
+    return zero_gdp_lane(w, static_cast<uint32_t>(lane), error, error_size);
+}
+
+static bool park_gdp_lane(nc5f_worker *w, uint32_t lane, bool save_if_nonempty, char *error, size_t error_size)
+{
+    GdpLane &gl = w->gdp_lanes[lane];
+    if (gl.bound_slot < 0) return true;
+    const uint32_t sid = static_cast<uint32_t>(gl.bound_slot);
+    SessionSlot &sl = w->slots[sid];
+    if (sid == w->active_slot_id) sync_active_slot_meta(w);
+    if (save_if_nonempty && sl.seq_pos > 0u) {
+        if (!save_gdp_lane_to_blob(w, lane, &sl.live_gdp_blob, error, error_size)) return false;
+        sl.gdp_blob_valid = true;
+    } else if (!save_if_nonempty || sl.seq_pos == 0u) {
+        sl.gdp_blob_valid = false;
+    }
+    sl.gdp_lane = -1;
+    gl.bound_slot = -1;
+    return true;
+}
+
+static bool ensure_slot_in_gdp_lane(nc5f_worker  *w,
+                                    uint32_t      slot_id,
+                                    uint32_t      pinned_lane_mask,
+                                    LaneLoadMode  mode,
+                                    uint32_t     *out_lane,
+                                    char         *error,
+                                    size_t        error_size)
+{
+    SessionSlot &sl = w->slots[slot_id];
+    if (sl.gdp_lane >= 0) {
+        const uint32_t lane = static_cast<uint32_t>(sl.gdp_lane);
+        if (mode == LANE_LOAD_ZERO) {
+            if (!zero_gdp_lane(w, lane, error, error_size)) return false;
+        }
+        *out_lane = lane;
+        return true;
+    }
+
+    int32_t chosen = -1;
+    /* 1. Prefer an unbound lane. */
+    for (uint32_t l = 0u; l < w->max_batch; ++l) {
+        if ((pinned_lane_mask & (1u << l)) != 0u) continue;
+        if (w->gdp_lanes[l].bound_slot < 0) { chosen = static_cast<int32_t>(l); break; }
+    }
+    /* 2. Prefer a lane holding an EMPTY slot. */
+    if (chosen < 0) {
+        for (uint32_t l = 0u; l < w->max_batch; ++l) {
+            if ((pinned_lane_mask & (1u << l)) != 0u) continue;
+            const SessionSlot &occ = w->slots[static_cast<uint32_t>(w->gdp_lanes[l].bound_slot)];
+            if (occ.state == NC5F_SLOT_EMPTY || occ.seq_pos == 0u) {
+                chosen = static_cast<int32_t>(l);
+                break;
+            }
+        }
+    }
+    /* 3. Prefer a lane holding a PARKED slot (oldest first). */
+    if (chosen < 0) {
+        for (uint32_t l = 0u; l < w->max_batch; ++l) {
+            if ((pinned_lane_mask & (1u << l)) != 0u) continue;
+            const SessionSlot &occ = w->slots[static_cast<uint32_t>(w->gdp_lanes[l].bound_slot)];
+            if (occ.state != NC5F_SLOT_PARKED) continue;
+            if (chosen < 0 ||
+                occ.last_used_seq < w->slots[static_cast<uint32_t>(w->gdp_lanes[chosen].bound_slot)].last_used_seq) {
+                chosen = static_cast<int32_t>(l);
+            }
+        }
+    }
+    /* 4. Otherwise pick the oldest non-pinned lane (e.g. paused prefill). */
+    if (chosen < 0) {
+        for (uint32_t l = 0u; l < w->max_batch; ++l) {
+            if ((pinned_lane_mask & (1u << l)) != 0u) continue;
+            const SessionSlot &occ = w->slots[static_cast<uint32_t>(w->gdp_lanes[l].bound_slot)];
+            if (chosen < 0 ||
+                occ.last_used_seq < w->slots[static_cast<uint32_t>(w->gdp_lanes[chosen].bound_slot)].last_used_seq) {
+                chosen = static_cast<int32_t>(l);
+            }
+        }
+    }
+    if (chosen < 0) {
+        set_err(error, error_size, "no unpinned GDP lane available (max_batch=%u, mask=0x%x)",
+                w->max_batch, pinned_lane_mask);
+        return false;
+    }
+
+    const uint32_t lane = static_cast<uint32_t>(chosen);
+    if (!park_gdp_lane(w, lane, true, error, error_size)) return false;
+
+    if (mode == LANE_LOAD_ZERO || (mode == LANE_LOAD_RESTORE && sl.seq_pos == 0u)) {
+        if (!zero_gdp_lane(w, lane, error, error_size)) return false;
+    } else if (mode == LANE_LOAD_RESTORE) {
+        if (!sl.gdp_blob_valid || !sl.live_gdp_blob) {
+            set_err(error, error_size, "slot %u has seq_pos=%u but missing parked GDP blob", slot_id, sl.seq_pos);
+            return false;
+        }
+        if (!restore_blob_to_gdp_lane(w, lane, sl.live_gdp_blob, error, error_size)) return false;
+    }
+
+    w->gdp_lanes[lane].bound_slot = static_cast<int32_t>(slot_id);
+    sl.gdp_lane = static_cast<int32_t>(lane);
+    *out_lane = lane;
     return true;
 }
 
@@ -929,6 +1089,10 @@ static void clear_session_slot_meta(nc5f_worker *w, uint32_t slot_id, bool free_
     sl.gdp_blob_valid = false;
     sl.prefix_snap_valid = false;
     sl.prefix_snap_tokens.clear();
+    if (sl.gdp_lane >= 0 && slot_id != w->active_slot_id) {
+        w->gdp_lanes[sl.gdp_lane].bound_slot = -1;
+        sl.gdp_lane = -1;
+    }
     if (free_blobs) {
         free_gdp_blob(w, sl.live_gdp_blob);
         free_gdp_blob(w, sl.prefix_snap_blob);
@@ -984,23 +1148,28 @@ static void build_slot_infos(const nc5f_worker *w,
     }
 }
 
-static bool ensure_active_slot_pages(nc5f_worker *w, uint32_t need_tokens, char *error, size_t error_size)
+static bool ensure_slot_pages_for(nc5f_worker *w,
+                                  uint32_t     slot_id,
+                                  uint32_t     need_tokens,
+                                  uint64_t     extra_exclude_mask,
+                                  char        *error,
+                                  size_t       error_size)
 {
     if (need_tokens > w->max_context) {
         set_err(error, error_size, "need_tokens=%u exceeds max_context=%u", need_tokens, w->max_context);
         return false;
     }
-    SessionSlot &sl = active_slot(w);
+    SessionSlot &sl = w->slots[slot_id];
     const uint32_t need_pages = nc5f_kv_pages_for_tokens(need_tokens);
     if (need_pages <= sl.pages_held) return true;
 
     const uint32_t old_pages = sl.pages_held;
     const uint32_t delta = need_pages - old_pages;
     if (delta > nc5f_kv_pool_free_pages(&w->kv_pool)) {
-        /* Evict lowest-priority PARKED slots (excluding active slot) until enough pages are free. */
+        /* Evict lowest-priority PARKED slots (excluding protected slots) until enough pages are free. */
         nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
         build_slot_infos(w, nullptr, 0u, false, infos, nullptr);
-        uint64_t excl = UINT64_C(1) << w->active_slot_id;
+        uint64_t excl = extra_exclude_mask | (UINT64_C(1) << slot_id);
         while (delta > nc5f_kv_pool_free_pages(&w->kv_pool)) {
             const int32_t vic = nc5f_slot_pick_victim(infos, w->num_kv_slots, w->slot_use_seq + 1u,
                                                       w->protect_min_tokens, excl);
@@ -1011,6 +1180,11 @@ static bool ensure_active_slot_pages(nc5f_worker *w, uint32_t need_tokens, char 
                 return false;
             }
             excl |= (UINT64_C(1) << static_cast<uint32_t>(vic));
+            if (static_cast<uint32_t>(vic) == w->active_slot_id) {
+                w->seq_pos = 0u;
+                w->mtp.kv_pos = 0u;
+                w->last_batch_B = 0u;
+            }
             clear_session_slot_meta(w, static_cast<uint32_t>(vic), true);
             w->slot_evictions++;
             infos[vic].state = NC5F_SLOT_EMPTY;
@@ -1030,6 +1204,11 @@ static bool ensure_active_slot_pages(nc5f_worker *w, uint32_t need_tokens, char 
         return false;
     }
     return true;
+}
+
+static bool ensure_active_slot_pages(nc5f_worker *w, uint32_t need_tokens, char *error, size_t error_size)
+{
+    return ensure_slot_pages_for(w, w->active_slot_id, need_tokens, 0u, error, error_size);
 }
 
 static void truncate_active_slot_pages(nc5f_worker *w, uint32_t keep_tokens)
@@ -1143,6 +1322,7 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
     free_static_mat(w->output_head);
     if (w->mtp_head_q4_pk) (void)hipFree(w->mtp_head_q4_pk);
     if (w->mtp_head_q4_sc) (void)hipFree(w->mtp_head_q4_sc);
+    if (w->gdp_lanes[0].mtp_pending_h_f32) w->mtp.pending_h_f32 = nullptr; /* owned by gdp_lanes */
     free_mtp_layer(w->mtp);
 
     for (uint32_t l = 0u; l < NC5F_LAYER_COUNT; ++l) {
@@ -1186,9 +1366,14 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
         free_static_mat(lw.ffn_down_shexp);
     }
 
+    for (uint32_t lane = 0u; lane < kMaxBatch; ++lane) {
+        for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
+            if (w->gdp_lanes[lane].conv_state[i]) (void)hipFree(w->gdp_lanes[lane].conv_state[i]);
+            if (w->gdp_lanes[lane].ssm_state[i]) (void)hipFree(w->gdp_lanes[lane].ssm_state[i]);
+        }
+        if (w->gdp_lanes[lane].mtp_pending_h_f32) (void)hipFree(w->gdp_lanes[lane].mtp_pending_h_f32);
+    }
     for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
-        if (w->gdp_conv_state[i]) (void)hipFree(w->gdp_conv_state[i]);
-        if (w->gdp_ssm_state[i]) (void)hipFree(w->gdp_ssm_state[i]);
         for (uint32_t s = 0u; s < kMaxBatch - 1u; ++s) {
             if (w->gdp_conv_snap[s][i]) (void)hipFree(w->gdp_conv_snap[s][i]);
             if (w->gdp_ssm_snap[s][i]) (void)hipFree(w->gdp_ssm_snap[s][i]);
@@ -1261,6 +1446,9 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
     w->kv_pool_capacity = w->kv_pool_pages * NC5F_KV_PAGE_SIZE;
     w->num_kv_slots = (cfg->kv_slots == 0u) ? 1u : cfg->kv_slots;
     if (w->num_kv_slots > NC5F_SCHED_MAX_SLOTS) w->num_kv_slots = NC5F_SCHED_MAX_SLOTS;
+    w->max_batch = (cfg->max_batch == 0u) ? 1u : cfg->max_batch;
+    if (w->max_batch > kMaxBatch) w->max_batch = kMaxBatch;
+    if (w->max_batch > w->num_kv_slots) w->max_batch = w->num_kv_slots;
     w->gdp_host_park = cfg->gdp_host_park;
     w->protect_min_tokens = (cfg->protect_min_tokens == 0u) ? 2048u : cfg->protect_min_tokens;
     w->active_slot_id = 0u;
@@ -1579,14 +1767,28 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
 
     const size_t conv_bytes = 3u * NC5F_GDP_CONV_CHANNELS * sizeof(float);
     const size_t ssm_bytes = NC5F_GDP_HEAD_COUNT * NC5F_GDP_V_HEAD_DIM * NC5F_GDP_STATE_SIZE * sizeof(float);
-    for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
-        if (hipMalloc(&w->gdp_conv_state[i], conv_bytes) != hipSuccess ||
-            hipMalloc(&w->gdp_ssm_state[i], ssm_bytes) != hipSuccess) {
-            set_err(error, error_size, "GDP state alloc failed");
-            nc5f_worker_destroy(w);
-            return false;
+    for (uint32_t lane = 0u; lane < w->max_batch; ++lane) {
+        w->gdp_lanes[lane].bound_slot = -1;
+        for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
+            if (hipMalloc(&w->gdp_lanes[lane].conv_state[i], conv_bytes) != hipSuccess ||
+                hipMalloc(&w->gdp_lanes[lane].ssm_state[i], ssm_bytes) != hipSuccess) {
+                set_err(error, error_size, "GDP lane %u state alloc failed", lane);
+                nc5f_worker_destroy(w);
+                return false;
+            }
         }
-        if (w->has_snapshots) {
+        if (w->mtp.loaded) {
+            if (lane == 0u) {
+                w->gdp_lanes[0].mtp_pending_h_f32 = w->mtp.pending_h_f32;
+            } else if (hipMalloc(&w->gdp_lanes[lane].mtp_pending_h_f32, NC5F_HIDDEN_SIZE * sizeof(float)) != hipSuccess) {
+                set_err(error, error_size, "MTP lane %u pending_h alloc failed", lane);
+                nc5f_worker_destroy(w);
+                return false;
+            }
+        }
+    }
+    if (w->has_snapshots) {
+        for (uint32_t i = 0u; i < NC5F_GDP_LAYER_COUNT; ++i) {
             for (uint32_t s = 0u; s < kMaxBatch - 1u; ++s) {
                 if (hipMalloc(&w->gdp_conv_snap[s][i], conv_bytes) != hipSuccess ||
                     hipMalloc(&w->gdp_ssm_snap[s][i], ssm_bytes) != hipSuccess) {
@@ -1607,6 +1809,7 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         SessionSlot &sl = w->slots[s];
         sl.slot_id = s;
         sl.state = NC5F_SLOT_EMPTY;
+        sl.gdp_lane = -1;
         sl.block_table_h.assign(w->kv_pool_pages, -1);
         if (hipMalloc(&sl.block_table_d, static_cast<size_t>(w->kv_pool_pages) * sizeof(int32_t)) != hipSuccess) {
             set_err(error, error_size, "slot %u block_table alloc failed", s);
@@ -1614,6 +1817,9 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
             return false;
         }
     }
+    w->gdp_lanes[0].bound_slot = 0;
+    w->slots[0].gdp_lane = 0;
+    bind_active_pointers_to_lane(w, 0u);
     for (uint32_t i = 0u; i < NC5F_DSA_LAYER_COUNT; ++i) {
         if (hipMalloc(&w->dsa_k_cache[i], (size_t)w->kv_pool_capacity * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) != hipSuccess ||
             hipMalloc(&w->dsa_v_cache[i], (size_t)w->kv_pool_capacity * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) != hipSuccess ||
@@ -1883,6 +2089,132 @@ static bool run_attention_block_batch(nc5f_worker *w,
 
     if (!hc_write_dispatch(w->streams_f32, lw.hc_attn_mix, lw.hc_attn_write, w->attn_out_bf16, B, s)) {
         set_err(error, error_size, "attn hc_write failed L%u", layer);
+        return false;
+    }
+    return true;
+}
+
+static bool run_attention_block_multislot(nc5f_worker                   *w,
+                                          uint32_t                       layer,
+                                          uint32_t                       B,
+                                          const uint32_t                *lanes,
+                                          const nc5f_multislot_dsa_desc *dsa_desc,
+                                          bool                           any_need_indexer,
+                                          char                          *error,
+                                          size_t                         error_size)
+{
+    const LayerWeights &lw = w->layers[layer];
+    hipStream_t s = w->stream;
+
+    if (!hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_attn_read, lw.attn_norm, B, s)) {
+        set_err(error, error_size, "multislot attn hc_read_rmsnorm failed L%u", layer);
+        return false;
+    }
+
+    if (nc5f_layer_is_gdp(layer)) {
+        const int32_t gi = nc5f_layer_gdp_index(layer);
+        bool proj_ok = false;
+        if (lw.attn_q.is_q8 && lw.attn_k.is_q8 && lw.attn_v.is_q8 &&
+            lw.attn_gate.is_q8 && lw.ssm_alpha.is_q8 && lw.ssm_beta.is_q8) {
+            nc5f_gdp6_q8_desc g6{};
+            g6.q8[0] = static_cast<const int8_t *>(lw.attn_q.data);     g6.scales[0] = lw.attn_q.scales;     g6.out[0] = w->gdp_q;     g6.rows[0] = lw.attn_q.rows;
+            g6.q8[1] = static_cast<const int8_t *>(lw.attn_k.data);     g6.scales[1] = lw.attn_k.scales;     g6.out[1] = w->gdp_k;     g6.rows[1] = lw.attn_k.rows;
+            g6.q8[2] = static_cast<const int8_t *>(lw.attn_v.data);     g6.scales[2] = lw.attn_v.scales;     g6.out[2] = w->gdp_v;     g6.rows[2] = lw.attn_v.rows;
+            g6.q8[3] = static_cast<const int8_t *>(lw.attn_gate.data);  g6.scales[3] = lw.attn_gate.scales;  g6.out[3] = w->gdp_gate;  g6.rows[3] = lw.attn_gate.rows;
+            g6.q8[4] = static_cast<const int8_t *>(lw.ssm_alpha.data);  g6.scales[4] = lw.ssm_alpha.scales;  g6.out[4] = w->gdp_alpha; g6.rows[4] = lw.ssm_alpha.rows;
+            g6.q8[5] = static_cast<const int8_t *>(lw.ssm_beta.data);   g6.scales[5] = lw.ssm_beta.scales;   g6.out[5] = w->gdp_beta;  g6.rows[5] = lw.ssm_beta.rows;
+            proj_ok = nc5f_rocm_q8_128_gemm_gdp6_bf16(&g6, w->x_bf16, B, NC5F_HIDDEN_SIZE, s);
+        } else {
+            proj_ok = static_gemm_bf16(lw.attn_q, w->gdp_q, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.attn_k, w->gdp_k, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.attn_v, w->gdp_v, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.attn_gate, w->gdp_gate, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.ssm_alpha, w->gdp_alpha, w->x_bf16, B, s) &&
+                      static_gemm_bf16(lw.ssm_beta, w->gdp_beta, w->x_bf16, B, s);
+        }
+        if (!proj_ok) {
+            set_err(error, error_size, "multislot GDP projections failed L%u", layer);
+            return false;
+        }
+        nc5f_multislot_gdp_desc gd{};
+        gd.B = B;
+        for (uint32_t b = 0u; b < B; ++b) {
+            gd.conv_state[b] = w->gdp_lanes[lanes[b]].conv_state[gi];
+            gd.ssm_state[b]  = w->gdp_lanes[lanes[b]].ssm_state[gi];
+        }
+        if (!nc5f_rocm_gdp_conv1d_silu_multislot(w->gdp_conv_out, &gd,
+                                                 w->gdp_q, w->gdp_k, w->gdp_v,
+                                                 lw.ssm_conv1d, s) ||
+            !nc5f_rocm_gdp_delta_multislot(w->gdp_out, &gd,
+                                           w->gdp_conv_out, w->gdp_alpha, w->gdp_beta, w->gdp_gate,
+                                           lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                                           NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s)) {
+            set_err(error, error_size, "multislot GDP recurrence failed L%u B=%u", layer, B);
+            return false;
+        }
+        if (!static_gemm_bf16(lw.attn_output, w->attn_out_bf16, w->gdp_out, B, s)) {
+            set_err(error, error_size, "multislot GDP attn_output failed L%u", layer);
+            return false;
+        }
+    } else {
+        const int32_t di = nc5f_layer_dsa_index(layer);
+        if (!static_gemm_bf16(lw.attn_q, w->dsa_q, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.attn_k, w->dsa_k, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.attn_v, w->dsa_v, w->x_bf16, B, s) ||
+            !static_gemm_bf16(lw.indexer_k, w->dsa_idx_k_raw, w->x_bf16, B, s)) {
+            set_err(error, error_size, "multislot DSA proj failed L%u", layer);
+            return false;
+        }
+        if (any_need_indexer) {
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (!nc5f_rocm_layernorm_bf16_to_bf16(
+                        w->dsa_q_ln + static_cast<uint64_t>(b) * NC5F_HIDDEN_SIZE,
+                        w->x_bf16 + static_cast<uint64_t>(b) * NC5F_HIDDEN_SIZE,
+                        lw.indexer_q_norm_w, lw.indexer_q_norm_b,
+                        NC5F_HIDDEN_SIZE, NC5F_LAYER_NORM_EPS, s)) {
+                    set_err(error, error_size, "multislot DSA indexer layernorm failed L%u", layer);
+                    return false;
+                }
+            }
+            if (!static_gemm_bf16(lw.indexer_q_b, w->dsa_idx_q, w->dsa_q_ln, B, s) ||
+                !f32_gemm_bf16_in(w->dsa_idx_w, lw.indexer_proj, w->x_bf16, B,
+                                  NC5F_DSA_INDEXER_HEADS, NC5F_HIDDEN_SIZE, s)) {
+                set_err(error, error_size, "multislot DSA indexer proj failed L%u", layer);
+                return false;
+            }
+        }
+        if (!nc5f_rocm_dsa_kv_append_multislot(w->dsa_k_cache[di], w->dsa_v_cache[di], w->dsa_idx_k[di],
+                                               w->dsa_k, w->dsa_v, w->dsa_idx_k_raw,
+                                               lw.indexer_k_norm_w, lw.indexer_k_norm_b,
+                                               NC5F_LAYER_NORM_EPS, dsa_desc, s)) {
+            set_err(error, error_size, "multislot DSA kv_append failed L%u", layer);
+            return false;
+        }
+        if (any_need_indexer) {
+            if (!nc5f_rocm_dsa_indexer_top_k_multislot(
+                    w->dsa_topk_idx, w->dsa_idx_scores, w->max_context,
+                    w->dsa_idx_q, w->dsa_idx_k[di], w->dsa_idx_w,
+                    NC5F_DSA_INDEXER_TOP_K, dsa_desc, s)) {
+                set_err(error, error_size, "multislot DSA indexer top_k failed L%u", layer);
+                return false;
+            }
+        }
+        if (!nc5f_rocm_dsa_mqa_decode_multislot_bf16(
+                w->dsa_attn_val, w->dsa_splitk_buf, w->dsa_q,
+                w->dsa_k_cache[di], w->dsa_v_cache[di],
+                any_need_indexer ? w->dsa_topk_idx : nullptr,
+                NC5F_DSA_INDEXER_TOP_K, dsa_desc, s)) {
+            set_err(error, error_size, "multislot DSA MQA decode failed L%u", layer);
+            return false;
+        }
+        if (!static_gemm_bf16(lw.attn_output, w->attn_out_bf16, w->dsa_attn_val, B, s)) {
+            set_err(error, error_size, "multislot DSA attn_output failed L%u", layer);
+            return false;
+        }
+    }
+
+    if (!hc_write_dispatch(w->streams_f32, lw.hc_attn_mix, lw.hc_attn_write, w->attn_out_bf16, B, s)) {
+        set_err(error, error_size, "multislot attn hc_write failed L%u", layer);
         return false;
     }
     return true;
@@ -2175,49 +2507,27 @@ static bool drain_miss_wave(nc5f_worker        *w,
     return true;
 }
 
-extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
-                                       const uint32_t  *token_ids,
-                                       uint32_t         B,
-                                       bool             compute_logits,
-                                       bool             save_snapshots,
-                                       uint32_t        *out_next_ids,
-                                       float           *out_next_logits,
-                                       float           *out_last_logits_f32_opt,
-                                       nc5f_step_stats *stats_out,
-                                       char            *error,
-                                       size_t           error_size)
+static bool run_trunk_batch_internal(nc5f_worker                   *w,
+                                     const uint32_t                *token_ids,
+                                     uint32_t                       B,
+                                     bool                           compute_logits,
+                                     bool                           save_snapshots,
+                                     const uint32_t                *multislot_lanes,
+                                     const nc5f_multislot_dsa_desc *multislot_dsa,
+                                     bool                           multislot_any_indexer,
+                                     uint32_t                      *out_next_ids,
+                                     float                         *out_next_logits,
+                                     float                         *out_logits_f32_opt,
+                                     bool                           copy_all_logits,
+                                     nc5f_step_stats               *stats_out,
+                                     char                          *error,
+                                     size_t                         error_size)
 {
-    if (!w || !token_ids || B == 0u || B > kMaxBatch) {
-        set_err(error, error_size, "invalid nc5f_worker_step_batch args (B=%u)", B);
-        return false;
-    }
-    if (w->seq_pos + B > w->max_context) {
-        set_err(error, error_size, "seq_pos=%u + B=%u exceeds max_context=%u", w->seq_pos, B, w->max_context);
-        return false;
-    }
-    if (!ensure_active_slot_pages(w, w->seq_pos + B, error, error_size)) {
-        return false;
-    }
-    if (save_snapshots && B > 1u && !w->has_snapshots) {
-        set_err(error, error_size, "rollback snapshots not allocated (enable_rollback or mtp_gguf_path required)");
-        return false;
-    }
-
-    for (uint32_t b = 0u; b < B; ++b) {
-        if (token_ids[b] >= NC5F_VOCAB_SIZE) {
-            set_err(error, error_size, "invalid token_id[%u]=%u", b, token_ids[b]);
-            return false;
-        }
-    }
-
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     nc5f_step_stats st{};
     hipStream_t s = w->stream;
 
-    /* Only zero MZG2 error slots for layers that actually have misses (skip 100 KB memset on all-hit steps). */
-
-    /* Stage T embedding rows from file-backed token_embd.weight directly into zero-copy mapped RAM. */
     auto stage_disk_rows = [&](const uint32_t *tids, uint32_t cnt) -> bool {
         const size_t row_bytes = static_cast<size_t>(NC5F_HIDDEN_SIZE) * sizeof(uint16_t);
         for (uint32_t b = 0u; b < cnt; ++b) {
@@ -2246,6 +2556,14 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
         }
     };
 
+    auto run_attn = [&](uint32_t layer) -> bool {
+        if (multislot_lanes && multislot_dsa) {
+            return run_attention_block_multislot(w, layer, B, multislot_lanes, multislot_dsa,
+                                                 multislot_any_indexer, error, error_size);
+        }
+        return run_attention_block_batch(w, layer, B, save_snapshots, error, error_size);
+    };
+
     if (w->disk_embed) {
         if (!stage_disk_rows(token_ids, B) ||
             !nc5f_rocm_embed_init_hc_from_embd(w->streams_f32, w->disk_embd_d, B, NC5F_HIDDEN_SIZE, s)) {
@@ -2270,13 +2588,13 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
         const auto attn_cat = nc5f_layer_is_gdp(l) ? nc5f_worker::PROF_ATTN_GDP : nc5f_worker::PROF_ATTN_DSA;
 
         if (nc5f_layer_is_no_ffn(l)) {
-            if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size)) return false;
+            if (!run_attn(l)) return false;
             prof_mark(attn_cat);
             continue;
         }
 
         if (nc5f_layer_is_dense_ffn(l)) {
-            if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size)) return false;
+            if (!run_attn(l)) return false;
             prof_mark(attn_cat);
             if (!hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
                 !static_gemm_bf16_relu2(lw.ffn_up, w->dense_inter_bf16, w->x_bf16, B, s) ||
@@ -2393,7 +2711,7 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
                 return false;
             }
             prof_mark(nc5f_worker::PROF_LATENT_DN);
-            if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size)) return false;
+            if (!run_attn(l)) return false;
             prof_mark(attn_cat);
             if (!hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
                 !static_gemm_bf16_relu2(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
@@ -2450,7 +2768,7 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
             if (!ergo_expert_cache_commit(w->cache, error, error_size)) return false;
         } else {
             /* NO-PREFETCH A/B BASELINE */
-            if (!run_attention_block_batch(w, l, B, save_snapshots, error, error_size) ||
+            if (!run_attn(l) ||
                 !hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
                 !static_gemm_bf16_relu2(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
                 !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, B, s) ||
@@ -2530,10 +2848,12 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
         w->last_logits_max = w->argmax_val_h[B - 1u];
         st.next_token_id = w->argmax_idx_h[B - 1u];
         st.next_token_logit = w->argmax_val_h[B - 1u];
-        if (out_last_logits_f32_opt) {
-            if (hipMemcpy(out_last_logits_f32_opt,
-                          w->logits_f32 + static_cast<uint64_t>(B - 1u) * NC5F_VOCAB_SIZE,
-                          NC5F_VOCAB_SIZE * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+        if (out_logits_f32_opt) {
+            const size_t copy_rows = copy_all_logits ? static_cast<size_t>(B) : 1u;
+            const size_t src_off = copy_all_logits ? 0u : (static_cast<size_t>(B - 1u) * NC5F_VOCAB_SIZE);
+            if (hipMemcpy(out_logits_f32_opt,
+                          w->logits_f32 + src_off,
+                          copy_rows * NC5F_VOCAB_SIZE * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
                 set_err(error, error_size, "logits D2H failed");
                 return false;
             }
@@ -2556,6 +2876,58 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
         }
     }
 
+    if (const char *pe = getenv("NC5F_PROFILE"); pe && pe[0] == '1') {
+        w->prof_enabled = true;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    st.total_ms = elapsed_ms(t0, t1);
+    if (stats_out) *stats_out = st;
+    return true;
+}
+
+extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
+                                       const uint32_t  *token_ids,
+                                       uint32_t         B,
+                                       bool             compute_logits,
+                                       bool             save_snapshots,
+                                       uint32_t        *out_next_ids,
+                                       float           *out_next_logits,
+                                       float           *out_last_logits_f32_opt,
+                                       nc5f_step_stats *stats_out,
+                                       char            *error,
+                                       size_t           error_size)
+{
+    if (!w || !token_ids || B == 0u || B > kMaxBatch) {
+        set_err(error, error_size, "invalid nc5f_worker_step_batch args (B=%u)", B);
+        return false;
+    }
+    if (w->seq_pos + B > w->max_context) {
+        set_err(error, error_size, "seq_pos=%u + B=%u exceeds max_context=%u", w->seq_pos, B, w->max_context);
+        return false;
+    }
+    if (!ensure_active_slot_pages(w, w->seq_pos + B, error, error_size)) {
+        return false;
+    }
+    if (save_snapshots && B > 1u && !w->has_snapshots) {
+        set_err(error, error_size, "rollback snapshots not allocated (enable_rollback or mtp_gguf_path required)");
+        return false;
+    }
+    for (uint32_t b = 0u; b < B; ++b) {
+        if (token_ids[b] >= NC5F_VOCAB_SIZE) {
+            set_err(error, error_size, "invalid token_id[%u]=%u", b, token_ids[b]);
+            return false;
+        }
+    }
+
+    if (!run_trunk_batch_internal(w, token_ids, B, compute_logits, save_snapshots,
+                                  nullptr, nullptr, false,
+                                  out_next_ids, out_next_logits,
+                                  out_last_logits_f32_opt, false,
+                                  stats_out, error, error_size)) {
+        return false;
+    }
+
     w->seq_pos += B;
     w->last_batch_B = B;
     SessionSlot &sl = active_slot(w);
@@ -2563,12 +2935,211 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
     if (!sl.live_has_vision) {
         for (uint32_t b = 0u; b < B; ++b) sl.live_tokens.push_back(token_ids[b]);
     }
-    if (const char *pe = getenv("NC5F_PROFILE"); pe && pe[0] == '1') {
-        w->prof_enabled = true;
+    return true;
+}
+
+static bool run_mtp_kv_only_multislot(nc5f_worker    *w,
+                                      const uint32_t *slot_ids,
+                                      const uint32_t *lanes,
+                                      const uint32_t *token_ids,
+                                      const uint32_t *pre_pos,
+                                      uint32_t        B,
+                                      char           *error,
+                                      size_t          error_size)
+{
+    MtpLayer &m = w->mtp;
+    hipStream_t s = w->stream;
+
+    uint32_t rows[kMaxBatch]{};
+    nc5f_multislot_dsa_desc mtp_dsa{};
+    uint32_t m_cnt = 0u;
+    for (uint32_t b = 0u; b < B; ++b) {
+        const SessionSlot &sl = w->slots[slot_ids[b]];
+        if (sl.mtp_kv_pos == pre_pos[b]) {
+            rows[m_cnt] = b;
+            mtp_dsa.block_table[m_cnt] = sl.block_table_d;
+            mtp_dsa.pos[m_cnt] = pre_pos[b];
+            m_cnt++;
+        }
+    }
+    if (m_cnt == 0u) return true;
+    mtp_dsa.B = m_cnt;
+
+    for (uint32_t j = 0u; j < m_cnt; ++j) {
+        const uint32_t b = rows[j];
+        const float *h_prev = (pre_pos[b] == 0u) ? nullptr : w->gdp_lanes[lanes[b]].mtp_pending_h_f32;
+        uint16_t *eh_dst = m.eh_bf16 + static_cast<uint64_t>(j) * 2u * NC5F_HIDDEN_SIZE;
+        bool cok = false;
+        if (w->disk_embed) {
+            const uint16_t *d_row = w->disk_embd_d + static_cast<uint64_t>(b) * NC5F_HIDDEN_SIZE;
+            cok = nc5f_rocm_mtp_concat_enorm_hnorm_from_embd(eh_dst, d_row, h_prev, nullptr,
+                                                             m.enorm, m.hnorm, 1u,
+                                                             NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
+        } else {
+            cok = nc5f_rocm_mtp_concat_enorm_hnorm_bf16(eh_dst, w->token_embd_bf16, token_ids[b],
+                                                        h_prev, m.enorm, m.hnorm,
+                                                        NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
+        }
+        if (!cok) {
+            set_err(error, error_size, "multislot MTP concat failed j=%u", j);
+            return false;
+        }
     }
 
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    st.total_ms = elapsed_ms(t0, t1);
+    if (!static_gemm_f32(m.eh_proj, m.x_f32, m.eh_bf16, m_cnt, s)) {
+        set_err(error, error_size, "multislot MTP eh_proj failed");
+        return false;
+    }
+    for (uint32_t j = 0u; j < m_cnt; ++j) {
+        if (!nc5f_rocm_rmsnorm_f32_dual(w->x_bf16 + static_cast<uint64_t>(j) * NC5F_HIDDEN_SIZE,
+                                        nullptr,
+                                        m.x_f32 + static_cast<uint64_t>(j) * NC5F_HIDDEN_SIZE,
+                                        m.attn_norm, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s)) {
+            set_err(error, error_size, "multislot MTP attn_norm failed j=%u", j);
+            return false;
+        }
+    }
+    if (!static_gemm_bf16(m.attn_k, w->dsa_k, w->x_bf16, m_cnt, s) ||
+        !static_gemm_bf16(m.attn_v, w->dsa_v, w->x_bf16, m_cnt, s) ||
+        !static_gemm_bf16(m.indexer_k, w->dsa_idx_k_raw, w->x_bf16, m_cnt, s) ||
+        !nc5f_rocm_dsa_kv_append_multislot(m.k_cache, m.v_cache, m.idx_k,
+                                           w->dsa_k, w->dsa_v, w->dsa_idx_k_raw,
+                                           m.indexer_k_norm_w, m.indexer_k_norm_b,
+                                           NC5F_LAYER_NORM_EPS, &mtp_dsa, s)) {
+        set_err(error, error_size, "multislot MTP KV append failed");
+        return false;
+    }
+    for (uint32_t j = 0u; j < m_cnt; ++j) {
+        const uint32_t b = rows[j];
+        if (hipMemcpyAsync(w->gdp_lanes[lanes[b]].mtp_pending_h_f32,
+                           w->h_final_f32 + static_cast<uint64_t>(b) * NC5F_HIDDEN_SIZE,
+                           NC5F_HIDDEN_SIZE * sizeof(float), hipMemcpyDeviceToDevice, s) != hipSuccess) {
+            set_err(error, error_size, "multislot MTP pending_h copy failed b=%u", b);
+            return false;
+        }
+    }
+    if (hipStreamSynchronize(s) != hipSuccess) {
+        set_err(error, error_size, "multislot MTP catch-up sync failed");
+        return false;
+    }
+    for (uint32_t j = 0u; j < m_cnt; ++j) {
+        const uint32_t b = rows[j];
+        w->slots[slot_ids[b]].mtp_kv_pos = pre_pos[b] + 1u;
+    }
+    return true;
+}
+
+extern "C" bool nc5f_worker_step_multislot(nc5f_worker     *w,
+                                           const uint32_t  *slot_ids,
+                                           const uint32_t  *token_ids,
+                                           uint32_t         B,
+                                           uint32_t        *out_next_ids,
+                                           float           *out_next_logits,
+                                           float           *out_all_logits_f32_opt,
+                                           nc5f_step_stats *stats_out,
+                                           char            *error,
+                                           size_t           error_size)
+{
+    if (!w || !slot_ids || !token_ids || B == 0u || B > w->max_batch || B > kMaxBatch) {
+        set_err(error, error_size, "invalid nc5f_worker_step_multislot args (B=%u max_batch=%u)",
+                B, w ? w->max_batch : 0u);
+        return false;
+    }
+    sync_active_slot_meta(w);
+
+    uint64_t batch_slot_mask = 0u;
+    uint32_t pre_pos[kMaxBatch]{};
+    for (uint32_t b = 0u; b < B; ++b) {
+        const uint32_t sid = slot_ids[b];
+        if (sid >= w->num_kv_slots) {
+            set_err(error, error_size, "invalid multislot slot_id[%u]=%u (num_kv_slots=%u)", b, sid, w->num_kv_slots);
+            return false;
+        }
+        if ((batch_slot_mask & (UINT64_C(1) << sid)) != 0u) {
+            set_err(error, error_size, "duplicate slot_id=%u in multislot batch", sid);
+            return false;
+        }
+        batch_slot_mask |= (UINT64_C(1) << sid);
+        if (token_ids[b] >= NC5F_VOCAB_SIZE) {
+            set_err(error, error_size, "invalid multislot token_id[%u]=%u", b, token_ids[b]);
+            return false;
+        }
+        pre_pos[b] = w->slots[sid].seq_pos;
+        if (pre_pos[b] + 1u > w->max_context) {
+            set_err(error, error_size, "slot %u seq_pos=%u + 1 exceeds max_context=%u",
+                    sid, pre_pos[b], w->max_context);
+            return false;
+        }
+    }
+
+    /* Pre-reserve physical KV pages for all B slots atomically before mutating any state. */
+    for (uint32_t b = 0u; b < B; ++b) {
+        if (!ensure_slot_pages_for(w, slot_ids[b], pre_pos[b] + 1u, batch_slot_mask, error, error_size)) {
+            return false;
+        }
+    }
+
+    /* Bind all B slots to distinct GPU GDP lanes without evicting any batch peer. */
+    uint32_t pinned_lanes = 0u;
+    for (uint32_t b = 0u; b < B; ++b) {
+        const int32_t cur_lane = w->slots[slot_ids[b]].gdp_lane;
+        if (cur_lane >= 0) pinned_lanes |= (1u << static_cast<uint32_t>(cur_lane));
+    }
+    uint32_t lanes[kMaxBatch]{};
+    for (uint32_t b = 0u; b < B; ++b) {
+        if (!ensure_slot_in_gdp_lane(w, slot_ids[b], pinned_lanes, LANE_LOAD_RESTORE, &lanes[b], error, error_size)) {
+            return false;
+        }
+        pinned_lanes |= (1u << lanes[b]);
+    }
+
+    /* Keep active_slot_id invariant aligned with slot_ids[0] / lanes[0]. */
+    w->active_slot_id = slot_ids[0];
+    bind_active_pointers_to_lane(w, lanes[0]);
+    w->seq_pos = w->slots[slot_ids[0]].seq_pos;
+    w->mtp.kv_pos = w->slots[slot_ids[0]].mtp_kv_pos;
+    w->last_batch_B = 0u;
+    memset(w->stage_ev_armed, 0, sizeof w->stage_ev_armed);
+
+    nc5f_multislot_dsa_desc dsa_desc{};
+    dsa_desc.B = B;
+    bool any_need_indexer = false;
+    for (uint32_t b = 0u; b < B; ++b) {
+        dsa_desc.block_table[b] = w->slots[slot_ids[b]].block_table_d;
+        dsa_desc.pos[b] = pre_pos[b];
+        if (pre_pos[b] + 1u > NC5F_DSA_INDEXER_TOP_K) any_need_indexer = true;
+    }
+
+    struct timespec mt0, mt1;
+    clock_gettime(CLOCK_MONOTONIC, &mt0);
+    nc5f_step_stats st{};
+    if (!run_trunk_batch_internal(w, token_ids, B, true, false,
+                                  lanes, &dsa_desc, any_need_indexer,
+                                  out_next_ids, out_next_logits,
+                                  out_all_logits_f32_opt, true,
+                                  &st, error, error_size)) {
+        return false;
+    }
+
+    if (w->mtp.loaded) {
+        if (!run_mtp_kv_only_multislot(w, slot_ids, lanes, token_ids, pre_pos, B, error, error_size)) {
+            return false;
+        }
+    }
+
+    for (uint32_t b = 0u; b < B; ++b) {
+        SessionSlot &sl = w->slots[slot_ids[b]];
+        sl.seq_pos = pre_pos[b] + 1u;
+        sl.last_used_seq = ++w->slot_use_seq;
+        if (!sl.live_has_vision) {
+            sl.live_tokens.push_back(token_ids[b]);
+        }
+    }
+    w->seq_pos = w->slots[slot_ids[0]].seq_pos;
+    w->mtp.kv_pos = w->slots[slot_ids[0]].mtp_kv_pos;
+
+    clock_gettime(CLOCK_MONOTONIC, &mt1);
+    st.total_ms = elapsed_ms(mt0, mt1);
     if (stats_out) *stats_out = st;
     return true;
 }
@@ -4151,6 +4722,17 @@ extern "C" uint32_t nc5f_worker_seq_pos(const nc5f_worker *w)
     return w ? w->seq_pos : 0u;
 }
 
+extern "C" uint32_t nc5f_worker_slot_seq_pos(const nc5f_worker *w, uint32_t slot_id)
+{
+    if (!w || slot_id >= w->num_kv_slots) return 0u;
+    return (slot_id == w->active_slot_id) ? w->seq_pos : w->slots[slot_id].seq_pos;
+}
+
+extern "C" uint32_t nc5f_worker_max_batch(const nc5f_worker *w)
+{
+    return w ? w->max_batch : 1u;
+}
+
 extern "C" bool nc5f_worker_using_mzg2(const nc5f_worker *w)
 {
     return w ? (w->mzg2 != nullptr && !w->force_raw_gguf) : false;
@@ -4332,6 +4914,33 @@ static bool extract_sparse_dist_row(nc5f_worker      *w,
     return true;
 }
 
+extern "C" bool nc5f_worker_sample_logits_row(nc5f_worker        *w,
+                                              uint32_t            row_idx,
+                                              nc5f_sample_params *params,
+                                              uint32_t           *out_token_id,
+                                              char               *error,
+                                              size_t              error_size)
+{
+    if (!w || !params || !out_token_id || row_idx >= kMaxBatch) {
+        set_err(error, error_size, "invalid nc5f_worker_sample_logits_row args (row=%u)", row_idx);
+        return false;
+    }
+    if (params->temperature <= 1e-6f) {
+        *out_token_id = w->argmax_idx_h[row_idx];
+        return true;
+    }
+    nc5f_sparse_dist dist{};
+    if (!extract_sparse_dist_row(w, row_idx, w->argmax_val_h[row_idx],
+                                 params->temperature, params->top_k, params->top_p,
+                                 &dist, error, error_size)) {
+        nc5f_sparse_dist_free(&dist);
+        return false;
+    }
+    *out_token_id = nc5f_sparse_dist_sample(&dist, &params->rng_state, nullptr);
+    nc5f_sparse_dist_free(&dist);
+    return true;
+}
+
 extern "C" bool nc5f_worker_sample_last_logits(nc5f_worker        *w,
                                                nc5f_sample_params *params,
                                                uint32_t           *out_token_id,
@@ -4342,20 +4951,7 @@ extern "C" bool nc5f_worker_sample_last_logits(nc5f_worker        *w,
         set_err(error, error_size, "invalid nc5f_worker_sample_last_logits args");
         return false;
     }
-    if (params->temperature <= 1e-6f) {
-        *out_token_id = w->argmax_idx_h[w->last_logits_row];
-        return true;
-    }
-    nc5f_sparse_dist dist{};
-    if (!extract_sparse_dist_row(w, w->last_logits_row, w->last_logits_max,
-                                 params->temperature, params->top_k, params->top_p,
-                                 &dist, error, error_size)) {
-        nc5f_sparse_dist_free(&dist);
-        return false;
-    }
-    *out_token_id = nc5f_sparse_dist_sample(&dist, &params->rng_state, nullptr);
-    nc5f_sparse_dist_free(&dist);
-    return true;
+    return nc5f_worker_sample_logits_row(w, w->last_logits_row, params, out_token_id, error, error_size);
 }
 
 extern "C" bool nc5f_worker_speculate_sample_step(nc5f_worker        *w,
@@ -4573,32 +5169,17 @@ extern "C" bool nc5f_worker_activate_slot(nc5f_worker *w,
         set_err(error, error_size, "invalid slot_id=%u (num_kv_slots=%u)", slot_id, w ? w->num_kv_slots : 0u);
         return false;
     }
-    if (slot_id == w->active_slot_id) return true;
+    if (slot_id == w->active_slot_id && w->slots[slot_id].gdp_lane >= 0) return true;
 
-    SessionSlot &old_sl = active_slot(w);
-    old_sl.seq_pos = w->seq_pos;
-    old_sl.mtp_kv_pos = w->mtp.kv_pos;
-    if (old_sl.seq_pos > 0u) {
-        if (!save_gpu_gdp_to_blob(w, &old_sl.live_gdp_blob, error, error_size)) return false;
-        old_sl.gdp_blob_valid = true;
-    } else {
-        old_sl.gdp_blob_valid = false;
+    sync_active_slot_meta(w);
+    uint32_t lane = 0u;
+    if (!ensure_slot_in_gdp_lane(w, slot_id, 0u, LANE_LOAD_RESTORE, &lane, error, error_size)) {
+        return false;
     }
-
-    SessionSlot &new_sl = w->slots[slot_id];
-    if (new_sl.seq_pos > 0u) {
-        if (!new_sl.gdp_blob_valid || !new_sl.live_gdp_blob) {
-            set_err(error, error_size, "slot %u has seq_pos=%u but missing parked GDP blob", slot_id, new_sl.seq_pos);
-            return false;
-        }
-        if (!restore_blob_to_gpu_gdp(w, new_sl.live_gdp_blob, error, error_size)) return false;
-    } else {
-        if (!zero_gpu_gdp_state(w, error, error_size)) return false;
-    }
-
+    bind_active_pointers_to_lane(w, lane);
     w->active_slot_id = slot_id;
-    w->seq_pos = new_sl.seq_pos;
-    w->mtp.kv_pos = new_sl.mtp_kv_pos;
+    w->seq_pos = w->slots[slot_id].seq_pos;
+    w->mtp.kv_pos = w->slots[slot_id].mtp_kv_pos;
     w->last_batch_B = 0u;
     memset(w->stage_ev_armed, 0, sizeof w->stage_ev_armed);
     return true;
@@ -4625,6 +5206,7 @@ extern "C" bool nc5f_worker_acquire_slot_for_prompt(nc5f_worker        *w,
     *out_reused_len = 0u;
     *out_slot_id = 0u;
 
+    sync_active_slot_meta(w);
     nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
     bool use_snap[NC5F_SCHED_MAX_SLOTS]{};
     build_slot_infos(w, prompt_ids, n_prompt, allow_prefix_reuse, infos, use_snap);
@@ -4650,39 +5232,40 @@ extern "C" bool nc5f_worker_acquire_slot_for_prompt(nc5f_worker        *w,
         w->slot_evictions++;
     }
 
-    /* 2. Activate chosen slot. */
+    /* 2. Activate chosen slot into a GPU GDP lane. */
     const uint32_t sid = plan.chosen_slot;
     SessionSlot &sl = w->slots[sid];
     if (plan.is_prefix_hit) {
-        if (!nc5f_worker_activate_slot(w, sid, error, error_size)) return false;
+        uint32_t lane = 0u;
+        const LaneLoadMode mode = use_snap[sid] ? LANE_LOAD_UNINIT : LANE_LOAD_RESTORE;
+        if (!ensure_slot_in_gdp_lane(w, sid, 0u, mode, &lane, error, error_size)) return false;
+        bind_active_pointers_to_lane(w, lane);
+        w->active_slot_id = sid;
+        w->last_batch_B = 0u;
+        memset(w->stage_ev_armed, 0, sizeof w->stage_ev_armed);
         if (use_snap[sid]) {
             if (!restore_blob_to_gpu_gdp(w, sl.prefix_snap_blob, error, error_size)) return false;
             const uint32_t snap_len = static_cast<uint32_t>(sl.prefix_snap_tokens.size());
             w->seq_pos = snap_len;
             w->mtp.kv_pos = snap_len;
-            w->last_batch_B = 0u;
             sl.seq_pos = snap_len;
             sl.mtp_kv_pos = snap_len;
             sl.live_has_vision = false;
             sl.live_tokens = sl.prefix_snap_tokens;
             truncate_active_slot_pages(w, snap_len);
+        } else {
+            w->seq_pos = sl.seq_pos;
+            w->mtp.kv_pos = sl.mtp_kv_pos;
         }
         *out_reused_len = plan.reused_len;
     } else {
-        /* Fresh or evicted slot: avoid unnecessary GDP copy-in of old slot state before clearing! */
-        if (sid != w->active_slot_id) {
-            SessionSlot &old_sl = active_slot(w);
-            old_sl.seq_pos = w->seq_pos;
-            old_sl.mtp_kv_pos = w->mtp.kv_pos;
-            if (old_sl.seq_pos > 0u) {
-                if (!save_gpu_gdp_to_blob(w, &old_sl.live_gdp_blob, error, error_size)) return false;
-                old_sl.gdp_blob_valid = true;
-            }
-            w->active_slot_id = sid;
-        }
+        /* Fresh or evicted slot: clear metadata first, then grab/zero a GDP lane with zero copy-in! */
         if (plan.reset_chosen) w->slot_evictions++;
         clear_session_slot_meta(w, sid, plan.reset_chosen);
-        if (!zero_gpu_gdp_state(w, error, error_size)) return false;
+        uint32_t lane = 0u;
+        if (!ensure_slot_in_gdp_lane(w, sid, 0u, LANE_LOAD_ZERO, &lane, error, error_size)) return false;
+        bind_active_pointers_to_lane(w, lane);
+        w->active_slot_id = sid;
         w->seq_pos = 0u;
         w->mtp.kv_pos = 0u;
         w->last_batch_B = 0u;
@@ -4769,13 +5352,20 @@ extern "C" uint32_t nc5f_worker_active_slot(const nc5f_worker *w)
 extern "C" bool nc5f_worker_shuffle_kv_pool(nc5f_worker *w, uint64_t seed, char *error, size_t error_size)
 {
     if (!w) { set_err(error, error_size, "null worker"); return false; }
+    for (uint32_t l = 0u; l < w->max_batch; ++l) {
+        w->gdp_lanes[l].bound_slot = -1;
+    }
     for (uint32_t i = 0u; i < w->num_kv_slots; ++i) {
         w->slots[i].state = NC5F_SLOT_EMPTY;
+        w->slots[i].gdp_lane = -1;
         clear_session_slot_meta(w, i, true);
     }
     nc5f_kv_pool_reset(&w->kv_pool);
     nc5f_kv_pool_shuffle_free(&w->kv_pool, seed);
     w->active_slot_id = 0u;
+    w->gdp_lanes[0].bound_slot = 0;
+    w->slots[0].gdp_lane = 0;
+    bind_active_pointers_to_lane(w, 0u);
     w->seq_pos = 0u;
     w->mtp.kv_pos = 0u;
     w->last_batch_B = 0u;

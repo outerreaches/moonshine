@@ -74,6 +74,7 @@ struct ServerConfig {
     bool               mtp_k_set;
     bool               prefix_reuse;
     uint32_t           max_queue;
+    uint32_t           decode_per_prefill_chunk;
     bool               preempt_enabled;
 };
 
@@ -906,6 +907,7 @@ void handle_health(int fd, ServerState *st)
     const HealthSnapshot hs = st->health;
     const uint32_t qdepth = nc5f_scheduler_queue_depth(&st->sched);
     const uint32_t abatch = nc5f_scheduler_active_count(&st->sched);
+    const uint32_t dbatch = nc5f_scheduler_decoding_count(&st->sched);
     const bool inflight = (abatch > 0u || qdepth > 0u);
     const uint64_t reqs = st->requests_served;
     const uint64_t ptoks = st->total_prompt_tokens;
@@ -956,6 +958,8 @@ void handle_health(int fd, ServerState *st)
         "\"kv_pages_used\":%u,"
         "\"kv_pages_total\":%u,"
         "\"active_batch\":%u,"
+        "\"decoding_batch\":%u,"
+        "\"max_batch\":%u,"
         "\"queue_depth\":%u,"
         "\"prefill_preemptions\":%llu,"
         "\"slot_evictions\":%llu"
@@ -993,6 +997,8 @@ void handle_health(int fd, ServerState *st)
         hs.kv.kv_pages_used,
         hs.kv.kv_pages_total,
         abatch,
+        dbatch,
+        nc5f_worker_max_batch(st->worker),
         qdepth,
         (unsigned long long)pree,
         (unsigned long long)hs.kv.slot_evictions);
@@ -1428,6 +1434,9 @@ void *inference_worker_thread(void *arg)
                     r->max_gen = (uint32_t)(max_ctx - r->prompt.count);
                 }
                 r->prompt_rendered = true;
+                pthread_mutex_lock(&st->mu);
+                (void)nc5f_scheduler_update_prompt_len(&st->sched, r->req_id, (uint32_t)r->prompt.count);
+                pthread_mutex_unlock(&st->mu);
                 if (!start_sse_stream_if_needed(st, r)) {
                     finish_and_delete_request(st, live_reqs, r, true, false, NULL, NULL);
                     continue;
@@ -1534,6 +1543,97 @@ void *inference_worker_thread(void *arg)
                 pthread_mutex_lock(&st->mu);
                 (void)nc5f_scheduler_on_prefill_progress(&st->sched, r->req_id, r->done_tokens);
                 pthread_mutex_unlock(&st->mu);
+            }
+            refresh_health_snapshot(st);
+            continue;
+        }
+
+        if (act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count >= 2u) {
+            const uint32_t B = act.batch_count;
+            ActiveRequest *breqs[NC5F_SCHED_MAX_BATCH]{};
+            bool any_removed = false;
+            const uint32_t max_ctx = nc5f_worker_max_context(st->worker);
+
+            for (uint32_t b = 0u; b < B; ++b) {
+                auto bit = live_reqs.find(act.batch_req_ids[b]);
+                if (bit == live_reqs.end()) {
+                    pthread_mutex_lock(&st->mu);
+                    (void)nc5f_scheduler_on_finish(&st->sched, act.batch_req_ids[b], true);
+                    pthread_mutex_unlock(&st->mu);
+                    any_removed = true;
+                    continue;
+                }
+                ActiveRequest *br = bit->second;
+                if (br->sse_started && client_disconnected(br->fd)) {
+                    finish_and_delete_request(st, live_reqs, br, true, false, NULL, NULL);
+                    any_removed = true;
+                    continue;
+                }
+                const uint32_t spos = nc5f_worker_slot_seq_pos(st->worker, br->slot_id);
+                if (br->em.stopped || br->em.gen_ids.size() >= br->max_gen || spos + 1u >= max_ctx) {
+                    if (!br->em.stopped && spos + 1u >= max_ctx) br->em.finish_reason = "length";
+                    finish_and_delete_request(st, live_reqs, br, false, false, NULL, NULL);
+                    any_removed = true;
+                    continue;
+                }
+                breqs[b] = br;
+            }
+            if (any_removed) continue;
+
+            uint32_t slot_ids[NC5F_SCHED_MAX_BATCH]{};
+            uint32_t token_ids[NC5F_SCHED_MAX_BATCH]{};
+            uint32_t next_ids[NC5F_SCHED_MAX_BATCH]{};
+            float    next_logits[NC5F_SCHED_MAX_BATCH]{};
+            for (uint32_t b = 0u; b < B; ++b) {
+                slot_ids[b] = breqs[b]->slot_id;
+                token_ids[b] = breqs[b]->last_tok;
+            }
+
+            /* Dynamic MTP throttling: B_req >= 2 runs K=0 continuous batch with MTP KV catch-up. */
+            nc5f_step_stats mst{};
+            const bool step_ok = nc5f_worker_step_multislot(
+                st->worker, slot_ids, token_ids, B, next_ids, next_logits, NULL, &mst, err, sizeof err);
+            if (!step_ok) {
+                if (strstr(err, "KV page pool exhausted") != NULL) {
+                    /* End the newest batch member cleanly to free pages so the rest continue. */
+                    ActiveRequest *vic = breqs[B - 1u];
+                    vic->em.finish_reason = "length";
+                    finish_and_delete_request(st, live_reqs, vic, false, false, NULL, NULL);
+                    continue;
+                }
+                pthread_mutex_lock(&st->mu);
+                st->quarantined = true;
+                nc5f_scheduler_quarantine(&st->sched);
+                pthread_mutex_unlock(&st->mu);
+                for (uint32_t b = 0u; b < B; ++b) {
+                    finish_and_delete_request(st, live_reqs, breqs[b], false, true, "batch_decode_failed", err);
+                }
+                continue;
+            }
+
+            for (uint32_t b = 0u; b < B; ++b) {
+                ActiveRequest *br = breqs[b];
+                br->dec_hits += mst.cache_hits;
+                br->dec_misses += mst.cache_misses;
+                uint32_t next_id = next_ids[b];
+                if (!br->greedy) {
+                    if (!nc5f_worker_sample_logits_row(st->worker, b, &br->sparams, &next_id, err, sizeof err)) {
+                        finish_and_delete_request(st, live_reqs, br, false, true, "sample_failed", err);
+                        breqs[b] = NULL;
+                        continue;
+                    }
+                }
+                br->em.push_token(next_id);
+                br->last_tok = next_id;
+            }
+            for (uint32_t b = 0u; b < B; ++b) {
+                ActiveRequest *br = breqs[b];
+                if (!br) continue;
+                const uint32_t spos = nc5f_worker_slot_seq_pos(st->worker, br->slot_id);
+                if (br->em.stopped || br->em.gen_ids.size() >= br->max_gen || spos + 1u >= max_ctx) {
+                    if (!br->em.stopped && spos + 1u >= max_ctx) br->em.finish_reason = "length";
+                    finish_and_delete_request(st, live_reqs, br, false, false, NULL, NULL);
+                }
             }
             refresh_health_snapshot(st);
             continue;
@@ -1688,6 +1788,8 @@ void print_usage(const char *prog)
             "  --slots <N>                Expert cache slots per layer (default %u)\n"
             "  --ctx <N>                  DSA context window / paged KV pool size (default 16384)\n"
             "  --kv-slots <1..64>         Concurrent session slots sharing paged KV (default %u)\n"
+            "  --max-batch <1..4>         Max concurrent continuous-batch decode sessions (default %u)\n"
+            "  --decode-per-prefill-chunk <N> Batched decode steps per long prefill chunk (default 4)\n"
             "  --max-queue <1..64>        Max queued HTTP requests before HTTP 429 (default 16)\n"
             "  --gdp-host-park            Park inactive slot GDP state & checkpoints in host RAM (default ON)\n"
             "  --no-gdp-host-park         Keep parked slot GDP state & checkpoints in GPU GTT\n"
@@ -1709,9 +1811,9 @@ void print_usage(const char *prog)
             "  --force-raw                Ignore MZG2 store (A/B debugging)\n",
             prog, NC5F_DEFAULT_SLOTS,
 #ifdef NC5F_VARIANT_NANO
-            4u,
+            4u, 1u,
 #else
-            8u,
+            8u, 4u,
 #endif
             NC5F_VARIANT_NAME);
 }
@@ -1732,12 +1834,15 @@ int main(int argc, char **argv)
     cfg.worker.prefill_chunk_size = 64u;
 #ifdef NC5F_VARIANT_NANO
     cfg.worker.kv_slots = 4u;
+    cfg.worker.max_batch = 1u;
 #else
     cfg.worker.kv_slots = 8u;
+    cfg.worker.max_batch = 4u;
 #endif
     cfg.worker.gdp_host_park = true;
     cfg.worker.protect_min_tokens = 2048u;
     cfg.max_queue = 16u;
+    cfg.decode_per_prefill_chunk = 4u;
     cfg.preempt_enabled = true;
     cfg.host = "127.0.0.1";
     cfg.port = kDefaultPort;
@@ -1759,6 +1864,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) cfg.worker.slots_per_layer = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) cfg.worker.max_context = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc) cfg.worker.kv_slots = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) cfg.worker.max_batch = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--decode-per-prefill-chunk") == 0 && i + 1 < argc) cfg.decode_per_prefill_chunk = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-queue") == 0 && i + 1 < argc) cfg.max_queue = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--gdp-host-park") == 0) cfg.worker.gdp_host_park = true;
         else if (strcmp(argv[i], "--no-gdp-host-park") == 0) cfg.worker.gdp_host_park = false;
@@ -1801,6 +1908,9 @@ int main(int argc, char **argv)
     }
     if (cfg.worker.kv_slots == 0u) cfg.worker.kv_slots = 1u;
     if (cfg.worker.kv_slots > NC5F_SCHED_MAX_SLOTS) cfg.worker.kv_slots = NC5F_SCHED_MAX_SLOTS;
+    if (cfg.worker.max_batch == 0u) cfg.worker.max_batch = 1u;
+    if (cfg.worker.max_batch > NC5F_SCHED_MAX_BATCH) cfg.worker.max_batch = NC5F_SCHED_MAX_BATCH;
+    if (cfg.worker.max_batch > cfg.worker.kv_slots) cfg.worker.max_batch = cfg.worker.kv_slots;
     if (cfg.max_queue == 0u) cfg.max_queue = 16u;
     if (cfg.max_queue > NC5F_SCHED_MAX_QUEUE) cfg.max_queue = NC5F_SCHED_MAX_QUEUE;
 
@@ -1816,6 +1926,8 @@ int main(int argc, char **argv)
     nc5f_scheduler_config scfg;
     nc5f_scheduler_config_init(&scfg);
     scfg.max_queue = cfg.max_queue;
+    scfg.max_batch = cfg.worker.max_batch;
+    scfg.decode_per_prefill_chunk = cfg.decode_per_prefill_chunk;
     scfg.preempt_enabled = cfg.preempt_enabled && (cfg.worker.kv_slots >= 2u);
     nc5f_scheduler_init(&st.sched, &scfg);
 
@@ -1889,13 +2001,13 @@ int main(int argc, char **argv)
 
     fprintf(stderr,
             "[READY] moonshine nc5f_server on http://%s:%u (model=%s, %.2fs load, "
-            "static=%s, slots=%u/L, ctx=%u, kv_slots=%u(host_park=%s,preempt=%s), max_queue=%u, "
+            "static=%s, slots=%u/L, ctx=%u, kv_slots=%u(max_batch=%u,host_park=%s,preempt=%s), max_queue=%u, "
             "chunk=%u, mzg2=%s, mtp=%s(K=%u), vision=%s, prefix_reuse=%s, shortcut=%s, "
             "VmRSS=%.2f GiB, VmSwap=%llu KiB)\n",
             cfg.host, (unsigned)cfg.port, cfg.model_id, elapsed_s(t0, t1),
             nc5f_worker_is_static_q8(st.worker) ? "Q8_128" : "BF16",
             cfg.worker.slots_per_layer, cfg.worker.max_context,
-            cfg.worker.kv_slots, cfg.worker.gdp_host_park ? "ON" : "OFF",
+            cfg.worker.kv_slots, cfg.worker.max_batch, cfg.worker.gdp_host_park ? "ON" : "OFF",
             scfg.preempt_enabled ? "ON" : "OFF", cfg.max_queue,
             cfg.worker.prefill_chunk_size,
             nc5f_worker_using_mzg2(st.worker) ? "ON" : "OFF",

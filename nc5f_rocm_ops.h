@@ -295,6 +295,51 @@ bool nc5f_rocm_dsa_mqa_decode_batch_bf16(uint16_t       *out_BxQdim,
                                          uint32_t        top_k_limit,
                                          void           *stream);
 
+/*
+ * Multi-slot continuous batched DSA kernels (B = 1..4 independent sequences, each with its
+ * own paged block_table and independent logical pos[b]). Bit-exact with B = 1 across mixed
+ * short/long and dense/sparse contexts!
+ */
+#define NC5F_DSA_MULTISLOT_MAX_B 4u
+
+typedef struct {
+    const int32_t *block_table[NC5F_DSA_MULTISLOT_MAX_B]; /* per-seq device page table (or NULL) */
+    uint32_t       pos[NC5F_DSA_MULTISLOT_MAX_B];         /* per-seq current logical token position */
+    uint32_t       B;                                     /* 1..NC5F_DSA_MULTISLOT_MAX_B */
+} nc5f_multislot_dsa_desc;
+
+bool nc5f_rocm_dsa_kv_append_multislot(uint16_t                      *k_cache_bf16,
+                                       uint16_t                      *v_cache_bf16,
+                                       uint16_t                      *idx_k_cache_bf16,
+                                       const uint16_t                *k_Bx256,
+                                       const uint16_t                *v_Bx256,
+                                       const uint16_t                *idx_k_raw_Bx128,
+                                       const float                   *idx_k_norm_w_f32,
+                                       const float                   *idx_k_norm_b_f32,
+                                       float                          ln_eps,
+                                       const nc5f_multislot_dsa_desc *desc,
+                                       void                          *stream);
+
+bool nc5f_rocm_dsa_indexer_top_k_multislot(int32_t                       *out_indices_BxTopK,
+                                           float                         *scratch_scores_BxCtx,
+                                           uint32_t                       score_stride,
+                                           const uint16_t                *q_idx_BxHx128,
+                                           const uint16_t                *k_idx_cache_bf16,
+                                           const float                   *w_idx_BxH,
+                                           uint32_t                       top_k,
+                                           const nc5f_multislot_dsa_desc *desc,
+                                           void                          *stream);
+
+bool nc5f_rocm_dsa_mqa_decode_multislot_bf16(uint16_t                      *out_BxQdim,
+                                             float                         *splitk_scratch_f32,
+                                             const uint16_t                *q_BxQdim,
+                                             const uint16_t                *k_cache_bf16,
+                                             const uint16_t                *v_cache_bf16,
+                                             const int32_t                 *indices_BxTopK_or_null,
+                                             uint32_t                       top_k_limit,
+                                             const nc5f_multislot_dsa_desc *desc,
+                                             void                          *stream);
+
 #ifdef __cplusplus
 }
 #endif
