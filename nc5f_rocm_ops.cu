@@ -855,24 +855,34 @@ void dsa_topk_select_radix_batch_kernel(int32_t     *out_indices_sub,
     }
 
     const uint32_t thresh = prefix;
-    if (tid == 0u) s_write_pos = 0u;
-    __syncthreads();
-
-    /* Pass 1: strictly > thresh. */
-    for (uint32_t i = tid; i < n_kv; i += 256u) {
-        if (float_to_key(sc[i]) > thresh) {
-            const uint32_t p = atomicAdd(&s_write_pos, 1u);
-            if (p < top_k) out[p] = static_cast<int32_t>(i);
+    /* Deterministic block-wide ballot compaction (ascending KV order, zero LDS atomicAdd contention). */
+    uint32_t write_base = 0u;
+    const uint64_t lane_lt_mask = (1ULL << lane) - 1ULL;
+    auto compact_pass = [&](bool ties_pass) {
+        for (uint32_t base = 0u; base < n_kv && write_base < top_k; base += 256u) {
+            const uint32_t i = base + tid;
+            const bool pred = (i < n_kv) && (ties_pass ? (float_to_key(sc[i]) == thresh)
+                                                       : (float_to_key(sc[i]) > thresh));
+            const uint64_t mask = __ballot(pred);
+            const uint32_t wave_cnt = static_cast<uint32_t>(__popcll(mask));
+            const uint32_t lane_rank = static_cast<uint32_t>(__popcll(mask & lane_lt_mask));
+            if (lane == 0u) s_wave_sum[wid] = wave_cnt;
+            __syncthreads();
+            uint32_t wave_excl = 0u;
+            for (uint32_t w = 0u; w < wid; ++w) wave_excl += s_wave_sum[w];
+            uint32_t tile_tot = wave_excl;
+            for (uint32_t w = wid; w < 8u; ++w) tile_tot += s_wave_sum[w];
+            if (pred) {
+                const uint32_t p = write_base + wave_excl + lane_rank;
+                if (p < top_k) out[p] = static_cast<int32_t>(i);
+            }
+            write_base += tile_tot;
+            __syncthreads();
         }
-    }
-    __syncthreads();
-    /* Pass 2: ties == thresh until top_k filled. */
-    for (uint32_t i = tid; i < n_kv; i += 256u) {
-        if (float_to_key(sc[i]) == thresh) {
-            const uint32_t p = atomicAdd(&s_write_pos, 1u);
-            if (p < top_k) out[p] = static_cast<int32_t>(i);
-        }
-    }
+    };
+    compact_pass(false);
+    compact_pass(true);
+    (void)s_write_pos;
 }
 
 /*

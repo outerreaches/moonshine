@@ -119,10 +119,9 @@ void gdp_delta_chunk_kernel(uint16_t       *out_all,
     __shared__ float sv[3][64];
     __shared__ float s_g0;
     __shared__ float s_beta[3];
-    __shared__ float s_out[64];
-    __shared__ float s_sum2[2];
+    __shared__ float s_wsum[8];
 
-    /* Load recurrent state S[h][col][0..127] ONCE into 32 VGPRs per thread! */
+    /* Load recurrent state S[h][col][0..127] ONCE into 32 VGPRs per thread (bit-exact strided order!). */
     float *scol = state + (static_cast<uint64_t>(h) * 64u + col) * 128u;
     float sr[32];
 #pragma unroll
@@ -132,7 +131,7 @@ void gdp_delta_chunk_kernel(uint16_t       *out_all,
 
     const float a_h = ssm_a[h];
     const float dt_b_h = ssm_dt_bias[h];
-    const float norm_val = (tid < 64u) ? ssm_norm[h * 64u + tid] : 0.0f;
+    const float norm_col = ssm_norm[h * 64u + col];
 
     auto reduce4 = [](float v) -> float {
         v += __shfl_xor(v, 1, 32);
@@ -220,22 +219,18 @@ void gdp_delta_chunk_kernel(uint16_t       *out_all,
             attn_out = reduce4(attn_out) * 0.08838834764831845f;
         }
 
-        if (sub == 0u) {
-            s_out[col] = attn_out * silu_f32(bf16_to_f32(gate_bf16[h * 64u + col]));
-        }
+        /* Single-barrier fused SiLU-gate + RMSNorm output (cuts 4 barriers/tok -> 2 barriers/tok!). */
+        const float val = (sub == 0u) ? (attn_out * silu_f32(bf16_to_f32(gate_bf16[h * 64u + col]))) : 0.0f;
+        const float wsum = warp_sum32(val * val);
+        if (lane == 0u) s_wsum[wid] = wsum;
         __syncthreads();
 
-        if (tid < 64u) {
-            const float val = s_out[tid];
-            float wsum = warp_sum32(val * val);
-            if ((tid & 31u) == 0u) s_sum2[tid >> 5] = wsum;
+        if (sub == 0u) {
+            const float sum2 = (s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3])
+                             + (s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]);
+            const float inv_rms = rsqrtf(sum2 * (1.0f / 64.0f) + rms_eps);
+            out_bf16[h * 64u + col] = f32_to_bf16_rne(val * inv_rms * norm_col);
         }
-        __syncthreads();
-        if (tid < 64u) {
-            const float inv_rms = rsqrtf((s_sum2[0] + s_sum2[1]) * (1.0f / 64.0f) + rms_eps);
-            out_bf16[h * 64u + tid] = f32_to_bf16_rne(s_out[tid] * inv_rms * norm_val);
-        }
-        __syncthreads();
     }
 
     /* Store final recurrent state ONCE back to VRAM! */
@@ -252,31 +247,34 @@ __global__ void layernorm_bf16_chunk_kernel(uint16_t       *out,
                                             uint32_t        dim,
                                             float           eps)
 {
-    __shared__ double s_sum[256];
-    __shared__ double s_sq[256];
+    __shared__ float s_sum[8];
+    __shared__ float s_sq[8];
     const uint32_t t = blockIdx.x;
     const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
     const uint16_t *xt = x + static_cast<uint64_t>(t) * dim;
     uint16_t *ot = out + static_cast<uint64_t>(t) * dim;
 
-    double lsum = 0.0, lsq = 0.0;
+    float lsum = 0.0f, lsq = 0.0f;
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
-        const double v = static_cast<double>(bf16_to_f32(xt[i]));
+        const float v = bf16_to_f32(xt[i]);
         lsum += v;
-        lsq += v * v;
+        lsq = fmaf(v, v, lsq);
     }
-    s_sum[tid] = lsum;
-    s_sq[tid] = lsq;
+    lsum = warp_sum32(lsum);
+    lsq = warp_sum32(lsq);
+    if (lane == 0u) { s_sum[wid] = lsum; s_sq[wid] = lsq; }
     __syncthreads();
-    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) { s_sum[tid] += s_sum[tid + s]; s_sq[tid] += s_sq[tid + s]; }
-        __syncthreads();
-    }
-    const double mean = s_sum[0] / static_cast<double>(dim);
-    double var = s_sq[0] / static_cast<double>(dim) - mean * mean;
-    if (var < 0.0) var = 0.0;
-    const float inv_std = rsqrtf(static_cast<float>(var) + eps);
-    const float mean_f = static_cast<float>(mean);
+    const float tot_sum = (s_sum[0] + s_sum[1]) + (s_sum[2] + s_sum[3])
+                        + (s_sum[4] + s_sum[5]) + (s_sum[6] + s_sum[7]);
+    const float tot_sq  = (s_sq[0] + s_sq[1]) + (s_sq[2] + s_sq[3])
+                        + (s_sq[4] + s_sq[5]) + (s_sq[6] + s_sq[7]);
+    const float inv_dim = 1.0f / static_cast<float>(dim);
+    const float mean_f = tot_sum * inv_dim;
+    float var = tot_sq * inv_dim - mean_f * mean_f;
+    if (var < 0.0f) var = 0.0f;
+    const float inv_std = rsqrtf(var + eps);
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
         ot[i] = f32_to_bf16_rne((bf16_to_f32(xt[i]) - mean_f) * inv_std * w[i] + b[i]);
     }
@@ -322,8 +320,8 @@ __global__ void dsa_kv_append_chunk_kernel(uint16_t       *k_cache,
 /*
  * 16-head-grouped DSA NoPE MQA prefill (1 KV head shared across all 16 Q heads in LDS!):
  * Each block (256 threads = 8 waves) handles 16 Q heads (2 heads/wave) for 1 token `t`,
- * cooperatively loading 8 KV rows into LDS (8 KiB, zero bank conflicts, 128 B coalesced)
- * and reusing every K/V row across all 16 Q heads -> 16x less KV DRAM traffic!
+ * cooperatively loading 8 KV rows into LDS via 128-bit uint4 bursts (4x fewer load ops!),
+ * and performing tile-8 online softmax rescaling (8x fewer output rescales, 2x fewer expf!).
  */
 __global__ __launch_bounds__(256)
 void dsa_mqa_prefill_kernel(uint16_t       *out_all,
@@ -348,21 +346,23 @@ void dsa_mqa_prefill_kernel(uint16_t       *out_all,
 
     const uint32_t h0 = h_base + wid;
     const uint32_t h1 = h0 + 8u;
-    const uint32_t *qh0 = reinterpret_cast<const uint32_t *>(
+    const uint4 *qh0 = reinterpret_cast<const uint4 *>(
         q_all + static_cast<uint64_t>(t) * NC5F_DSA_Q_DIM + static_cast<uint64_t>(h0) * 256u);
-    const uint32_t *qh1 = reinterpret_cast<const uint32_t *>(
+    const uint4 *qh1 = reinterpret_cast<const uint4 *>(
         q_all + static_cast<uint64_t>(t) * NC5F_DSA_Q_DIM + static_cast<uint64_t>(h1) * 256u);
 
-    /* Each lane owns 4 bf16x2 pairs (8 dims): idx = j*32 + lane in [0..127]. */
+    /* Each lane owns 1 contiguous uint4 = 4 bf16x2 pairs (8 dims): dims [lane*8..lane*8+7]. */
+    const uint4 qp0 = qh0[lane];
+    const uint4 qp1 = qh1[lane];
+    const uint32_t q0w[4] = { qp0.x, qp0.y, qp0.z, qp0.w };
+    const uint32_t q1w[4] = { qp1.x, qp1.y, qp1.z, qp1.w };
     float q0_lo[4], q0_hi[4], q1_lo[4], q1_hi[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const uint32_t p0 = qh0[j * 32 + static_cast<int>(lane)];
-        const uint32_t p1 = qh1[j * 32 + static_cast<int>(lane)];
-        q0_lo[j] = __uint_as_float((p0 & 0xffffu) << 16u) * kScale;
-        q0_hi[j] = __uint_as_float( p0 & 0xffff0000u)     * kScale;
-        q1_lo[j] = __uint_as_float((p1 & 0xffffu) << 16u) * kScale;
-        q1_hi[j] = __uint_as_float( p1 & 0xffff0000u)     * kScale;
+        q0_lo[j] = __uint_as_float((q0w[j] & 0xffffu) << 16u) * kScale;
+        q0_hi[j] = __uint_as_float( q0w[j] & 0xffff0000u)     * kScale;
+        q1_lo[j] = __uint_as_float((q1w[j] & 0xffffu) << 16u) * kScale;
+        q1_hi[j] = __uint_as_float( q1w[j] & 0xffff0000u)     * kScale;
     }
 
     float m0 = -FLT_MAX, l0 = 0.0f;
@@ -370,58 +370,69 @@ void dsa_mqa_prefill_kernel(uint16_t       *out_all,
     float o0_lo[4] = {0, 0, 0, 0}, o0_hi[4] = {0, 0, 0, 0};
     float o1_lo[4] = {0, 0, 0, 0}, o1_hi[4] = {0, 0, 0, 0};
 
-    __shared__ uint32_t s_k[8][128];
-    __shared__ uint32_t s_v[8][128];
+    __shared__ __align__(16) uint4 s_k[8][32];
+    __shared__ __align__(16) uint4 s_v[8][32];
 
     for (uint32_t base = 0u; base < n_active; base += 8u) {
         const uint32_t cnt = (base + 8u <= n_active) ? 8u : (n_active - base);
         if (wid < cnt) {
             const uint32_t pos = indices ? static_cast<uint32_t>(indices[base + wid]) : (base + wid);
-            const uint32_t *kp = reinterpret_cast<const uint32_t *>(k_cache + static_cast<uint64_t>(pos) * 256u);
-            const uint32_t *vp = reinterpret_cast<const uint32_t *>(v_cache + static_cast<uint64_t>(pos) * 256u);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t idx = static_cast<uint32_t>(j) * 32u + lane;
-                s_k[wid][idx] = kp[idx];
-                s_v[wid][idx] = vp[idx];
-            }
+            const uint4 *kp = reinterpret_cast<const uint4 *>(k_cache + static_cast<uint64_t>(pos) * 256u);
+            const uint4 *vp = reinterpret_cast<const uint4 *>(v_cache + static_cast<uint64_t>(pos) * 256u);
+            s_k[wid][lane] = kp[lane];
+            s_v[wid][lane] = vp[lane];
         }
         __syncthreads();
 
+        /* Compute all tile scores first -> 1 rescale per 8 KV rows instead of 8! */
+        float d0[8], d1[8];
+        float m0_tile = m0, m1_tile = m1;
         for (uint32_t s = 0u; s < cnt; ++s) {
-            float d0 = 0.0f, d1 = 0.0f;
+            const uint4 kv4 = s_k[s][lane];
+            const uint32_t kw[4] = { kv4.x, kv4.y, kv4.z, kv4.w };
+            float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint32_t kv = s_k[s][static_cast<uint32_t>(j) * 32u + lane];
-                const float kl = __uint_as_float((kv & 0xffffu) << 16u);
-                const float kh = __uint_as_float( kv & 0xffff0000u);
-                d0 = fmaf(q0_lo[j], kl, fmaf(q0_hi[j], kh, d0));
-                d1 = fmaf(q1_lo[j], kl, fmaf(q1_hi[j], kh, d1));
+                const float kl = __uint_as_float((kw[j] & 0xffffu) << 16u);
+                const float kh = __uint_as_float( kw[j] & 0xffff0000u);
+                s0 = fmaf(q0_lo[j], kl, fmaf(q0_hi[j], kh, s0));
+                s1 = fmaf(q1_lo[j], kl, fmaf(q1_hi[j], kh, s1));
             }
-            d0 = warp_sum32(d0);
-            d1 = warp_sum32(d1);
+            s0 = warp_sum32(s0);
+            s1 = warp_sum32(s1);
+            d0[s] = s0;
+            d1[s] = s1;
+            m0_tile = fmaxf(m0_tile, s0);
+            m1_tile = fmaxf(m1_tile, s1);
+        }
 
-            const float m0_new = fmaxf(m0, d0);
-            const float a0 = (m0 == -FLT_MAX) ? 0.0f : expf(m0 - m0_new);
-            const float p0 = expf(d0 - m0_new);
-            l0 = l0 * a0 + p0;
-            m0 = m0_new;
+        const float a0 = (m0 == -FLT_MAX) ? 0.0f : expf(m0 - m0_tile);
+        const float a1 = (m1 == -FLT_MAX) ? 0.0f : expf(m1 - m1_tile);
+        l0 *= a0;
+        l1 *= a1;
+        m0 = m0_tile;
+        m1 = m1_tile;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            o0_lo[j] *= a0; o0_hi[j] *= a0;
+            o1_lo[j] *= a1; o1_hi[j] *= a1;
+        }
 
-            const float m1_new = fmaxf(m1, d1);
-            const float a1 = (m1 == -FLT_MAX) ? 0.0f : expf(m1 - m1_new);
-            const float p1 = expf(d1 - m1_new);
-            l1 = l1 * a1 + p1;
-            m1 = m1_new;
-
+        for (uint32_t s = 0u; s < cnt; ++s) {
+            const float p0 = expf(d0[s] - m0);
+            const float p1 = expf(d1[s] - m1);
+            l0 += p0;
+            l1 += p1;
+            const uint4 vv4 = s_v[s][lane];
+            const uint32_t vw[4] = { vv4.x, vv4.y, vv4.z, vv4.w };
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint32_t vv = s_v[s][static_cast<uint32_t>(j) * 32u + lane];
-                const float vl = __uint_as_float((vv & 0xffffu) << 16u);
-                const float vh = __uint_as_float( vv & 0xffff0000u);
-                o0_lo[j] = fmaf(p0, vl, o0_lo[j] * a0);
-                o0_hi[j] = fmaf(p0, vh, o0_hi[j] * a0);
-                o1_lo[j] = fmaf(p1, vl, o1_lo[j] * a1);
-                o1_hi[j] = fmaf(p1, vh, o1_hi[j] * a1);
+                const float vl = __uint_as_float((vw[j] & 0xffffu) << 16u);
+                const float vh = __uint_as_float( vw[j] & 0xffff0000u);
+                o0_lo[j] = fmaf(p0, vl, o0_lo[j]);
+                o0_hi[j] = fmaf(p0, vh, o0_hi[j]);
+                o1_lo[j] = fmaf(p1, vl, o1_lo[j]);
+                o1_hi[j] = fmaf(p1, vh, o1_hi[j]);
             }
         }
         __syncthreads();
@@ -429,18 +440,22 @@ void dsa_mqa_prefill_kernel(uint16_t       *out_all,
 
     const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-    uint32_t *oh0 = reinterpret_cast<uint32_t *>(
+    uint4 *oh0 = reinterpret_cast<uint4 *>(
         out_all + static_cast<uint64_t>(t) * NC5F_DSA_Q_DIM + static_cast<uint64_t>(h0) * 256u);
-    uint32_t *oh1 = reinterpret_cast<uint32_t *>(
+    uint4 *oh1 = reinterpret_cast<uint4 *>(
         out_all + static_cast<uint64_t>(t) * NC5F_DSA_Q_DIM + static_cast<uint64_t>(h1) * 256u);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t idx = static_cast<uint32_t>(j) * 32u + lane;
-        oh0[idx] = static_cast<uint32_t>(f32_to_bf16_rne(o0_lo[j] * inv0)) |
-                  (static_cast<uint32_t>(f32_to_bf16_rne(o0_hi[j] * inv0)) << 16u);
-        oh1[idx] = static_cast<uint32_t>(f32_to_bf16_rne(o1_lo[j] * inv1)) |
-                  (static_cast<uint32_t>(f32_to_bf16_rne(o1_hi[j] * inv1)) << 16u);
-    }
+    auto pack2 = [](float lo, float hi) -> uint32_t {
+        return static_cast<uint32_t>(f32_to_bf16_rne(lo)) |
+              (static_cast<uint32_t>(f32_to_bf16_rne(hi)) << 16u);
+    };
+    oh0[lane] = make_uint4(pack2(o0_lo[0] * inv0, o0_hi[0] * inv0),
+                           pack2(o0_lo[1] * inv0, o0_hi[1] * inv0),
+                           pack2(o0_lo[2] * inv0, o0_hi[2] * inv0),
+                           pack2(o0_lo[3] * inv0, o0_hi[3] * inv0));
+    oh1[lane] = make_uint4(pack2(o1_lo[0] * inv1, o1_hi[0] * inv1),
+                           pack2(o1_lo[1] * inv1, o1_hi[1] * inv1),
+                           pack2(o1_lo[2] * inv1, o1_hi[2] * inv1),
+                           pack2(o1_lo[3] * inv1, o1_hi[3] * inv1));
 }
 
 /* Weight-reuse F32 [rows, cols] x BF16 [T, cols] -> F32 [T, rows], tiles of 16 tokens/block (2x less DRAM!). */
@@ -536,26 +551,27 @@ __global__ void mtp_concat_enorm_hnorm_chunk_kernel(uint16_t       *out_Tx2H,
                                                     uint32_t        hidden,
                                                     float           eps)
 {
-    __shared__ double s_red[256];
+    __shared__ float s_red[8];
     const uint32_t half = blockIdx.x; /* 0 = enorm(embd), 1 = hnorm(h) */
     const uint32_t j = blockIdx.y;    /* 0..T-1 */
     const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
     uint16_t *out = out_Tx2H + static_cast<uint64_t>(j) * 2u * hidden;
 
     if (half == 0u) {
         const uint16_t *erow = embd + static_cast<uint64_t>(tids[j]) * hidden;
-        double local = 0.0;
+        float local = 0.0f;
         for (uint32_t i = tid; i < hidden; i += blockDim.x) {
-            const double v = static_cast<double>(bf16_to_f32(erow[i]));
-            local += v * v;
+            const float v = bf16_to_f32(erow[i]);
+            local = fmaf(v, v, local);
         }
-        s_red[tid] = local;
+        local = warp_sum32(local);
+        if (lane == 0u) s_red[wid] = local;
         __syncthreads();
-        for (uint32_t s = 128u; s > 0u; s >>= 1u) {
-            if (tid < s) s_red[tid] += s_red[tid + s];
-            __syncthreads();
-        }
-        const float inv = rsqrtf(static_cast<float>(s_red[0] / static_cast<double>(hidden)) + eps);
+        const float tot = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3])
+                        + (s_red[4] + s_red[5]) + (s_red[6] + s_red[7]);
+        const float inv = rsqrtf(tot / static_cast<float>(hidden) + eps);
         for (uint32_t i = tid; i < hidden; i += blockDim.x) {
             out[i] = f32_to_bf16_rne(bf16_to_f32(erow[i]) * inv * enorm_w[i]);
         }
@@ -566,18 +582,17 @@ __global__ void mtp_concat_enorm_hnorm_chunk_kernel(uint16_t       *out_Tx2H,
             for (uint32_t i = tid; i < hidden; i += blockDim.x) out[hidden + i] = 0u;
             return;
         }
-        double local = 0.0;
+        float local = 0.0f;
         for (uint32_t i = tid; i < hidden; i += blockDim.x) {
-            const double v = static_cast<double>(h_src[i]);
-            local += v * v;
+            const float v = h_src[i];
+            local = fmaf(v, v, local);
         }
-        s_red[tid] = local;
+        local = warp_sum32(local);
+        if (lane == 0u) s_red[wid] = local;
         __syncthreads();
-        for (uint32_t s = 128u; s > 0u; s >>= 1u) {
-            if (tid < s) s_red[tid] += s_red[tid + s];
-            __syncthreads();
-        }
-        const float inv = rsqrtf(static_cast<float>(s_red[0] / static_cast<double>(hidden)) + eps);
+        const float tot = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3])
+                        + (s_red[4] + s_red[5]) + (s_red[6] + s_red[7]);
+        const float inv = rsqrtf(tot / static_cast<float>(hidden) + eps);
         for (uint32_t i = tid; i < hidden; i += blockDim.x) {
             out[hidden + i] = f32_to_bf16_rne(h_src[i] * inv * hnorm_w[i]);
         }
@@ -590,23 +605,24 @@ __global__ void rmsnorm_bf16_chunk_kernel(uint16_t       *out,
                                           uint32_t        dim,
                                           float           eps)
 {
-    __shared__ double s_red[256];
+    __shared__ float s_red[8];
     const uint32_t t = blockIdx.x;
     const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
     const uint16_t *xt = x + static_cast<uint64_t>(t) * dim;
     uint16_t *ot = out + static_cast<uint64_t>(t) * dim;
-    double local = 0.0;
+    float local = 0.0f;
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
-        const double v = static_cast<double>(bf16_to_f32(xt[i]));
-        local += v * v;
+        const float v = bf16_to_f32(xt[i]);
+        local = fmaf(v, v, local);
     }
-    s_red[tid] = local;
+    local = warp_sum32(local);
+    if (lane == 0u) s_red[wid] = local;
     __syncthreads();
-    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) s_red[tid] += s_red[tid + s];
-        __syncthreads();
-    }
-    const float inv = rsqrtf(static_cast<float>(s_red[0] / static_cast<double>(dim)) + eps);
+    const float tot = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3])
+                    + (s_red[4] + s_red[5]) + (s_red[6] + s_red[7]);
+    const float inv = rsqrtf(tot / static_cast<float>(dim) + eps);
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
         ot[i] = f32_to_bf16_rne(bf16_to_f32(xt[i]) * inv * w[i]);
     }

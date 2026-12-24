@@ -1387,7 +1387,7 @@ void print_usage(const char *prog)
             "  --ctx <N>                  DSA context window (default 16384)\n"
             "  --static-q8                Quantize BF16 static weights to Q8_128 (recommended)\n"
             "  --disk-embed               Keep token_embd file-backed via pread (saves 1.5-2.75 GiB RAM)\n"
-            "  --prefill-chunk <1..128>   WMMA prefill chunk size (default 64)\n"
+            "  --prefill-chunk <1..1024>  WMMA prefill chunk size (default 64)\n"
             "  --reasoning-effort <lvl>   Default reasoning effort: low|high|max (default high)\n"
             "  --model-id <name>          Served model name (default %s)\n"
             "  --host <addr>              Bind address (default 127.0.0.1)\n"

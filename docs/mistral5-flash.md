@@ -92,7 +92,7 @@ python3 tools/nc5f_extract_static.py \
   --slots 352 \
   --ctx 16384 \
   --static-q8 \
-  --prefill-chunk 64 \
+  --prefill-chunk 512 \
   --reasoning-effort high \
   --model-id Mistral-5-Flash \
   --host 127.0.0.1 \
@@ -100,6 +100,7 @@ python3 tools/nc5f_extract_static.py \
 ```
 
 - **Text-only 192 GiB profile (no `--mmproj`):** omit `--mmproj` and raise `--slots 360`.
+- **Prefill chunk tuning (`--prefill-chunk <1..1024>`):** activation scratch is sized dynamically to `max(prefill_chunk, 64)` (`~460 KiB/tok` Flash, `~290 KiB/tok` Nano). On 128–192 GiB APUs, `--prefill-chunk 512` (`~230 MiB` scratch) or `--prefill-chunk 1024` (`~460 MiB` scratch) is recommended (`2.1–3.7×` faster prefill than `64`); on tight `24 GiB` GTT handhelds, start with `64` (default). Set `NC5F_PREFILL_PROFILE=1` (summary) or `=2` (per-phase GPU kernel breakdown) for prefill profiling.
 - **128 GiB Strix Halo profile:** set `--slots 204` (`--static-q8`, with MTP) or `--slots 228` (without MTP).
 - **Native BF16 profile (192 GiB):** omit `--static-q8` and set `--slots 328` (or `320` with `--mmproj`).
 - **Dual-NVMe mirror (optional):** add `--mzg2-dir2 /path/to/mirror --mirror --drive0-pct 50`.
@@ -129,6 +130,23 @@ python3 tools/nc5f_extract_static.py \
 | **128 GiB** (`Q8`, `slots=218/L`, raw GGUF) | `prose` warm / unseen (`128t`) | `10.12 t/s` (`B=4`) | **`10.86`** / **`9.24 t/s`** (`+30–34%` vs BF16) | `96.3` / `93.9%` | **`40/40` exact** |
 | **128 GiB** (`Q8`, `slots=218/L`, raw GGUF) | Unseen `prose` (`512t`, `K=2`) | `10.12 t/s` (`B=4`) | **`10.08 t/s`** *(recommend `212/L` for `0` swap)* | `95.79%` | `40/40` exact (`VmSwap=1.7M`) |
 | **128 GiB** (`Q8`, `slots=218/L`, raw GGUF) | `4,107`-tok prompt + `128t` (`K=2`) | **`37.22 t/s`** (`B=64`) | **`6.60` / `6.84 t/s`** steady | `85.19%` | `VmSwap = 0 KiB` |
+
+### Prefill Optimization Pass (`nc5f_worker` / `ergo_rocm_ops` / `nc5f_prefill_ops` / `nc5f_rocm_ops`)
+
+Three-pass quality-neutral prefill campaign targeting both I/O pipelining and RDNA3/3.5 WMMA compute efficiency:
+- **Pass 1 (Async Ring + Multi-Scratch + Warm Planner + Overlap):** Replaced rigid 16-slot wave `hipStreamSynchronize` barriers with a per-slot `hipEvent` ring (early-recorded immediately after MZG2/raw decode for admitted misses) + LBA-sorted miss queue + interleaved resident hit launching; allocated `16` dedicated scratch slots so DLFU-rejected misses use 2D batched MZG2 decode + fused `mxfp4_multi_hit` instead of serializing 1-by-1; switched prefill to recency-weighted `ergo_expert_cache_advance_prefill_epoch` + `ergo_expert_cache_plan_prefill_warm` (early-exit + full layer hit protection); hoisted router-independent `latent_down + attention + shared_ffn` ahead of `router_ev` sync; and replaced `atomicAdd` write compaction in `dsa_topk_select_radix_batch_kernel` with deterministic wave32-ballot prefix scans (100% bit-reproducible above `2,048` tokens with monotonically ascending KV reads).
+- **Pass 2 (Dynamic Chunks up to `1024` + 2D-Batched Fused MXFP4 WMMA MoE):** Raised `NC5F_MAX_PREFILL_CHUNK` `128 → 1024` with dynamic `chunk_cap` allocation (zero GTT penalty at `chunk=64`), widened `MultiHitUpArgs`/`MultiHitDownArgs` indices to `uint16_t`, and collapsed 5 unfused `m >= 5` expert kernels (`gather + UP + ReLU² + DOWN + scatter`) into 2D-batched (`grid.z = n_exp <= 32`) fused bit-exact MXFP4 WMMA MoE across 4 buckets (`16×64 w2`, `32×64 w4`, `64×128 w8`, `128×128 w8`) with smooth `(limit * tanhf(x / limit))^2` BF16-rounded epilogue and direct weighted scatter.
+- **Pass 3 (Pure-VALU FP4→BF16 + Zero-Spill `Q8_128` `128×128` WMMA + Attention/GDP/Norm):** Replaced constant-memory FP4 LUT fetches (`72–138 global_load_b32`/K-iter) in MXFP4 WMMA with a pure-VALU zero-memory, zero-`ds_bpermute` bit-exact FP4→BF16 decoder (`4,000/4,000` `(nib, scale)` pairs bit-exact, `0` spills); added M-fastest L2-reusing `q8_128_wmma_128x128_k64_w8_kernel` (`#pragma nounroll` on `ks`/`kk` → `184` VGPRs, `0` spills); vectorized `dsa_mqa_prefill_kernel` with 128-bit `uint4` loads + tile-8 online softmax rescaling (`-16.3%` `dsa_core`); cut `gdp_delta_chunk_kernel` from 4→2 barriers/tok; and replaced FP64 reductions in chunk LayerNorm/RMSNorm/MTP-concat with FP32 wave32-shuffle.
+
+Verified on **192 GiB Gorgon Halo** (`gfx1151`, `--static-q8 --slots 352 --ctx 16384 --mtp-k 2`, `1× Gen4 NVMe`, `VmSwap = 0 KiB`; `test_nc5f_rocm_ops` PASS `cos=0.99999866`; `--test-batch-exact` & `--test-prefix-reuse` `0.000000` max diff, `40/40` exact tokens):
+
+| Workload (`Mistral 5 Flash 422B-A24B`) | Baseline (`chunk=64`) | Baseline (`chunk=128`) | **Pass 1–3 (`chunk=512`)** | **Pass 1–3 (`chunk=1024`)** | Speedup vs `chunk=64` |
+|---|---:|---:|---:|---:|---:|
+| **`4K` (`4,096` tok) Cold Cache** (`~11.2K` SSD misses) | `77.23 t/s` (`53.04 s`) | `91.33 t/s` (`44.85 s`) | **`151.80 t/s`** (`26.98 s`) | **`165.85 t/s`** (`24.70 s`) | **`2.15×`** (`1.82×` vs `128`) |
+| **`4K` (`4,096` tok) Warm Cache** (`0` SSD misses) | `~110.5 t/s` (`37.05 s` non-I/O) | `~140.1 t/s` (`29.24 s` non-I/O) | **`275.87 t/s`** (`14.85 s`) | **`328.64 t/s`** (`12.46 s`) | **`2.97×`** (`2.35×` vs `128`) |
+| **`12K` (`12,288` tok) Cold Cache** (`12.4K` SSD misses) | — | `74.85 t/s` *(12.5K prior)* | — | **`237.64 t/s`** (`51.71 s`) | **`3.17×`** vs prior `128` |
+| **`12K` (`12,288` tok) Warm Cache** (`0` SSD misses) | — | `85.6 t/s` *(prior compute)* | — | **`313.44 t/s`** (`39.20 s`) | **`3.66×`** vs prior `128` |
+| **Post-Prefill Decode (`MTP K=2` STEADY)** | `22.67 t/s` | `22.18 t/s` | — | **`22.20–22.53 t/s`** (`100%` acc/hit) | preserved |
 
 ### Kernel & MTP Fast-Path Pass (`nc5f_batch_ops` / `nc5f_fast_gemv` / `nc5f_rocm_ops`)
 

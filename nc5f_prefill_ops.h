@@ -15,7 +15,7 @@ extern "C" {
  * Static BF16 matmuls reuse k3_rocm_blas_bf16_gemm_bf16 (hipBLASLt/hipBLAS);
  * Routed MXFP4 experts with m >= 16 reuse ergo_rocm_mxfp4_gemm_wmma_bf16 (cos = 1.0000000).
  */
-#define NC5F_MAX_PREFILL_CHUNK 128u
+#define NC5F_MAX_PREFILL_CHUNK 1024u
 
 /* Initialize [T, 3, H] F32 HC streams from device/mapped token_ids[T]. */
 bool nc5f_rocm_embed_init_hc_chunk(float          *streams_Tx3xH,

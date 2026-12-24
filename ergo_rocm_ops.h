@@ -293,6 +293,37 @@ bool ergo_rocm_mxfp4_gemm_wmma_bf16(void       *out_bf16,
                                     uint32_t    cols,
                                     void       *stream);
 
+#define ERGO_WMMA_MOE_MAX_BATCH 32u
+
+typedef struct {
+    uint32_t slot;        /* expert_pool slot index */
+    uint32_t count;       /* m = tokens routed to this expert (>= 1) */
+    uint32_t assign_off;  /* offset in tok_idx_dev / dst_slot_dev / wt_dev */
+    uint32_t inter_off;   /* row offset in inter_bf16 scratch */
+} ergo_wmma_moe_item;
+
+/* 2D-batched fused bit-exact MXFP4 WMMA MoE (gather + UP + BF16-rounded ReLU^2 clamp +
+ * DOWN + BF16-rounded weighted scatter to F32 slots). Uses 16x64 w2 (max_m<=16),
+ * 32x64 w4 (max_m<=32), or 64x128 w8 (max_m>32) across grid.z=n_experts. */
+bool ergo_rocm_mxfp4_wmma_moe_batch(void                     *inter_bf16,
+                                    float                    *latent_accum_f32,
+                                    const void               *expert_pool,
+                                    const void               *latent_in_bf16,
+                                    const uint32_t           *tok_idx_dev,
+                                    const uint32_t           *dst_slot_dev,
+                                    const float              *wt_dev,
+                                    const ergo_wmma_moe_item *items_host,
+                                    uint32_t                  n_experts,
+                                    uint32_t                  max_m,
+                                    uint32_t                  latent_dim,
+                                    uint32_t                  inter_dim,
+                                    uint64_t                  expert_stride_bytes,
+                                    uint64_t                  up_scale_off,
+                                    uint64_t                  down_packed_off,
+                                    uint64_t                  down_scale_off,
+                                    float                     relu_clamp,
+                                    void                     *stream);
+
 /* Optimized gfx1151 wave32-shuffle MXFP4 decode GEMV (128 threads/row, factored
  * E8M0 scale, optional fused BF16-rounded ReLU^2). Bit-exact reduction tree. */
 bool ergo_rocm_mxfp4_gemv_bf16_opt(void       *out_bf16,

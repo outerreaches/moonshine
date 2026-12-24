@@ -1484,15 +1484,15 @@ static constexpr uint32_t kMultiHitMax = 40u;
 
 struct MultiHitUpArgs {
     uint16_t slot[kMultiHitMax];
-    uint8_t  inter_off[kMultiHitMax];
-    uint32_t tok_packed[kMultiHitMax]; /* byte j = tok_idx[j] */
+    uint16_t inter_off[kMultiHitMax];
+    uint16_t tok_idx[kMultiHitMax][4]; /* supports prefill T up to 65535 */
 };
 
 template <uint32_t Bexp>
 struct MultiHitDownArgs {
     uint16_t slot[kMultiHitMax];
-    uint8_t  inter_off[kMultiHitMax];
-    uint16_t dst_slot[kMultiHitMax][Bexp]; /* supports decode (0..39) AND prefill T<=128 (0..1279) */
+    uint16_t inter_off[kMultiHitMax];
+    uint16_t dst_slot[kMultiHitMax][Bexp]; /* supports decode (0..39) AND prefill T<=1024 (0..10239) */
     float    weight[kMultiHitMax][Bexp];
 };
 
@@ -1511,8 +1511,10 @@ void mxfp4_multi_hit_up_kernel(uint16_t        *inter_multi,
     const uint32_t idx = blockIdx.y;
     const uint32_t slot      = args.slot[idx];
     const uint32_t inter_off = args.inter_off[idx];
-    const uint32_t tp        = args.tok_packed[idx];
-    const uint32_t tids[4] = { tp & 0xffu, (tp >> 8u) & 0xffu, (tp >> 16u) & 0xffu, tp >> 24u };
+    const uint32_t tids[4] = {
+        args.tok_idx[idx][0], args.tok_idx[idx][1],
+        args.tok_idx[idx][2], args.tok_idx[idx][3]
+    };
     const uint8_t *base = expert_pool + static_cast<uint64_t>(slot) * NC5F_EXPERT_TOTAL_BYTES;
     const uint8_t *up_pk = base;
     const uint8_t *up_sc = base + NC5F_EXPERT_UP_PACKED_BYTES;
@@ -2827,7 +2829,7 @@ void launch_multi_hit_bucket(uint16_t                   *inter_multi,
     for (uint32_t i = 0u; i < n_hits; ++i) {
         const nc5f_hit_expert_desc &d = descs_host[i];
         da.slot[i] = static_cast<uint16_t>(d.slot);
-        da.inter_off[i] = static_cast<uint8_t>(d.inter_offset);
+        da.inter_off[i] = static_cast<uint16_t>(d.inter_offset);
         for (uint32_t j = 0u; j < Bv; ++j) {
             da.dst_slot[i][j] = static_cast<uint16_t>(d.dst_slot[j]);
             da.weight[i][j] = d.weight[j];
@@ -2872,9 +2874,11 @@ extern "C" bool nc5f_rocm_mxfp4_multi_hit(uint16_t                   *inter_mult
     for (uint32_t i = 0u; i < n_hits; ++i) {
         const nc5f_hit_expert_desc &d = descs_host[i];
         ua.slot[i] = static_cast<uint16_t>(d.slot);
-        ua.inter_off[i] = static_cast<uint8_t>(d.inter_offset);
-        ua.tok_packed[i] = (d.tok_idx[0] & 0xffu) | ((d.tok_idx[1] & 0xffu) << 8u) |
-                           ((d.tok_idx[2] & 0xffu) << 16u) | ((d.tok_idx[3] & 0xffu) << 24u);
+        ua.inter_off[i] = static_cast<uint16_t>(d.inter_offset);
+        ua.tok_idx[i][0] = static_cast<uint16_t>(d.tok_idx[0]);
+        ua.tok_idx[i][1] = static_cast<uint16_t>(d.tok_idx[1]);
+        ua.tok_idx[i][2] = static_cast<uint16_t>(d.tok_idx[2]);
+        ua.tok_idx[i][3] = static_cast<uint16_t>(d.tok_idx[3]);
     }
 
     switch (Bexp) {
