@@ -3143,10 +3143,24 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
         return false;
     }
 
-    /* Advance DLFU decay epoch ONCE per prefill chunk so all MoE layers share 1:1 score scale. */
-    ergo_expert_cache_advance_prefill_epoch(w->cache, T);
+    /* Bounded prefill decay: keep globally hot experts pinned across chunks on tight caches
+     * (e.g. half_life=16 with T=64..1024) while ranking in-chunk frequency + gentle 2:1
+     * recency toward chunk end on the exact same score scale as decode (+1.0/step). */
     const double pf_hl = ergo_expert_cache_get_half_life(w->cache);
-    const double pf_decay = pow(0.5, 1.0 / (pf_hl > 0.0 ? pf_hl : 32.0));
+    const double hl_eff = (pf_hl > 0.0) ? pf_hl : 32.0;
+    uint32_t pf_epoch_steps = (T <= 64u) ? 1u : ((T <= 256u) ? 2u : 4u);
+    if (pf_epoch_steps > T) pf_epoch_steps = T;
+    const uint32_t max_steps = (hl_eff >= 4.0) ? static_cast<uint32_t>(hl_eff * 0.25) : 1u;
+    if (pf_epoch_steps > max_steps) pf_epoch_steps = max_steps;
+    ergo_expert_cache_advance_prefill_epoch(w->cache, pf_epoch_steps);
+
+    const double pf_decay = (T > 1u) ? pow(0.5, 1.0 / static_cast<double>(T - 1u)) : 1.0;
+    double pf_w_sum = 0.0;
+    {
+        double tw = 1.0;
+        for (uint32_t rev = 0u; rev < T; ++rev) { pf_w_sum += tw; tw *= pf_decay; }
+    }
+    const double pf_tok_w_init = static_cast<double>(pf_epoch_steps) / (pf_w_sum > 0.0 ? pf_w_sum : 1.0);
     double chunk_plan_cpu_ms = 0.0;
     double chunk_ev_wait_ms = 0.0;
     uint64_t chunk_admits = 0u;
@@ -3232,7 +3246,7 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
         double expert_scores[NC5F_ROUTED_EXPERTS_PER_LAYER]{};
         uint8_t protect_mask[NC5F_ROUTED_EXPERTS_PER_LAYER]{};
         uint32_t warm_admit[NC5F_ROUTED_EXPERTS_PER_LAYER];
-        double tok_w = 1.0;
+        double tok_w = pf_tok_w_init;
         for (uint32_t rev = 0u; rev < T; ++rev) {
             const uint32_t t = T - 1u - rev;
             const uint16_t *row_ids = w->top10_ids_h + static_cast<size_t>(t) * NC5F_EXPERTS_PER_TOKEN;

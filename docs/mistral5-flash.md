@@ -199,7 +199,7 @@ HSA_ENABLE_SDMA=0 GPU_MAX_HW_QUEUES=1 HSA_XNACK=0 ./tools/nc5n_server \
   --disk-embed \
   --slots 151 \
   --ctx 131072 \
-  --prefill-chunk 64 \
+  --prefill-chunk 512 \
   --half-life 16 \
   --reasoning-effort high \
   --model-id Mistral-5-Nano \
@@ -207,18 +207,19 @@ HSA_ENABLE_SDMA=0 GPU_MAX_HW_QUEUES=1 HSA_XNACK=0 ./tools/nc5n_server \
   --port 8113
 ```
 
-- **Important `gfx1103` notes:** Do **not** set `HSA_OVERRIDE_GFX_VERSION`; export `HSA_ENABLE_SDMA=0 GPU_MAX_HW_QUEUES=1 HSA_XNACK=0`; cap `--prefill-chunk` at `64`; use `--slots 151 --ctx 131072 --mtp-draft-q4` (`~21.75 GiB` peak GTT, `2.25 GiB` headroom) alongside a compositor/Steam UI (or `--slots 156` without `--mtp-draft-q4`, or `--slots 176 --ctx 16384` for `16K`-only high-cache mode). For sustained multi-minute prefills under an active compositor on Phoenix `gfx1103`, adding kernel parameter `amdgpu.cwsr_enable=0` is recommended to prevent `MES REMOVE_QUEUE` preemption timeouts.
+- **Important `gfx1103` notes:** Do **not** set `HSA_OVERRIDE_GFX_VERSION`; export `HSA_ENABLE_SDMA=0 GPU_MAX_HW_QUEUES=1 HSA_XNACK=0`; use `--slots 151 --ctx 131072 --mtp-draft-q4 --prefill-chunk 512` (`~21.88 GiB` idle GTT, `2.12 GiB` headroom) when `amdgpu.cwsr_enable=0` is set (or cap `--prefill-chunk` at `64` if `cwsr_enable=1`, or `--slots 176 --ctx 16384` for `16K`-only high-cache mode). Adding kernel parameter `amdgpu.cwsr_enable=0` on Phoenix `gfx1103` prevents `MES REMOVE_QUEUE` preemption timeouts under an active compositor and unlocks `chunk=512/1024`.
 
 ### 6.3 Lenovo Legion Go S Qualification (`gfx1103`, 12 CUs, `24 GiB` GTT, `40 W` PPT, `VmSwap = 0 KiB`)
 
-Includes RDNA3 `v_dot2_f32_bf16` MXFP4 1-lookup `pair[256]` LDS LUT kernels (`w8` 3-way prefetched UP + `w32` `TwoRow` DOWN), `s_pair[256]` `Q4_32` draft head (`K=2` draft `18.9 → 11.4 ms`), `w64` pure-FP32 `Q8_128` GEMV (`cols == 3072 || 4096`), tiled `128K` batched DSA Lightning Indexer + exact 4-pass LDS radix top-K + 16-head-grouped Split-K=8 MQA decode/prefill, 2D batched MZG2 decode, `m >= 5` WMMA prefill experts, 16-tok tiled FP32 router, and fused `hc_write_add2` (`40/40` exact vs `llama.cpp`; `B=4 vs B=1`, rollback, and prefix-reuse max logit diff = `0.000000`):
+Includes RDNA3 `v_dot2_f32_bf16` MXFP4 1-lookup `pair[256]` LDS LUT kernels (`w8` 3-way prefetched UP + `w32` `TwoRow` DOWN), `s_pair[256]` `Q4_32` draft head (`K=2` draft `18.9 → 11.4 ms`), `w64` pure-FP32 `Q8_128` GEMV (`cols == 3072 || 4096`), tiled `128K` batched DSA Lightning Indexer + deterministic 4-pass LDS radix top-K + vectorized tile-8 16-head-grouped MQA, 2D batched MZG2 decode, 3-pass prefill pipeline (per-slot `hipEvent` ring, 16 scratch slots, bounded prefill DLFU decay, dynamic `B<=1024` 2D-batched fused pure-VALU MXFP4 WMMA & zero-spill `128×128` Q8 WMMA), 16-tok tiled FP32 router, and fused `hc_write_add2` (`40/40` exact vs `llama.cpp`; `B=4 vs B=1`, rollback, and prefix-reuse max logit diff = `0.000000`):
 
 | Profile / Workload | Prefill | Decode | Cache Hit / Accept | Telemetry |
 |---|---:|---:|---|---|
 | `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, `K=0/1/2/3` warm) | `34.3–36.6 t/s` (`27t`) | **`14.54` / `16.68` / `16.47` (`16.81` steady) / `15.00` (`15.61` steady) t/s`** | `B=4` gate `116.1 →` **`84.2 ms`** (`-27.5%`), `K=2` dft `11.4 ms` | `21.74 GiB` GTT, `40/40` exact, `0.000000` diff |
 | `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, `K=2` unseen prose) | `23.52 t/s` (`27t`) | **`13.51` / `13.86 t/s`** steady | `78.9%` hit, `47.5%` / `50.0%` acc | `40/40` exact, `VmSwap = 0 KiB` |
-| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`4K` real**) | **`64.67 t/s`** (`68.28` @ `156` base) | **`28.23 t/s`** (**`28.08`** steady) | `94.55%` hit, `100.0%` acc (`dft=11.8 ms`) | `21.74 GiB` GTT, `KERNEL_LOG = CLEAN` |
-| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`16K` real**) | **`68.31 t/s`** (`239.86 s`) | **`25.07 t/s`** (**`24.90`** steady) | `95.09%` hit, `95.5%` acc (`dft=13.3 ms`) | `21.74 GiB` GTT, `40 W`, `KERNEL_LOG = CLEAN` |
+| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`4K` real, `chunk=512`**) | **`181.25` / `199.34 t/s`** (`22.6` / `20.6 s`, **`2.78–3.06×`**) | **`28.11–31.95 t/s`** (**`29.09–32.09`** steady) | `94.8–99.2%` hit, `100.0%` acc (`dft=11.9 ms`) | `21.88 GiB` GTT, `BOOT_KLOG = CLEAN` |
+| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`4K` real, `chunk=1024`**) | **`217.91` / `240.91 t/s`** (`18.8` / `17.0 s`, **`3.34–3.69×`**) | **`27.84–32.64 t/s`** (**`28.45–32.38`** steady) | `94.0–100.0%` hit, `100.0%` acc (`dft=11.9 ms`) | `22.03 GiB` GTT, `BOOT_KLOG = CLEAN` |
+| `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`16K` real, `chunk=512`**) | **`198.00 t/s`** (`82.75 s`, **`2.90×`** vs `68.31 t/s` @ `64`) | **`26.18 t/s`** (**`25.45`** steady) | `92.8%` hit, `95.5%` acc (`dft=12.1 ms`) | `21.88 GiB` GTT, `40 W`, `BOOT_KLOG = CLEAN` |
 | `nc5n_bench` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, **`64K` / `128K` probes**) | **`59.10` / `55.83 t/s`** (`512t`) | **`18.70` / `17.86 t/s`** (`ver-io = 65.2 / 69.0 ms`) | `87.1%` / `88.1%` hit, `73.1%` / `68.5%` acc | `21.72 GiB` GTT, `VmSwap = 0`, `KERNEL_LOG = CLEAN` |
 | **`nc5n_server` (`ctx=131072`, `slots=151`, `--mtp-draft-q4`, live 6/6 SSE E2E)** | **`59.6 t/s`** (`3,101t` `>2K` DSA); **`24.5×` TTFT** (`18.35→0.75s` prefix reuse) | **`21.07 t/s`** math, **`17.51 t/s`** `T=0.6`, **`19.74 t/s`** tools, **`20.72 t/s`** reuse | `81.7–91.3%` hit, `55.3–82.6%` acc; exact `'ORION-7741'` `>2K` needle | `5.69 s` load, **`21.75 GiB` GTT**, `64.0 °C`, `VmSwap = 0`, `KERNEL_LOG = CLEAN` |
 | **`nc5n_server` + `--mmproj-stream` (live BF16 Pixtral vision, `0 B` idle VRAM)** | `1.59 s` ViT + `48.8 t/s` (`640×320`); `11.43 s` ViT + **`70.2 t/s`** (`1280×800`) | **`20.46 t/s`** (`640×320`), **`16.87 t/s`** (`1280×800`), **`19.59 t/s`** post-vision reuse | `bit_exact=YES` (`memcmp == 0` vs resident), `60.4–84.1%` acc | `0.000 s` vis init, **`22.25–22.52 GiB` peak → `22.02 GiB` idle**, `VmSwap = 0`, `BOOT_KLOG = CLEAN` |

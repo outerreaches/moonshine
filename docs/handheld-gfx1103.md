@@ -115,8 +115,8 @@ On a 32 GB handheld running a live Wayland/Steam compositor (`gamescope-wl` + `s
 | `128K` BF16 DSA KV + Indexer cache (`8` trunk + `1` MTP) | `1.41 GiB` | Strictly lossless BF16 KV & indexer keys (`131,072` tokens) |
 | Resident MXFP4 expert cache (`151 slots/L × 28 L`) | `13.16 GiB` | `4,228 / 14,336` experts (`29.5%`) resident in GTT; remaining streamed via `O_DIRECT` + `io_uring` MZG2 |
 | Companion Pixtral vision (`--mmproj --mmproj-stream`) | **`0 B` idle** (`+0.28–0.50 GiB` peak) | Streams all 30 ViT layers (`104 MiB` GPU slab + overlapped background `pread()`) on demand in 100% bit-exact BF16, then frees slab & scratch (`~47 MiB` one-time lazy `hipblasHandle_t`); **zero expert cache slots lost** |
-| Workspace, staging, `--prefix-reuse` checkpoints & compositor | `~0.5 GiB` | `VmRSS ~0.29–0.37 GiB`, **`VmSwap = 0 KiB`** |
-| **Total GTT (`nc5n_server` live)** | **`21.75–22.02 GiB` idle** (`22.25–22.52 GiB` image peak) | **`1.48–2.25 GiB` safety margin** below `24.00 GiB` |
+| Workspace, staging, `--prefix-reuse` checkpoints & compositor | `~0.5–0.65 GiB` | `VmRSS ~0.28–0.37 GiB`, **`VmSwap = 0 KiB`** (`chunk=512` adds only `+141 MiB` vs `chunk=64`) |
+| **Total GTT (`nc5n_server` live)** | **`21.88–22.02 GiB` idle** (`22.38–22.66 GiB` image peak) | **`1.34–2.12 GiB` safety margin** below `24.00 GiB` (`--prefill-chunk 512`) |
 
 ### Recommended `128K` Serving Command (`nc5n_server`)
 
@@ -138,7 +138,7 @@ export HSA_XNACK=0
   --disk-embed \
   --slots 151 \
   --ctx 131072 \
-  --prefill-chunk 64 \
+  --prefill-chunk 512 \
   --half-life 16 \
   --reasoning-effort high \
   --model-id Mistral-5-Nano \
@@ -150,8 +150,9 @@ export HSA_XNACK=0
 
 | Profile | Flags Delta | Peak GTT | When to use |
 |---|---|---:|---|
-| **`128K` default (recommended)** | `--ctx 131072 --slots 151 --mtp-draft-q4` | **`21.75 GiB`** | Best all-around `128K` speed (`+13%` warm prose, `+5.8%` `4K` decode vs no-Q4 at iso-GTT) with `2.25 GiB` headroom |
-| **`128K` without Q4 draft head** | `--ctx 131072 --slots 156` (omit `--mtp-draft-q4`) | `21.75 GiB` | Slightly higher `4K` prefill (`68.3` vs `64.7 t/s`), slower decode (`26.7` vs `28.2 t/s`) |
+| **`128K` default (recommended)** | `--ctx 131072 --slots 151 --mtp-draft-q4 --prefill-chunk 512` | **`21.88 GiB`** | Best all-around `128K` speed (`181–199 t/s` 4K, **`198 t/s` 16K**, `26–32 t/s` decode) with **`2.12 GiB` headroom** (requires `amdgpu.cwsr_enable=0`; use `64` if `cwsr_enable=1`) |
+| **`128K` max-prefill (`chunk=1024`)** | `--ctx 131072 --slots 151 --mtp-draft-q4 --prefill-chunk 1024` | `22.03 GiB` | Highest 4K prefill (`217.9 / 240.9 t/s` cold/warm, `1.98 GiB` headroom); tighter margin with concurrent `1280×800` vision spikes |
+| **`128K` without Q4 draft head** | `--ctx 131072 --slots 156` (omit `--mtp-draft-q4`) | `21.75 GiB` | Slightly larger cache (`+5` slots/L), slower decode (`26.7` vs `28.2+ t/s`) |
 | **`16K` high-cache mode** | `--ctx 16384 --slots 176` (or `184` headless) | `22.28 GiB` | Short/mid sessions only (`+25` cache slots/layer) |
 
 ### Guarded `systemd --user` Unit Example
@@ -185,15 +186,30 @@ WantedBy=default.target
 
 All numbers below are strictly quality-neutral: **`40/40` exact token parity vs `llama.cpp`** and **`0.000000` max logit diff** across `--test-batch-exact` (`B=4 vs B=1` in **`84.2 ms`**), GDP 3-snapshot rollback, and multi-turn prefix reuse `[1]..[3]`.
 
-### 4.1 `4K → 16K → 64K → 128K` Scaling (`--ctx 131072`, `chunk=64`, `MTP K=2`)
+### 4.1 `4K → 16K → 64K → 128K` Scaling & Prefill Chunk Sweep (`--ctx 131072`, `MTP K=2`)
+
+With the 3-pass quality-neutral prefill pipeline (per-slot `hipEvent` ring, 16 dedicated scratch slots, bounded prefill DLFU decay preserving hot experts on tight 151-slot caches, 2D-batched fused pure-VALU MXFP4 WMMA, zero-spill `128×128` Q8 WMMA, and vectorized tile-8 DSA MQA) plus `amdgpu.cwsr_enable=0`, `--prefill-chunk` scales cleanly to `512` (`21.88 GiB` GTT) and `1024` (`22.03 GiB` GTT) with **`BOOT_KLOG_ERRS = 0`**:
+
+#### `4K` Prefill Chunk Scaling (`4,096` tok cold + warm, `--slots 151 --ctx 131072 --mtp-draft-q4 --half-life 16`)
+
+| `--prefill-chunk` | `4K` Cold Prefill | `4K` Warm Prefill | Cold / Warm Decode (`K=2` STEADY) | Warm Cache Hit | Peak GTT (Headroom) | `BOOT_KLOG` |
+|---:|---:|---:|---:|---:|---:|---|
+| `64` *(prior baseline)* | `65.23 t/s` (`62.80 s`) | — | `28.08–30.32 t/s` | `94.6–96.1%` | `21.74 GiB` (`2.26 GiB`) | CLEAN |
+| `64` *(Pass 1–3)* | **`84.12 t/s`** (`48.69 s`) | **`86.13 t/s`** (`47.55 s`) | `30.10` / `30.68 t/s` | `96.55%` | `21.74 GiB` (`2.26 GiB`) | CLEAN |
+| `128` *(Pass 1–3)* | **`108.51 t/s`** (`37.75 s`) | **`113.78 t/s`** (`36.00 s`) | `29.39` / `29.96 t/s` | `95.62%` | `21.76 GiB` (`2.24 GiB`) | CLEAN |
+| `256` *(Pass 1–3)* | **`141.70 t/s`** (`28.91 s`) | **`152.99 t/s`** (`26.77 s`) | `28.34` / `31.73 t/s` | `98.99%` | `21.80 GiB` (`2.20 GiB`) | CLEAN |
+| **`512` (recommended)** | **`181.25 t/s`** (`22.60 s`, **`2.78×`**) | **`199.34 t/s`** (`20.55 s`, **`3.06×`**) | **`29.09` / `32.09 t/s`** | **`99.21%`** | **`21.88 GiB`** (`2.12 GiB`) | **CLEAN** |
+| `1024` *(ceiling)* | **`217.91 t/s`** (`18.80 s`, **`3.34×`**) | **`240.91 t/s`** (`17.00 s`, **`3.69×`**) | **`28.45` / `32.38 t/s`** | **`100.00%`** | `22.03 GiB` (`1.98 GiB`) | CLEAN |
+
+#### Context Length Scaling (`4K → 16K → 64K → 128K`)
 
 | Context / Workload | Config | Prefill | Decode (`MTP K=2`) | `dft` / `ver` (`io`) | Accept / Hit | Peak GTT |
 |---|---|---:|---:|---|---:|---:|
-| **`4K` real** (`4,096` tok) | `slots=156`, no Q4 | **`68.28 t/s`** (`59.99 s`) | `26.68 t/s` (`26.58` steady) | `18.9 / 93.0 ms` (`24.4`) | `100.0%` / `94.87%` | `21.75 GiB` |
-| **`4K` real** (`4,096` tok, iso-GTT) | **`slots=151 --mtp-draft-q4`** | `64.67 t/s` (`63.34 s`) | **`28.23 t/s`** (**`28.08`** steady) | **`11.8 / 93.9 ms`** (`25.5`) | `100.0%` / `94.55%` | `21.74 GiB` |
-| **`16K` real** (`16,384` tok) | **`slots=151 --mtp-draft-q4`** | **`68.31 t/s`** (`239.86 s`) | **`25.07 t/s`** (**`24.90`** steady) | **`13.3 / 102.1 ms`** (`23.0`) | `95.5%` / `95.09%` | `21.74 GiB` |
-| **`64K` probe** (`pos=65,536`, `+512` pf + `64` dec) | **`slots=151 --mtp-draft-q4`** | **`59.10 t/s`** (`8.66 s`) | **`18.70 t/s`** (`ver-io = 65.2 ms`) | **`12.7 / 116.1 ms`** (`50.9`) | `73.1%` / `87.10%` | `21.72 GiB` |
-| **`128K` probe** (`pos=130,048`, `+512` pf + `64` dec) | **`slots=151 --mtp-draft-q4`** | **`55.83 t/s`** (`9.17 s`) | **`17.86 t/s`** (`ver-io = 69.0 ms`) | **`13.7 / 116.2 ms`** (`47.2`) | `68.5%` / `88.11%` | **`21.72 GiB`** |
+| **`4K` real** (`4,096` tok, cold / warm) | **`slots=151`, `chunk=512`** | **`181.25` / `199.34 t/s`** (`22.60` / `20.55 s`) | **`28.11–31.95 t/s`** (**`29.09–32.09`** steady) | **`11.9 / 81.5–94.2 ms`** (`5.7–23.6`) | `100.0%` / `94.8–99.2%` | `21.88 GiB` |
+| **`4K` real** (`4,096` tok, cold / warm) | `slots=151`, `chunk=1024` | **`217.91` / `240.91 t/s`** (`18.80` / `17.00 s`) | **`27.84–32.64 t/s`** (**`28.45–32.38`** steady) | **`11.9 / 79.5–95.4 ms`** (`0.0–27.2`) | `100.0%` / `94.0–100.0%` | `22.03 GiB` |
+| **`16K` real** (`16,384` tok) | **`slots=151`, `chunk=512`** | **`198.00 t/s`** (`82.75 s`, **`2.90×`** vs `chunk=64`) | **`26.18 t/s`** (**`25.45`** steady) | **`12.1 / 98.4 ms`** (`29.4`) | `95.5%` / `92.81%` | `21.88 GiB` |
+| **`64K` probe** (`pos=65,536`, `+512` pf + `64` dec) | `slots=151`, `chunk=64` *(ref)* | `59.10 t/s` (`8.66 s`) | **`18.70 t/s`** (`ver-io = 65.2 ms`) | `12.7 / 116.1 ms` (`50.9`) | `73.1%` / `87.10%` | `21.72 GiB` |
+| **`128K` probe** (`pos=130,048`, `+512` pf + `64` dec) | `slots=151`, `chunk=64` *(ref)* | `55.83 t/s` (`9.17 s`) | **`17.86 t/s`** (`ver-io = 69.0 ms`) | `13.7 / 116.2 ms` (`47.2`) | `68.5%` / `88.11%` | **`21.72 GiB`** |
 
 *(64K and 128K probes use bench-only `--tile-kv-pos <N>` to prefill a real 512-token seed, D2D-tile real non-zero K/V/`idx_k` across all 8 trunk DSA layers + MTP `blk.40` up to `N`, and then run real 512-tok prefill + 64-tok `K=2` decode at `pos = N`.)*
 
@@ -235,7 +251,7 @@ Instead of pinning the `3.144 GiB` Pixtral ViT permanently in GTT (which would c
 
 ## 5. `gfx1103` Operational Gotchas & Troubleshooting
 
-- **Cap `--prefill-chunk` at `64`:** `--prefill-chunk 128` triggers `MES REMOVE_QUEUE` timeouts on 12-CU Phoenix `gfx1103`. `64` is the optimal safe ceiling.
+- **Use `--prefill-chunk 512` with `amdgpu.cwsr_enable=0` (or cap at `64` if `cwsr_enable=1`):** With `amdgpu.cwsr_enable=0` active, `--prefill-chunk 512` (`21.88 GiB` GTT, `2.12 GiB` headroom) and `1024` (`22.03 GiB` GTT) run cleanly across `4K` and `16K` real prefills (`BOOT_KLOG_ERRS = 0`) at **`2.8×–3.7×`** the throughput of `chunk=64`. If `amdgpu.cwsr_enable=1` is still set, cap `--prefill-chunk` at `64` to avoid `MES REMOVE_QUEUE` timeouts under compositor contention.
 - **Export `HSA_ENABLE_SDMA=0 GPU_MAX_HW_QUEUES=1 HSA_XNACK=0`:** Eliminates secondary KFD queue churn, stabilizes long prefills, reduces `VmRSS`, and removes `B=4` `lm_head` jitter.
 - **Avoid tight `hwmon` SMU polling loops during compute:** Polling `amdgpu` `power1_average` / `temp1_input` at high frequency (`2 Hz`) contends with the SMU mailbox under `cwsr_enable=1`. Read only `/sys/class/drm/card*/device/mem_info_gtt_used` (atomic counter) in live dashboards.
 - **Never share the `24 GiB` GTT pool:** Stop games and any other local LLM server before starting `nc5n_server`.
