@@ -1148,6 +1148,106 @@ static void build_slot_infos(const nc5f_worker *w,
     }
 }
 
+static bool ensure_multislot_pages_atomic(nc5f_worker    *w,
+                                          const uint32_t *slot_ids,
+                                          const uint32_t *need_tokens,
+                                          uint32_t        B,
+                                          uint64_t        extra_exclude_mask,
+                                          char           *error,
+                                          size_t          error_size)
+{
+    if (B == 0u || B > kMaxBatch) {
+        set_err(error, error_size, "invalid atomic page reservation B=%u", B);
+        return false;
+    }
+
+    uint32_t need_pages[kMaxBatch]{};
+    uint32_t old_pages[kMaxBatch]{};
+    uint32_t delta[kMaxBatch]{};
+    uint32_t total_delta = 0u;
+    uint64_t excl = extra_exclude_mask;
+
+    for (uint32_t b = 0u; b < B; ++b) {
+        if (need_tokens[b] > w->max_context) {
+            set_err(error, error_size, "need_tokens=%u exceeds max_context=%u",
+                    need_tokens[b], w->max_context);
+            return false;
+        }
+        const uint32_t sid = slot_ids[b];
+        const SessionSlot &sl = w->slots[sid];
+        need_pages[b] = nc5f_kv_pages_for_tokens(need_tokens[b]);
+        old_pages[b] = sl.pages_held;
+        delta[b] = (need_pages[b] > old_pages[b]) ? (need_pages[b] - old_pages[b]) : 0u;
+        total_delta += delta[b];
+        excl |= (UINT64_C(1) << sid);
+    }
+    if (total_delta == 0u) return true;
+
+    /* Phase 1: Dry-run victim planning (zero mutation until total_delta is guaranteed satisfiable!). */
+    uint32_t avail_free = nc5f_kv_pool_free_pages(&w->kv_pool);
+    uint32_t evict_list[NC5F_SCHED_MAX_SLOTS];
+    uint32_t evict_count = 0u;
+    if (total_delta > avail_free) {
+        nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
+        build_slot_infos(w, nullptr, 0u, false, infos, nullptr);
+        while (total_delta > avail_free) {
+            const int32_t vic = nc5f_slot_pick_victim(infos, w->num_kv_slots, w->slot_use_seq + 1u,
+                                                      w->protect_min_tokens, excl);
+            if (vic < 0) {
+                set_err(error, error_size,
+                        "KV page pool exhausted (need %u more pages, free=%u/%u)",
+                        total_delta, nc5f_kv_pool_free_pages(&w->kv_pool), w->kv_pool_pages);
+                return false;
+            }
+            excl |= (UINT64_C(1) << static_cast<uint32_t>(vic));
+            avail_free += infos[vic].pages_held;
+            infos[vic].state = NC5F_SLOT_EMPTY;
+            infos[vic].pages_held = 0u;
+            evict_list[evict_count++] = static_cast<uint32_t>(vic);
+        }
+    }
+
+    /* Phase 2: Commit planned PARKED victim evictions. */
+    for (uint32_t i = 0u; i < evict_count; ++i) {
+        const uint32_t vid = evict_list[i];
+        if (vid == w->active_slot_id) {
+            w->seq_pos = 0u;
+            w->mtp.kv_pos = 0u;
+            w->last_batch_B = 0u;
+        }
+        clear_session_slot_meta(w, vid, true);
+        w->slot_evictions++;
+    }
+
+    /* Phase 3: Allocate physical pages and sync H2D block tables (rolling back on error). */
+    for (uint32_t b = 0u; b < B; ++b) {
+        if (delta[b] == 0u) continue;
+        SessionSlot &sl = w->slots[slot_ids[b]];
+        if (!nc5f_kv_pool_ensure_pages(&w->kv_pool, sl.block_table_h.data(), w->kv_pool_pages,
+                                       &sl.pages_held, need_pages[b])) {
+            for (uint32_t k = 0u; k <= b; ++k) {
+                SessionSlot &rk = w->slots[slot_ids[k]];
+                nc5f_kv_pool_truncate_pages(&w->kv_pool, rk.block_table_h.data(),
+                                            &rk.pages_held, old_pages[k]);
+            }
+            set_err(error, error_size, "kv_pool_ensure_pages failed (need=%u)", need_pages[b]);
+            return false;
+        }
+        if (hipMemcpyAsync(sl.block_table_d + old_pages[b], sl.block_table_h.data() + old_pages[b],
+                           static_cast<size_t>(delta[b]) * sizeof(int32_t),
+                           hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            for (uint32_t k = 0u; k <= b; ++k) {
+                SessionSlot &rk = w->slots[slot_ids[k]];
+                nc5f_kv_pool_truncate_pages(&w->kv_pool, rk.block_table_h.data(),
+                                            &rk.pages_held, old_pages[k]);
+            }
+            set_err(error, error_size, "block_table H2D sync failed");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ensure_slot_pages_for(nc5f_worker *w,
                                   uint32_t     slot_id,
                                   uint32_t     need_tokens,
@@ -1155,55 +1255,8 @@ static bool ensure_slot_pages_for(nc5f_worker *w,
                                   char        *error,
                                   size_t       error_size)
 {
-    if (need_tokens > w->max_context) {
-        set_err(error, error_size, "need_tokens=%u exceeds max_context=%u", need_tokens, w->max_context);
-        return false;
-    }
-    SessionSlot &sl = w->slots[slot_id];
-    const uint32_t need_pages = nc5f_kv_pages_for_tokens(need_tokens);
-    if (need_pages <= sl.pages_held) return true;
-
-    const uint32_t old_pages = sl.pages_held;
-    const uint32_t delta = need_pages - old_pages;
-    if (delta > nc5f_kv_pool_free_pages(&w->kv_pool)) {
-        /* Evict lowest-priority PARKED slots (excluding protected slots) until enough pages are free. */
-        nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
-        build_slot_infos(w, nullptr, 0u, false, infos, nullptr);
-        uint64_t excl = extra_exclude_mask | (UINT64_C(1) << slot_id);
-        while (delta > nc5f_kv_pool_free_pages(&w->kv_pool)) {
-            const int32_t vic = nc5f_slot_pick_victim(infos, w->num_kv_slots, w->slot_use_seq + 1u,
-                                                      w->protect_min_tokens, excl);
-            if (vic < 0) {
-                set_err(error, error_size,
-                        "KV page pool exhausted (need %u more pages, free=%u/%u)",
-                        delta, nc5f_kv_pool_free_pages(&w->kv_pool), w->kv_pool_pages);
-                return false;
-            }
-            excl |= (UINT64_C(1) << static_cast<uint32_t>(vic));
-            if (static_cast<uint32_t>(vic) == w->active_slot_id) {
-                w->seq_pos = 0u;
-                w->mtp.kv_pos = 0u;
-                w->last_batch_B = 0u;
-            }
-            clear_session_slot_meta(w, static_cast<uint32_t>(vic), true);
-            w->slot_evictions++;
-            infos[vic].state = NC5F_SLOT_EMPTY;
-            infos[vic].pages_held = 0u;
-        }
-    }
-
-    if (!nc5f_kv_pool_ensure_pages(&w->kv_pool, sl.block_table_h.data(), w->kv_pool_pages,
-                                   &sl.pages_held, need_pages)) {
-        set_err(error, error_size, "kv_pool_ensure_pages failed (need=%u)", need_pages);
-        return false;
-    }
-    if (hipMemcpyAsync(sl.block_table_d + old_pages, sl.block_table_h.data() + old_pages,
-                       static_cast<size_t>(need_pages - old_pages) * sizeof(int32_t),
-                       hipMemcpyHostToDevice, w->stream) != hipSuccess) {
-        set_err(error, error_size, "block_table H2D sync failed");
-        return false;
-    }
-    return true;
+    return ensure_multislot_pages_atomic(w, &slot_id, &need_tokens, 1u, extra_exclude_mask,
+                                         error, error_size);
 }
 
 static bool ensure_active_slot_pages(nc5f_worker *w, uint32_t need_tokens, char *error, size_t error_size)
@@ -3073,10 +3126,10 @@ extern "C" bool nc5f_worker_step_multislot(nc5f_worker     *w,
     }
 
     /* Pre-reserve physical KV pages for all B slots atomically before mutating any state. */
-    for (uint32_t b = 0u; b < B; ++b) {
-        if (!ensure_slot_pages_for(w, slot_ids[b], pre_pos[b] + 1u, batch_slot_mask, error, error_size)) {
-            return false;
-        }
+    uint32_t need_toks[kMaxBatch]{};
+    for (uint32_t b = 0u; b < B; ++b) need_toks[b] = pre_pos[b] + 1u;
+    if (!ensure_multislot_pages_atomic(w, slot_ids, need_toks, B, batch_slot_mask, error, error_size)) {
+        return false;
     }
 
     /* Bind all B slots to distinct GPU GDP lanes without evicting any batch peer. */
@@ -5256,6 +5309,7 @@ extern "C" bool nc5f_worker_acquire_slot_for_prompt(nc5f_worker        *w,
         } else {
             w->seq_pos = sl.seq_pos;
             w->mtp.kv_pos = sl.mtp_kv_pos;
+            truncate_active_slot_pages(w, sl.seq_pos);
         }
         *out_reused_len = plan.reused_len;
     } else {
@@ -5299,6 +5353,10 @@ extern "C" bool nc5f_worker_release_slot(nc5f_worker *w,
         sl.mtp_kv_pos = w->mtp.kv_pos;
     }
     if (keep_parked && sl.seq_pos > 0u && !sl.live_has_vision) {
+        const uint32_t keep_pages = nc5f_kv_pages_for_tokens(sl.seq_pos);
+        if (sl.pages_held > keep_pages) {
+            nc5f_kv_pool_truncate_pages(&w->kv_pool, sl.block_table_h.data(), &sl.pages_held, keep_pages);
+        }
         sl.state = NC5F_SLOT_PARKED;
         sl.last_used_seq = ++w->slot_use_seq;
     } else {

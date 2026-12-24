@@ -1591,7 +1591,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 		tests/test_glm53_fp8_dynamic tests/test_glm53_process_memory \
 		tests/test_glm53_static_layout tests/test_ds41_architecture \
 		tests/test_ds41_tokenizer \
-		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler \
+		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler tests/test_nc5f_server \
 		test-cache-analyzer \
 	test-prefill-screen-analyzer test-anchor-recovery-analyzer \
 	test-mzg2-bundle test-k31-checkpoint test-placement test-k31-bundle-roundtrip
@@ -1629,6 +1629,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 	./tests/test_ds41_tokenizer
 	./tests/test_nc5f_kv_pool
 	./tests/test_nc5f_scheduler
+	./tests/test_nc5f_server
 
 test-decode-cache-replay: tests/test_k3_expert_cache
 	@test -n "$(MOONSHINE_DECODE_TRACE)" || \
@@ -1845,7 +1846,7 @@ clean:
 		tools/transcode_nc5f_mzg2_layer tools/nc5f_mzg2_contention_gate \
 		tests/test_nc5f_architecture tests/test_nc5f_tokenizer \
 		tests/test_nc5f_spec_sample tests/test_nc5f_vision \
-		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler \
+		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler tests/test_nc5f_server \
 		ds41_*.o tools/ds41_*.o tools/transcode_ds41_mzg2_layer.o \
 		tools/ds41_bench tools/transcode_ds41_mzg2_layer \
 		tests/test_ds41_architecture tests/test_ds41_rocm_ops \
@@ -1945,6 +1946,9 @@ tests/test_nc5f_kv_pool: tests/test_nc5f_kv_pool.c nc5f_kv_pool.o
 tests/test_nc5f_scheduler: tests/test_nc5f_scheduler.c nc5f_scheduler.o nc5f_kv_pool.o
 	$(CC) $(NC5F_CFLAGS) -o $@ $^ -lm
 
+tests/test_nc5f_server: tests/test_nc5f_server.cpp tools/nc5f_server.cu ergo_openai.o k3_json.o nc5f_scheduler.o nc5f_kv_pool.o
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I. -o $@ tests/test_nc5f_server.cpp ergo_openai.o k3_json.o nc5f_scheduler.o nc5f_kv_pool.o -lm
+
 tests/test_nc5f_vision: tests/test_nc5f_vision.o $(NC5F_VISION_OBJS) nc5f_gguf.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas -lm
 
@@ -1953,7 +1957,7 @@ nc5f: tools/nc5f_server tools/nc5f_bench tools/nc5f_node_probe \
       tools/transcode_nc5f_mzg2_layer tools/nc5f_mzg2_contention_gate \
       tests/test_nc5f_architecture tests/test_nc5f_tokenizer \
       tests/test_nc5f_spec_sample tests/test_nc5f_kv_pool tests/test_nc5f_scheduler \
-      tests/test_nc5f_vision
+      tests/test_nc5f_server tests/test_nc5f_vision
 
 # ---- Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) ----
 NC5N_DIR      := build_nc5n

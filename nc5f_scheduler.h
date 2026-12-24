@@ -118,6 +118,7 @@ typedef struct {
     uint32_t max_queue;                /* Default 16, cap NC5F_SCHED_MAX_QUEUE */
     uint32_t max_batch;                /* Default 1, cap NC5F_SCHED_MAX_BATCH (4) */
     uint32_t decode_per_prefill_chunk; /* Interleave N decode steps per long prefill chunk when max_batch>1 (default 4) */
+    uint32_t fast_join_max_tokens;     /* Only prompts <= this bypass decode interleaving when joining a batch (default 128) */
     bool     preempt_enabled;          /* Default true */
     uint32_t preempt_min_rem_tokens;   /* Default 512 */
     uint32_t preempt_max_short_tokens; /* Default 1024 */
@@ -142,6 +143,7 @@ typedef struct {
     nc5f_scheduler_config cfg;
     nc5f_sched_req        reqs[NC5F_SCHED_MAX_QUEUE];
     uint64_t              next_admit_seq;
+    uint32_t              reserved_count;
     uint32_t              decodes_since_prefill;
     bool                  stopping;
     bool                  quarantined;
@@ -152,6 +154,17 @@ typedef struct {
 
 void nc5f_scheduler_config_init(nc5f_scheduler_config *cfg);
 void nc5f_scheduler_init(nc5f_scheduler *sched, const nc5f_scheduler_config *cfg);
+
+/* Two-phase admission for intake threads that do unlocked socket I/O (e.g. SSE headers):
+ * 1. reserve() checks capacity/state without exposing an entry to pick_next().
+ * 2. On I/O failure call unreserve(); on success call publish() under the same lock
+ *    that enqueues the request payload into the worker's incoming queue. */
+nc5f_admit_result nc5f_scheduler_reserve(nc5f_scheduler *sched);
+void              nc5f_scheduler_unreserve(nc5f_scheduler *sched);
+nc5f_admit_result nc5f_scheduler_publish(nc5f_scheduler *sched,
+                                         uint64_t        req_id,
+                                         uint32_t        prompt_len,
+                                         bool            has_vision);
 
 nc5f_admit_result nc5f_scheduler_admit(nc5f_scheduler *sched,
                                        uint64_t        req_id,

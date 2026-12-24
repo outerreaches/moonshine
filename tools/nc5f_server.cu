@@ -39,9 +39,12 @@ namespace {
 constexpr uint16_t kDefaultPort      = 8080u;
 constexpr uint32_t kDefaultMaxOutput = 8192u;
 constexpr uint32_t kMaxOutputCap     = 65536u;
-constexpr size_t   kMaxHeaders       = 64u * 1024u;
-constexpr size_t   kMaxBody          = 48u * 1024u * 1024u;
-constexpr int      kSocketTimeoutSec = 30;
+constexpr size_t   kMaxHeaders        = 64u * 1024u;
+constexpr size_t   kMaxBody           = 48u * 1024u * 1024u;
+constexpr int      kSocketTimeoutSec  = 30;
+constexpr int      kReadTimeoutMs     = 10000;
+constexpr int      kJsonWriteTimeoutMs = 5000;
+constexpr int      kSseWriteTimeoutMs = 2000;
 
 volatile sig_atomic_t g_stop      = 0;
 volatile int          g_listen_fd = -1;
@@ -132,20 +135,77 @@ struct ServerState {
 
 /* ---------------- Socket & HTTP I/O helpers ---------------- */
 
-bool write_all_fd(int fd, const void *buf, size_t n)
+int64_t monotonic_ms()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+bool write_all_fd_timeout(int fd, const void *buf, size_t n, int timeout_ms)
 {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0u;
+    const int64_t deadline = monotonic_ms() + (int64_t)timeout_ms;
     while (sent < n) {
-        ssize_t w = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
-        if (w < 0) {
+        const int64_t rem = deadline - monotonic_ms();
+        if (rem <= 0) return false;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        const int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0) {
             if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) return false;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+        ssize_t w = send(fd, p + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return false;
         }
         if (w == 0) return false;
         sent += (size_t)w;
     }
     return true;
+}
+
+bool write_all_fd(int fd, const void *buf, size_t n)
+{
+    return write_all_fd_timeout(fd, buf, n, kJsonWriteTimeoutMs);
+}
+
+ssize_t recv_with_deadline(int fd, void *buf, size_t cap, int64_t deadline_ms, bool *out_timed_out)
+{
+    if (out_timed_out) *out_timed_out = false;
+    for (;;) {
+        const int64_t rem = deadline_ms - monotonic_ms();
+        if (rem <= 0) {
+            if (out_timed_out) *out_timed_out = true;
+            return -1;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        const int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) {
+            if (out_timed_out) *out_timed_out = true;
+            return -1;
+        }
+        ssize_t n = recv(fd, buf, cap, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return -1;
+        }
+        return n;
+    }
 }
 
 bool client_disconnected(int fd)
@@ -212,6 +272,23 @@ void send_http_error(int fd, int status, const char *status_text,
     }
 }
 
+void send_sse_error_and_done(int fd, const char *type, const char *code, const char *msg)
+{
+    char *json = NULL;
+    size_t len = 0u;
+    std::string payload;
+    if (ergo_openai_build_error_json(type, code, msg, &json, &len) && json) {
+        payload.reserve(len + 32u);
+        payload.append("data: ");
+        payload.append(json, len);
+        payload.append("\n\ndata: [DONE]\n\n");
+        free(json);
+    } else {
+        payload = "data: {\"error\":{\"message\":\"internal error\"}}\n\ndata: [DONE]\n\n";
+    }
+    (void)write_all_fd_timeout(fd, payload.data(), payload.size(), kSseWriteTimeoutMs);
+}
+
 bool send_sse_headers(int fd)
 {
     static const char kHdr[] =
@@ -222,7 +299,7 @@ bool send_sse_headers(int fd)
         "Connection: close\r\n"
         "X-Accel-Buffering: no\r\n"
         "\r\n";
-    return write_all_fd(fd, kHdr, sizeof(kHdr) - 1u);
+    return write_all_fd_timeout(fd, kHdr, sizeof(kHdr) - 1u, kSseWriteTimeoutMs);
 }
 
 bool read_http_request(int fd, HttpRequest *req, int *out_err_status)
@@ -232,12 +309,17 @@ bool read_http_request(int fd, HttpRequest *req, int *out_err_status)
 
     char *buf = (char *)malloc(kMaxHeaders + 1u);
     if (!buf) { *out_err_status = 500; return false; }
+    const int64_t deadline_ms = monotonic_ms() + (int64_t)kReadTimeoutMs;
     size_t got = 0u;
     char *hdr_end = NULL;
     while (got < kMaxHeaders) {
-        ssize_t n = recv(fd, buf + got, kMaxHeaders - got, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { free(buf); return false; }
+        bool timed_out = false;
+        ssize_t n = recv_with_deadline(fd, buf + got, kMaxHeaders - got, deadline_ms, &timed_out);
+        if (n <= 0) {
+            if (timed_out) *out_err_status = 408;
+            free(buf);
+            return false;
+        }
         got += (size_t)n;
         buf[got] = '\0';
         hdr_end = strstr(buf, "\r\n\r\n");
@@ -297,9 +379,10 @@ bool read_http_request(int fd, HttpRequest *req, int *out_err_status)
         if (take > 0u) memcpy(req->body, buf + hdr_len, take);
         size_t pos = take;
         while (pos < content_length) {
-            ssize_t n = recv(fd, req->body + pos, content_length - pos, 0);
-            if (n < 0 && errno == EINTR) continue;
+            bool timed_out = false;
+            ssize_t n = recv_with_deadline(fd, req->body + pos, content_length - pos, deadline_ms, &timed_out);
             if (n <= 0) {
+                if (timed_out) *out_err_status = 408;
                 free(buf);
                 http_request_free(req);
                 return false;
@@ -536,7 +619,7 @@ size_t utf8_complete_prefix(const std::string &s)
     return n;
 }
 
-/* ---------------- Mistral 5 Flash Streaming + Non-streaming Emitter ---------------- */
+/* ---------------- Mistral 5 Flash Unified Streaming + Buffered JSON Emitter ---------------- */
 
 struct StreamEmitter {
     const nc5f_tokenizer     *tok;
@@ -554,11 +637,13 @@ struct StreamEmitter {
     std::string               content_buf; /* holds UTF-8 + stop-seq holdback */
     std::string               tc_name;
     std::string               tc_args;
+    std::string               full_reasoning;
+    std::string               full_content;
+    std::vector<std::string>  tool_call_jsons;
     size_t                    max_stop_len;
     size_t                    tool_idx;
     bool                      stopped;
-    bool                      stopped_on_stop_seq;
-    size_t                    stop_trim_bytes; /* bytes to trim from end of parsed content */
+    bool                      write_failed;
     const char               *finish_reason;
     std::vector<uint32_t>     gen_ids;
 
@@ -572,29 +657,57 @@ struct StreamEmitter {
         content_buf.clear();
         tc_name.clear();
         tc_args.clear();
+        full_reasoning.clear();
+        full_content.clear();
+        tool_call_jsons.clear();
         tool_idx = 0u;
         stopped = false;
-        stopped_on_stop_seq = false;
-        stop_trim_bytes = 0u;
+        write_failed = false;
         finish_reason = "length";
         max_stop_len = 0u;
-        for (size_t i = 0u; i < req->stop_count; ++i) {
-            if (req->stop_seqs[i]) {
-                const size_t sl = strlen(req->stop_seqs[i]);
-                if (sl > max_stop_len) max_stop_len = sl;
+        if (req) {
+            for (size_t i = 0u; i < req->stop_count; ++i) {
+                if (req->stop_seqs[i]) {
+                    const size_t sl = strlen(req->stop_seqs[i]);
+                    if (sl > max_stop_len) max_stop_len = sl;
+                }
             }
         }
     }
 
+    static std::string trim_ascii(const std::string &s)
+    {
+        size_t a = 0u;
+        while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+        size_t b = s.size();
+        while (b > a && (s[b - 1u] == ' ' || s[b - 1u] == '\t' || s[b - 1u] == '\r' || s[b - 1u] == '\n')) b--;
+        return s.substr(a, b - a);
+    }
+
+    static bool is_declared_tool(const ergo_openai_request *r, const std::string &name)
+    {
+        if (!r || r->tool_choice == ERGO_TOOL_CHOICE_NONE) return false;
+        if (!r->tool_names || r->tool_name_count == 0u || name.empty()) return false;
+        for (size_t i = 0u; i < r->tool_name_count; ++i) {
+            if (r->tool_names[i] && name == r->tool_names[i]) return true;
+        }
+        return false;
+    }
+
     void emit_sse_delta(const char *r_ptr, size_t r_len, const char *c_ptr, size_t c_len)
     {
-        if (!sse_started) return;
+        if (r_ptr && r_len > 0u) full_reasoning.append(r_ptr, r_len);
+        if (c_ptr && c_len > 0u) full_content.append(c_ptr, c_len);
+        if (!sse_started || write_failed) return;
         if (r_len == 0u && c_len == 0u) return;
         char *f = NULL; size_t fl = 0u; char err[128];
         if (ergo_openai_build_sse_chunk(comp_id, created, model_name, fingerprint,
                                         false, r_ptr, r_len, c_ptr, c_len,
                                         NULL, false, 0u, 0u, 0u, &f, &fl, err, sizeof err)) {
-            (void)write_all_fd(fd, f, fl);
+            if (!write_all_fd_timeout(fd, f, fl, kSseWriteTimeoutMs)) {
+                write_failed = true;
+                stopped = true;
+            }
             free(f);
         }
     }
@@ -628,44 +741,45 @@ struct StreamEmitter {
         }
     }
 
-    void flush_tool_call()
+    void flush_tool_call(bool call_terminated)
     {
-        if (tc_name.empty()) return;
-        char *name_esc = NULL; size_t nlen = 0u; char dummy[64];
-        if (k3_json_escape(tc_name.data(), tc_name.size(), &name_esc, &nlen, dummy, sizeof dummy)) {
-            std::string tc_json = "{\"name\":";
-            tc_json.append(name_esc, nlen);
-            tc_json.append(",\"arguments\":");
-            free(name_esc);
+        const std::string clean_name = trim_ascii(tc_name);
+        if (call_terminated && is_declared_tool(req, clean_name)) {
             const std::string a = tc_args.empty() ? "{}" : tc_args;
+            char dummy[64];
             k3_json_document doc;
             memset(&doc, 0, sizeof doc);
-            if (k3_json_parse(&doc, a.data(), a.size(), dummy, sizeof dummy) && doc.root >= 0 &&
-                (doc.tokens[doc.root].type == K3_JSON_OBJECT ||
-                 doc.tokens[doc.root].type == K3_JSON_ARRAY)) {
-                tc_json.append(a);
-            } else {
-                char *aesc = NULL; size_t alen = 0u;
-                if (k3_json_escape(a.data(), a.size(), &aesc, &alen, dummy, sizeof dummy)) {
-                    tc_json.append(aesc, alen);
-                    free(aesc);
-                } else {
-                    tc_json.append("\"{}\"");
-                }
-            }
+            const bool args_ok = k3_json_parse(&doc, a.data(), a.size(), dummy, sizeof dummy) &&
+                                 doc.root >= 0 &&
+                                 doc.tokens[doc.root].type == K3_JSON_OBJECT;
             k3_json_document_free(&doc);
-            tc_json.push_back('}');
 
-            if (sse_started) {
-                char *f = NULL; size_t fl = 0u; char err[128];
-                if (ergo_openai_build_sse_tool_call_chunk(
-                        comp_id, created, model_name, fingerprint,
-                        tool_idx, tc_json.c_str(), &f, &fl, err, sizeof err)) {
-                    (void)write_all_fd(fd, f, fl);
-                    free(f);
+            if (args_ok) {
+                char *name_esc = NULL; size_t nlen = 0u;
+                if (k3_json_escape(clean_name.data(), clean_name.size(), &name_esc, &nlen, dummy, sizeof dummy)) {
+                    std::string tc_json = "{\"name\":";
+                    tc_json.append(name_esc, nlen);
+                    tc_json.append(",\"arguments\":");
+                    free(name_esc);
+                    tc_json.append(a);
+                    tc_json.push_back('}');
+
+                    tool_call_jsons.push_back(tc_json);
+                    if (sse_started && !write_failed) {
+                        char *f = NULL; size_t fl = 0u; char err[128];
+                        if (ergo_openai_build_sse_tool_call_chunk(
+                                comp_id, created, model_name, fingerprint,
+                                tool_idx, tc_json.c_str(), &f, &fl, err, sizeof err)) {
+                            if (!write_all_fd_timeout(fd, f, fl, kSseWriteTimeoutMs)) {
+                                write_failed = true;
+                                stopped = true;
+                            }
+                            free(f);
+                        }
+                    }
+                    tool_idx++;
                 }
             }
-            tool_idx++;
         }
         tc_name.clear();
         tc_args.clear();
@@ -673,7 +787,7 @@ struct StreamEmitter {
 
     void check_stop_sequences()
     {
-        if (req->stop_count == 0u || content_buf.empty()) return;
+        if (!req || req->stop_count == 0u || content_buf.empty()) return;
         size_t best_pos = std::string::npos;
         for (size_t i = 0u; i < req->stop_count; ++i) {
             if (!req->stop_seqs[i] || !req->stop_seqs[i][0]) continue;
@@ -683,13 +797,11 @@ struct StreamEmitter {
             }
         }
         if (best_pos != std::string::npos) {
-            stop_trim_bytes = content_buf.size() - best_pos;
             if (best_pos > 0u) {
                 emit_sse_delta(NULL, 0u, content_buf.data(), best_pos);
             }
             content_buf.clear();
             stopped = true;
-            stopped_on_stop_seq = true;
             finish_reason = "stop";
         }
     }
@@ -702,14 +814,14 @@ struct StreamEmitter {
         if (id == NC5F_TOKEN_EOS) {
             if (state == ST_THINK) flush_reasoning(true);
             else if (state == ST_CONTENT) flush_content(true);
-            else flush_tool_call();
+            else flush_tool_call(true);
             stopped = true;
             finish_reason = (tool_idx > 0u) ? "tool_calls" : "stop";
             return;
         }
         if (id == NC5F_TOKEN_THINK) {
             if (state == ST_CONTENT) flush_content(true);
-            else if (state >= ST_TOOL_NAME) flush_tool_call();
+            else if (state >= ST_TOOL_NAME) flush_tool_call(true);
             state = ST_THINK;
             return;
         }
@@ -718,10 +830,12 @@ struct StreamEmitter {
             state = ST_CONTENT;
             return;
         }
-        if (id == NC5F_TOKEN_TOOL_CALLS && (!req || req->tool_choice != ERGO_TOOL_CHOICE_NONE)) {
+        /* Always consume [TOOL_CALLS]/[CALL_ID]/[ARGS] structurally even when tool_choice="none"
+         * or no tools are declared, so stray tool syntax never leaks into user content. */
+        if (id == NC5F_TOKEN_TOOL_CALLS) {
             if (state == ST_THINK) flush_reasoning(true);
             else if (state == ST_CONTENT) flush_content(true);
-            else flush_tool_call();
+            else flush_tool_call(true);
             state = ST_TOOL_NAME;
             return;
         }
@@ -759,8 +873,8 @@ struct StreamEmitter {
     {
         if (state == ST_THINK) flush_reasoning(true);
         else if (state == ST_CONTENT) flush_content(true);
-        else if (state >= ST_TOOL_NAME) flush_tool_call();
-        if (!stopped && tool_idx > 0u) finish_reason = "tool_calls";
+        else if (state >= ST_TOOL_NAME) flush_tool_call(false);
+        /* Preserve finish_reason="length" whenever generation stopped without EOS/stop-seq. */
     }
 };
 
@@ -1028,7 +1142,7 @@ bool start_sse_stream_if_needed(ServerState *st, ActiveRequest *r)
                                     st->system_fingerprint, true,
                                     NULL, 0u, NULL, 0u, NULL, false,
                                     0u, 0u, 0u, &f, &fl, err, sizeof err)) {
-        const bool ok = write_all_fd(r->fd, f, fl);
+        const bool ok = write_all_fd_timeout(r->fd, f, fl, kSseWriteTimeoutMs);
         free(f);
         if (!ok) return false;
     }
@@ -1128,18 +1242,19 @@ bool prepare_request_on_intake(ServerState *st, int fd, const HttpRequest *hreq,
     r->greedy = (r->req.temperature <= 1e-6f);
     r->use_mtp = nc5f_worker_has_mtp(st->worker) && (st->cfg.mtp_k > 0u);
 
-    /* 3. Admit into scheduler BEFORE sending SSE headers (so 429/503 return clean JSON). */
+    /* 3. Two-phase admission: reserve capacity before unlocked SSE header I/O, then atomically
+     * publish into the scheduler AND enqueue onto st->incoming under the same st->mu lock so the
+     * worker can never observe a published scheduler entry before its ActiveRequest arrives. */
     pthread_mutex_lock(&st->mu);
-    const nc5f_admit_result adm = nc5f_scheduler_admit(&st->sched, r->req_id, est_prompt_len,
-                                                       !r->raw_images.empty());
-    if (adm != NC5F_ADMIT_OK) {
-        pthread_mutex_unlock(&st->mu);
+    const nc5f_admit_result res = nc5f_scheduler_reserve(&st->sched);
+    pthread_mutex_unlock(&st->mu);
+    if (res != NC5F_ADMIT_OK) {
         r->fd = -1;
         delete r;
-        if (adm == NC5F_ADMIT_REJECT_FULL) {
+        if (res == NC5F_ADMIT_REJECT_FULL) {
             send_http_error(fd, 429, "Too Many Requests", "rate_limit_error",
                             "server_busy", "request queue full");
-        } else if (adm == NC5F_ADMIT_REJECT_STOPPING) {
+        } else if (res == NC5F_ADMIT_REJECT_STOPPING) {
             send_http_error(fd, 503, "Service Unavailable", "server_error",
                             "server_stopping", "server is shutting down");
         } else {
@@ -1149,18 +1264,39 @@ bool prepare_request_on_intake(ServerState *st, int fd, const HttpRequest *hreq,
         return false;
     }
 
-    /* For text-only SSE requests, send SSE headers immediately so client sees 200 OK while queued. */
+    /* For text-only SSE requests, send SSE headers while holding only the capacity reservation. */
     if (r->raw_images.empty() && r->req.stream) {
-        pthread_mutex_unlock(&st->mu);
         if (!start_sse_stream_if_needed(st, r)) {
             pthread_mutex_lock(&st->mu);
-            (void)nc5f_scheduler_on_finish(&st->sched, r->req_id, true);
+            nc5f_scheduler_unreserve(&st->sched);
             pthread_mutex_unlock(&st->mu);
             r->fd = -1;
             delete r;
             return false;
         }
-        pthread_mutex_lock(&st->mu);
+    }
+
+    pthread_mutex_lock(&st->mu);
+    const nc5f_admit_result pub = nc5f_scheduler_publish(&st->sched, r->req_id, est_prompt_len,
+                                                         !r->raw_images.empty());
+    if (pub != NC5F_ADMIT_OK) {
+        pthread_mutex_unlock(&st->mu);
+        const char *code = (pub == NC5F_ADMIT_REJECT_STOPPING) ? "server_stopping"
+                         : (pub == NC5F_ADMIT_REJECT_FULL)     ? "server_busy"
+                                                               : "quarantined";
+        const char *msg  = (pub == NC5F_ADMIT_REJECT_STOPPING) ? "server is shutting down"
+                         : (pub == NC5F_ADMIT_REJECT_FULL)     ? "request queue full"
+                                                               : "worker quarantined after internal error";
+        if (r->sse_started) {
+            send_sse_error_and_done(r->fd, "server_error", code, msg);
+        } else if (pub == NC5F_ADMIT_REJECT_FULL) {
+            send_http_error(fd, 429, "Too Many Requests", "rate_limit_error", code, msg);
+        } else {
+            send_http_error(fd, 503, "Service Unavailable", "server_error", code, msg);
+        }
+        r->fd = -1;
+        delete r;
+        return false;
     }
 
     st->incoming.push_back(r);
@@ -1176,7 +1312,8 @@ void finish_and_delete_request(ServerState *st,
                                bool cancelled,
                                bool failed,
                                const char *fail_code,
-                               const char *fail_msg)
+                               const char *fail_msg,
+                               int fail_http_status = 500)
 {
     char err[256];
     const uint64_t rid = r->req_id;
@@ -1190,59 +1327,49 @@ void finish_and_delete_request(ServerState *st,
         const uint32_t comp_toks   = (uint32_t)r->em.gen_ids.size();
 
         if (r->sse_started) {
-            char *f = NULL; size_t fl = 0u;
-            if (ergo_openai_build_sse_chunk(r->comp_id, r->created, r->model_name.c_str(),
-                                            st->system_fingerprint, false,
-                                            NULL, 0u, NULL, 0u, r->em.finish_reason,
-                                            true, prompt_toks, r->reused_len, comp_toks,
-                                            &f, &fl, err, sizeof err)) {
-                (void)write_all_fd(r->fd, f, fl);
-                free(f);
+            if (!r->em.write_failed) {
+                char *f = NULL; size_t fl = 0u;
+                if (ergo_openai_build_sse_chunk(r->comp_id, r->created, r->model_name.c_str(),
+                                                st->system_fingerprint, false,
+                                                NULL, 0u, NULL, 0u, r->em.finish_reason,
+                                                true, prompt_toks, r->reused_len, comp_toks,
+                                                &f, &fl, err, sizeof err)) {
+                    (void)write_all_fd_timeout(r->fd, f, fl, kSseWriteTimeoutMs);
+                    free(f);
+                }
+                static const char kDone[] = "data: [DONE]\n\n";
+                (void)write_all_fd_timeout(r->fd, kDone, sizeof(kDone) - 1u, kSseWriteTimeoutMs);
             }
-            static const char kDone[] = "data: [DONE]\n\n";
-            (void)write_all_fd(r->fd, kDone, sizeof(kDone) - 1u);
         } else {
-            ergo_parsed_response parsed;
-            if (!nc5f_response_parse(st->tok, r->em.gen_ids.data(), r->em.gen_ids.size(),
-                                     &parsed, err, sizeof err)) {
-                send_http_error(r->fd, 500, "Internal Server Error", "server_error", "parse_failed", err);
-            } else {
-                size_t content_sz = parsed.content_size;
-                if (r->em.stopped_on_stop_seq && content_sz >= r->em.stop_trim_bytes) {
-                    content_sz -= r->em.stop_trim_bytes;
-                }
-                const bool allow_tc = (r->req.tool_choice != ERGO_TOOL_CHOICE_NONE);
-                const size_t tc_cnt = allow_tc ? parsed.tool_call_count : 0u;
-                const char *fr = r->em.finish_reason;
-                if (tc_cnt > 0u && strcmp(fr, "length") != 0) {
-                    fr = "tool_calls";
-                }
-                ergo_openai_completion comp;
-                memset(&comp, 0, sizeof comp);
-                comp.completion_id = r->comp_id;
-                comp.created = r->created;
-                comp.model = r->model_name.c_str();
-                comp.system_fingerprint = st->system_fingerprint;
-                comp.finish_reason = fr;
-                comp.reasoning = parsed.reasoning;
-                comp.reasoning_size = parsed.reasoning_size;
-                comp.content = parsed.content;
-                comp.content_size = content_sz;
-                comp.tool_call_jsons = allow_tc ? (const char *const *)parsed.tool_call_jsons : NULL;
-                comp.tool_call_count = tc_cnt;
-                comp.prompt_tokens = prompt_toks;
-                comp.cached_tokens = r->reused_len;
-                comp.completion_tokens = comp_toks;
+            /* Buffered JSON reuses the exact same StreamEmitter state as SSE (100% parity). */
+            std::vector<const char *> tc_ptrs;
+            tc_ptrs.reserve(r->em.tool_call_jsons.size());
+            for (const auto &s : r->em.tool_call_jsons) tc_ptrs.push_back(s.c_str());
 
-                char *resp_json = NULL;
-                size_t resp_len = 0u;
-                if (ergo_openai_build_completion_json(&comp, &resp_json, &resp_len, err, sizeof err)) {
-                    send_http_json(r->fd, 200, "OK", resp_json, resp_len);
-                    free(resp_json);
-                } else {
-                    send_http_error(r->fd, 500, "Internal Server Error", "server_error", "encode_failed", err);
-                }
-                ergo_parsed_response_free(&parsed);
+            ergo_openai_completion comp;
+            memset(&comp, 0, sizeof comp);
+            comp.completion_id = r->comp_id;
+            comp.created = r->created;
+            comp.model = r->model_name.c_str();
+            comp.system_fingerprint = st->system_fingerprint;
+            comp.finish_reason = r->em.finish_reason;
+            comp.reasoning = r->em.full_reasoning.empty() ? NULL : r->em.full_reasoning.data();
+            comp.reasoning_size = r->em.full_reasoning.size();
+            comp.content = r->em.full_content.empty() ? NULL : r->em.full_content.data();
+            comp.content_size = r->em.full_content.size();
+            comp.tool_call_jsons = tc_ptrs.empty() ? NULL : tc_ptrs.data();
+            comp.tool_call_count = tc_ptrs.size();
+            comp.prompt_tokens = prompt_toks;
+            comp.cached_tokens = r->reused_len;
+            comp.completion_tokens = comp_toks;
+
+            char *resp_json = NULL;
+            size_t resp_len = 0u;
+            if (ergo_openai_build_completion_json(&comp, &resp_json, &resp_len, err, sizeof err)) {
+                send_http_json(r->fd, 200, "OK", resp_json, resp_len);
+                free(resp_json);
+            } else {
+                send_http_error(r->fd, 500, "Internal Server Error", "server_error", "encode_failed", err);
             }
         }
 
@@ -1271,21 +1398,31 @@ void finish_and_delete_request(ServerState *st,
                 comp_toks, gen_s, gen_tps,
                 (unsigned long long)r->mtp_accepted, (unsigned long long)r->mtp_drafted, acc_pct,
                 hit_pct, r->em.finish_reason, (unsigned long long)nc5f_worker_vm_swap_kib());
-    } else if (failed && !r->sse_started) {
+    } else if (failed) {
         const bool is_400 = (fail_code && (strcmp(fail_code, "vision_decode_error") == 0 ||
                                            strcmp(fail_code, "template_error") == 0 ||
                                            strcmp(fail_code, "context_length_exceeded") == 0));
-        send_http_error(r->fd, is_400 ? 400 : 500,
-                        is_400 ? "Bad Request" : "Internal Server Error",
-                        is_400 ? "invalid_request_error" : "server_error",
-                        fail_code ? fail_code : "internal_error",
-                        fail_msg ? fail_msg : "request failed");
+        if (r->sse_started) {
+            send_sse_error_and_done(r->fd,
+                                    is_400 ? "invalid_request_error" : "server_error",
+                                    fail_code ? fail_code : "internal_error",
+                                    fail_msg ? fail_msg : "request failed");
+        } else {
+            const int status = (fail_http_status == 503) ? 503 : (is_400 ? 400 : 500);
+            const char *st_text = (status == 503) ? "Service Unavailable"
+                                : (status == 400) ? "Bad Request"
+                                                  : "Internal Server Error";
+            send_http_error(r->fd, status, st_text,
+                            (status == 400) ? "invalid_request_error" : "server_error",
+                            fail_code ? fail_code : "internal_error",
+                            fail_msg ? fail_msg : "request failed");
+        }
     }
 
     if (r->has_slot) {
-        /* Preserve clean prefix even on client disconnect so retries benefit from prefix reuse! */
-        const bool keep_parked = !failed && r->raw_images.empty() && st->cfg.prefix_reuse &&
-                                 (r->done_tokens > 0u || r->em_inited);
+        /* Preserve clean prefix on normal finish/client-disconnect; invalidate unsafe slots on failure/quarantine! */
+        const bool keep_parked = !failed && !st->quarantined && r->raw_images.empty() &&
+                                 st->cfg.prefix_reuse && (r->done_tokens > 0u || r->em_inited);
         (void)nc5f_worker_release_slot(st->worker, r->slot_id, keep_parked, err, sizeof err);
         r->has_slot = false;
     }
@@ -1306,14 +1443,45 @@ void *inference_worker_thread(void *arg)
     std::unordered_map<uint64_t, ActiveRequest *> live_reqs;
     char err[512];
 
-    auto drain_incoming = [&]() {
-        pthread_mutex_lock(&st->mu);
+    auto drain_incoming_locked = [&]() {
         while (!st->incoming.empty()) {
             ActiveRequest *r = st->incoming.front();
             st->incoming.pop_front();
             live_reqs[r->req_id] = r;
         }
+    };
+
+    auto drain_incoming = [&]() {
+        pthread_mutex_lock(&st->mu);
+        drain_incoming_locked();
         pthread_mutex_unlock(&st->mu);
+    };
+
+    auto mark_quarantined = [&]() {
+        pthread_mutex_lock(&st->mu);
+        st->quarantined = true;
+        nc5f_scheduler_quarantine(&st->sched);
+        pthread_cond_broadcast(&st->cv);
+        pthread_mutex_unlock(&st->mu);
+    };
+
+    /* Mark server quarantined and immediately terminate EVERY waiting, paused, prefilling,
+     * decoding, and in-transit client so no peer is left hanging on an open socket. */
+    auto quarantine_and_drain_all = [&](const char *reason_msg) {
+        pthread_mutex_lock(&st->mu);
+        st->quarantined = true;
+        nc5f_scheduler_quarantine(&st->sched);
+        drain_incoming_locked();
+        pthread_cond_broadcast(&st->cv);
+        pthread_mutex_unlock(&st->mu);
+
+        std::vector<ActiveRequest *> victims;
+        victims.reserve(live_reqs.size());
+        for (auto &kv : live_reqs) victims.push_back(kv.second);
+        const char *msg = (reason_msg && reason_msg[0]) ? reason_msg : "worker quarantined after internal error";
+        for (ActiveRequest *peer : victims) {
+            finish_and_delete_request(st, live_reqs, peer, false, true, "worker_quarantined", msg, 503);
+        }
     };
 
     auto service_keepalives_and_cancels = [&]() {
@@ -1328,7 +1496,7 @@ void *inference_worker_thread(void *arg)
                 continue;
             }
             if (r->sse_started && !r->em_inited && elapsed_s(r->t_last_ka, now) >= 5.0) {
-                if (!write_all_fd(r->fd, ": keepalive\n\n", 13u)) {
+                if (!write_all_fd_timeout(r->fd, ": keepalive\n\n", 13u, kSseWriteTimeoutMs)) {
                     pthread_mutex_lock(&st->mu);
                     (void)nc5f_scheduler_mark_cancel(&st->sched, r->req_id);
                     pthread_mutex_unlock(&st->mu);
@@ -1358,9 +1526,15 @@ void *inference_worker_thread(void *arg)
         nc5f_worker_get_reclaimable(st->worker, &recl_slots, &recl_pages);
 
         nc5f_sched_action act{};
+        bool is_quarantined = false;
         pthread_mutex_lock(&st->mu);
+        /* Drain incoming under the SAME lock as pick_next so a newly published request
+         * is always present in live_reqs before the scheduler can select it! */
+        drain_incoming_locked();
+        is_quarantined = st->quarantined;
         nc5f_scheduler_pick_next(&st->sched, recl_slots, recl_pages, &act);
-        if (act.kind == NC5F_ACTION_IDLE && st->incoming.empty() && !g_stop) {
+        if (act.kind == NC5F_ACTION_IDLE && (!is_quarantined || live_reqs.empty()) &&
+            st->incoming.empty() && !g_stop) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 100000000L; /* 100 ms poll wake for keepalives/disconnects */
@@ -1371,6 +1545,10 @@ void *inference_worker_thread(void *arg)
         }
         pthread_mutex_unlock(&st->mu);
 
+        if (is_quarantined && !live_reqs.empty()) {
+            quarantine_and_drain_all("worker quarantined after internal error");
+            continue;
+        }
         if (act.kind == NC5F_ACTION_IDLE) continue;
 
         auto it = live_reqs.find(act.req_id);
@@ -1448,11 +1626,9 @@ void *inference_worker_thread(void *arg)
             if (!nc5f_worker_acquire_slot_for_prompt(st->worker, r->prompt.ids, r->prompt.count,
                                                      r->raw_images.empty() && st->cfg.prefix_reuse,
                                                      &sel_st, &sid, &reused, err, sizeof err)) {
-                pthread_mutex_lock(&st->mu);
-                st->quarantined = true;
-                nc5f_scheduler_quarantine(&st->sched);
-                pthread_mutex_unlock(&st->mu);
-                finish_and_delete_request(st, live_reqs, r, false, true, "slot_acquire_failed", err);
+                mark_quarantined();
+                finish_and_delete_request(st, live_reqs, r, false, true, "slot_acquire_failed", err, 500);
+                quarantine_and_drain_all(err);
                 continue;
             }
             if (sel_st != NC5F_SELECT_OK) {
@@ -1474,11 +1650,9 @@ void *inference_worker_thread(void *arg)
 
         if (act.kind == NC5F_ACTION_RESUME_PAUSED || act.kind == NC5F_ACTION_RUN_PREFILL_CHUNK) {
             if (!nc5f_worker_activate_slot(st->worker, r->slot_id, err, sizeof err)) {
-                pthread_mutex_lock(&st->mu);
-                st->quarantined = true;
-                nc5f_scheduler_quarantine(&st->sched);
-                pthread_mutex_unlock(&st->mu);
-                finish_and_delete_request(st, live_reqs, r, false, true, "slot_activate_failed", err);
+                mark_quarantined();
+                finish_and_delete_request(st, live_reqs, r, false, true, "slot_activate_failed", err, 500);
+                quarantine_and_drain_all(err);
                 continue;
             }
             const size_t rem = r->prompt.count - r->done_tokens;
@@ -1501,11 +1675,9 @@ void *inference_worker_thread(void *arg)
             r->pf_active_s += elapsed_s(ct0, ct1);
 
             if (!ok) {
-                pthread_mutex_lock(&st->mu);
-                st->quarantined = true;
-                nc5f_scheduler_quarantine(&st->sched);
-                pthread_mutex_unlock(&st->mu);
-                finish_and_delete_request(st, live_reqs, r, false, true, "prefill_failed", err);
+                mark_quarantined();
+                finish_and_delete_request(st, live_reqs, r, false, true, "prefill_failed", err, 500);
+                quarantine_and_drain_all(err);
                 continue;
             }
             r->done_tokens += chunk;
@@ -1535,6 +1707,10 @@ void *inference_worker_thread(void *arg)
                 (void)nc5f_scheduler_on_prefill_done(&st->sched, r->req_id);
                 pthread_mutex_unlock(&st->mu);
 
+                if (r->em.write_failed) {
+                    finish_and_delete_request(st, live_reqs, r, true, false, NULL, NULL);
+                    continue;
+                }
                 if (r->em.stopped || r->em.gen_ids.size() >= r->max_gen) {
                     finish_and_delete_request(st, live_reqs, r, false, false, NULL, NULL);
                     continue;
@@ -1601,13 +1777,11 @@ void *inference_worker_thread(void *arg)
                     finish_and_delete_request(st, live_reqs, vic, false, false, NULL, NULL);
                     continue;
                 }
-                pthread_mutex_lock(&st->mu);
-                st->quarantined = true;
-                nc5f_scheduler_quarantine(&st->sched);
-                pthread_mutex_unlock(&st->mu);
+                mark_quarantined();
                 for (uint32_t b = 0u; b < B; ++b) {
-                    finish_and_delete_request(st, live_reqs, breqs[b], false, true, "batch_decode_failed", err);
+                    finish_and_delete_request(st, live_reqs, breqs[b], false, true, "batch_decode_failed", err, 500);
                 }
+                quarantine_and_drain_all(err);
                 continue;
             }
 
@@ -1630,7 +1804,9 @@ void *inference_worker_thread(void *arg)
                 ActiveRequest *br = breqs[b];
                 if (!br) continue;
                 const uint32_t spos = nc5f_worker_slot_seq_pos(st->worker, br->slot_id);
-                if (br->em.stopped || br->em.gen_ids.size() >= br->max_gen || spos + 1u >= max_ctx) {
+                if (br->em.write_failed) {
+                    finish_and_delete_request(st, live_reqs, br, true, false, NULL, NULL);
+                } else if (br->em.stopped || br->em.gen_ids.size() >= br->max_gen || spos + 1u >= max_ctx) {
                     if (!br->em.stopped && spos + 1u >= max_ctx) br->em.finish_reason = "length";
                     finish_and_delete_request(st, live_reqs, br, false, false, NULL, NULL);
                 }
@@ -1645,11 +1821,9 @@ void *inference_worker_thread(void *arg)
                 continue;
             }
             if (!nc5f_worker_activate_slot(st->worker, r->slot_id, err, sizeof err)) {
-                pthread_mutex_lock(&st->mu);
-                st->quarantined = true;
-                nc5f_scheduler_quarantine(&st->sched);
-                pthread_mutex_unlock(&st->mu);
-                finish_and_delete_request(st, live_reqs, r, false, true, "slot_activate_failed", err);
+                mark_quarantined();
+                finish_and_delete_request(st, live_reqs, r, false, true, "slot_activate_failed", err, 500);
+                quarantine_and_drain_all(err);
                 continue;
             }
             const uint32_t max_ctx = nc5f_worker_max_context(st->worker);
@@ -1722,14 +1896,16 @@ void *inference_worker_thread(void *arg)
                     finish_and_delete_request(st, live_reqs, r, false, false, NULL, NULL);
                     continue;
                 }
-                pthread_mutex_lock(&st->mu);
-                st->quarantined = true;
-                nc5f_scheduler_quarantine(&st->sched);
-                pthread_mutex_unlock(&st->mu);
-                finish_and_delete_request(st, live_reqs, r, false, true, "decode_failed", err);
+                mark_quarantined();
+                finish_and_delete_request(st, live_reqs, r, false, true, "decode_failed", err, 500);
+                quarantine_and_drain_all(err);
                 continue;
             }
 
+            if (r->em.write_failed) {
+                finish_and_delete_request(st, live_reqs, r, true, false, NULL, NULL);
+                continue;
+            }
             if (r->em.stopped || r->em.gen_ids.size() >= r->max_gen ||
                 nc5f_worker_seq_pos(st->worker) + 1u >= max_ctx) {
                 if (!r->em.stopped && nc5f_worker_seq_pos(st->worker) + 1u >= max_ctx) {
@@ -2043,9 +2219,12 @@ int main(int argc, char **argv)
         HttpRequest hreq;
         int err_status = 400;
         if (!read_http_request(cfd, &hreq, &err_status)) {
-            send_http_error(cfd, err_status,
-                            err_status == 413 ? "Payload Too Large" : "Bad Request",
-                            "invalid_request_error", "http_parse", "malformed HTTP request");
+            const char *st_text = (err_status == 408) ? "Request Timeout"
+                                : (err_status == 413) ? "Payload Too Large"
+                                : (err_status == 431) ? "Request Header Fields Too Large"
+                                                      : "Bad Request";
+            send_http_error(cfd, err_status, st_text,
+                            "invalid_request_error", "http_parse", "malformed or timed-out HTTP request");
             close(cfd);
             continue;
         }

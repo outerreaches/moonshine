@@ -144,6 +144,7 @@ void nc5f_scheduler_config_init(nc5f_scheduler_config *cfg)
     cfg->max_queue = 16u;
     cfg->max_batch = 1u;
     cfg->decode_per_prefill_chunk = 4u;
+    cfg->fast_join_max_tokens = 128u;
     cfg->preempt_enabled = true;
     cfg->preempt_min_rem_tokens = 512u;
     cfg->preempt_max_short_tokens = 1024u;
@@ -174,15 +175,20 @@ static nc5f_sched_req *find_req(nc5f_scheduler *sched, uint64_t req_id)
     return NULL;
 }
 
-nc5f_admit_result nc5f_scheduler_admit(nc5f_scheduler *sched,
-                                       uint64_t        req_id,
-                                       uint32_t        prompt_len,
-                                       bool            has_vision)
+static uint32_t count_in_use(const nc5f_scheduler *sched)
 {
-    if (!sched) return NC5F_ADMIT_REJECT_QUARANTINED;
-    if (sched->quarantined) return NC5F_ADMIT_REJECT_QUARANTINED;
-    if (sched->stopping) return NC5F_ADMIT_REJECT_STOPPING;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < sched->cfg.max_queue; ++i) {
+        if (sched->reqs[i].in_use) n++;
+    }
+    return n;
+}
 
+static nc5f_admit_result insert_waiting_entry(nc5f_scheduler *sched,
+                                              uint64_t        req_id,
+                                              uint32_t        prompt_len,
+                                              bool            has_vision)
+{
     for (uint32_t i = 0u; i < sched->cfg.max_queue; ++i) {
         if (!sched->reqs[i].in_use) {
             nc5f_sched_req *r = &sched->reqs[i];
@@ -197,6 +203,51 @@ nc5f_admit_result nc5f_scheduler_admit(nc5f_scheduler *sched,
         }
     }
     return NC5F_ADMIT_REJECT_FULL;
+}
+
+nc5f_admit_result nc5f_scheduler_reserve(nc5f_scheduler *sched)
+{
+    if (!sched) return NC5F_ADMIT_REJECT_QUARANTINED;
+    if (sched->quarantined) return NC5F_ADMIT_REJECT_QUARANTINED;
+    if (sched->stopping) return NC5F_ADMIT_REJECT_STOPPING;
+    if (count_in_use(sched) + sched->reserved_count >= sched->cfg.max_queue) {
+        return NC5F_ADMIT_REJECT_FULL;
+    }
+    sched->reserved_count++;
+    return NC5F_ADMIT_OK;
+}
+
+void nc5f_scheduler_unreserve(nc5f_scheduler *sched)
+{
+    if (sched && sched->reserved_count > 0u) {
+        sched->reserved_count--;
+    }
+}
+
+nc5f_admit_result nc5f_scheduler_publish(nc5f_scheduler *sched,
+                                         uint64_t        req_id,
+                                         uint32_t        prompt_len,
+                                         bool            has_vision)
+{
+    if (!sched) return NC5F_ADMIT_REJECT_QUARANTINED;
+    if (sched->reserved_count > 0u) sched->reserved_count--;
+    if (sched->quarantined) return NC5F_ADMIT_REJECT_QUARANTINED;
+    if (sched->stopping) return NC5F_ADMIT_REJECT_STOPPING;
+    return insert_waiting_entry(sched, req_id, prompt_len, has_vision);
+}
+
+nc5f_admit_result nc5f_scheduler_admit(nc5f_scheduler *sched,
+                                       uint64_t        req_id,
+                                       uint32_t        prompt_len,
+                                       bool            has_vision)
+{
+    if (!sched) return NC5F_ADMIT_REJECT_QUARANTINED;
+    if (sched->quarantined) return NC5F_ADMIT_REJECT_QUARANTINED;
+    if (sched->stopping) return NC5F_ADMIT_REJECT_STOPPING;
+    if (count_in_use(sched) + sched->reserved_count >= sched->cfg.max_queue) {
+        return NC5F_ADMIT_REJECT_FULL;
+    }
+    return insert_waiting_entry(sched, req_id, prompt_len, has_vision);
 }
 
 bool nc5f_scheduler_mark_cancel(nc5f_scheduler *sched, uint64_t req_id)
@@ -257,9 +308,9 @@ void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
     if (!out_action) return;
     memset(out_action, 0, sizeof *out_action);
     out_action->kind = NC5F_ACTION_IDLE;
-    if (!sched || sched->quarantined) return;
+    if (!sched) return;
 
-    /* 0. Reap any cancelled request immediately (frees its slot/pages!). */
+    /* 0. Reap any cancelled request immediately (even while quarantined so peers/slots clean up!). */
     for (uint32_t i = 0u; i < sched->cfg.max_queue; ++i) {
         nc5f_sched_req *r = &sched->reqs[i];
         if (r->in_use && r->cancel_requested) {
@@ -269,6 +320,8 @@ void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
             return;
         }
     }
+
+    if (sched->quarantined) return;
 
     /* Gather all currently DECODING requests (sorted by admit_seq ascending, capped to max_batch). */
     nc5f_sched_req *dec[NC5F_SCHED_MAX_BATCH];
@@ -328,12 +381,23 @@ void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
             return;
         }
 
-        const uint32_t pf_rem = (pf && pf->prompt_len > pf->done_tokens) ? (pf->prompt_len - pf->done_tokens) : 0u;
-        const uint32_t pa_rem = (paused && paused->prompt_len > paused->done_tokens) ? (paused->prompt_len - paused->done_tokens) : 0u;
+        const uint32_t fast_join = sched->cfg.fast_join_max_tokens;
+        const bool paused_capped_g = (paused != NULL && paused->preempt_count >= sched->cfg.max_preemptions_per_req);
+        const bool oldest_wait_capped_g =
+            (wait_any != NULL && wait_short != NULL && wait_any != wait_short &&
+             wait_any->admit_seq < wait_short->admit_seq &&
+             wait_any->preempt_count >= sched->cfg.max_preemptions_per_req);
+        const bool can_fast_wait =
+            (wait_short != NULL && wait_short->prompt_len <= fast_join &&
+             !paused_capped_g && !oldest_wait_capped_g &&
+             (sched->cfg.preempt_enabled || wait_any == wait_short));
+        /* Only truly tiny prompts (<= fast_join_max_tokens, default 128) bypass interleaving.
+         * Medium/long prompts (> fast_join_max_tokens) interleave 1 chunk every decode_per_prefill_chunk
+         * decode steps all the way through their final chunk so active decoders never stall. */
         const bool short_growth =
-            (pf != NULL && pf_rem <= sched->cfg.preempt_max_short_tokens) ||
-            (pf == NULL && wait_short != NULL) ||
-            (pf == NULL && paused != NULL && pa_rem <= sched->cfg.preempt_max_short_tokens);
+            (pf != NULL && pf->prompt_len <= fast_join) ||
+            (pf == NULL && can_fast_wait) ||
+            (pf == NULL && paused != NULL && paused->prompt_len <= fast_join);
 
         if (!short_growth &&
             sched->cfg.decode_per_prefill_chunk > 0u &&
@@ -369,18 +433,32 @@ void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
         return;
     }
 
-    /* 3. If a short waiting request fits (and won't starve a capped PAUSED prefill), run it first. */
-    const bool paused_capped = (paused && paused->preempt_count >= sched->cfg.max_preemptions_per_req);
+    /* 3. If a short waiting request fits (and won't starve a capped PAUSED or older WAITING request),
+     * run it first and charge the bypass against paused and/or the oldest eligible unstarted waiter. */
+    nc5f_sched_req *oldest_wait = find_waiting_fifo(sched, false, reclaimable_slots, reclaimable_pages);
+    const bool paused_capped = (paused != NULL && paused->preempt_count >= sched->cfg.max_preemptions_per_req);
     if (sched->cfg.preempt_enabled && !paused_capped) {
         nc5f_sched_req *sh = find_waiting_fifo(sched, true, reclaimable_slots, reclaimable_pages);
         if (sh) {
-            if (paused) {
-                paused->preempt_count++;
-                sched->total_preemptions++;
+            const bool jumps_wait = (oldest_wait != NULL && oldest_wait != sh &&
+                                     oldest_wait->admit_seq < sh->admit_seq);
+            const bool wait_capped = jumps_wait &&
+                                     (oldest_wait->preempt_count >= sched->cfg.max_preemptions_per_req);
+            if (!wait_capped) {
+                bool preempted = false;
+                if (paused) {
+                    paused->preempt_count++;
+                    preempted = true;
+                }
+                if (jumps_wait) {
+                    oldest_wait->preempt_count++;
+                    preempted = true;
+                }
+                if (preempted) sched->total_preemptions++;
+                out_action->kind = NC5F_ACTION_START_WAITING;
+                out_action->req_id = sh->req_id;
+                return;
             }
-            out_action->kind = NC5F_ACTION_START_WAITING;
-            out_action->req_id = sh->req_id;
-            return;
         }
     }
 

@@ -84,12 +84,11 @@ __device__ __forceinline__ float dot2_bf16(uint32_t a, uint32_t b, float acc)
 }
 #else
 #define NC5F_USE_DOT2_BF16 0
-#endif
-
 __constant__ float kBatchFp4Lut[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
     0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
+#endif
 
 __device__ __forceinline__ double warp_sum32_f64(double v)
 {
@@ -1581,67 +1580,6 @@ void mxfp4_multi_hit_down_kernel(float                 *latent_slots_all,
     const uint16_t *inter_b = inter_multi + static_cast<uint64_t>(inter_off) * cols;
 
     mxfp4_down_128_2row_body<Bexp>(latent_slots_all, dn_pk, dn_sc, inter_b, s_lut, dst_slots, ws, rows, cols);
-}
-
-/*
- * Grouped MXFP4 DOWN projection (rows=1536, cols=7168 -> 224 groups):
- * 1 row per 128-thread block (2048 B coalesced DRAM bursts), 16-entry LDS LUT
- * with hoisted FP4 dequant across Bexp tokens -> 206 GB/s at B=1!
- */
-template <uint32_t Bexp>
-__global__ __launch_bounds__(128)
-void mxfp4_grouped_down_kernel(float          *latent_slots_all,
-                               const uint8_t  *packed,
-                               const uint8_t  *scales,
-                               const uint16_t *inter_b,
-                               uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3,
-                               float    w0, float    w1, float    w2, float    w3,
-                               uint32_t rows,
-                               uint32_t cols)
-{
-    __shared__ float s_lut[16];
-    if (threadIdx.x < 16u) s_lut[threadIdx.x] = kBatchFp4Lut[threadIdx.x];
-    __syncthreads();
-
-    const uint32_t row = blockIdx.x;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t groups = cols >> 5;
-    const uint4   *pk_row = reinterpret_cast<const uint4 *>(packed + static_cast<uint64_t>(row) * (cols >> 1));
-    const uint8_t *sc_row = scales + static_cast<uint64_t>(row) * groups;
-    const uint32_t dst_slots[4] = { d0, d1, d2, d3 };
-    const float    ws[4]        = { w0, w1, w2, w3 };
-
-    float acc[Bexp];
-#pragma unroll
-    for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = 0.0f;
-
-    for (uint32_t g = tid; g < groups; g += 128u) {
-        const uint4 pk = pk_row[g];
-        const float sc = e8m0_to_f32(sc_row[g]);
-        const uint32_t ib = g * 4u;
-        float gs[Bexp];
-#pragma unroll
-        for (uint32_t b = 0u; b < Bexp; ++b) gs[b] = 0.0f;
-        acc8_fp4_lut16_hoisted<Bexp>(gs, s_lut, pk.x, inter_b, cols, ib + 0u);
-        acc8_fp4_lut16_hoisted<Bexp>(gs, s_lut, pk.y, inter_b, cols, ib + 1u);
-        acc8_fp4_lut16_hoisted<Bexp>(gs, s_lut, pk.z, inter_b, cols, ib + 2u);
-        acc8_fp4_lut16_hoisted<Bexp>(gs, s_lut, pk.w, inter_b, cols, ib + 3u);
-#pragma unroll
-        for (uint32_t b = 0u; b < Bexp; ++b) acc[b] = fmaf(gs[b], sc, acc[b]);
-    }
-    __shared__ float sw[Bexp][4];
-    const uint32_t wid = tid >> 5;
-    const uint32_t lane = tid & 31u;
-#pragma unroll
-    for (uint32_t b = 0u; b < Bexp; ++b) {
-        const float wv = warp_sum32(acc[b]);
-        if (lane == 0u) sw[b][wid] = wv;
-    }
-    __syncthreads();
-    if (tid < Bexp) {
-        const float tot = (sw[tid][0] + sw[tid][1]) + (sw[tid][2] + sw[tid][3]);
-        latent_slots_all[static_cast<uint64_t>(dst_slots[tid]) * rows + row] = ws[tid] * tot;
-    }
 }
 
 /* Batched embed_init_hc (up to 4 tokens passed by value -> zero H2D copy!). */

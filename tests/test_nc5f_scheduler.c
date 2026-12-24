@@ -250,10 +250,136 @@ int main(void)
         /* Update prompt len helper works cleanly */
         CHECK(nc5f_scheduler_admit(&sched, 15u, 2048u, true) == NC5F_ADMIT_OK, "admit vision 15");
         CHECK(nc5f_scheduler_update_prompt_len(&sched, 15u, 6000u), "update vision prompt len");
-        /* With only 10 pages free (< 24 needed for 6000 tok), 15 is skipped and 14 decodes! */
+        /* Oversized updated vision waiter skipped so decoder continues */
         nc5f_scheduler_pick_next(&sched, 7u, 10u, &act);
         CHECK(act.kind == NC5F_ACTION_RUN_DECODE && act.batch_count == 1u && act.req_id == 14u,
               "oversized updated vision waiter skipped so decoder continues");
+    }
+
+    /* 5. Two-phase reserve/unreserve/publish + quarantined cancellation reap */
+    {
+        nc5f_scheduler_config cfg;
+        nc5f_scheduler_config_init(&cfg);
+        cfg.max_queue = 2u;
+
+        nc5f_scheduler sched;
+        nc5f_scheduler_init(&sched, &cfg);
+
+        /* Reserve 2 slots -> 3rd reserve and direct admit reject FULL, yet pick_next stays IDLE. */
+        CHECK(nc5f_scheduler_reserve(&sched) == NC5F_ADMIT_OK, "reserve 1");
+        CHECK(nc5f_scheduler_reserve(&sched) == NC5F_ADMIT_OK, "reserve 2");
+        CHECK(nc5f_scheduler_reserve(&sched) == NC5F_ADMIT_REJECT_FULL, "reserve 3 rejects full");
+        CHECK(nc5f_scheduler_admit(&sched, 99u, 32u, false) == NC5F_ADMIT_REJECT_FULL,
+              "admit respects reserved_count");
+        nc5f_sched_action act;
+        nc5f_scheduler_pick_next(&sched, 4u, 512u, &act);
+        CHECK(act.kind == NC5F_ACTION_IDLE, "reserved entries invisible to pick_next before publish");
+
+        /* Unreserve one, publish the other. */
+        nc5f_scheduler_unreserve(&sched);
+        CHECK(nc5f_scheduler_publish(&sched, 1u, 64u, false) == NC5F_ADMIT_OK, "publish 1");
+        CHECK(sched.reserved_count == 0u, "reserved_count back to 0");
+        nc5f_scheduler_pick_next(&sched, 4u, 512u, &act);
+        CHECK(act.kind == NC5F_ACTION_START_WAITING && act.req_id == 1u, "published req picked");
+
+        /* Reserve another, then quarantine before publish -> publish rejects QUARANTINED and frees reservation. */
+        CHECK(nc5f_scheduler_reserve(&sched) == NC5F_ADMIT_OK, "reserve before quarantine");
+        nc5f_scheduler_quarantine(&sched);
+        CHECK(nc5f_scheduler_publish(&sched, 2u, 64u, false) == NC5F_ADMIT_REJECT_QUARANTINED,
+              "publish after quarantine rejected");
+        CHECK(sched.reserved_count == 0u, "failed publish still releases reservation");
+
+        /* Uncancelled req 1 emits IDLE while quarantined, but cancelling it reaps DROP_CANCELLED! */
+        nc5f_scheduler_pick_next(&sched, 4u, 512u, &act);
+        CHECK(act.kind == NC5F_ACTION_IDLE, "quarantined uncancelled emits IDLE");
+        CHECK(nc5f_scheduler_mark_cancel(&sched, 1u), "mark cancel while quarantined");
+        nc5f_scheduler_pick_next(&sched, 4u, 512u, &act);
+        CHECK(act.kind == NC5F_ACTION_DROP_CANCELLED && act.req_id == 1u,
+              "quarantined cancelled entry is reaped");
+        CHECK(nc5f_scheduler_on_finish(&sched, 1u, true), "finish quarantined cancelled req");
+    }
+
+    /* 6. Unstarted WAITING long job anti-starvation under continuous short arrivals */
+    {
+        nc5f_scheduler_config cfg;
+        nc5f_scheduler_config_init(&cfg);
+        cfg.max_queue = 16u;
+        cfg.max_batch = 1u;
+        cfg.max_preemptions_per_req = 8u;
+
+        nc5f_scheduler sched;
+        nc5f_scheduler_init(&sched, &cfg);
+
+        CHECK(nc5f_scheduler_admit(&sched, 1u, 4096u, false) == NC5F_ADMIT_OK, "admit long 1");
+        bool long_started = false;
+        uint32_t short_started_before_long = 0u;
+        uint64_t next_id = 2u;
+        for (uint32_t round = 0u; round < 32u && !long_started; ++round) {
+            CHECK(nc5f_scheduler_admit(&sched, next_id++, 64u, false) == NC5F_ADMIT_OK, "admit short");
+            nc5f_sched_action act;
+            nc5f_scheduler_pick_next(&sched, 4u, 512u, &act);
+            CHECK(act.kind == NC5F_ACTION_START_WAITING, "start waiting req");
+            if (act.req_id == 1u) {
+                long_started = true;
+            } else {
+                short_started_before_long++;
+                CHECK(nc5f_scheduler_on_started(&sched, act.req_id, 1u, 0u), "short started");
+                CHECK(nc5f_scheduler_on_prefill_done(&sched, act.req_id), "short decode");
+                CHECK(nc5f_scheduler_on_finish(&sched, act.req_id, false), "short done");
+            }
+        }
+        CHECK(long_started, "unstarted long job was not starved");
+        CHECK(short_started_before_long == 8u, "exactly max_preemptions_per_req short bypasses allowed");
+        CHECK(sched.total_preemptions == 8u, "8 bypasses accounted in total_preemptions");
+    }
+
+    /* 7. Interleaving cadence: 1K and 16K prompts never run consecutive chunks over a live decoder */
+    {
+        const uint32_t lens[2] = { 1024u, 16384u };
+        for (uint32_t li = 0u; li < 2u; ++li) {
+            nc5f_scheduler_config cfg;
+            nc5f_scheduler_config_init(&cfg);
+            cfg.max_batch = 4u;
+            cfg.decode_per_prefill_chunk = 4u;
+
+            nc5f_scheduler sched;
+            nc5f_scheduler_init(&sched, &cfg);
+
+            /* Start a live decoder (req 1) */
+            CHECK(nc5f_scheduler_admit(&sched, 1u, 64u, false) == NC5F_ADMIT_OK, "admit live decoder");
+            nc5f_sched_action act;
+            nc5f_scheduler_pick_next(&sched, 4u, 512u, &act);
+            CHECK(nc5f_scheduler_on_started(&sched, 1u, 0u, 0u), "decoder slot 0");
+            CHECK(nc5f_scheduler_on_prefill_done(&sched, 1u), "decoder active");
+
+            /* Admit a 1K or 16K newcomer while req 1 is decoding */
+            const uint32_t plen = lens[li];
+            CHECK(nc5f_scheduler_admit(&sched, 2u, plen, false) == NC5F_ADMIT_OK, "admit newcomer");
+
+            uint32_t done = 0u;
+            uint32_t consec = 0u, max_consec = 0u;
+            uint32_t total_chunks = 0u, total_decodes = 0u;
+            while (done < plen) {
+                nc5f_scheduler_pick_next(&sched, 3u, 512u, &act);
+                if (act.kind == NC5F_ACTION_RUN_DECODE) {
+                    total_decodes++;
+                    consec = 0u;
+                } else if (act.kind == NC5F_ACTION_START_WAITING && act.req_id == 2u) {
+                    CHECK(nc5f_scheduler_on_started(&sched, 2u, 1u, 0u), "newcomer slot 1");
+                } else if (act.kind == NC5F_ACTION_RUN_PREFILL_CHUNK && act.req_id == 2u) {
+                    consec++;
+                    if (consec > max_consec) max_consec = consec;
+                    total_chunks++;
+                    done = (done + 64u < plen) ? (done + 64u) : plen;
+                    if (done >= plen) CHECK(nc5f_scheduler_on_prefill_done(&sched, 2u), "newcomer done");
+                    else CHECK(nc5f_scheduler_on_prefill_progress(&sched, 2u, done), "newcomer progress");
+                } else {
+                    CHECK(0, "unexpected action in cadence test");
+                }
+            }
+            CHECK(max_consec == 1u, "at most 1 prefill chunk per decode window across entire prompt");
+            CHECK(total_decodes == total_chunks * 4u, "exact 4:1 decode-to-chunk interleaving ratio");
+        }
     }
 
     printf("test_nc5f_scheduler: OK\n");
