@@ -1866,7 +1866,7 @@ NC5F_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I
 NC5F_CORE_OBJS := \
 	nc5f_worker.o nc5f_kv_pool.o nc5f_scheduler.o nc5f_spec_sample.o nc5f_prefill_ops.o nc5f_batch_ops.o nc5f_rocm_ops.o \
 	nc5f_fast_gemv.o nc5f_mzg2.o nc5f_architecture.o nc5f_gguf.o \
-	ergo_rocm_ops.o ergo_expert_cache.o k3_io_uring.o k3_rocm_ops.o
+	ergo_rocm_ops.o ergo_expert_cache.o k3_io_uring.o k3_rocm_ops.o k3_sha256.o
 
 NC5F_VISION_OBJS := \
 	nc5f_vision.o vendor/wuffs/wuffs-image.o vendor/wuffs/wuffs-v0.4-impl.o
@@ -1877,7 +1877,7 @@ nc5f_architecture.o: nc5f_architecture.c nc5f_architecture.h nc5f_gguf.h
 	$(CC) $(NC5F_CFLAGS) -c $< -o $@
 nc5f_spec_sample.o: nc5f_spec_sample.c nc5f_spec_sample.h
 	$(CC) $(NC5F_CFLAGS) -c $< -o $@
-nc5f_kv_pool.o: nc5f_kv_pool.c nc5f_kv_pool.h
+nc5f_kv_pool.o: nc5f_kv_pool.c nc5f_kv_pool.h k3_sha256.h
 	$(CC) $(NC5F_CFLAGS) -c $< -o $@
 nc5f_scheduler.o: nc5f_scheduler.c nc5f_scheduler.h nc5f_kv_pool.h
 	$(CC) $(NC5F_CFLAGS) -c $< -o $@
@@ -1904,7 +1904,7 @@ nc5f_worker.o: nc5f_worker.cu nc5f_worker.h nc5f_kv_pool.h nc5f_scheduler.h nc5f
 
 tools/nc5f_bench.o: tools/nc5f_bench.cu nc5f_worker.h
 	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
-tools/nc5f_server.o: tools/nc5f_server.cu nc5f_worker.h nc5f_kv_pool.h nc5f_scheduler.h nc5f_vision.h nc5f_tokenizer.h ergo_openai.h k3_json.h
+tools/nc5f_server.o: tools/nc5f_server.cu nc5f_worker.h nc5f_kv_pool.h nc5f_scheduler.h nc5f_vision.h nc5f_tokenizer.h ergo_openai.h k3_json.h k3_sha256.h
 	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
 tools/nc5f_node_probe.o: tools/nc5f_node_probe.cu nc5f_worker.h
 	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
@@ -1940,14 +1940,14 @@ tests/test_nc5f_tokenizer: tests/test_nc5f_tokenizer.c nc5f_tokenizer.o ergo_tok
 tests/test_nc5f_spec_sample: tests/test_nc5f_spec_sample.c nc5f_spec_sample.o
 	$(CC) $(NC5F_CFLAGS) -o $@ $^ -lm
 
-tests/test_nc5f_kv_pool: tests/test_nc5f_kv_pool.c nc5f_kv_pool.o
+tests/test_nc5f_kv_pool: tests/test_nc5f_kv_pool.c nc5f_kv_pool.o k3_sha256.o
 	$(CC) $(NC5F_CFLAGS) -o $@ $^ -lm
 
-tests/test_nc5f_scheduler: tests/test_nc5f_scheduler.c nc5f_scheduler.o nc5f_kv_pool.o
+tests/test_nc5f_scheduler: tests/test_nc5f_scheduler.c nc5f_scheduler.o nc5f_kv_pool.o k3_sha256.o
 	$(CC) $(NC5F_CFLAGS) -o $@ $^ -lm
 
-tests/test_nc5f_server: tests/test_nc5f_server.cpp tools/nc5f_server.cu ergo_openai.o k3_json.o nc5f_scheduler.o nc5f_kv_pool.o
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I. -o $@ tests/test_nc5f_server.cpp ergo_openai.o k3_json.o nc5f_scheduler.o nc5f_kv_pool.o -lm
+tests/test_nc5f_server: tests/test_nc5f_server.cpp tools/nc5f_server.cu ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I. -o $@ tests/test_nc5f_server.cpp ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o -lm
 
 tests/test_nc5f_vision: tests/test_nc5f_vision.o $(NC5F_VISION_OBJS) nc5f_gguf.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas -lm
@@ -1970,7 +1970,7 @@ NC5N_CORE_OBJS := \
 	$(NC5N_DIR)/nc5f_spec_sample.o $(NC5N_DIR)/nc5f_prefill_ops.o \
 	$(NC5N_DIR)/nc5f_batch_ops.o $(NC5N_DIR)/nc5f_rocm_ops.o $(NC5N_DIR)/nc5f_fast_gemv.o \
 	$(NC5N_DIR)/nc5f_mzg2.o $(NC5N_DIR)/nc5f_architecture.o $(NC5N_DIR)/nc5f_gguf.o \
-	$(NC5N_DIR)/ergo_rocm_ops.o $(NC5N_DIR)/ergo_expert_cache.o $(NC5N_DIR)/k3_io_uring.o $(NC5N_DIR)/k3_rocm_ops.o
+	$(NC5N_DIR)/ergo_rocm_ops.o $(NC5N_DIR)/ergo_expert_cache.o $(NC5N_DIR)/k3_io_uring.o $(NC5N_DIR)/k3_rocm_ops.o $(NC5N_DIR)/k3_sha256.o
 
 NC5N_VISION_OBJS := \
 	$(NC5N_DIR)/nc5f_vision.o $(NC5N_DIR)/wuffs-image.o $(NC5N_DIR)/wuffs-v0.4-impl.o
@@ -1984,7 +1984,7 @@ $(NC5N_DIR)/nc5f_architecture.o: nc5f_architecture.c nc5f_architecture.h nc5f_gg
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
 $(NC5N_DIR)/nc5f_spec_sample.o: nc5f_spec_sample.c nc5f_spec_sample.h | $(NC5N_DIR)
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
-$(NC5N_DIR)/nc5f_kv_pool.o: nc5f_kv_pool.c nc5f_kv_pool.h | $(NC5N_DIR)
+$(NC5N_DIR)/nc5f_kv_pool.o: nc5f_kv_pool.c nc5f_kv_pool.h k3_sha256.h | $(NC5N_DIR)
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
 $(NC5N_DIR)/nc5f_scheduler.o: nc5f_scheduler.c nc5f_scheduler.h nc5f_kv_pool.h | $(NC5N_DIR)
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
@@ -2001,6 +2001,8 @@ $(NC5N_DIR)/k3_server_slot.o: k3_server_slot.c k3_server_slot.h | $(NC5N_DIR)
 $(NC5N_DIR)/ergo_expert_cache.o: ergo_expert_cache.c ergo_expert_cache.h | $(NC5N_DIR)
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
 $(NC5N_DIR)/k3_io_uring.o: k3_io_uring.c k3_io_uring.h | $(NC5N_DIR)
+	$(CC) $(NC5N_CFLAGS) -c $< -o $@
+$(NC5N_DIR)/k3_sha256.o: k3_sha256.c k3_sha256.h | $(NC5N_DIR)
 	$(CC) $(NC5N_CFLAGS) -c $< -o $@
 $(NC5N_DIR)/wuffs-v0.4-impl.o: vendor/wuffs/wuffs-v0.4-impl.c vendor/wuffs/wuffs-config.h vendor/wuffs/wuffs-v0.4.c | $(NC5N_DIR)
 	$(CC) -O3 -std=gnu11 $(NC5N_CPUFLAGS) -Wno-unused-function -Ivendor/wuffs -c $< -o $@
@@ -2027,7 +2029,7 @@ $(NC5N_DIR)/nc5f_worker.o: nc5f_worker.cu nc5f_worker.h nc5f_kv_pool.h nc5f_sche
 	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
 $(NC5N_DIR)/nc5f_bench.o: tools/nc5f_bench.cu nc5f_worker.h | $(NC5N_DIR)
 	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
-$(NC5N_DIR)/nc5f_server.o: tools/nc5f_server.cu nc5f_worker.h nc5f_kv_pool.h nc5f_scheduler.h nc5f_vision.h nc5f_tokenizer.h ergo_openai.h k3_json.h | $(NC5N_DIR)
+$(NC5N_DIR)/nc5f_server.o: tools/nc5f_server.cu nc5f_worker.h nc5f_kv_pool.h nc5f_scheduler.h nc5f_vision.h nc5f_tokenizer.h ergo_openai.h k3_json.h k3_sha256.h | $(NC5N_DIR)
 	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
 $(NC5N_DIR)/transcode_nc5f_mzg2_layer.o: tools/transcode_nc5f_mzg2_layer.cu nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h | $(NC5N_DIR)
 	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@

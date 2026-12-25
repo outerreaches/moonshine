@@ -102,6 +102,7 @@ typedef struct {
     const uint16_t *const  *image_embds;         /* [image_count] BF16 [n_tokens, 5632] arrays */
     const uint32_t         *image_token_counts;  /* [image_count] vision token counts (excl. IMG_END) */
     size_t                  image_count;
+    uint32_t               *out_image_start_positions; /* optional [image_count] token start indices */
 } nc5f_chat_options;
 
 /*

@@ -49,6 +49,9 @@ typedef struct {
     uint32_t kv_slots_parked;
     uint32_t kv_pages_used;
     uint32_t kv_pages_total;
+    uint32_t kv_pages_shared;
+    uint64_t kv_radix_dedup_hits;
+    uint64_t kv_cow_detaches;
     uint64_t slot_evictions;
 } nc5f_kv_stats;
 
@@ -316,6 +319,35 @@ bool nc5f_worker_acquire_slot_for_prompt(nc5f_worker        *w,
                                          uint32_t           *out_reused_len,
                                          char               *error,
                                          size_t              error_size);
+
+/*
+ * Multimodal-aware + Active-Slot CoW-forking slot acquisition:
+ * - Matches PARKED slots on exact (prompt_ids + vision_spans sha256/pos/len) prefix.
+ * - Also checks ACTIVE slots' immutable prompt-boundary checkpoints for CoW KV page fork
+ *   (0 duplicate full 256-token KV pages + GDP snapshot restore).
+ */
+bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker            *w,
+                                            const uint32_t         *prompt_ids,
+                                            size_t                  n_prompt,
+                                            const nc5f_vision_span *vision_spans_opt,
+                                            size_t                  n_vision_spans,
+                                            bool                    allow_prefix_reuse,
+                                            nc5f_select_status     *out_status,
+                                            uint32_t               *out_slot_id,
+                                            uint32_t               *out_reused_len,
+                                            char                   *error,
+                                            size_t                  error_size);
+
+/*
+ * Register the cryptographic image_sha256 spans for the currently active slot before
+ * multimodal prefill chunks so vision turns can save prefix checkpoints, park cleanly,
+ * and participate in content-addressed Radix CoW KV page deduplication.
+ */
+bool nc5f_worker_register_slot_vision_spans(nc5f_worker            *w,
+                                            const nc5f_vision_span *vision_spans_opt,
+                                            size_t                  n_vision_spans,
+                                            char                   *error,
+                                            size_t                  error_size);
 
 bool nc5f_worker_activate_slot(nc5f_worker *w,
                                uint32_t     slot_id,

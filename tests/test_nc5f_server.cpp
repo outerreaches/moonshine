@@ -33,6 +33,15 @@ struct MockWorkerState {
     uint32_t active_slot = 0u;
     std::vector<uint32_t> scripted_gen;
     size_t   scripted_pos = 0u;
+    /* Multimodal vision prefix reuse mock state */
+    bool     vision_mock_enabled = false;
+    uint32_t vision_encode_calls = 0u;
+    uint32_t register_spans_calls = 0u;
+    std::vector<uint32_t> parked_tokens;
+    std::vector<nc5f_vision_span> parked_spans;
+    bool     parked_valid = false;
+    uint32_t last_reused_len = 0u;
+    uint32_t last_prefill_non_null_ovrs = 0u;
 };
 
 static MockWorkerState g_mock;
@@ -103,15 +112,38 @@ bool nc5f_tokenizer_piece(const nc5f_tokenizer *, uint32_t id,
     return false;
 }
 
-bool nc5f_chat_render_mm(const nc5f_tokenizer *, const ergo_chat_message *, size_t,
-                         const nc5f_chat_options *, ergo_token_buffer *out,
-                         const uint16_t ***, char *, size_t)
+bool nc5f_chat_render_mm(const nc5f_tokenizer *, const ergo_chat_message *msgs, size_t msg_cnt,
+                         const nc5f_chat_options *opts, ergo_token_buffer *out,
+                         const uint16_t ***out_ovrs, char *, size_t)
 {
-    out->ids = (uint32_t *)malloc(8u * sizeof(uint32_t));
+    const size_t n_imgs = (opts && opts->image_count > 0u) ? opts->image_count : 0u;
+    const size_t text_tail = 4u + msg_cnt * 2u;
+    size_t total = 2u + text_tail;
+    for (size_t i = 0u; i < n_imgs; ++i) total += opts->image_token_counts[i] + 1u;
+    out->ids = (uint32_t *)malloc(total * sizeof(uint32_t));
     if (!out->ids) return false;
-    for (uint32_t i = 0u; i < 8u; ++i) out->ids[i] = 2010u;
-    out->count = 8u;
-    out->capacity = 8u;
+    const uint16_t **ovrs = out_ovrs ? (const uint16_t **)calloc(total, sizeof(const uint16_t *)) : NULL;
+    size_t pos = 0u;
+    out->ids[pos++] = NC5F_TOKEN_BOS;
+    out->ids[pos++] = NC5F_TOKEN_INST;
+    for (size_t i = 0u; i < n_imgs; ++i) {
+        if (opts->out_image_start_positions) opts->out_image_start_positions[i] = (uint32_t)pos;
+        const uint32_t nv = opts->image_token_counts[i];
+        const uint16_t *base = opts->image_embds ? opts->image_embds[i] : NULL;
+        for (uint32_t j = 0u; j < nv; ++j) {
+            out->ids[pos] = NC5F_TOKEN_IMG;
+            if (ovrs && base) ovrs[pos] = base + (size_t)j * (size_t)NC5F_HIDDEN_SIZE;
+            pos++;
+        }
+        out->ids[pos++] = NC5F_TOKEN_IMG_END;
+    }
+    for (size_t k = 0u; k < text_tail; ++k) {
+        out->ids[pos++] = 2010u + (uint32_t)(k % 3u);
+    }
+    (void)msgs;
+    out->count = pos;
+    out->capacity = total;
+    if (out_ovrs) *out_ovrs = ovrs;
     return true;
 }
 
@@ -125,8 +157,25 @@ bool nc5f_response_parse(const nc5f_tokenizer *, const uint32_t *, size_t,
 bool nc5f_vision_create_ex(nc5f_vision **, const char *, bool, char *, size_t) { return false; }
 void nc5f_vision_destroy(nc5f_vision *) {}
 bool nc5f_vision_is_streamed(const nc5f_vision *) { return false; }
-bool nc5f_vision_encode_memory(nc5f_vision *, const uint8_t *, size_t, nc5f_vision_output *, char *, size_t) { return false; }
-void nc5f_vision_output_free(nc5f_vision_output *) {}
+bool nc5f_vision_encode_memory(nc5f_vision *, const uint8_t *data, size_t size,
+                               nc5f_vision_output *out, char *, size_t)
+{
+    if (!g_mock.vision_mock_enabled || !out || !data || size == 0u) return false;
+    memset(out, 0, sizeof *out);
+    g_mock.vision_encode_calls++;
+    out->n_tokens = 4u;
+    out->embd_bf16 = (uint16_t *)calloc((size_t)out->n_tokens * (size_t)NC5F_HIDDEN_SIZE, sizeof(uint16_t));
+    if (!out->embd_bf16) return false;
+    out->embd_bf16[0] = (uint16_t)data[0];
+    return true;
+}
+void nc5f_vision_output_free(nc5f_vision_output *out)
+{
+    if (out) {
+        free(out->embd_bf16);
+        out->embd_bf16 = NULL;
+    }
+}
 
 bool nc5f_worker_create(nc5f_worker **, const nc5f_worker_config *, char *, size_t) { return false; }
 void nc5f_worker_destroy(nc5f_worker *) {}
@@ -155,15 +204,62 @@ void nc5f_worker_get_reclaimable(const nc5f_worker *, uint32_t *out_slots, uint3
     if (out_pages) *out_pages = 64u;
 }
 
-bool nc5f_worker_acquire_slot_for_prompt(nc5f_worker *, const uint32_t *, size_t, bool,
-                                         nc5f_select_status *out_status, uint32_t *out_slot_id,
-                                         uint32_t *out_reused_len, char *, size_t)
+bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker *, const uint32_t *prompt_ids, size_t n_prompt,
+                                            const nc5f_vision_span *spans, size_t n_spans,
+                                            bool allow_prefix_reuse, nc5f_select_status *out_status,
+                                            uint32_t *out_slot_id, uint32_t *out_reused_len, char *, size_t)
 {
     *out_status = NC5F_SELECT_OK;
-    *out_slot_id = g_mock.next_slot++ % 8u;
     *out_reused_len = 0u;
+    if (g_mock.vision_mock_enabled && allow_prefix_reuse && g_mock.parked_valid &&
+        g_mock.parked_tokens.size() < n_prompt &&
+        memcmp(g_mock.parked_tokens.data(), prompt_ids, g_mock.parked_tokens.size() * sizeof(uint32_t)) == 0) {
+        const uint32_t plen = (uint32_t)g_mock.parked_tokens.size();
+        size_t matched = 0u;
+        bool spans_ok = true;
+        for (size_t i = 0u; i < n_spans; ++i) {
+            if (spans[i].start_pos >= plen) continue;
+            if (spans[i].start_pos + spans[i].n_tokens > plen || matched >= g_mock.parked_spans.size()) {
+                spans_ok = false; break;
+            }
+            const nc5f_vision_span &cs = g_mock.parked_spans[matched++];
+            if (cs.start_pos != spans[i].start_pos || cs.n_tokens != spans[i].n_tokens ||
+                memcmp(cs.sha256, spans[i].sha256, 32u) != 0) {
+                spans_ok = false; break;
+            }
+        }
+        if (spans_ok && matched == g_mock.parked_spans.size()) {
+            *out_slot_id = 0u;
+            *out_reused_len = plen;
+            g_mock.slot_seq_pos[0] = plen;
+            g_mock.active_slot = 0u;
+            g_mock.last_reused_len = plen;
+            return true;
+        }
+    }
+    *out_slot_id = g_mock.next_slot++ % 8u;
     g_mock.slot_seq_pos[*out_slot_id] = 0u;
     g_mock.active_slot = *out_slot_id;
+    g_mock.last_reused_len = 0u;
+    if (g_mock.vision_mock_enabled) {
+        g_mock.parked_tokens.assign(prompt_ids, prompt_ids + n_prompt);
+        g_mock.parked_spans.assign(spans, spans + n_spans);
+        g_mock.parked_valid = true;
+    }
+    return true;
+}
+
+bool nc5f_worker_acquire_slot_for_prompt(nc5f_worker *w, const uint32_t *ids, size_t n, bool reuse,
+                                         nc5f_select_status *out_status, uint32_t *out_slot_id,
+                                         uint32_t *out_reused_len, char *err, size_t err_sz)
+{
+    return nc5f_worker_acquire_slot_for_prompt_mm(w, ids, n, NULL, 0u, reuse,
+                                                  out_status, out_slot_id, out_reused_len, err, err_sz);
+}
+
+bool nc5f_worker_register_slot_vision_spans(nc5f_worker *, const nc5f_vision_span *, size_t, char *, size_t)
+{
+    g_mock.register_spans_calls++;
     return true;
 }
 
@@ -182,12 +278,17 @@ bool nc5f_worker_release_slot(nc5f_worker *, uint32_t sid, bool keep_parked, cha
     return true;
 }
 
-bool nc5f_worker_prefill_chunk_step(nc5f_worker *, const uint32_t *, const uint16_t *const *,
+bool nc5f_worker_prefill_chunk_step(nc5f_worker *, const uint32_t *, const uint16_t *const *ovrs,
                                     uint32_t n_tokens, bool is_last, uint32_t *out_next_id,
                                     float *out_next_logit, nc5f_step_stats *st,
                                     char *error, size_t error_size)
 {
     if (st) memset(st, 0, sizeof *st);
+    if (ovrs) {
+        for (uint32_t i = 0u; i < n_tokens; ++i) {
+            if (ovrs[i] != NULL) g_mock.last_prefill_non_null_ovrs++;
+        }
+    }
     if (g_mock.delay_before_prefill) {
         struct timespec ts = { 0, 5000000L }; /* 5 ms */
         nanosleep(&ts, NULL);
@@ -719,6 +820,102 @@ static int test_socket_deadlines()
     return 0;
 }
 
+static int test_vision_prefix_reuse_and_collision_safety()
+{
+    g_mock = MockWorkerState{};
+    g_mock.vision_mock_enabled = true;
+
+    ServerState st;
+    init_test_server_state(st, 16u, 1u);
+    st.vision = (nc5f_vision *)0x1; /* non-NULL sentinel enables vision intake */
+
+    pthread_t wt;
+    CHECK(pthread_create(&wt, NULL, inference_worker_thread, &st) == 0, "spawn vision test worker");
+
+    auto send_req = [&](const std::string &json_body) -> std::string {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return "";
+        HttpRequest hreq{};
+        snprintf(hreq.method, sizeof hreq.method, "POST");
+        snprintf(hreq.path, sizeof hreq.path, "/v1/chat/completions");
+        hreq.body = strdup(json_body.c_str());
+        hreq.body_size = json_body.size();
+        ActiveRequest *admitted = NULL;
+        const bool ok = prepare_request_on_intake(&st, sv[0], &hreq, &admitted);
+        http_request_free(&hreq);
+        if (!ok || !admitted) { close(sv[0]); close(sv[1]); return ""; }
+        bool eof = false;
+        std::string resp = read_all_with_timeout(sv[1], 3000, &eof);
+        close(sv[1]);
+        return resp;
+    };
+
+    /* Base64 payloads for two distinct synthetic images (imgA = "IMAGE_AAA", imgB = "IMAGE_BBB") */
+    const std::string b64_A = "SU1BR0VfQUFB";
+    const std::string b64_B = "SU1BR0VfQkJC";
+
+    /* Turn 1: User sends imgA -> encodes imgA ONCE (4 non-null embedding overrides), parks slot! */
+    const std::string turn1 =
+        "{\"model\":\"test\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + b64_A + "\"}},"
+        "{\"type\":\"text\",\"text\":\"describe\"}]}]}";
+    std::string r1 = send_req(turn1);
+    CHECK(r1.find("200 OK") != std::string::npos, "turn1 HTTP 200");
+    CHECK(g_mock.vision_encode_calls == 1u, "turn1 encoded imgA once");
+    CHECK(g_mock.last_reused_len == 0u, "turn1 cold prefill");
+    CHECK(g_mock.last_prefill_non_null_ovrs == 4u, "turn1 passed 4 vision overrides to prefill");
+    CHECK(g_mock.release_keep_parked_true == 1u, "turn1 multimodal slot stayed parked");
+
+    /* Turn 2: Follow-up conversation keeping exact imgA -> MUST reuse cached prefix & skip ViT (0 encodes)! */
+    g_mock.last_prefill_non_null_ovrs = 0u;
+    const std::string turn2 =
+        "{\"model\":\"test\",\"stream\":false,\"messages\":["
+        "{\"role\":\"user\",\"content\":["
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + b64_A + "\"}},"
+        "{\"type\":\"text\",\"text\":\"describe\"}]},"
+        "{\"role\":\"assistant\",\"content\":\"hello\"},"
+        "{\"role\":\"user\",\"content\":\"follow up\"}]}";
+    std::string r2 = send_req(turn2);
+    CHECK(r2.find("200 OK") != std::string::npos, "turn2 HTTP 200");
+    CHECK(g_mock.vision_encode_calls == 1u, "turn2 SKIPPED ViT encode (0 new encodes!)");
+    CHECK(g_mock.last_reused_len > 0u, "turn2 reused multimodal prefix");
+    CHECK(g_mock.last_prefill_non_null_ovrs == 0u, "turn2 skipped vision token prefill");
+    CHECK(st.vision_prefix_reuse_hits == 1u, "vision_prefix_reuse_hits incremented");
+
+    /* Turn 3: Different image imgB (same 4-token count!) -> MUST NOT false-match imgA; encodes imgB! */
+    g_mock.last_prefill_non_null_ovrs = 0u;
+    const std::string turn3 =
+        "{\"model\":\"test\",\"stream\":false,\"messages\":["
+        "{\"role\":\"user\",\"content\":["
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + b64_B + "\"}},"
+        "{\"type\":\"text\",\"text\":\"describe\"}]},"
+        "{\"role\":\"assistant\",\"content\":\"hello\"},"
+        "{\"role\":\"user\",\"content\":\"follow up\"}]}";
+    std::string r3 = send_req(turn3);
+    CHECK(r3.find("200 OK") != std::string::npos, "turn3 HTTP 200");
+    CHECK(g_mock.vision_encode_calls == 2u, "turn3 encoded imgB (no sha256 collision!)");
+    CHECK(g_mock.last_reused_len == 0u, "turn3 did NOT false-match imgA");
+    CHECK(g_mock.last_prefill_non_null_ovrs == 4u, "turn3 prefilled imgB overrides");
+
+    /* Turn 4: Request imgA again AFTER parked slot was overwritten by imgB (still in vision_meta_cache!)
+     * -> deferred lookup sees reused==0 and transparently encodes imgA on demand + patches embd_overrides! */
+    g_mock.last_prefill_non_null_ovrs = 0u;
+    std::string r4 = send_req(turn1);
+    CHECK(r4.find("200 OK") != std::string::npos, "turn4 HTTP 200");
+    CHECK(g_mock.vision_encode_calls == 3u, "turn4 on-demand fallback encoded imgA after slot eviction");
+    CHECK(g_mock.last_prefill_non_null_ovrs == 4u, "turn4 patched embd_overrides cleanly");
+
+    g_stop = 1;
+    pthread_mutex_lock(&st.mu);
+    nc5f_scheduler_stop(&st.sched);
+    pthread_cond_broadcast(&st.cv);
+    pthread_mutex_unlock(&st.mu);
+    pthread_join(wt, NULL);
+    pthread_mutex_destroy(&st.mu);
+    pthread_cond_destroy(&st.cv);
+    return 0;
+}
+
 int main()
 {
     signal(SIGPIPE, SIG_IGN);
@@ -726,6 +923,7 @@ int main()
     if (test_quarantine_drains_all_peers() != 0) return 1;
     if (test_unified_tool_parser_and_parity() != 0) return 1;
     if (test_socket_deadlines() != 0) return 1;
+    if (test_vision_prefix_reuse_and_collision_safety() != 0) return 1;
     printf("test_nc5f_server: OK\n");
     return 0;
 }

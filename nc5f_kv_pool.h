@@ -29,11 +29,41 @@ static inline uint32_t nc5f_kv_pages_for_tokens(uint32_t n_tokens)
 }
 
 typedef struct {
-    uint32_t  total_pages;
-    uint32_t  free_count;
-    uint16_t *refcount;    /* [total_pages]: 0 = free, >=1 = active references */
-    int32_t  *free_stack;  /* [total_pages]: LIFO stack of free physical page IDs */
+    uint8_t bytes[32];
+} nc5f_kv_page_hash;
+
+typedef struct {
+    uint8_t  sha256[32];  /* SHA-256 of raw encoded image bytes */
+    uint32_t start_pos;   /* Prompt token index of first [IMG] token */
+    uint32_t n_tokens;    /* Vision embedding token count (excl. [IMG_END]) */
+} nc5f_vision_span;
+
+typedef struct {
+    uint32_t           total_pages;
+    uint32_t           free_count;
+    uint16_t          *refcount;         /* [total_pages]: 0 = free, >=1 = active references */
+    int32_t           *free_stack;       /* [total_pages]: LIFO stack of free physical page IDs */
+    bool              *has_hash;         /* [total_pages]: true if indexed in radix_slots */
+    nc5f_kv_page_hash *page_hash;        /* [total_pages]: chained SHA-256 content hash */
+    int32_t           *radix_slots;      /* [radix_cap]: -1=empty, -2=tombstone, >=0=phys page */
+    uint32_t           radix_cap;        /* Power-of-two capacity >= 2 * total_pages */
+    uint32_t           radix_entries;
+    uint32_t           radix_tombstones;
+    uint64_t           radix_dedup_hits;
+    uint64_t           cow_detaches;
 } nc5f_kv_pool;
+
+/*
+ * Compute chained SHA-256 content hash for full 256-token logical page `page_idx`
+ * covering tokens [page_idx*256 .. (page_idx+1)*256), incorporating the parent page hash
+ * (NULL for page 0) and any vision spans overlapping this page.
+ */
+void nc5f_kv_page_compute_hash(const nc5f_kv_page_hash *parent_hash_opt,
+                               const uint32_t          *page_tokens_256,
+                               uint32_t                 page_idx,
+                               const nc5f_vision_span  *spans_opt,
+                               size_t                   n_spans,
+                               nc5f_kv_page_hash       *out_hash);
 
 bool nc5f_kv_pool_init(nc5f_kv_pool *pool, uint32_t total_pages);
 void nc5f_kv_pool_free(nc5f_kv_pool *pool);
@@ -95,6 +125,40 @@ bool nc5f_kv_pool_cow_detach_page(nc5f_kv_pool *pool,
 
 uint32_t nc5f_kv_pool_used_pages(const nc5f_kv_pool *pool);
 uint32_t nc5f_kv_pool_free_pages(const nc5f_kv_pool *pool);
+uint32_t nc5f_kv_pool_shared_pages(const nc5f_kv_pool *pool);
+
+/*
+ * Content-addressed Radix CoW KV page directory:
+ * - radix_lookup: find an active physical page matching `hash`, or -1 if absent.
+ * - radix_publish_or_dedup: called once logical_page has all 256 tokens written.
+ *   If another active page already holds `hash`, deduplicates block_table[logical_page]
+ *   onto the existing page (incrementing its refcount and freeing the duplicate page!)
+ *   and sets *out_deduped = true. Otherwise publishes block_table[logical_page].
+ * - radix_unpublish_phys: remove `phys` from the radix index (must be called before
+ *   any in-place mutation of an exclusive page).
+ */
+int32_t nc5f_kv_pool_radix_lookup(const nc5f_kv_pool      *pool,
+                                  const nc5f_kv_page_hash *hash);
+
+bool nc5f_kv_pool_radix_publish_or_dedup(nc5f_kv_pool            *pool,
+                                         int32_t                 *block_table,
+                                         uint32_t                 cur_pages,
+                                         uint32_t                 logical_page,
+                                         const nc5f_kv_page_hash *hash,
+                                         bool                    *out_deduped);
+
+void nc5f_kv_pool_radix_unpublish_phys(nc5f_kv_pool *pool, int32_t phys);
+
+/* Count pages in block_table[0..cur_pages) with refcount == 1 (immediately freed if evicted alone). */
+uint32_t nc5f_kv_pool_exclusive_pages(const nc5f_kv_pool *pool,
+                                      const int32_t      *block_table,
+                                      uint32_t            cur_pages);
+
+/* Exact count of physical pages NOT held by any ACTIVE slot (free + parked-only unique pages). */
+uint32_t nc5f_kv_pool_reclaimable_pages(const nc5f_kv_pool    *pool,
+                                        const int32_t *const  *active_bts,
+                                        const uint32_t        *active_counts,
+                                        uint32_t               n_active);
 
 /* Validate internal consistency (for unit tests and debug assertions). */
 bool nc5f_kv_pool_check_invariants(const nc5f_kv_pool *pool);

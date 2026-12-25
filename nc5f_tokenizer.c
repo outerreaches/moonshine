@@ -1033,6 +1033,9 @@ static bool encode_content_with_sep(const nc5f_tokenizer    *tok,
         }
         const uint32_t n_vis = options->image_token_counts[idx];
         const uint16_t *base = options->image_embds ? options->image_embds[idx] : NULL;
+        if (options->out_image_start_positions) {
+            options->out_image_start_positions[idx] = (uint32_t)out->count;
+        }
         for (uint32_t j = 0u; j < n_vis; ++j) {
             if (!ergo_token_buffer_push(out, NC5F_TOKEN_IMG) ||
                 !embd_ovr_push(ob, base ? (base + (size_t)j * (size_t)NC5F_HIDDEN_SIZE) : NULL)) {

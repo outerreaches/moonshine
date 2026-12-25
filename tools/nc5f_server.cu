@@ -6,6 +6,7 @@
 #include "nc5f_worker.h"
 extern "C" {
 #include "k3_json.h"
+#include "k3_sha256.h"
 }
 
 #include <arpa/inet.h>
@@ -109,6 +110,14 @@ struct HealthSnapshot {
     uint64_t       cache_misses;
 };
 
+struct VisionMetaEntry {
+    uint8_t  sha256[32];
+    uint32_t n_tokens;
+    uint64_t last_use;
+};
+
+static constexpr size_t kVisionMetaCacheCap = 64u;
+
 struct ServerState {
     ServerConfig         cfg;
     nc5f_tokenizer      *tok;
@@ -129,9 +138,51 @@ struct ServerState {
     uint64_t             prefix_reuse_hits;
     uint64_t             total_completion_tokens;
     uint64_t             vision_images_encoded;
+    uint64_t             vision_prefix_reuse_hits;
+
+    /* Worker-thread-only LRU metadata table: image_sha256 -> Pixtral n_tokens (2.5 KiB, 0 embedding RAM). */
+    VisionMetaEntry      vision_meta_cache[kVisionMetaCacheCap];
+    size_t               vision_meta_count;
+    uint64_t             vision_meta_seq;
 
     std::deque<ActiveRequest *> incoming;
 };
+
+static bool vision_meta_lookup(ServerState *st, const uint8_t sha256[32], uint32_t *out_n_tokens)
+{
+    for (size_t i = 0u; i < st->vision_meta_count; ++i) {
+        if (memcmp(st->vision_meta_cache[i].sha256, sha256, 32u) == 0) {
+            st->vision_meta_cache[i].last_use = ++st->vision_meta_seq;
+            if (out_n_tokens) *out_n_tokens = st->vision_meta_cache[i].n_tokens;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void vision_meta_record(ServerState *st, const uint8_t sha256[32], uint32_t n_tokens)
+{
+    if (n_tokens == 0u) return;
+    for (size_t i = 0u; i < st->vision_meta_count; ++i) {
+        if (memcmp(st->vision_meta_cache[i].sha256, sha256, 32u) == 0) {
+            st->vision_meta_cache[i].n_tokens = n_tokens;
+            st->vision_meta_cache[i].last_use = ++st->vision_meta_seq;
+            return;
+        }
+    }
+    size_t dst = st->vision_meta_count;
+    if (dst < kVisionMetaCacheCap) {
+        st->vision_meta_count++;
+    } else {
+        dst = 0u;
+        for (size_t i = 1u; i < kVisionMetaCacheCap; ++i) {
+            if (st->vision_meta_cache[i].last_use < st->vision_meta_cache[dst].last_use) dst = i;
+        }
+    }
+    memcpy(st->vision_meta_cache[dst].sha256, sha256, 32u);
+    st->vision_meta_cache[dst].n_tokens = n_tokens;
+    st->vision_meta_cache[dst].last_use = ++st->vision_meta_seq;
+}
 
 /* ---------------- Socket & HTTP I/O helpers ---------------- */
 
@@ -906,6 +957,10 @@ struct ActiveRequest {
     std::string                     json_schema;
     std::string                     img_marker_prefix;
     std::vector<std::vector<uint8_t>> raw_images;
+    std::vector<nc5f_vision_span>   vision_spans;
+    std::vector<uint8_t>            img_encoded;
+    uint32_t                        imgs_encoded_count = 0u;
+    uint32_t                        imgs_reused_count = 0u;
     std::vector<nc5f_vision_output> vis_outs;
     const uint16_t                **embd_overrides = NULL;
     ergo_token_buffer               prompt = { NULL, 0u, 0u };
@@ -1046,13 +1101,14 @@ void handle_health(int fd, ServerState *st)
     const uint64_t phits = st->prefix_reuse_hits;
     const uint64_t ctoks = st->total_completion_tokens;
     const uint64_t vimgs = st->vision_images_encoded;
+    const uint64_t vhits = st->vision_prefix_reuse_hits;
     const uint64_t pree = st->sched.total_preemptions;
     pthread_mutex_unlock(&st->mu);
 
     const uint64_t total_lookups = hs.cache_hits + hs.cache_misses;
     const double hit_rate = total_lookups ? (100.0 * (double)hs.cache_hits / (double)total_lookups) : 0.0;
 
-    char body[3072];
+    char body[3584];
     const int n = snprintf(
         body, sizeof body,
         "{"
@@ -1078,6 +1134,7 @@ void handle_health(int fd, ServerState *st)
         "\"prefix_reuse_hits\":%llu,"
         "\"total_completion_tokens\":%llu,"
         "\"vision_images_encoded\":%llu,"
+        "\"vision_prefix_reuse_hits\":%llu,"
         "\"cache_hits\":%llu,"
         "\"cache_misses\":%llu,"
         "\"cache_hit_pct\":%.2f,"
@@ -1088,6 +1145,9 @@ void handle_health(int fd, ServerState *st)
         "\"kv_slots_parked\":%u,"
         "\"kv_pages_used\":%u,"
         "\"kv_pages_total\":%u,"
+        "\"kv_pages_shared\":%u,"
+        "\"kv_radix_dedup_hits\":%llu,"
+        "\"kv_cow_detaches\":%llu,"
         "\"active_batch\":%u,"
         "\"decoding_batch\":%u,"
         "\"max_batch\":%u,"
@@ -1117,6 +1177,7 @@ void handle_health(int fd, ServerState *st)
         (unsigned long long)phits,
         (unsigned long long)ctoks,
         (unsigned long long)vimgs,
+        (unsigned long long)vhits,
         (unsigned long long)hs.cache_hits,
         (unsigned long long)hs.cache_misses,
         hit_rate,
@@ -1127,6 +1188,9 @@ void handle_health(int fd, ServerState *st)
         hs.kv.kv_slots_parked,
         hs.kv.kv_pages_used,
         hs.kv.kv_pages_total,
+        hs.kv.kv_pages_shared,
+        (unsigned long long)hs.kv.kv_radix_dedup_hits,
+        (unsigned long long)hs.kv.kv_cow_detaches,
         abatch,
         dbatch,
         nc5f_worker_max_batch(st->worker),
@@ -1194,6 +1258,13 @@ bool prepare_request_on_intake(ServerState *st, int fd, const HttpRequest *hreq,
         delete r;
         send_http_error(fd, 400, "Bad Request", "invalid_request_error", "vision_error", err);
         return false;
+    }
+    if (!r->raw_images.empty()) {
+        r->vision_spans.resize(r->raw_images.size());
+        for (size_t i = 0u; i < r->raw_images.size(); ++i) {
+            memset(&r->vision_spans[i], 0, sizeof(nc5f_vision_span));
+            k3_sha256_bytes(r->raw_images[i].data(), r->raw_images[i].size(), r->vision_spans[i].sha256);
+        }
     }
     const char  *parse_body = rewritten_body.empty() ? (hreq->body ? hreq->body : "") : rewritten_body.c_str();
     const size_t parse_len  = rewritten_body.empty() ? hreq->body_size : rewritten_body.size();
@@ -1396,7 +1467,8 @@ void finish_and_delete_request(ServerState *st,
         st->total_cached_tokens += r->reused_len;
         if (r->reused_len > 0u) st->prefix_reuse_hits++;
         st->total_completion_tokens += comp_toks;
-        st->vision_images_encoded += r->raw_images.size();
+        st->vision_images_encoded += r->imgs_encoded_count;
+        st->vision_prefix_reuse_hits += r->imgs_reused_count;
         pthread_mutex_unlock(&st->mu);
 
         const size_t pf_len = r->prompt.count - r->reused_len;
@@ -1408,10 +1480,11 @@ void finish_and_delete_request(ServerState *st,
                                    : 100.0;
         const double acc_pct = r->mtp_drafted ? (100.0 * (double)r->mtp_accepted / (double)r->mtp_drafted) : 0.0;
         fprintf(stderr,
-                "[REQ %s] slot=%u stream=%d temp=%.2f effort=%s imgs=%zu(%.0fms) prompt=%u(cached=%u,new=%zu %.2fs %.1f t/s) "
+                "[REQ %s] slot=%u stream=%d temp=%.2f effort=%s imgs=%zu(enc=%u,reused=%u,%.0fms) prompt=%u(cached=%u,new=%zu %.2fs %.1f t/s) "
                 "gen=%u (%.2fs, %.2f t/s) mtp=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s VmSwap=%llu KiB\n",
                 r->comp_id, r->slot_id, r->req.stream ? 1 : 0, r->req.temperature, r->effort.c_str(),
-                r->raw_images.size(), r->vis_ms, prompt_toks, r->reused_len, pf_len, r->pf_active_s, pf_tps,
+                r->raw_images.size(), r->imgs_encoded_count, r->imgs_reused_count, r->vis_ms,
+                prompt_toks, r->reused_len, pf_len, r->pf_active_s, pf_tps,
                 comp_toks, gen_s, gen_tps,
                 (unsigned long long)r->mtp_accepted, (unsigned long long)r->mtp_drafted, acc_pct,
                 hit_pct, r->em.finish_reason, (unsigned long long)nc5f_worker_vm_swap_kib());
@@ -1437,8 +1510,9 @@ void finish_and_delete_request(ServerState *st,
     }
 
     if (r->has_slot) {
-        /* Preserve clean prefix on normal finish/client-disconnect; invalidate unsafe slots on failure/quarantine! */
-        const bool keep_parked = !failed && !st->quarantined && r->raw_images.empty() &&
+        /* Preserve clean prefix on normal finish/client-disconnect (including tracked multimodal turns!);
+         * invalidate unsafe slots on failure/quarantine! */
+        const bool keep_parked = !failed && !st->quarantined &&
                                  st->cfg.prefix_reuse && (r->done_tokens > 0u || r->em_inited);
         (void)nc5f_worker_release_slot(st->worker, r->slot_id, keep_parked, err, sizeof err);
         r->has_slot = false;
@@ -1583,20 +1657,34 @@ void *inference_worker_thread(void *arg)
         }
 
         if (act.kind == NC5F_ACTION_PREEMPT_AND_START || act.kind == NC5F_ACTION_START_WAITING) {
-            /* Multimodal requests encode vision serialized on GPU worker right before prefill. */
+            /* Multimodal requests: defer ViT encoding for any image_sha256 whose token count is
+             * already known in vision_meta_cache so multi-turn prefix reuse skips BOTH ViT & prefill! */
             if (!r->prompt_rendered) {
                 r->vis_outs.resize(r->raw_images.size());
+                r->img_encoded.assign(r->raw_images.size(), 0u);
                 std::vector<const uint16_t *> vis_ptrs(r->raw_images.size(), NULL);
                 std::vector<uint32_t> vis_tok_counts(r->raw_images.size(), 0u);
+                std::vector<uint32_t> img_starts(r->raw_images.size(), UINT32_MAX);
                 bool vis_ok = true;
                 for (size_t i = 0u; i < r->raw_images.size(); ++i) {
+                    uint32_t cached_ntok = 0u;
+                    if (st->cfg.prefix_reuse &&
+                        vision_meta_lookup(st, r->vision_spans[i].sha256, &cached_ntok) &&
+                        cached_ntok > 0u) {
+                        vis_ptrs[i] = NULL;
+                        vis_tok_counts[i] = cached_ntok;
+                        continue;
+                    }
                     if (!nc5f_vision_encode_memory(st->vision, r->raw_images[i].data(), r->raw_images[i].size(),
                                                    &r->vis_outs[i], err, sizeof err)) {
                         vis_ok = false;
                         break;
                     }
+                    vision_meta_record(st, r->vision_spans[i].sha256, r->vis_outs[i].n_tokens);
                     vis_ptrs[i] = r->vis_outs[i].embd_bf16;
                     vis_tok_counts[i] = r->vis_outs[i].n_tokens;
+                    r->img_encoded[i] = 1u;
+                    r->imgs_encoded_count++;
                     r->vis_ms += r->vis_outs[i].preproc_ms + r->vis_outs[i].encode_ms;
                 }
                 if (!vis_ok) {
@@ -1612,11 +1700,24 @@ void *inference_worker_thread(void *arg)
                 copts.image_embds = vis_ptrs.data();
                 copts.image_token_counts = vis_tok_counts.data();
                 copts.image_count = r->raw_images.size();
+                copts.out_image_start_positions = img_starts.data();
                 if (!nc5f_chat_render_mm(st->tok, r->req.messages, r->req.message_count, &copts,
                                          &r->prompt, &r->embd_overrides, err, sizeof err)) {
                     finish_and_delete_request(st, live_reqs, r, false, true, "template_error", err);
                     continue;
                 }
+                for (size_t i = 0u; i < r->raw_images.size(); ++i) {
+                    if (img_starts[i] == UINT32_MAX ||
+                        (size_t)img_starts[i] + (size_t)vis_tok_counts[i] > r->prompt.count) {
+                        finish_and_delete_request(st, live_reqs, r, false, true,
+                                                  "template_error", "image marker position unresolved");
+                        vis_ok = false;
+                        break;
+                    }
+                    r->vision_spans[i].start_pos = img_starts[i];
+                    r->vision_spans[i].n_tokens = vis_tok_counts[i];
+                }
+                if (!vis_ok) continue;
                 const uint32_t max_ctx = nc5f_worker_max_context(st->worker);
                 if (r->prompt.count == 0u || r->prompt.count >= max_ctx) {
                     finish_and_delete_request(st, live_reqs, r, false, true,
@@ -1640,9 +1741,12 @@ void *inference_worker_thread(void *arg)
 
             nc5f_select_status sel_st = NC5F_SELECT_DEFER_SLOTS;
             uint32_t sid = 0u, reused = 0u;
-            if (!nc5f_worker_acquire_slot_for_prompt(st->worker, r->prompt.ids, r->prompt.count,
-                                                     r->raw_images.empty() && st->cfg.prefix_reuse,
-                                                     &sel_st, &sid, &reused, err, sizeof err)) {
+            if (!nc5f_worker_acquire_slot_for_prompt_mm(
+                    st->worker, r->prompt.ids, r->prompt.count,
+                    r->vision_spans.empty() ? NULL : r->vision_spans.data(),
+                    r->vision_spans.size(),
+                    st->cfg.prefix_reuse,
+                    &sel_st, &sid, &reused, err, sizeof err)) {
                 mark_quarantined();
                 finish_and_delete_request(st, live_reqs, r, false, true, "slot_acquire_failed", err, 500);
                 quarantine_and_drain_all(err);
@@ -1651,6 +1755,53 @@ void *inference_worker_thread(void *arg)
             if (sel_st != NC5F_SELECT_OK) {
                 /* Deferred cleanly (e.g. vision prompt needed more pages than currently free). */
                 continue;
+            }
+
+            /* Resolve deferred multimodal images: skip ViT for spans strictly inside [0..reused),
+             * or encode on demand & patch embd_overrides if the cached slot was evicted/diverged. */
+            bool vis_patch_ok = true;
+            for (size_t i = 0u; i < r->raw_images.size(); ++i) {
+                if (r->img_encoded[i]) continue;
+                const nc5f_vision_span &sp = r->vision_spans[i];
+                if (sp.start_pos + sp.n_tokens <= reused) {
+                    r->imgs_reused_count++;
+                    continue;
+                }
+                if (!nc5f_vision_encode_memory(st->vision, r->raw_images[i].data(), r->raw_images[i].size(),
+                                               &r->vis_outs[i], err, sizeof err)) {
+                    vis_patch_ok = false;
+                    break;
+                }
+                if (r->vis_outs[i].n_tokens != sp.n_tokens) {
+                    snprintf(err, sizeof err, "vision token count mismatch (%u vs cached %u)",
+                             r->vis_outs[i].n_tokens, sp.n_tokens);
+                    vis_patch_ok = false;
+                    break;
+                }
+                if (r->embd_overrides) {
+                    for (uint32_t j = 0u; j < sp.n_tokens; ++j) {
+                        r->embd_overrides[sp.start_pos + j] =
+                            r->vis_outs[i].embd_bf16 + (size_t)j * (size_t)NC5F_HIDDEN_SIZE;
+                    }
+                }
+                r->img_encoded[i] = 1u;
+                r->imgs_encoded_count++;
+                r->vis_ms += r->vis_outs[i].preproc_ms + r->vis_outs[i].encode_ms;
+            }
+            if (!vis_patch_ok) {
+                char rel_err[128];
+                (void)nc5f_worker_release_slot(st->worker, sid, false, rel_err, sizeof rel_err);
+                finish_and_delete_request(st, live_reqs, r, false, true, "vision_decode_error", err);
+                continue;
+            }
+            if (!r->vision_spans.empty()) {
+                if (!nc5f_worker_register_slot_vision_spans(st->worker, r->vision_spans.data(),
+                                                            r->vision_spans.size(), err, sizeof err)) {
+                    char rel_err[128];
+                    (void)nc5f_worker_release_slot(st->worker, sid, false, rel_err, sizeof rel_err);
+                    finish_and_delete_request(st, live_reqs, r, false, true, "vision_decode_error", err);
+                    continue;
+                }
             }
 
             r->has_slot = true;
@@ -1701,7 +1852,7 @@ void *inference_worker_thread(void *arg)
 
             if (is_last) {
                 r->free_vision_payloads();
-                if (r->raw_images.empty() && st->cfg.prefix_reuse) {
+                if (st->cfg.prefix_reuse) {
                     char ck_err[256];
                     if (!nc5f_worker_save_prefix_checkpoint(st->worker, ck_err, sizeof ck_err)) {
                         fprintf(stderr, "[WARN] prefix checkpoint save skipped: %s\n", ck_err);
