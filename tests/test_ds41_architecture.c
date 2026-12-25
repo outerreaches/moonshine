@@ -170,6 +170,75 @@ static void test_prefix_and_yoco_policy(void)
     assert(!ds41_yoco_rewind_safe(yoco_10772, 10625u, 1024u, true, true));
     assert(!ds41_yoco_rewind_safe(8212u, 2000u, 1024u, false, false));
     assert(!ds41_yoco_rewind_safe(8212u, 2414u, 1024u, false, false));
+
+    /* Wider 2-pass YOCO tail planner (caps 1312, 1408, 1536 -> 0/126977 3-tail-chunk lengths!) */
+    const uint32_t two_pass_caps[3] = { 1312u, 1408u, 1536u };
+    for (size_t ci = 0u; ci < 3u; ++ci) {
+        const uint32_t tc = two_pass_caps[ci];
+        for (uint32_t n = 4096u; n <= 36000u; ++n) {
+            const size_t sk = ds41_yoco_compute_skip_end_ex(n, 1024u, tc, true);
+            assert(sk > 0u && (sk & 1u) == 0u);
+            const size_t tail = n - sk;
+            assert(tail >= DS41_YOCO_TAIL_CONE);
+            assert((sk % 1024u) == 0u || (sk % 1024u) >= DS41_MIN_FULL_WMMA_CHUNK);
+            assert((tail % tc) == 0u || (tail % tc) >= DS41_MIN_FULL_WMMA_CHUNK);
+            assert((tail + tc - 1u) / tc <= 2u); /* strictly <= 2 tail passes! */
+            assert(ds41_yoco_rewind_safe_ex((uint32_t)sk, n, 1024u, tc, true, true));
+        }
+    }
+
+    /* Prefix-preserving YOCO append skip (start_pos > 0, even): 460->10772, 4096->12288, 8192->16384 */
+    {
+        const size_t s1 = ds41_yoco_compute_append_skip_len(460u, 10772u - 460u, 1024u, 1408u, true);
+        assert(s1 == 7752u && (460u + s1) == 8212u);
+        const size_t s2 = ds41_yoco_compute_append_skip_len(4096u, 12288u - 4096u, 1024u, 1408u, true);
+        assert(s2 == 5632u && (4096u + s2) == 9728u);
+        const size_t s3 = ds41_yoco_compute_append_skip_len(8192u, 16384u - 8192u, 1024u, 1408u, true);
+        assert(s3 == 5632u && (8192u + s3) == 13824u);
+        assert(ds41_yoco_compute_append_skip_len(8192u, 20u, 1024u, 1408u, true) == 0u);
+        assert(ds41_yoco_compute_append_skip_len(8191u, 8000u, 1024u, 1408u, true) == 0u); /* odd start_pos rejected */
+    }
+
+    /* YOCO tail staircase early-stop causal light-cone proof across caps & tail lengths 2560..2595 */
+    {
+        const uint32_t scaps[6] = { 1024u, 1280u, 1312u, 1408u, 1536u, 1920u };
+        assert(ds41_yoco_staircase_stop_layer(1024u, 2560u) == 29u);
+        assert(ds41_yoco_staircase_stop_layer(2048u, 2560u) == 37u);
+        assert(ds41_yoco_staircase_stop_layer(1280u, 2560u) == 31u);
+        assert(ds41_yoco_staircase_stop_layer(1408u, 2560u) == 32u);
+        assert(ds41_yoco_staircase_stop_layer(1536u, 2560u) == 33u);
+        assert(ds41_yoco_staircase_stop_layer(2560u, 2560u) == DS41_LAYER_COUNT);
+        for (size_t ci = 0u; ci < 6u; ++ci) {
+            const uint32_t cap = scaps[ci];
+            for (size_t tlen = 2560u; tlen <= 2595u; ++tlen) {
+                /* Simulate exact raw publication & output completion across chunks */
+                size_t pub[DS41_LAYER_COUNT], comp[DS41_LAYER_COUNT];
+                for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) { pub[l] = 0u; comp[l] = 0u; }
+                for (size_t off = 0u; off < tlen; off += cap) {
+                    const size_t end = (off + cap < tlen) ? (off + cap) : tlen;
+                    const uint32_t stop = ds41_yoco_staircase_stop_layer(end, tlen);
+                    for (uint32_t l = 20u; l < DS41_LAYER_COUNT; ++l) {
+                        if (l > stop)  pub[l] = end;
+                        if (l >= stop) comp[l] = end;
+                    }
+                }
+                size_t first_out[DS41_LAYER_COUNT];
+                first_out[20] = comp[20];
+                for (uint32_t l = 21u; l < DS41_LAYER_COUNT; ++l) {
+                    const size_t fkey = (pub[l] > first_out[l - 1u]) ? pub[l] : first_out[l - 1u];
+                    first_out[l] = (comp[l] > fkey + 127u) ? comp[l] : (fkey + 127u);
+                }
+                const size_t logit_req = first_out[39] + 1u;
+                size_t dspark_req = logit_req;
+                for (uint32_t l = 36u; l <= 38u; ++l) {
+                    if (first_out[l] + DS41_DSPARK_INJECT_KEEP > dspark_req) {
+                        dspark_req = first_out[l] + DS41_DSPARK_INJECT_KEEP;
+                    }
+                }
+                assert(logit_req == 2414u && dspark_req == 2419u);
+            }
+        }
+    }
 }
 
 int main(int argc, char **argv)

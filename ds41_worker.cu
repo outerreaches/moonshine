@@ -30,7 +30,7 @@ static constexpr uint64_t kPfUserTagBit       = (1ull << 63);
 static constexpr uint32_t kRlensMaxK          = 12u;
 static constexpr uint32_t kScratchExpertSlots = 32u;
 static constexpr uint32_t kRawRingCap         = 2048u; /* handles chunks up to 1920 cleanly */
-static constexpr uint32_t kMaxChunkCap        = 1024u;
+static constexpr uint32_t kMaxChunkCap        = DS41_MAX_PREFILL_CHUNK;
 static constexpr size_t   kIdxScoreCapFloats  = 16u * 1024u * 1024u; /* 64 MiB bounded indexer score buf */
 
 static void set_err(char *error, size_t error_size, const char *fmt, ...)
@@ -214,10 +214,14 @@ struct ds41_worker {
     uint32_t          slots_per_layer = DS41_DEFAULT_SLOTS;
     uint32_t          total_cache_slots = 0u;
     uint32_t          chunk_cap = 512u;
-    uint32_t          scratch_cap = 512u; /* >= max(chunk_cap, DS41_MAX_VERIFY_TOKENS) */
+    uint32_t          tail_chunk_cap = 0u; /* 0 = use chunk_cap */
+    uint32_t          scratch_cap = 512u; /* >= max(chunk_cap, tail_chunk_cap, DS41_MAX_VERIFY_TOKENS) */
     bool              compact_kv = true;
     bool              enable_yoco_tail_skip = true;
+    bool              enable_yoco_append_skip = false;
+    bool              enable_yoco_tail_staircase = false;
     bool              force_raw_gguf = false;
+    ds41_layer_stats  layer_stats{};
 
     uint32_t          seq_pos = 0u;
     uint32_t          wmma_prefix_valid_to = 0u;  /* contiguous [0..N) computed in full-WMMA prefill (T >= 18) */
@@ -2155,7 +2159,7 @@ static bool step_chunk_internal(ds41_worker               *w,
                                 const uint32_t            *token_ids,
                                 const float               *image_embd_f32_opt,
                                 uint32_t                   T,
-                                bool                       tail_skip,
+                                uint32_t                   stop_after_raw_layer,
                                 bool                       exact_verify,
                                 bool                       compute_logits,
                                 bool                       all_chunk_logits,
@@ -2206,9 +2210,10 @@ static bool step_chunk_internal(ds41_worker               *w,
         join_and_invalidate_all_engram(w);
     }
 
+    const bool truncated_layers = (stop_after_raw_layer < DS41_LAYER_COUNT);
     /* Prefill never uses R-Lens; adaptive R-Lens pauses on sustained hot-cache decode and resumes on misses. */
     const bool rlens_active_now = (w->rlens_mode == DS41_RLENS_SCREEN) || !w->rlens_adaptive || !w->rlens_paused;
-    const bool rlens_step_ok = !is_image_batch && (T == 1u || exact_verify) && !tail_skip &&
+    const bool rlens_step_ok = !is_image_batch && (T == 1u || exact_verify) && !truncated_layers &&
                                (w->rlens_mode != DS41_RLENS_OFF) && rlens_active_now;
     if (!rlens_step_ok && w->n_staging_alloc > kStagingSlots) {
         if (!drain_all_pf_io(w, error, error_size)) {
@@ -2252,13 +2257,14 @@ static bool step_chunk_internal(ds41_worker               *w,
     uint32_t active_cand_keep = 0u;
 
     for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
-        if (tail_skip && l > DS41_YOCO_TAIL_FIRST) break;
+        if (l > stop_after_raw_layer) break;
+        const bool is_stop_layer = (l == stop_after_raw_layer);
         const LayerWeights &lw = w->layers[l];
         const uint32_t ratio = ds41_layer_compress_ratio(l);
         const bool is_yarn = (ratio > 0u);
 
         /* ---- Optional DSpark target feature capture (L37/38/39 layer inputs, hc_mean) ---- */
-        if (w->capture_dspark_features && !tail_skip && l >= 37u && l < 40u) {
+        if (w->capture_dspark_features && !truncated_layers && l >= 37u && l < 40u) {
             if (!exact_verify && !is_image_batch && w->dspark_hist_d != nullptr) {
                 const uint32_t cap = ds41_worker::kDsparkHistCap;
                 const uint32_t copy_n = (T <= cap) ? T : cap;
@@ -2320,16 +2326,18 @@ static bool step_chunk_internal(ds41_worker               *w,
         }
 
         /* ---- Attention HC Mix (produces attn_pre for THIS layer's FFN) + Collapse with incoming pre_mix_cur ---- */
-        if (!ds41_rocm_hc_mix(w->attn_pre, w->hc_post_w, w->hc_comb, w->hc_norm, w->hc_mixes,
-                              w->inpL[cur_buf], lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
-                              T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, DS41_HC_EPS, DS41_HC_SINKHORN_ITERS, w->stream)) {
-            join_and_invalidate_all_engram(w);
-            set_err(error, error_size, "attn HC mix failed at L%u", l);
-            return false;
+        if (!is_stop_layer) {
+            if (!ds41_rocm_hc_mix(w->attn_pre, w->hc_post_w, w->hc_comb, w->hc_norm, w->hc_mixes,
+                                  w->inpL[cur_buf], lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
+                                  T, DS41_HIDDEN_SIZE, DS41_RMS_NORM_EPS, DS41_HC_EPS, DS41_HC_SINKHORN_ITERS, w->stream)) {
+                join_and_invalidate_all_engram(w);
+                set_err(error, error_size, "attn HC mix failed at L%u", l);
+                return false;
+            }
         }
 
         /* ---- Optional Same-Layer Pre-Attention R-Lens (Delta=0.5, strictly read-only!) ---- */
-        const bool do_rlens_same = rlens_step_ok &&
+        const bool do_rlens_same = !is_stop_layer && rlens_step_ok &&
             (w->rlens_mode == DS41_RLENS_SCREEN ||
              (l >= w->rlens_min_layer && w->mzg2 && !w->force_raw_gguf));
         if (do_rlens_same) {
@@ -2433,8 +2441,8 @@ static bool step_chunk_internal(ds41_worker               *w,
             }
         }
 
-        /* YOCO tail-skip exit right after L20's raw_kv + comp_kv + idx_k writes! */
-        if (tail_skip && l == DS41_YOCO_TAIL_FIRST) {
+        /* YOCO prefix-skip (L20) or tail-staircase early-stop (L21..39) exit right after raw_kv (+ L20 comp_kv/idx_k) writes! */
+        if (is_stop_layer) {
             break;
         }
 
@@ -2668,6 +2676,10 @@ static bool step_chunk_internal(ds41_worker               *w,
             }
         }
 
+        const uint32_t lh_before = st_use->cache_hits;
+        const uint32_t lm_before = st_use->cache_misses;
+        const uint32_t lu_before = st_use->unique_experts;
+        const uint64_t lb_before = st_use->io_bytes_read;
         const bool moe_ok = (T == 1u)
             ? run_moe_decode_layer(w, l, st_use, error, error_size)
             : (exact_verify
@@ -2677,6 +2689,11 @@ static bool step_chunk_internal(ds41_worker               *w,
             join_and_invalidate_all_engram(w);
             return false;
         }
+        w->layer_stats.hits[l] += (st_use->cache_hits - lh_before);
+        w->layer_stats.misses[l] += (st_use->cache_misses - lm_before);
+        w->layer_stats.unique_experts[l] += (st_use->unique_experts - lu_before);
+        w->layer_stats.io_bytes[l] += (st_use->io_bytes_read - lb_before);
+        w->layer_stats.layer_visits[l]++;
 
         /* After layer l's demand misses are done, submit cross-layer (L+1) R-Lens prefetches so NVMe
          * overlaps layer l's GPU MoE compute + layer L+1's attention without delaying layer l! */
@@ -2727,7 +2744,7 @@ static bool step_chunk_internal(ds41_worker               *w,
     w->engram_pf[eng_buf].tag_valid = false;
 
     /* ---- Output Head (all T tokens when exact_verify or all_chunk_logits, else last token only) ---- */
-    if (!tail_skip && compute_logits && all_chunk_logits && out_logits_f32_opt) {
+    if (!truncated_layers && compute_logits && all_chunk_logits && out_logits_f32_opt) {
         if (!ds41_rocm_hc_pre(w->cur_f32, w->inpL[cur_buf], w->pre_mix_cur, T, DS41_HIDDEN_SIZE, w->stream) ||
             !ds41_rocm_rmsnorm_f32(w->cur_f32, w->cur_f32, w->output_norm_f32, T, DS41_HIDDEN_SIZE,
                                    DS41_RMS_NORM_EPS, w->stream)) {
@@ -2747,7 +2764,7 @@ static bool step_chunk_internal(ds41_worker               *w,
                 return false;
             }
         }
-    } else if (!tail_skip && compute_logits) {
+    } else if (!truncated_layers && compute_logits) {
         const uint32_t out_n = exact_verify ? T : 1u;
         const float *out_inpL = exact_verify ? w->inpL[cur_buf] : (w->inpL[cur_buf] + (size_t)(T - 1u) * DS41_HC_DIM);
         const float *out_pre  = exact_verify ? w->pre_mix_cur   : (w->pre_mix_cur   + (size_t)(T - 1u) * DS41_HC_MULT);
@@ -2803,14 +2820,16 @@ static bool step_chunk_internal(ds41_worker               *w,
     if (!exact_verify && !is_image_batch && T >= DS41_MIN_FULL_WMMA_CHUNK && pos0 == w->wmma_prefix_valid_to) {
         w->wmma_prefix_valid_to = pos0 + T;
     }
-    if (tail_skip) {
-        if (w->seq_pos > w->yoco_valid_from) w->yoco_valid_from = w->seq_pos;
-        for (uint32_t l = DS41_YOCO_TAIL_FIRST + 1u; l < DS41_LAYER_COUNT; ++l) {
+    if (truncated_layers) {
+        if (stop_after_raw_layer == DS41_YOCO_TAIL_FIRST && w->seq_pos > w->yoco_valid_from) {
+            w->yoco_valid_from = w->seq_pos;
+        }
+        for (uint32_t l = stop_after_raw_layer + 1u; l < DS41_LAYER_COUNT; ++l) {
             w->raw_valid_from[l] = w->seq_pos;
         }
     }
     if (w->capture_dspark_features && w->dspark_hist_d != nullptr) {
-        if (is_image_batch || tail_skip) {
+        if (is_image_batch || truncated_layers) {
             w->dspark_hist_valid_from = w->seq_pos;
             w->dspark_hist_valid_to = w->seq_pos;
         } else if (!exact_verify) {
@@ -2828,7 +2847,7 @@ static bool step_chunk_internal(ds41_worker               *w,
 
     /* Adaptive R-Lens gating: pause speculative reads on hot cache (<=4 misses/step for 3 steps),
      * resume immediately when demand misses return (>=12 misses/step). Strictly bit-exact. */
-    if (!is_image_batch && (T == 1u || exact_verify) && !tail_skip && w->rlens_adaptive &&
+    if (!is_image_batch && (T == 1u || exact_verify) && !truncated_layers && w->rlens_adaptive &&
         (w->rlens_mode == DS41_RLENS_SAME_LAYER || w->rlens_mode == DS41_RLENS_CROSS_LAYER)) {
         const uint32_t step_misses = st_use->cache_misses - misses_before;
         if (!w->rlens_paused) {
@@ -2874,11 +2893,16 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     w->total_cache_slots = w->slots_per_layer * DS41_LAYER_COUNT;
     w->chunk_cap = cfg->prefill_chunk_size ? cfg->prefill_chunk_size : 512u;
     if (w->chunk_cap > kMaxChunkCap) w->chunk_cap = kMaxChunkCap;
+    w->tail_chunk_cap = cfg->yoco_tail_chunk_size;
+    if (w->tail_chunk_cap > kMaxChunkCap) w->tail_chunk_cap = kMaxChunkCap;
+    const uint32_t max_cfg_chunk = (w->tail_chunk_cap > w->chunk_cap) ? w->tail_chunk_cap : w->chunk_cap;
     /* Always reserve at least DS41_MAX_VERIFY_TOKENS scratch rows so verify_tokens works
      * even when --prefill-chunk < draft_max + 1 (e.g. --prefill-chunk 1). */
-    w->scratch_cap = (w->chunk_cap < DS41_MAX_VERIFY_TOKENS) ? DS41_MAX_VERIFY_TOKENS : w->chunk_cap;
+    w->scratch_cap = (max_cfg_chunk < DS41_MAX_VERIFY_TOKENS) ? DS41_MAX_VERIFY_TOKENS : max_cfg_chunk;
     w->compact_kv = cfg->compact_kv;
     w->enable_yoco_tail_skip = cfg->enable_yoco_tail_skip;
+    w->enable_yoco_append_skip = cfg->enable_yoco_append_skip;
+    w->enable_yoco_tail_staircase = cfg->enable_yoco_tail_staircase;
     w->force_raw_gguf = cfg->force_raw_gguf;
     w->disable_engram = cfg->disable_engram;
     w->rlens_mode = cfg->rlens_mode;
@@ -3268,7 +3292,7 @@ extern "C" bool ds41_worker_step_token(ds41_worker     *w,
     if (stats) memset(stats, 0, sizeof(*stats));
     const uint32_t pos0 = w->seq_pos;
     const uint32_t n_feat = (w->capture_dspark_features && w->dspark_feat_d != nullptr) ? 1u : 0u;
-    if (!step_chunk_internal(w, &token_id, nullptr, 1u, false, false, compute_logits, false, out_logits_f32_opt,
+    if (!step_chunk_internal(w, &token_id, nullptr, 1u, DS41_LAYER_COUNT, false, compute_logits, false, out_logits_f32_opt,
                              0u, 0u, n_feat, stats, error, error_size)) {
         return false;
     }
@@ -3296,7 +3320,7 @@ extern "C" bool ds41_worker_verify_tokens(ds41_worker     *w,
     if (stats) memset(stats, 0, sizeof(*stats));
     const uint32_t pos0 = w->seq_pos;
     const uint32_t n_feat = (w->capture_dspark_features && w->dspark_feat_d != nullptr) ? B : 0u;
-    if (!step_chunk_internal(w, token_ids, nullptr, B, false, true, true, false, out_all_logits_f32_opt,
+    if (!step_chunk_internal(w, token_ids, nullptr, B, DS41_LAYER_COUNT, true, true, false, out_all_logits_f32_opt,
                              0u, 0u, n_feat, stats, error, error_size)) {
         return false;
     }
@@ -3477,38 +3501,57 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
         : 0u;
     const size_t keep_start = n_prompt - keep_n;
 
-    const size_t skip_end = (w->seq_pos == 0u)
-        ? ds41_yoco_compute_skip_end(n_prompt, w->chunk_cap, w->enable_yoco_tail_skip)
+    bool any_image_span = false;
+    for (size_t si = 0u; si < n_spans; ++si) {
+        if (spans[si].embd_f32 != nullptr && spans[si].n_tokens > 0u) {
+            any_image_span = true;
+            break;
+        }
+    }
+    const uint32_t eff_tail_cap = (w->tail_chunk_cap > 0u) ? w->tail_chunk_cap : w->chunk_cap;
+    const bool allow_yoco = w->enable_yoco_tail_skip &&
+        ((start_pos == 0u) || (w->enable_yoco_append_skip && !any_image_span));
+    const size_t skip_end = allow_yoco
+        ? ds41_yoco_compute_append_skip_len(start_pos, n_prompt, w->chunk_cap, eff_tail_cap, true)
         : 0u;
+    const size_t total_tail = (skip_end > 0u) ? (n_prompt - skip_end) : 0u;
+    const bool use_staircase = w->enable_yoco_tail_staircase && !any_image_span &&
+                               (skip_end > 0u) && (total_tail >= DS41_YOCO_TAIL_CONE);
 
     struct ChunkPlan {
         const uint32_t *tids_ptr;
         const float    *embd_ptr;
         uint32_t        pos0;
         uint32_t        T;
-        bool            in_skip;
+        uint32_t        stop_after_raw_layer;
         bool            is_last;
         uint32_t        f_src;
         uint32_t        f_dst;
         uint32_t        f_cnt;
     };
     std::vector<ChunkPlan> plan;
-    bool any_image_span = false;
     size_t global_off = 0u;
     for (size_t si = 0u; si < n_spans; ++si) {
         const ds41_prefill_span &sp = spans[si];
-        if (sp.embd_f32 != nullptr && sp.n_tokens > 0u) any_image_span = true;
         size_t local_off = 0u;
         while (local_off < sp.n_tokens) {
             const bool in_skip = (global_off < skip_end);
+            const uint32_t cap_here = (!in_skip && skip_end > 0u) ? eff_tail_cap : w->chunk_cap;
             size_t rem_span = sp.n_tokens - local_off;
             if (in_skip && global_off + rem_span > skip_end) {
                 rem_span = skip_end - global_off;
             }
-            const uint32_t T = static_cast<uint32_t>((rem_span > w->chunk_cap) ? w->chunk_cap : rem_span);
+            const uint32_t T = static_cast<uint32_t>((rem_span > cap_here) ? cap_here : rem_span);
             const bool is_last = (global_off + T == n_prompt);
+            uint32_t stop_layer = DS41_LAYER_COUNT;
+            if (in_skip) {
+                stop_layer = DS41_YOCO_TAIL_FIRST;
+            } else if (use_staircase && !is_last) {
+                const size_t rel_end = (global_off + T) - skip_end;
+                stop_layer = ds41_yoco_staircase_stop_layer(rel_end, total_tail);
+            }
             uint32_t f_src = 0u, f_dst = 0u, f_cnt = 0u;
-            if (!in_skip && keep_n > 0u && global_off + T > keep_start) {
+            if (stop_layer == DS41_LAYER_COUNT && keep_n > 0u && global_off + T > keep_start) {
                 const size_t ov0 = (global_off > keep_start) ? global_off : keep_start;
                 f_src = static_cast<uint32_t>(ov0 - global_off);
                 f_dst = static_cast<uint32_t>(ov0 - keep_start);
@@ -3517,7 +3560,7 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
             const uint32_t *tids_ptr = sp.token_ids ? (sp.token_ids + local_off) : nullptr;
             const float    *embd_ptr = sp.embd_f32  ? (sp.embd_f32 + local_off * DS41_HIDDEN_SIZE) : nullptr;
             plan.push_back({ tids_ptr, embd_ptr, start_pos + static_cast<uint32_t>(global_off),
-                             T, in_skip, is_last, f_src, f_dst, f_cnt });
+                             T, stop_layer, is_last, f_src, f_dst, f_cnt });
             local_off += T;
             global_off += T;
         }
@@ -3555,7 +3598,7 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
             next_desc.prev3_len = pn;
             next_ptr = &next_desc;
         }
-        if (!step_chunk_internal(w, cp.tids_ptr, cp.embd_ptr, cp.T, cp.in_skip, false, want_logits, false,
+        if (!step_chunk_internal(w, cp.tids_ptr, cp.embd_ptr, cp.T, cp.stop_after_raw_layer, false, want_logits, false,
                                  cp.is_last ? out_last_logits_f32_opt : nullptr,
                                  cp.f_src, cp.f_dst, cp.f_cnt, stats, error, error_size,
                                  static_cast<uint32_t>(ci & 1u), next_ptr)) {
@@ -3597,7 +3640,7 @@ extern "C" bool ds41_worker_prefill_chunk_logits(ds41_worker     *w,
         set_err(error, error_size, "invalid prefill_chunk_logits arguments");
         return false;
     }
-    return step_chunk_internal(w, token_ids, nullptr, T, false, false, true, true,
+    return step_chunk_internal(w, token_ids, nullptr, T, DS41_LAYER_COUNT, false, true, true,
                                out_all_logits_f32, 0u, 0u, 0u, stats, error, error_size);
 }
 
@@ -4060,8 +4103,42 @@ extern "C" uint32_t ds41_worker_wmma_prefix_len(const ds41_worker *w) { return w
 extern "C" uint32_t ds41_worker_yoco_valid_from(const ds41_worker *w) { return w ? w->yoco_valid_from : 0u; }
 extern "C" uint32_t ds41_worker_max_context(const ds41_worker *w) { return w ? w->max_context : 0u; }
 extern "C" uint32_t ds41_worker_prefill_chunk_cap(const ds41_worker *w) { return w ? w->chunk_cap : 0u; }
+extern "C" uint32_t ds41_worker_yoco_tail_chunk_cap(const ds41_worker *w) {
+    if (!w) return 0u;
+    return (w->tail_chunk_cap > 0u) ? w->tail_chunk_cap : w->chunk_cap;
+}
 extern "C" bool     ds41_worker_yoco_enabled(const ds41_worker *w) { return w ? w->enable_yoco_tail_skip : false; }
+extern "C" bool     ds41_worker_yoco_append_skip_enabled(const ds41_worker *w) { return w ? w->enable_yoco_append_skip : false; }
+extern "C" bool     ds41_worker_yoco_tail_staircase_enabled(const ds41_worker *w) { return w ? w->enable_yoco_tail_staircase : false; }
 extern "C" bool     ds41_worker_is_compact_kv(const ds41_worker *w) { return w ? w->compact_kv : false; }
+
+extern "C" bool ds41_worker_set_prefill_caps(ds41_worker *w, uint32_t prefix_cap, uint32_t tail_cap)
+{
+    if (!w || prefix_cap == 0u || prefix_cap > w->scratch_cap || tail_cap > w->scratch_cap) return false;
+    w->chunk_cap = prefix_cap;
+    w->tail_chunk_cap = tail_cap;
+    return true;
+}
+
+extern "C" void ds41_worker_set_yoco_modes(ds41_worker *w, bool tail_skip, bool append_skip, bool tail_staircase)
+{
+    if (!w) return;
+    w->enable_yoco_tail_skip = tail_skip;
+    w->enable_yoco_append_skip = append_skip;
+    w->enable_yoco_tail_staircase = tail_staircase;
+}
+
+extern "C" void ds41_worker_reset_layer_stats(ds41_worker *w)
+{
+    if (w) memset(&w->layer_stats, 0, sizeof(w->layer_stats));
+}
+
+extern "C" void ds41_worker_get_layer_stats(const ds41_worker *w, ds41_layer_stats *out)
+{
+    if (!out) return;
+    if (!w) { memset(out, 0, sizeof(*out)); return; }
+    *out = w->layer_stats;
+}
 
 extern "C" bool ds41_worker_get_memory_stats(ds41_memory_stats *out)
 {

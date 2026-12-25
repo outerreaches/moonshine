@@ -1076,7 +1076,9 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
 
     if (raw_images.empty() && st->cfg.prefix_reuse && !st->kv_slots.empty()) {
         const uint32_t chunk_cap = ds41_worker_prefill_chunk_cap(st->worker);
+        const uint32_t tail_cap = ds41_worker_yoco_tail_chunk_cap(st->worker);
         const bool yoco_on = ds41_worker_yoco_enabled(st->worker);
+        const bool append_skip_on = ds41_worker_yoco_append_skip_enabled(st->worker);
 
         auto score_slot = [&](int si) -> uint32_t {
             const Ds41SessionSlot &sl = st->kv_slots[(size_t)si];
@@ -1091,7 +1093,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
                                               : ds41_session_snapshot_wmma_prefix_len(sl.snapshot);
             const uint32_t yoco_floor = is_live ? ds41_worker_yoco_valid_from(st->worker)
                                                 : ds41_session_snapshot_yoco_valid_from(sl.snapshot);
-            if (!ds41_yoco_rewind_safe(yoco_floor, prompt.count, chunk_cap, yoco_on, st->dspark != NULL)) {
+            if (!ds41_yoco_rewind_safe_ex(yoco_floor, prompt.count, chunk_cap, tail_cap, yoco_on, st->dspark != NULL)) {
                 return 0u;
             }
             const size_t wmma_lcp = std::min(lcp, (size_t)wmma_cap);
@@ -1108,7 +1110,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
 
             uint32_t keep = 0u;
             if (st->dspark != NULL) {
-                const uint32_t k_fast = ds41_align_prefix_keep(prompt.count, (uint32_t)wmma_lcp, chunk_cap, yoco_on);
+                const uint32_t k_fast = ds41_align_prefix_keep_ex(prompt.count, (uint32_t)wmma_lcp, chunk_cap, tail_cap, yoco_on);
                 if (k_fast >= 64u && can_trunc(k_fast)) {
                     const uint32_t need_from = (prompt.count > DS41_DSPARK_INJECT_KEEP)
                         ? (uint32_t)(prompt.count - DS41_DSPARK_INJECT_KEEP) : 0u;
@@ -1116,16 +1118,20 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
                     if (hist_ok) keep = k_fast;
                 }
                 if (keep == 0u && wmma_lcp > DS41_DSPARK_INJECT_KEEP) {
-                    const uint32_t k_ord = ds41_align_prefix_keep(
-                        prompt.count, (uint32_t)(wmma_lcp - DS41_DSPARK_INJECT_KEEP), chunk_cap, yoco_on);
+                    const uint32_t k_ord = ds41_align_prefix_keep_ex(
+                        prompt.count, (uint32_t)(wmma_lcp - DS41_DSPARK_INJECT_KEEP), chunk_cap, tail_cap, yoco_on);
                     if (k_ord >= 64u && can_trunc(k_ord)) keep = k_ord;
                 }
             } else {
-                const uint32_t k_plain = ds41_align_prefix_keep(prompt.count, (uint32_t)wmma_lcp, chunk_cap, yoco_on);
+                const uint32_t k_plain = ds41_align_prefix_keep_ex(prompt.count, (uint32_t)wmma_lcp, chunk_cap, tail_cap, yoco_on);
                 if (k_plain >= 64u && can_trunc(k_plain)) keep = k_plain;
             }
-            if (keep >= 64u && ds41_should_yoco_restart(prompt.count, keep, yoco_on)) {
-                keep = 0u;
+            if (keep >= 64u) {
+                const bool will_append_skip = append_skip_on && yoco_on &&
+                    (ds41_yoco_compute_append_skip_len(keep, prompt.count - keep, chunk_cap, tail_cap, true) > 0u);
+                if (!will_append_skip && ds41_should_yoco_restart(prompt.count, keep, yoco_on)) {
+                    keep = 0u;
+                }
             }
             return (keep >= 64u) ? keep : 0u;
         };
@@ -1664,7 +1670,10 @@ void print_usage(const char *prog)
             "  --no-rlens-adaptive        Disable automatic R-Lens hot-cache pause/resume\n"
             "  --slots <N>                Expert cache slots/layer (default 216 with DSpark, 224 without)\n"
             "  --ctx <N>                  Max context length (default 131072)\n"
-            "  --prefill-chunk <1..1024>  Prefill chunk size (default 512)\n"
+            "  --prefill-chunk <1..1920>  Prefill chunk size (default 512; <=1920)\n"
+            "  --yoco-tail-chunk <N>      Opt-in YOCO tail chunk cap (18..1920; 0=match prefill-chunk)\n"
+            "  --yoco-append-skip         Opt-in prefix-preserving YOCO skip on long text appends\n"
+            "  --yoco-tail-staircase      Opt-in causal-cone early stop inside YOCO tail chunks\n"
             "  --fp16-kv                  Use FP16 compressed KV (default: compact NVFP4+MXFP4)\n"
             "  --no-tail-skip             Disable YOCO tail-skip during prefill\n"
             "  --no-prefix-reuse          Disable multi-turn KV prefix reuse\n"
@@ -1725,6 +1734,9 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) { cfg.worker.slots_per_layer = (uint32_t)strtoul(argv[++i], NULL, 10); cfg.slots_explicit = true; }
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) cfg.worker.max_context = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.worker.prefill_chunk_size = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--yoco-tail-chunk") == 0 && i + 1 < argc) cfg.worker.yoco_tail_chunk_size = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--yoco-append-skip") == 0) cfg.worker.enable_yoco_append_skip = true;
+        else if (strcmp(argv[i], "--yoco-tail-staircase") == 0) cfg.worker.enable_yoco_tail_staircase = true;
         else if (strcmp(argv[i], "--fp16-kv") == 0) cfg.worker.compact_kv = false;
         else if (strcmp(argv[i], "--compact-kv") == 0) cfg.worker.compact_kv = true;
         else if (strcmp(argv[i], "--no-tail-skip") == 0) cfg.worker.enable_yoco_tail_skip = false;
@@ -1769,9 +1781,16 @@ int main(int argc, char **argv)
         fprintf(stderr, "[ERROR] invalid --ctx 0 (must be >= 1)\n");
         return 2;
     }
-    if (cfg.worker.prefill_chunk_size == 0u || cfg.worker.prefill_chunk_size > 1024u) {
-        fprintf(stderr, "[ERROR] invalid --prefill-chunk %u (must be in [1..1024])\n",
-                cfg.worker.prefill_chunk_size);
+    if (cfg.worker.prefill_chunk_size == 0u || cfg.worker.prefill_chunk_size > DS41_MAX_PREFILL_CHUNK) {
+        fprintf(stderr, "[ERROR] invalid --prefill-chunk %u (must be in [1..%u])\n",
+                cfg.worker.prefill_chunk_size, DS41_MAX_PREFILL_CHUNK);
+        return 2;
+    }
+    if (cfg.worker.yoco_tail_chunk_size != 0u &&
+        (cfg.worker.yoco_tail_chunk_size < DS41_MIN_FULL_WMMA_CHUNK ||
+         cfg.worker.yoco_tail_chunk_size > DS41_MAX_PREFILL_CHUNK)) {
+        fprintf(stderr, "[ERROR] invalid --yoco-tail-chunk %u (must be 0 or in [%u..%u])\n",
+                cfg.worker.yoco_tail_chunk_size, DS41_MIN_FULL_WMMA_CHUNK, DS41_MAX_PREFILL_CHUNK);
         return 2;
     }
     if (cfg.worker.rlens_top_k == 0u || cfg.worker.rlens_top_k > 12u) {
@@ -1920,10 +1939,14 @@ int main(int argc, char **argv)
     clock_gettime(CLOCK_MONOTONIC, &t1);
     fprintf(stderr,
             "[READY] moonshine ds41_server on http://%s:%u (model=%s, %.2fs load, "
-            "slots=%u/L, ctx=%u, chunk=%u, kv=%s, dspark=%s(K=%u,p=%.2f), "
+            "slots=%u/L, ctx=%u, chunk=%u(tail=%u,yoco=%d,append_skip=%d,staircase=%d), kv=%s, dspark=%s(K=%u,p=%.2f), "
             "rlens=%s(K=%u,L%u+), vision=%s, prefix_reuse=%s(kv_slots=%u), MemAvail=%.2f GiB, VmSwap=%llu KiB)\n",
             cfg.host, (unsigned)cfg.port, cfg.model_id, elapsed_s(t_all0, t1),
-            cfg.worker.slots_per_layer, cfg.worker.max_context, cfg.worker.prefill_chunk_size,
+            cfg.worker.slots_per_layer, cfg.worker.max_context,
+            ds41_worker_prefill_chunk_cap(st.worker), ds41_worker_yoco_tail_chunk_cap(st.worker),
+            ds41_worker_yoco_enabled(st.worker) ? 1 : 0,
+            ds41_worker_yoco_append_skip_enabled(st.worker) ? 1 : 0,
+            ds41_worker_yoco_tail_staircase_enabled(st.worker) ? 1 : 0,
             cfg.worker.compact_kv ? "NVFP4+MXFP4" : "FP16",
             st.dspark ? "ON" : "OFF", cfg.draft_max, cfg.draft_p_min,
             rlens_mode_name(cfg.worker.rlens_mode), cfg.worker.rlens_top_k, cfg.worker.rlens_min_layer,

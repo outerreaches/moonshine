@@ -149,6 +149,13 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-tail-skip") == 0) cfg.enable_yoco_tail_skip = false;
         else if (strcmp(argv[i], "--force-raw") == 0) cfg.force_raw_gguf = true;
         else if (strcmp(argv[i], "--no-engram") == 0) cfg.disable_engram = true;
+        else if (strcmp(argv[i], "--yoco-tail-chunk") == 0 && i + 1 < argc) {
+            cfg.yoco_tail_chunk_size = static_cast<uint32_t>(atoi(argv[++i]));
+        } else if (strcmp(argv[i], "--yoco-append-skip") == 0) {
+            cfg.enable_yoco_append_skip = true;
+        } else if (strcmp(argv[i], "--yoco-tail-staircase") == 0) {
+            cfg.enable_yoco_tail_staircase = true;
+        }
         else if (strcmp(argv[i], "--prompt-tokens") == 0 && i + 1 < argc) {
             if (!parse_token_list(argv[++i], prompt)) {
                 fprintf(stderr, "invalid --prompt-tokens\n");
@@ -230,11 +237,15 @@ int main(int argc, char **argv)
         return 1;
     }
     if (cfg.slots_per_layer == 0u || cfg.max_context == 0u ||
-        cfg.prefill_chunk_size == 0u || cfg.prefill_chunk_size > 1024u ||
+        cfg.prefill_chunk_size == 0u || cfg.prefill_chunk_size > DS41_MAX_PREFILL_CHUNK ||
+        (cfg.yoco_tail_chunk_size != 0u &&
+         (cfg.yoco_tail_chunk_size < DS41_MIN_FULL_WMMA_CHUNK ||
+          cfg.yoco_tail_chunk_size > DS41_MAX_PREFILL_CHUNK)) ||
         cfg.rlens_top_k == 0u || cfg.rlens_top_k > 12u ||
         draft_p_min < 0.0f || draft_p_min > 1.0f) {
-        fprintf(stderr, "invalid startup config (slots=%u ctx=%u chunk=%u rlens_k=%u draft_p_min=%.3f)\n",
-                cfg.slots_per_layer, cfg.max_context, cfg.prefill_chunk_size, cfg.rlens_top_k, draft_p_min);
+        fprintf(stderr, "invalid startup config (slots=%u ctx=%u chunk=%u tail_chunk=%u rlens_k=%u draft_p_min=%.3f)\n",
+                cfg.slots_per_layer, cfg.max_context, cfg.prefill_chunk_size, cfg.yoco_tail_chunk_size,
+                cfg.rlens_top_k, draft_p_min);
         return 1;
     }
     if (prompt.empty()) {
