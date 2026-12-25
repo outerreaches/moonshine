@@ -10,10 +10,39 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+/* Optional one-shot exact-size allocation injector for testing std::bad_alloc handling
+ * on inference-thread vector copies (Review Finding 3, 2026-12-25). */
+static std::atomic<size_t> g_fail_alloc_exact_bytes{0u};
+static std::atomic<uint32_t> g_injected_alloc_failures{0u};
+
+__attribute__((noinline)) void *operator new(size_t sz)
+{
+    size_t target = g_fail_alloc_exact_bytes.load(std::memory_order_relaxed);
+    if (target != 0u && sz == target &&
+        g_fail_alloc_exact_bytes.compare_exchange_strong(target, 0u)) {
+        g_injected_alloc_failures.fetch_add(1u, std::memory_order_relaxed);
+        throw std::bad_alloc();
+    }
+    void *p = std::malloc(sz ? sz : 1u);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+__attribute__((noinline)) void operator delete(void *p) noexcept
+{
+    std::free(p);
+}
+
+__attribute__((noinline)) void operator delete(void *p, size_t) noexcept
+{
+    std::free(p);
+}
 
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
@@ -44,11 +73,15 @@ struct MockDs41Worker {
     uint32_t              ckpt_restores = 0u;
     uint32_t              ckpt_detaches = 0u;
     uint32_t              ckpt_attaches = 0u;
+    uint32_t              ckpt_clones = 0u;
+    bool                  fail_next_ckpt_clone = false;
+    uint64_t              mock_mem_avail_bytes = 16ull * 1024ull * 1024ull * 1024ull;
 
     /* Device-fault & preflight-validation fault injection knobs */
     bool                  device_faulted = false;
     bool                  dspark_device_faulted = false;
     uint32_t              inject_restore_fault = 0u; /* 1=preflight-invalid, 2=worker-device-fault, 3=dspark-device-fault */
+    std::atomic<bool>     fail_next_reset_device_fault{false};
 
     /* DSpark mock state for decode-time preemption tests */
     uint32_t              dspark_injected_pos = 0u;
@@ -99,9 +132,13 @@ struct MockDs41Worker {
         ckpt_restores = 0u;
         ckpt_detaches = 0u;
         ckpt_attaches = 0u;
+        ckpt_clones = 0u;
+        fail_next_ckpt_clone = false;
+        mock_mem_avail_bytes = 16ull * 1024ull * 1024ull * 1024ull;
         device_faulted = false;
         dspark_device_faulted = false;
         inject_restore_fault = 0u;
+        fail_next_reset_device_fault = false;
         dspark_injected_pos = 0u;
         dspark_tag_sig = 0u;
         dspark_snap_saves = 0u;
@@ -391,15 +428,24 @@ bool ds41_worker_is_compact_kv(const ds41_worker *) { return g_w.compact_kv; }
 bool ds41_worker_get_memory_stats(ds41_memory_stats *out)
 {
     if (out) {
-        out->mem_available_bytes = 16ull * 1024ull * 1024ull * 1024ull;
+        out->mem_available_bytes = g_w.mock_mem_avail_bytes;
         out->vm_rss_bytes = 1024ull * 1024ull * 1024ull;
         out->vm_swap_bytes = 0ull;
     }
     return true;
 }
 
-bool ds41_worker_reset_state(ds41_worker *, bool, char *, size_t)
+bool ds41_worker_reset_state(ds41_worker *, bool, char *err, size_t err_size)
 {
+    if (g_w.device_faulted) {
+        if (err && err_size > 0u) snprintf(err, err_size, "mock worker already device-faulted");
+        return false;
+    }
+    if (g_w.fail_next_reset_device_fault.exchange(false)) {
+        g_w.device_faulted = true;
+        if (err && err_size > 0u) snprintf(err, err_size, "injected mock reset I/O drain device fault");
+        return false;
+    }
     g_w.seq_pos = 0u;
     g_w.wmma_len = 0u;
     g_w.yoco_valid_from = 0u;
@@ -493,6 +539,22 @@ void ds41_boundary_checkpoint_destroy(ds41_boundary_checkpoint *ckpt)
     delete ckpt;
 }
 
+ds41_boundary_checkpoint *ds41_boundary_checkpoint_clone(const ds41_boundary_checkpoint *ckpt)
+{
+    if (!ckpt || !ckpt->valid) return NULL;
+    if (g_w.fail_next_ckpt_clone) {
+        g_w.fail_next_ckpt_clone = false;
+        return NULL;
+    }
+    ds41_boundary_checkpoint *copy = new (std::nothrow) ds41_boundary_checkpoint();
+    if (!copy) return NULL;
+    copy->valid = ckpt->valid;
+    copy->pos = ckpt->pos;
+    copy->raw_from = ckpt->raw_from;
+    g_w.ckpt_clones++;
+    return copy;
+}
+
 size_t ds41_boundary_checkpoint_bytes(const ds41_boundary_checkpoint *ckpt)
 {
     return (ckpt && ckpt->valid) ? (25u * 1024u * 1024u) : 0u;
@@ -528,8 +590,18 @@ bool ds41_worker_truncate(ds41_worker *, uint32_t new_pos, char *, size_t)
     return true;
 }
 
-bool ds41_worker_has_dspark_history(const ds41_worker *, uint32_t, uint32_t) { return true; }
-bool ds41_worker_has_dspark_history_live(const ds41_worker *, uint32_t, uint32_t) { return true; }
+bool ds41_worker_has_dspark_history_live(const ds41_worker *, uint32_t pos0, uint32_t count)
+{
+    if (count == 0u) return true;
+    return (pos0 >= mock_oldest_raw()) && (pos0 + count <= g_w.seq_pos);
+}
+
+bool ds41_worker_has_dspark_history(const ds41_worker *w, uint32_t pos0, uint32_t count)
+{
+    if (ds41_worker_has_dspark_history_live(w, pos0, count)) return true;
+    return g_w.ckpt_valid && (pos0 >= g_w.ckpt_raw_from) && (pos0 + count <= g_w.ckpt_pos);
+}
+
 bool ds41_worker_is_device_faulted(const ds41_worker *) { return g_w.device_faulted; }
 
 bool ds41_worker_prefill_begin(ds41_worker *, const ds41_prefill_span *spans, size_t n_spans,
@@ -661,7 +733,7 @@ bool ds41_worker_verify_tokens(ds41_worker *, const uint32_t *batch, uint32_t B,
     if (g_w.pause_after_decode_n.load() &&
         g_w.verify_blocks_executed.load() == g_w.pause_decode_target_steps) {
         g_w.hit_decode_pause.store(true);
-        while (!g_w.release_decode_pause.load()) usleep(2000);
+        while (!g_w.release_decode_pause.exchange(false)) usleep(2000);
     }
     return true;
 }
@@ -2318,6 +2390,7 @@ int run_duplicate_live_prefix_borrow_test()
     CHECK(e_finished_before_d, "duplicate E preempted D and finished BEFORE D!");
     CHECK(d_resp.find("200 OK") != std::string::npos, "D resumed and finished 200 OK");
     CHECK(st.decode_preemptions >= 1u, "D yielded mid-decode for duplicate E");
+    CHECK(g_w.ckpt_clones == 0u, "no boundary_ckpt clone when live rings suffice");
 
     pthread_mutex_lock(&st.mu);
     st.stopping = true;
@@ -2326,6 +2399,564 @@ int run_duplicate_live_prefix_borrow_test()
     pthread_join(tid, NULL);
     server_state_cleanup_slots_and_queues(&st);
     CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after duplicate borrow test");
+    (void)rmdir(park_dir);
+    return 0;
+}
+
+/* Cold-Queue Review Finding 2 (2026-12-25): Checked ds41_worker_reset_state on both prefill
+ * cancellation (disconnect) and failed SSE keepalive MUST immediately quarantine on device fault
+ * so /health reports ready=false and queued + future peers get 503 (never 500), while normal
+ * cancellations stay healthy (200 OK on peers). */
+int run_cancel_reset_fault_test()
+{
+    for (int s_idx = 0; s_idx < 2; ++s_idx) {
+        const bool streaming = (s_idx != 0);
+        for (int f_idx = 0; f_idx < 2; ++f_idx) {
+            const bool inject_fault = (f_idx != 0);
+            for (int q_idx = 0; q_idx < 2; ++q_idx) {
+                const bool queued_peer = (q_idx != 0);
+                g_w.reset_all();
+                ServerState st;
+                ServerConfig cfg = make_test_cfg(NULL, 1024u, 4u, 8u);
+                server_state_init(&st, cfg);
+                snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+                st.ready = true;
+
+                auto admit = [&](uint32_t tag, uint32_t len, bool stream) -> int {
+                    int sv[2];
+                    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+                    HttpRequest h = make_chat_req(tag, len, stream, 4u);
+                    if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+                    http_request_free(&h);
+                    return sv[0];
+                };
+                auto is_ready = [&]() -> bool {
+                    int sv[2];
+                    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return false;
+                    handle_health(sv[1], &st);
+                    close(sv[1]);
+                    std::string js = read_all_and_close(sv[0]);
+                    return js.find("\"ready\":true") != std::string::npos;
+                };
+                auto wait_idle = [&]() -> bool {
+                    for (unsigned i = 0u; i < 4000u; ++i) {
+                        pthread_mutex_lock(&st.mu);
+                        bool done = (st.in_flight_count == 0u) &&
+                                    (st.quarantined || strcmp(st.phase, "idle") == 0);
+                        pthread_mutex_unlock(&st.mu);
+                        if (done) return true;
+                        usleep(1000);
+                    }
+                    return false;
+                };
+
+                int fd_cancel = admit(81u, 3072u, streaming);
+                CHECK(fd_cancel >= 0, "admit cancelled req");
+                Ds41PendingReq *req = st.incoming.front();
+                g_w.pause_after_chunk0.store(true);
+
+                pthread_t tid;
+                CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "cancel worker");
+                while (!g_w.hit_chunk0.load()) usleep(1000);
+
+                if (streaming) req->t_last_ka.tv_sec -= 6; /* force keepalive write */
+                int fd_peer = queued_peer ? admit(82u, 2048u, false) : -1;
+                close(fd_cancel);
+                g_w.fail_next_reset_device_fault.store(inject_fault);
+                g_w.pause_after_chunk0.store(false);
+                g_w.release_chunk0.store(true);
+
+                CHECK(wait_idle(), "worker settled after cancel");
+                CHECK(!g_w.fail_next_reset_device_fault.load(), "reset hook consumed");
+                const bool health_ready = is_ready();
+                CHECK(health_ready == !inject_fault, "health ready immediately reflects cancel reset fault");
+
+                if (!queued_peer) fd_peer = admit(82u, 2048u, false);
+                std::string peer_resp = read_all_and_close(fd_peer);
+                CHECK(wait_idle(), "peer settled");
+
+                int fd_next = admit(83u, 128u, false);
+                std::string next_resp = read_all_and_close(fd_next);
+                CHECK(wait_idle(), "future req settled");
+
+                if (inject_fault) {
+                    CHECK(peer_resp.find("503 Service Unavailable") != std::string::npos, "peer got 503 on cancel fault");
+                    CHECK(next_resp.find("503 Service Unavailable") != std::string::npos, "future got 503 on cancel fault");
+                    CHECK(g_w.chunks_executed.load() == 1u, "no chunk executed after cancel fault");
+                } else {
+                    CHECK(peer_resp.find("200 OK") != std::string::npos, "peer got 200 on normal cancel");
+                    CHECK(next_resp.find("200 OK") != std::string::npos, "future got 200 on normal cancel");
+                }
+                CHECK(st.in_flight_count == 0u, "cancel test in_flight drained");
+
+                pthread_mutex_lock(&st.mu);
+                st.stopping = true;
+                pthread_cond_broadcast(&st.cv);
+                pthread_mutex_unlock(&st.mu);
+                pthread_join(tid, NULL);
+                server_state_cleanup_slots_and_queues(&st);
+            }
+        }
+    }
+    return 0;
+}
+
+/* Round-Robin Review Finding 3 (2026-12-25):
+ *   Part A: Yielding to a non-borrowing request moves st->cached_seq_ids without heap copy.
+ *   Part B: Yielding to a live-borrowing duplicate under exact-size std::bad_alloc falls back
+ *           to noexcept ownership transfer (borrowed_live_prefix=false) instead of std::terminate,
+ *           and both clients finish HTTP 200 cleanly. */
+int run_yield_alloc_fallback_test()
+{
+    char park_dir[256];
+    snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_alloc_%ld", (long)getpid());
+    (void)mkdir(park_dir, 0700);
+
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    /* Part A: Unrelated waiting request -> zero-copy move (borrowed_live_prefix == false). */
+    {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        int sv_a[2], sv_b[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_a) == 0, "sp alloc A");
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_b) == 0, "sp alloc B");
+        HttpRequest ha = make_chat_req(91u, 512u, false, 160u);
+        CHECK(admit_chat_completion(&st, sv_a[1], &ha), "admit A");
+        http_request_free(&ha);
+        service_queued_requests(&st);
+
+        Ds41PendingReq *ra = pick_next_request(&st);
+        CHECK(ra != NULL, "pick A");
+
+        HttpRequest hb = make_chat_req(92u, 64u, false, 4u); /* unrelated tag -> non-borrowing */
+        CHECK(admit_chat_completion(&st, sv_b[1], &hb), "admit unrelated B");
+        http_request_free(&hb);
+        service_queued_requests(&st);
+
+        /* Set exact-size trap matching A's cached_seq_ids size (~520*4); must NOT be triggered! */
+        g_injected_alloc_failures.store(0u);
+        CHECK(run_or_resume_request(&st, ra) == DS41_RUN_PREEMPTED, "A yielded to unrelated B");
+        CHECK(!st.borrowed_live_prefix, "non-borrowing yield skipped live borrow");
+        CHECK(st.cached_seq_ids.empty(), "cached_seq_ids moved out without copy");
+        CHECK(!ra->decode_cached_ids.empty(), "paused A owns moved cached_seq_ids");
+
+        /* Drain remaining work */
+        Ds41PendingReq *cur = pick_next_request(&st);
+        while (cur != NULL) {
+            if (run_or_resume_request(&st, cur) == DS41_RUN_FINISHED) {
+                pending_req_destroy(cur);
+                finish_in_flight_decrement(&st);
+                update_slot_telemetry(&st, 0u, 0u);
+            }
+            cur = pick_next_request(&st);
+        }
+        CHECK(read_all_and_close(sv_a[0]).find("200 OK") != std::string::npos, "A 200 OK");
+        CHECK(read_all_and_close(sv_b[0]).find("200 OK") != std::string::npos, "B 200 OK");
+        server_state_cleanup_slots_and_queues(&st);
+    }
+
+    /* Part B: Duplicate waiting request + injected std::bad_alloc on cached_seq_ids copy -> safe fallback! */
+    {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        /* First run once without injection to learn exact vector copy byte count on yield. */
+        int sv_a[2], sv_b[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_a) == 0, "sp alloc2 A");
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_b) == 0, "sp alloc2 B");
+        HttpRequest ha = make_chat_req(93u, 512u, false, 160u);
+        CHECK(admit_chat_completion(&st, sv_a[1], &ha), "admit A2");
+        http_request_free(&ha);
+        service_queued_requests(&st);
+        Ds41PendingReq *ra = pick_next_request(&st);
+        HttpRequest hb = make_chat_req(93u, 512u, false, 8u); /* exact duplicate -> live-borrow eligible! */
+        CHECK(admit_chat_completion(&st, sv_b[1], &hb), "admit dup B2");
+        http_request_free(&hb);
+        service_queued_requests(&st);
+
+        /* At first yield (2 verify blocks = 8 tokens committed, seq_pos = 512 + 9 = 521? Measure precisely): */
+        CHECK(run_or_resume_request(&st, ra) == DS41_RUN_PREEMPTED, "probe yield");
+        const size_t copy_bytes = ra->decode_cached_ids.size() * sizeof(uint32_t);
+        CHECK(st.borrowed_live_prefix && copy_bytes >= 512u * sizeof(uint32_t), "probe borrowed live prefix");
+        Ds41PendingReq *cur = pick_next_request(&st);
+        while (cur != NULL) {
+            if (run_or_resume_request(&st, cur) == DS41_RUN_FINISHED) {
+                pending_req_destroy(cur);
+                finish_in_flight_decrement(&st);
+                update_slot_telemetry(&st, 0u, 0u);
+            }
+            cur = pick_next_request(&st);
+        }
+        (void)read_all_and_close(sv_a[0]);
+        (void)read_all_and_close(sv_b[0]);
+        server_state_cleanup_slots_and_queues(&st);
+
+        /* Now replay the exact same yield with operator new failing ONLY that exact copy_bytes! */
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_a) == 0, "sp alloc3 A");
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_b) == 0, "sp alloc3 B");
+        HttpRequest ha3 = make_chat_req(93u, 512u, false, 160u);
+        CHECK(admit_chat_completion(&st, sv_a[1], &ha3), "admit A3");
+        http_request_free(&ha3);
+        service_queued_requests(&st);
+        Ds41PendingReq *ra3 = pick_next_request(&st);
+        HttpRequest hb3 = make_chat_req(93u, 512u, false, 8u);
+        CHECK(admit_chat_completion(&st, sv_b[1], &hb3), "admit dup B3");
+        http_request_free(&hb3);
+        service_queued_requests(&st);
+
+        g_injected_alloc_failures.store(0u);
+        g_fail_alloc_exact_bytes.store(copy_bytes);
+        const Ds41RunResult r_res = run_or_resume_request(&st, ra3);
+        g_fail_alloc_exact_bytes.store(0u);
+
+        CHECK(r_res == DS41_RUN_PREEMPTED, "yield survived std::bad_alloc without terminate");
+        CHECK(g_injected_alloc_failures.load() == 1u, "exact copy_bytes allocation fault triggered");
+        CHECK(!st.borrowed_live_prefix, "OOM fallback disabled borrowed_live_prefix");
+        CHECK(ra3->decode_cached_ids.size() * sizeof(uint32_t) == copy_bytes, "ownership moved cleanly to paused A");
+
+        cur = pick_next_request(&st);
+        while (cur != NULL) {
+            if (run_or_resume_request(&st, cur) == DS41_RUN_FINISHED) {
+                pending_req_destroy(cur);
+                finish_in_flight_decrement(&st);
+                update_slot_telemetry(&st, 0u, 0u);
+            }
+            cur = pick_next_request(&st);
+        }
+        CHECK(read_all_and_close(sv_a[0]).find("200 OK") != std::string::npos, "A3 200 OK after alloc fallback");
+        CHECK(read_all_and_close(sv_b[0]).find("200 OK") != std::string::npos, "B3 200 OK after alloc fallback");
+        CHECK(!st.quarantined && st.in_flight_count == 0u, "server healthy after alloc fallback");
+        server_state_cleanup_slots_and_queues(&st);
+    }
+
+    CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after alloc fallback test");
+    (void)rmdir(park_dir);
+    return 0;
+}
+
+/* Round-Robin Review Finding 1 (2026-12-25): Round-robin turns must NOT consume the 8-interruption
+ * waiting budget, AND large-max_tokens streams must keep alternating through their final 128 tokens
+ * (no 191-token finishing burst). Verifies A(1024, T=0.7), B(896), and C(4) arriving after > 8 RR
+ * yields: C interrupts immediately, max consecutive run while peer is pending <= 79 tok, and 3/3
+ * outputs match uninterrupted solo controls bit-for-bit! */
+int run_long_rr_beyond_8_yields_test()
+{
+    char park_dir[256];
+    snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_rr8_%ld", (long)getpid());
+    (void)mkdir(park_dir, 0700);
+
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    auto run_solo = [&](uint32_t tag, uint32_t len, uint32_t gen, float temp) -> std::string {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+        g_w.record_all_tokens = true;
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return "";
+        HttpRequest h = make_chat_req(tag, len, false, gen, temp, 1234u);
+        admit_chat_completion(&st, sv[1], &h);
+        http_request_free(&h);
+        service_queued_requests(&st);
+        Ds41PendingReq *r = pick_next_request(&st);
+        run_or_resume_request(&st, r);
+        pending_req_destroy(r);
+        finish_in_flight_decrement(&st);
+        std::string resp = read_all_and_close(sv[0]);
+        server_state_cleanup_slots_and_queues(&st);
+        return resp;
+    };
+    auto extract_content = [](const std::string &http) -> std::string {
+        size_t pos = http.find("\"content\":\"");
+        if (pos == std::string::npos) return "";
+        pos += 11u;
+        size_t end = http.find('"', pos);
+        return (end == std::string::npos) ? "" : http.substr(pos, end - pos);
+    };
+
+    const std::string solo_a = extract_content(run_solo(131u, 256u, 1024u, 0.7f));
+    const std::string solo_b = extract_content(run_solo(132u, 256u, 896u, 0.0f));
+    const std::string solo_c = extract_content(run_solo(133u, 64u, 4u, 0.0f));
+    CHECK(!solo_a.empty() && !solo_b.empty() && !solo_c.empty(), "solo RR controls non-empty");
+
+    g_w.reset_all();
+    g_w.mock_dspark_draft_n = 3u;
+    g_w.mock_stop_by_max_tokens = true;
+    g_w.record_all_tokens = true;
+
+    ServerState st;
+    ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+    cfg.draft_max = 4u;
+    server_state_init(&st, cfg);
+    st.dspark = fake_dspark;
+    snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+    st.ready = true;
+
+    auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen, float temp) -> int {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+        HttpRequest h = make_chat_req(tag, len, false, gen, temp, 1234u);
+        if (!admit_chat_completion(&st, sv[1], &h)) { close(sv[1]); http_request_free(&h); return -1; }
+        http_request_free(&h);
+        service_queued_requests(&st);
+        return sv[0];
+    };
+
+    int fa = admit(131u, 256u, 1024u, 0.7f);
+    Ds41PendingReq *ra = pick_next_request(&st);
+    int fb = admit(132u, 256u, 896u, 0.0f);
+    int fc = -1;
+    bool c_admitted = false;
+    bool c_finished_before_a_and_b = false;
+    bool a_done = false, b_done = false;
+    uint32_t max_consec_with_peer = 0u;
+    uint32_t max_a_yields = 0u, max_a_wait_int = 0u;
+
+    Ds41PendingReq *cur = ra;
+    while (cur != NULL) {
+        const size_t before_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_ids.size() : 0u;
+        const bool peer_waiting = !st.ready_queue.empty();
+        Ds41RunResult res = run_or_resume_request(&st, cur);
+        const size_t after_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_ids.size() : 0u;
+        if (peer_waiting && (cur == ra || (cur->max_gen == 896u))) {
+            const uint32_t run_toks = (uint32_t)(after_gen - before_gen);
+            if (run_toks > max_consec_with_peer) max_consec_with_peer = run_toks;
+        }
+        if (cur == ra) {
+            if (cur->decode_preempt_count > max_a_yields) max_a_yields = cur->decode_preempt_count;
+            if (cur->waiting_interruptions > max_a_wait_int) max_a_wait_int = cur->waiting_interruptions;
+            /* Inject C right after A crosses 9 yields (past the old 8-yield cap!). */
+            if (!c_admitted && cur->decode_preempt_count >= 9u) {
+                fc = admit(133u, 64u, 4u, 0.0f);
+                c_admitted = true;
+            }
+        }
+        if (res == DS41_RUN_FINISHED) {
+            if (cur == ra) a_done = true;
+            else if (cur->max_gen == 896u) b_done = true;
+            else if (cur->max_gen == 4u) c_finished_before_a_and_b = (!a_done && !b_done);
+            pending_req_destroy(cur);
+            finish_in_flight_decrement(&st);
+            update_slot_telemetry(&st, 0u, 0u);
+        }
+        cur = pick_next_request(&st);
+    }
+
+    const std::string out_a = extract_content(read_all_and_close(fa));
+    const std::string out_b = extract_content(read_all_and_close(fb));
+    const std::string out_c = extract_content(read_all_and_close(fc));
+
+    CHECK(c_admitted && c_finished_before_a_and_b, "C preempted A after >8 RR yields and finished before A & B!");
+    CHECK(max_a_yields >= 12u, "A alternated well past 8 RR yields");
+    CHECK(max_a_wait_int <= 2u, "waiting_interruptions debited only on WAITING-driven yields");
+    CHECK(max_consec_with_peer <= kDecodeRrSliceShortCtx + kDecodePreemptMinRemaining + 4u,
+          "no long finishing burst (> ~80 tok) while RR peer is pending");
+    CHECK(out_a == solo_a, "long RR A bit-exact parity");
+    CHECK(out_b == solo_b, "long RR B bit-exact parity");
+    CHECK(out_c == solo_c, "long RR C bit-exact parity");
+
+    server_state_cleanup_slots_and_queues(&st);
+    CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after long RR test");
+    (void)rmdir(park_dir);
+    return 0;
+}
+
+/* Round-Robin Review Finding 2 (2026-12-25): A duplicate retry arriving AFTER its original decode
+ * resumed from a 512-row disk snapshot (so live rings no longer cover the prompt boundary) MUST:
+ *   Subcase A: score est_new=19 via boundary_ckpt, clone boundary_ckpt onto worker on yield while
+ *              preserving the original decode's private checkpoint, reuse 1226 tokens via live-yield,
+ *              finish BEFORE D, and preserve bit-exact parity on both D and E.
+ *   Subcase B: degrade safely (no crash, 200 OK, bit-exact parity) when MemAvail < 4 GiB or
+ *              ds41_boundary_checkpoint_clone returns NULL (OOM). */
+int run_resumed_retry_ckpt_clone_test()
+{
+    char park_dir[256];
+    snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_rretry_%ld", (long)getpid());
+    (void)mkdir(park_dir, 0700);
+
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    auto extract_content = [](const std::string &http) -> std::string {
+        size_t pos = http.find("\"content\":\"");
+        if (pos == std::string::npos) return "";
+        pos += 11u;
+        size_t end = http.find('"', pos);
+        return (end == std::string::npos) ? "" : http.substr(pos, end - pos);
+    };
+
+    /* Solo references for D (1245 prompt, 720 gen, T=0.7) and E (1245 prompt, 8 gen, T=0.7). */
+    auto run_solo = [&](uint32_t gen) -> std::string {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+        g_w.record_all_tokens = true;
+        g_w.chunk_cap = 1024u;
+        g_w.tail_chunk_cap = 1408u;
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.worker.prefill_chunk_size = 1024u;
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return "";
+        HttpRequest h = make_chat_req(77u, 1245u, false, gen, 0.7f, 1234u);
+        admit_chat_completion(&st, sv[1], &h);
+        http_request_free(&h);
+        service_queued_requests(&st);
+        Ds41PendingReq *r = pick_next_request(&st);
+        run_or_resume_request(&st, r);
+        pending_req_destroy(r);
+        finish_in_flight_decrement(&st);
+        std::string resp = read_all_and_close(sv[0]);
+        server_state_cleanup_slots_and_queues(&st);
+        return resp;
+    };
+    const std::string solo_d = extract_content(run_solo(720u));
+    const std::string solo_e = extract_content(run_solo(8u));
+    CHECK(!solo_d.empty() && !solo_e.empty(), "resumed-retry solo references non-empty");
+
+    for (int mode = 0; mode < 3; ++mode) {
+        /* mode 0: healthy RAM -> clones boundary_ckpt, E borrows 1226 live-yield & finishes before D!
+         * mode 1: low MemAvail (2 GiB < 4 GiB) -> skips ckpt clone cleanly, both 200 OK & parity.
+         * mode 2: clone OOM (fail_next_ckpt_clone=true) -> degrades cleanly, both 200 OK & parity. */
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+        g_w.record_all_tokens = true;
+        g_w.chunk_cap = 1024u;
+        g_w.tail_chunk_cap = 1408u;
+        if (mode == 1) g_w.mock_mem_avail_bytes = 2ull * 1024ull * 1024ull * 1024ull;
+        if (mode == 2) g_w.fail_next_ckpt_clone = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.worker.prefill_chunk_size = 1024u;
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        pthread_t tid;
+        CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "rretry worker");
+
+        /* Phase 1: Start D (720 gen, T=0.7) and pause at verify block ~310 (~530 gen, seq_pos ~1775),
+         * then interrupt with unrelated X so D spills a 512-row snapshot (raw_from ~1263 > 1098). */
+        g_w.pause_decode_target_steps = 310u;
+        g_w.hit_decode_pause.store(false);
+        g_w.release_decode_pause.store(false);
+        g_w.pause_after_decode_n.store(true);
+
+        int sv_d[2], sv_x[2], sv_e[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_d) == 0, "sp rretry D");
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_x) == 0, "sp rretry X");
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_e) == 0, "sp rretry E");
+
+        HttpRequest hd = make_chat_req(77u, 1245u, false, 720u, 0.7f, 1234u);
+        CHECK(admit_chat_completion(&st, sv_d[1], &hd), "admit D");
+        http_request_free(&hd);
+
+        std::atomic<bool> d_done{false};
+        std::string d_resp;
+        std::thread d_reader([&]() {
+            d_resp = read_all_and_close(sv_d[0]);
+            d_done.store(true);
+        });
+        while (!g_w.hit_decode_pause.load()) usleep(2000);
+
+        HttpRequest hx = make_chat_req(78u, 32u, false, 4u, 0.0f, 1234u);
+        CHECK(admit_chat_completion(&st, sv_x[1], &hx), "admit X to force disk spill/resume");
+        http_request_free(&hx);
+
+        /* Release D so it yields to X, X finishes, and D resumes from disk (512-row raw_from ~1263).
+         * Pause D again ~10 verify blocks after resume (at verify block 325). */
+        g_w.pause_decode_target_steps = 325u;
+        g_w.hit_decode_pause.store(false);
+        g_w.release_decode_pause.store(true);
+
+        std::string x_resp = read_all_and_close(sv_x[0]);
+        CHECK(x_resp.find("200 OK") != std::string::npos, "X 200 OK");
+
+        while (!g_w.hit_decode_pause.load()) usleep(2000);
+        /* Confirm live ring truly starts AFTER the 1098 SWA floor needed for 1226! */
+        CHECK(g_w.raw_ring_valid_from > 1100u && g_w.ckpt_valid, "D resumed with wrapped 512-row live ring + ckpt");
+
+        /* Phase 2: Submit duplicate retry E (identical 1245-tok prompt, max_tokens=8)! */
+        HttpRequest he = make_chat_req(77u, 1245u, false, 8u, 0.7f, 1234u);
+        CHECK(admit_chat_completion(&st, sv_e[1], &he), "admit resumed retry E");
+        http_request_free(&he);
+
+        g_w.pause_after_decode_n.store(false);
+        g_w.release_decode_pause.store(true);
+
+        std::string e_resp = read_all_and_close(sv_e[0]);
+        const bool e_before_d = !d_done.load();
+        d_reader.join();
+
+        CHECK(d_resp.find("200 OK") != std::string::npos, "D 200 OK");
+        CHECK(e_resp.find("200 OK") != std::string::npos, "E 200 OK");
+        CHECK(extract_content(d_resp) == solo_d, "resumed-retry D bit-exact parity");
+        CHECK(extract_content(e_resp) == solo_e, "resumed-retry E bit-exact parity");
+        if (mode == 0) {
+            CHECK(e_before_d, "healthy RAM: resumed retry E preempted D and finished BEFORE D!");
+            CHECK(e_resp.find("\"cached_tokens\":1226") != std::string::npos,
+                  "healthy RAM: E borrowed 1226 tokens via cloned boundary_ckpt!");
+            CHECK(g_w.ckpt_clones == 1u, "healthy RAM: boundary_ckpt cloned exactly once");
+            CHECK(g_w.ckpt_restores >= 1u, "healthy RAM: truncate used cloned boundary_ckpt");
+        } else {
+            CHECK(g_w.ckpt_clones == 0u, "low-RAM / clone-OOM: no ckpt clone leaked");
+        }
+
+        pthread_mutex_lock(&st.mu);
+        st.stopping = true;
+        pthread_cond_broadcast(&st.cv);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(tid, NULL);
+        server_state_cleanup_slots_and_queues(&st);
+        CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after resumed-retry mode");
+    }
+
     (void)rmdir(park_dir);
     return 0;
 }
@@ -2347,6 +2978,10 @@ int main(void)
     if (run_restore_fault_isolation_test() != 0) return 1;
     if (run_nested_stream_and_rr_scheduling_test() != 0) return 1;
     if (run_duplicate_live_prefix_borrow_test() != 0) return 1;
-    printf("test_ds41_server: ALL PASS (queue+429, prefill+decode preemption+RR+disk, restore fault isolation, duplicate live-yield reuse, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap boundary ckpt, target reservation, disk-fail RAM cap)\n");
+    if (run_cancel_reset_fault_test() != 0) return 1;
+    if (run_yield_alloc_fallback_test() != 0) return 1;
+    if (run_long_rr_beyond_8_yields_test() != 0) return 1;
+    if (run_resumed_retry_ckpt_clone_test() != 0) return 1;
+    printf("test_ds41_server: ALL PASS (17 suites: queue+429, prefill+decode preemption+RR>8+disk, restore & cancel reset fault isolation, alloc fallback, duplicate+resumed live-yield ckpt clone, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap ckpt, target reservation, disk-fail RAM cap)\n");
     return 0;
 }

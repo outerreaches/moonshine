@@ -3950,7 +3950,12 @@ extern "C" bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
 
     if (raw_count > 0u) {
         const size_t layer_elems = (size_t)raw_count * DS41_ATTN_HEAD_DIM;
-        next_ck.raw_kv_layers.resize((size_t)DS41_LAYER_COUNT * layer_elems);
+        try {
+            next_ck.raw_kv_layers.resize((size_t)DS41_LAYER_COUNT * layer_elems);
+        } catch (const std::bad_alloc &) {
+            set_err(error, error_size, "boundary_ckpt host raw_kv allocation failed");
+            return false;
+        }
         const uint32_t start_slot = raw_from % kRawRingCap;
         const uint32_t first = (raw_count <= (kRawRingCap - start_slot)) ? raw_count : (kRawRingCap - start_slot);
         const uint32_t second = raw_count - first;
@@ -3983,7 +3988,12 @@ extern "C" bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
             if (dh_cnt > 0u) {
                 next_ck.dh_from = dh_from;
                 next_ck.dh_to = dh_to;
-                next_ck.dspark_hist.resize((size_t)dh_cnt * DS41_DSPARK_FEAT_DIM);
+                try {
+                    next_ck.dspark_hist.resize((size_t)dh_cnt * DS41_DSPARK_FEAT_DIM);
+                } catch (const std::bad_alloc &) {
+                    set_err(error, error_size, "boundary_ckpt host dspark_hist allocation failed");
+                    return false;
+                }
                 const uint32_t start_slot = dh_from % ds41_worker::kDsparkHistCap;
                 const uint32_t first = (dh_cnt <= (ds41_worker::kDsparkHistCap - start_slot))
                     ? dh_cnt : (ds41_worker::kDsparkHistCap - start_slot);
@@ -4063,6 +4073,18 @@ extern "C" void ds41_worker_attach_boundary_checkpoint(ds41_worker              
 extern "C" void ds41_boundary_checkpoint_destroy(ds41_boundary_checkpoint *ckpt)
 {
     delete ckpt;
+}
+
+extern "C" ds41_boundary_checkpoint *ds41_boundary_checkpoint_clone(const ds41_boundary_checkpoint *ckpt)
+{
+    if (!ckpt || !ckpt->ck.valid) return nullptr;
+    try {
+        ds41_boundary_checkpoint *copy = new ds41_boundary_checkpoint();
+        copy->ck = ckpt->ck;
+        return copy;
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
 }
 
 extern "C" size_t ds41_boundary_checkpoint_bytes(const ds41_boundary_checkpoint *ckpt)

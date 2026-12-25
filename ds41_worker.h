@@ -252,6 +252,7 @@ bool ds41_worker_detach_boundary_checkpoint(ds41_worker               *w,
 void ds41_worker_attach_boundary_checkpoint(ds41_worker              *w,
                                             ds41_boundary_checkpoint *ckpt);
 void ds41_boundary_checkpoint_destroy(ds41_boundary_checkpoint *ckpt);
+ds41_boundary_checkpoint *ds41_boundary_checkpoint_clone(const ds41_boundary_checkpoint *ckpt);
 size_t ds41_boundary_checkpoint_bytes(const ds41_boundary_checkpoint *ckpt);
 
 /* Host-RAM / NVMe-tiered session parking snapshots (0 bytes GPU/GTT allocated; dynamically sized
