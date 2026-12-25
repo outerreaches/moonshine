@@ -22,10 +22,13 @@ static void print_usage(const char *prog)
         "  --drive0-pct <N>        Mirror split %% [10..90] (default 50)\n"
         "  --slots <N>             Expert cache slots/layer (default 224)\n"
         "  --ctx <N>               Max context length (default 131072)\n"
-        "  --chunk <N>             Prefill chunk size (default 512, max 1024)\n"
+        "  --chunk <N>             Prefill chunk size (default 512, max 1920)\n"
+        "  --yoco-tail-chunk <N>   Opt-in YOCO tail chunk cap (18..1920; 0=match --chunk)\n"
         "  --fp16-kv               Use FP16 compressed KV & idx_k (default: compact NVFP4/MXFP4)\n"
         "  --compact-kv            Use compact NVFP4 latent + MXFP4 idx_k (default)\n"
-        "  --no-tail-skip          Disable YOCO tail-skip during prefill\n"
+        "  --no-tail-skip          Disable all YOCO tail-skip optimizations during prefill\n"
+        "  --no-yoco-append-skip   Disable prefix-preserving YOCO skip on long text appends (default ON)\n"
+        "  --no-yoco-tail-staircase Disable causal-cone early stop inside YOCO tail chunks (default ON)\n"
         "  --force-raw             Read routed experts raw from Shard 1 GGUF\n"
         "  --no-engram             Disable Engram lookup (diagnostic)\n"
         "  --prompt-tokens <csv>   Comma-separated prompt token IDs (e.g. 0,19923,315,...)\n"
@@ -153,8 +156,12 @@ int main(int argc, char **argv)
             cfg.yoco_tail_chunk_size = static_cast<uint32_t>(atoi(argv[++i]));
         } else if (strcmp(argv[i], "--yoco-append-skip") == 0) {
             cfg.enable_yoco_append_skip = true;
+        } else if (strcmp(argv[i], "--no-yoco-append-skip") == 0) {
+            cfg.enable_yoco_append_skip = false;
         } else if (strcmp(argv[i], "--yoco-tail-staircase") == 0) {
             cfg.enable_yoco_tail_staircase = true;
+        } else if (strcmp(argv[i], "--no-yoco-tail-staircase") == 0) {
+            cfg.enable_yoco_tail_staircase = false;
         }
         else if (strcmp(argv[i], "--prompt-tokens") == 0 && i + 1 < argc) {
             if (!parse_token_list(argv[++i], prompt)) {

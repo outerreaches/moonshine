@@ -37,8 +37,8 @@ typedef struct {
     double            dlfu_half_life;      /* Default: 32.0 */
     bool              compact_kv;          /* true = NVFP4 latent + MXFP4 idx_k (890 B/tok), false = FP16 */
     bool              enable_yoco_tail_skip;/* true = skip L20..39 MoE for prompt tokens < n_prompt - 2560 */
-    bool              enable_yoco_append_skip;  /* Opt-in: skip L20..39 on long text appends (start_pos > 0) */
-    bool              enable_yoco_tail_staircase;/* Opt-in: causal-cone early stop inside YOCO tail chunks */
+    bool              enable_yoco_append_skip;  /* true (default) = skip L20..39 on long text appends (start_pos > 0) */
+    bool              enable_yoco_tail_staircase;/* true (default) = causal-cone early stop inside YOCO tail chunks */
     bool              force_raw_gguf;      /* Ignore mzg2_dir (requires Shard 1 GGUF as static_gguf_path) */
     bool              disable_engram;      /* Diagnostic only: skip Engram lookup (default false) */
     ds41_rlens_mode   rlens_mode;          /* R-Lens Shortcut-MoE prefetch mode (default OFF) */

@@ -1672,10 +1672,10 @@ void print_usage(const char *prog)
             "  --ctx <N>                  Max context length (default 131072)\n"
             "  --prefill-chunk <1..1920>  Prefill chunk size (default 512; <=1920)\n"
             "  --yoco-tail-chunk <N>      Opt-in YOCO tail chunk cap (18..1920; 0=match prefill-chunk)\n"
-            "  --yoco-append-skip         Opt-in prefix-preserving YOCO skip on long text appends\n"
-            "  --yoco-tail-staircase      Opt-in causal-cone early stop inside YOCO tail chunks\n"
+            "  --no-yoco-append-skip      Disable prefix-preserving YOCO skip on long text appends (default ON)\n"
+            "  --no-yoco-tail-staircase   Disable causal-cone early stop inside YOCO tail chunks (default ON)\n"
             "  --fp16-kv                  Use FP16 compressed KV (default: compact NVFP4+MXFP4)\n"
-            "  --no-tail-skip             Disable YOCO tail-skip during prefill\n"
+            "  --no-tail-skip             Disable all YOCO tail-skip optimizations during prefill\n"
             "  --no-prefix-reuse          Disable multi-turn KV prefix reuse\n"
             "  --kv-slots <1..16>         Host-RAM parked session slots (default 4; 0 B extra GTT)\n"
             "  --no-engram                Disable Engram lookup (diagnostic)\n"
@@ -1736,7 +1736,9 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.worker.prefill_chunk_size = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--yoco-tail-chunk") == 0 && i + 1 < argc) cfg.worker.yoco_tail_chunk_size = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--yoco-append-skip") == 0) cfg.worker.enable_yoco_append_skip = true;
+        else if (strcmp(argv[i], "--no-yoco-append-skip") == 0) cfg.worker.enable_yoco_append_skip = false;
         else if (strcmp(argv[i], "--yoco-tail-staircase") == 0) cfg.worker.enable_yoco_tail_staircase = true;
+        else if (strcmp(argv[i], "--no-yoco-tail-staircase") == 0) cfg.worker.enable_yoco_tail_staircase = false;
         else if (strcmp(argv[i], "--fp16-kv") == 0) cfg.worker.compact_kv = false;
         else if (strcmp(argv[i], "--compact-kv") == 0) cfg.worker.compact_kv = true;
         else if (strcmp(argv[i], "--no-tail-skip") == 0) cfg.worker.enable_yoco_tail_skip = false;

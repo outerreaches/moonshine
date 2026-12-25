@@ -218,8 +218,8 @@ struct ds41_worker {
     uint32_t          scratch_cap = 512u; /* >= max(chunk_cap, tail_chunk_cap, DS41_MAX_VERIFY_TOKENS) */
     bool              compact_kv = true;
     bool              enable_yoco_tail_skip = true;
-    bool              enable_yoco_append_skip = false;
-    bool              enable_yoco_tail_staircase = false;
+    bool              enable_yoco_append_skip = true;
+    bool              enable_yoco_tail_staircase = true;
     bool              force_raw_gguf = false;
     ds41_layer_stats  layer_stats{};
 
@@ -385,6 +385,8 @@ extern "C" void ds41_worker_config_init(ds41_worker_config *cfg)
     cfg->dlfu_half_life = 32.0;
     cfg->compact_kv = true;
     cfg->enable_yoco_tail_skip = true;
+    cfg->enable_yoco_append_skip = true;
+    cfg->enable_yoco_tail_staircase = true;
     cfg->drive0_pct = 50u;
     cfg->rlens_mode = DS41_RLENS_OFF;
     cfg->rlens_top_k = DS41_EXPERTS_PER_TOKEN;
@@ -4108,8 +4110,12 @@ extern "C" uint32_t ds41_worker_yoco_tail_chunk_cap(const ds41_worker *w) {
     return (w->tail_chunk_cap > 0u) ? w->tail_chunk_cap : w->chunk_cap;
 }
 extern "C" bool     ds41_worker_yoco_enabled(const ds41_worker *w) { return w ? w->enable_yoco_tail_skip : false; }
-extern "C" bool     ds41_worker_yoco_append_skip_enabled(const ds41_worker *w) { return w ? w->enable_yoco_append_skip : false; }
-extern "C" bool     ds41_worker_yoco_tail_staircase_enabled(const ds41_worker *w) { return w ? w->enable_yoco_tail_staircase : false; }
+extern "C" bool     ds41_worker_yoco_append_skip_enabled(const ds41_worker *w) {
+    return w ? (w->enable_yoco_tail_skip && w->enable_yoco_append_skip) : false;
+}
+extern "C" bool     ds41_worker_yoco_tail_staircase_enabled(const ds41_worker *w) {
+    return w ? (w->enable_yoco_tail_skip && w->enable_yoco_tail_staircase) : false;
+}
 extern "C" bool     ds41_worker_is_compact_kv(const ds41_worker *w) { return w ? w->compact_kv : false; }
 
 extern "C" bool ds41_worker_set_prefill_caps(ds41_worker *w, uint32_t prefix_cap, uint32_t tail_cap)
