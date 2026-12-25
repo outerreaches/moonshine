@@ -48,6 +48,10 @@ constexpr uint32_t kMaxDecodePreemptionsPerReq    = 8u;
 constexpr uint32_t kDecodePreemptFirstSliceTokens = 8u;
 constexpr uint32_t kDecodePreemptSliceTokens      = 16u;
 constexpr uint32_t kDecodePreemptMinRemaining     = 16u;
+constexpr uint32_t kSmallDecodeRemaining          = 128u;
+constexpr uint32_t kDecodeRrSliceShortCtx         = 64u;
+constexpr uint32_t kDecodeRrSliceMedCtx           = 128u;
+constexpr uint32_t kDecodeRrSliceLongCtx          = 256u;
 constexpr uint32_t kMaxBypassesPerReq             = 8u;
 constexpr double   kSseKeepaliveSec       = 5.0;
 constexpr size_t   kMaxHeaders            = 64u * 1024u;
@@ -177,6 +181,8 @@ struct Ds41PendingReq {
     int                                cache_src_slot = -1;
     const char                        *cache_src_tier = "none";
     char                               cache_src_comp_id[64]{};
+    size_t                             first_est_new = 0u;
+    bool                               has_first_est = false;
     bool                               ever_dispatched = false;
     struct timespec                    t_first_dispatch{};
     double                             active_inf_s = 0.0;
@@ -189,6 +195,7 @@ struct Ds41PendingReq {
     uint32_t                           preempt_count = 0u;
     uint32_t                           decode_preempt_count = 0u;
     uint32_t                           bypass_count = 0u;
+    uint64_t                           last_run_seq = 0u;
     double                             pf_accum_s = 0.0;
     ds41_step_stats                    pf_stats{};
 
@@ -227,7 +234,10 @@ struct ServerState {
     int                          active_slot;
     std::vector<uint32_t>        cached_seq_ids;
     bool                         cached_seq_valid;
+    bool                         borrowed_live_prefix;
+    char                         active_decode_comp_id[64];
     uint64_t                     park_file_seq;
+    uint64_t                     dispatch_seq;
 
     /* Reusable host logits buffer for T > 0 sampling ([DS41_MAX_VERIFY_TOKENS, 129280] F32). */
     std::vector<float>           sample_logits_buf;
@@ -253,6 +263,7 @@ struct ServerState {
     uint64_t                     kv_slot_switches;
     uint64_t                     kv_slot_evictions;
     uint64_t                     kv_parked_bytes;
+    uint64_t                     kv_parked_aux_bytes;
     uint64_t                     kv_parked_disk_bytes;
     uint64_t                     kv_disk_spills;
     uint64_t                     kv_disk_spill_failures;
@@ -917,6 +928,7 @@ void clear_session_slot(Ds41SessionSlot &sl)
 void update_slot_telemetry(ServerState *st, uint64_t add_sw, uint64_t add_ev)
 {
     uint64_t ram_bytes = 0u;
+    uint64_t aux_bytes = 0u;
     uint64_t disk_bytes = 0u;
     uint32_t disk_slots = 0u;
     uint32_t used = 0u;
@@ -931,6 +943,9 @@ void update_slot_telemetry(ServerState *st, uint64_t add_sw, uint64_t add_ev)
     for (const Ds41PendingReq *r : st->ready_queue) {
         if (r->preempt_snap) ram_bytes += ds41_session_snapshot_bytes(r->preempt_snap);
         if (!r->preempt_disk_path.empty()) disk_bytes += r->preempt_disk_bytes;
+        if (r->decode_boundary_ckpt) aux_bytes += ds41_boundary_checkpoint_bytes(r->decode_boundary_ckpt);
+        if (r->decode_dspark_snap) aux_bytes += ds41_dspark_snapshot_bytes(r->decode_dspark_snap);
+        if (!r->decode_cached_ids.empty()) aux_bytes += r->decode_cached_ids.size() * sizeof(uint32_t);
     }
     const bool over_budget = (st->cfg.kv_park_dir && st->cfg.kv_park_dir[0]) &&
         (ram_bytes > (uint64_t)st->cfg.kv_park_ram_mib * 1024ull * 1024ull);
@@ -938,6 +953,7 @@ void update_slot_telemetry(ServerState *st, uint64_t add_sw, uint64_t add_ev)
     st->kv_slot_switches += add_sw;
     st->kv_slot_evictions += add_ev;
     st->kv_parked_bytes = ram_bytes;
+    st->kv_parked_aux_bytes = aux_bytes;
     st->kv_parked_disk_bytes = disk_bytes;
     st->kv_disk_slots = disk_slots;
     st->kv_slots_used = used;
@@ -1092,6 +1108,8 @@ void sync_active_slot_metadata(ServerState *st)
 
 void park_active_slot(ServerState *st)
 {
+    st->borrowed_live_prefix = false;
+    st->active_decode_comp_id[0] = '\0';
     if (st->active_slot < 0 || (size_t)st->active_slot >= st->kv_slots.size()) {
         st->active_slot = -1;
         st->cached_seq_valid = false;
@@ -1262,13 +1280,78 @@ void find_best_prefix_slot(const ServerState *st,
     if (out_keep) *out_keep = best_keep;
 }
 
+/* Score a waiting prompt against the in-flight active decode's live GPU KV prefix (or the
+ * live prefix just yielded by a paused decode), using ONLY live 2048-row raw & DSpark rings
+ * (ignoring boundary_ckpt so the paused decode's detached checkpoint stays strictly private). */
+uint32_t score_live_worker_prefix(const ServerState *st, const uint32_t *prompt_ids, size_t prompt_count)
+{
+    if (!st || !st->cfg.prefix_reuse || st->active_slot >= 0 || !st->cached_seq_valid ||
+        st->cached_seq_ids.empty() || !prompt_ids || prompt_count == 0u) {
+        return 0u;
+    }
+
+    const uint32_t chunk_cap = ds41_worker_prefill_chunk_cap(st->worker);
+    const uint32_t tail_cap = ds41_worker_yoco_tail_chunk_cap(st->worker);
+    const bool yoco_on = ds41_worker_yoco_enabled(st->worker);
+    const bool append_skip_on = ds41_worker_yoco_append_skip_enabled(st->worker);
+
+    size_t lcp = 0u;
+    const size_t lim = std::min(st->cached_seq_ids.size(), prompt_count);
+    while (lcp < lim && st->cached_seq_ids[lcp] == prompt_ids[lcp]) lcp++;
+    const uint32_t wmma_cap = ds41_worker_wmma_prefix_len(st->worker);
+    const uint32_t yoco_floor = ds41_worker_yoco_valid_from(st->worker);
+    if (!ds41_yoco_rewind_safe_ex(yoco_floor, prompt_count, chunk_cap, tail_cap, yoco_on, st->dspark != NULL)) {
+        return 0u;
+    }
+    const size_t wmma_lcp = std::min(lcp, (size_t)wmma_cap);
+    if (wmma_lcp < 64u) return 0u;
+
+    uint32_t keep = 0u;
+    if (st->dspark != NULL) {
+        const uint32_t k_fast = ds41_align_prefix_keep_ex(prompt_count, (uint32_t)wmma_lcp, chunk_cap, tail_cap, yoco_on);
+        if (k_fast >= 64u && ds41_worker_can_truncate_live(st->worker, k_fast)) {
+            const uint32_t need_from = (prompt_count > DS41_DSPARK_INJECT_KEEP)
+                ? (uint32_t)(prompt_count - DS41_DSPARK_INJECT_KEEP) : 0u;
+            const bool hist_ok = (k_fast <= need_from) ||
+                ds41_worker_has_dspark_history_live(st->worker, need_from, k_fast - need_from);
+            if (hist_ok) keep = k_fast;
+        }
+        if (keep == 0u && wmma_lcp > DS41_DSPARK_INJECT_KEEP) {
+            const uint32_t k_ord = ds41_align_prefix_keep_ex(
+                prompt_count, (uint32_t)(wmma_lcp - DS41_DSPARK_INJECT_KEEP), chunk_cap, tail_cap, yoco_on);
+            if (k_ord >= 64u && ds41_worker_can_truncate_live(st->worker, k_ord)) keep = k_ord;
+        }
+    } else {
+        const uint32_t k_plain = ds41_align_prefix_keep_ex(prompt_count, (uint32_t)wmma_lcp, chunk_cap, tail_cap, yoco_on);
+        if (k_plain >= 64u && ds41_worker_can_truncate_live(st->worker, k_plain)) keep = k_plain;
+    }
+    if (keep >= 64u) {
+        const bool will_append_skip = append_skip_on && yoco_on &&
+            (ds41_yoco_compute_append_skip_len(keep, prompt_count - keep, chunk_cap, tail_cap, true) > 0u);
+        if (!will_append_skip && ds41_should_yoco_restart(prompt_count, keep, yoco_on)) {
+            keep = 0u;
+        }
+    }
+    return (keep >= 64u) ? keep : 0u;
+}
+
+bool is_backend_device_faulted(const ServerState *st)
+{
+    if (!st) return false;
+    if (ds41_worker_is_device_faulted(st->worker)) return true;
+    if (st->dspark && ds41_dspark_is_device_faulted(st->dspark)) return true;
+    return false;
+}
+
 bool restore_parked_snapshot_to_worker(ServerState            *st,
                                        ds41_session_snapshot *&snap_ref,
                                        std::string            &disk_path_ref,
                                        size_t                 &disk_bytes_ref,
                                        char                   *err,
-                                       size_t                  err_size)
+                                       size_t                  err_size,
+                                       bool                   *out_device_fault = NULL)
 {
+    if (out_device_fault) *out_device_fault = false;
     ds41_session_snapshot *snap = snap_ref;
     snap_ref = NULL;
     if (!snap && !disk_path_ref.empty()) {
@@ -1287,6 +1370,9 @@ bool restore_parked_snapshot_to_worker(ServerState            *st,
     }
     const bool ok = ds41_worker_restore_snapshot(st->worker, snap, err, err_size);
     ds41_session_snapshot_destroy(snap);
+    if (!ok && ds41_worker_is_device_faulted(st->worker)) {
+        if (out_device_fault) *out_device_fault = true;
+    }
     return ok;
 }
 
@@ -1312,6 +1398,7 @@ void handle_health(int fd, ServerState *st)
     const uint64_t kv_sw = st->kv_slot_switches;
     const uint64_t kv_ev = st->kv_slot_evictions;
     const double   kv_parked_mib = (double)st->kv_parked_bytes / (1024.0 * 1024.0);
+    const double   kv_parked_aux_mib = (double)st->kv_parked_aux_bytes / (1024.0 * 1024.0);
     const double   kv_parked_disk_mib = (double)st->kv_parked_disk_bytes / (1024.0 * 1024.0);
     const uint64_t kv_spills = st->kv_disk_spills;
     const uint64_t kv_spill_fails = st->kv_disk_spill_failures;
@@ -1353,6 +1440,7 @@ void handle_health(int fd, ServerState *st)
         "\"kv_slots_total\":%u,"
         "\"kv_slots_used\":%u,"
         "\"kv_parked_mib\":%.2f,"
+        "\"kv_parked_aux_mib\":%.2f,"
         "\"kv_parked_disk_mib\":%.2f,"
         "\"kv_park_ram_mib\":%u,"
         "\"kv_park_over_budget\":%s,"
@@ -1396,6 +1484,7 @@ void handle_health(int fd, ServerState *st)
         st->cfg.kv_slots,
         kv_used,
         kv_parked_mib,
+        kv_parked_aux_mib,
         kv_parked_disk_mib,
         st->cfg.kv_park_ram_mib,
         kv_over_budget ? "true" : "false",
@@ -1671,7 +1760,7 @@ void service_queued_requests(ServerState *st)
     if (removed_any) update_slot_telemetry(st, 0u, 0u);
 }
 
-size_t estimate_request_work_tokens(const ServerState *st, const Ds41PendingReq *r)
+size_t estimate_request_work_tokens(const ServerState *st, Ds41PendingReq *r)
 {
     if (r->state == DS41_REQ_PREEMPTED && r->pf_cursor != NULL) {
         return ds41_prefill_cursor_remaining_tokens(r->pf_cursor);
@@ -1685,20 +1774,44 @@ size_t estimate_request_work_tokens(const ServerState *st, const Ds41PendingReq 
     int best_slot = -1;
     uint32_t best_keep = 0u;
     find_best_prefix_slot(st, r->prompt.ids, r->prompt.count, &best_slot, &best_keep);
-    return (r->prompt.count > best_keep) ? (r->prompt.count - best_keep) : 0u;
+    const uint32_t live_keep = score_live_worker_prefix(st, r->prompt.ids, r->prompt.count);
+    if (live_keep > best_keep) best_keep = live_keep;
+    const size_t est = (r->prompt.count > best_keep) ? (r->prompt.count - best_keep) : 0u;
+    if (!r->has_first_est) {
+        r->first_est_new = est;
+        r->has_first_est = true;
+    }
+    return est;
 }
 
 bool has_short_waiting_request(ServerState *st)
 {
-    for (const Ds41PendingReq *r : st->ready_queue) {
+    for (Ds41PendingReq *r : st->ready_queue) {
         if (r->state != DS41_REQ_WAITING) continue;
         if (estimate_request_work_tokens(st, r) <= kShortPrefillThreshold) return true;
     }
     return false;
 }
 
+bool has_decode_preempted_peer(const ServerState *st)
+{
+    for (const Ds41PendingReq *r : st->ready_queue) {
+        if (r->state == DS41_REQ_DECODE_PREEMPTED) return true;
+    }
+    return false;
+}
+
+uint32_t decode_rr_slice_tokens_for_pos(uint32_t seq_pos)
+{
+    if (seq_pos <= 32768u) return kDecodeRrSliceShortCtx;
+    if (seq_pos <= 131072u) return kDecodeRrSliceMedCtx;
+    return kDecodeRrSliceLongCtx;
+}
+
 void claim_active_slot_after_decode(ServerState *st, Ds41PendingReq *r)
 {
+    st->borrowed_live_prefix = false;
+    st->active_decode_comp_id[0] = '\0';
     if (!r || !r->decode_claim_kv_slot || !st->cached_seq_valid || st->cached_seq_ids.empty() ||
         st->kv_slots.empty()) {
         st->active_slot = -1;
@@ -1762,6 +1875,8 @@ void quarantine_and_drain_all(ServerState *st, Ds41PendingReq *failed_cur,
     st->active_slot = -1;
     st->cached_seq_valid = false;
     st->cached_seq_ids.clear();
+    st->borrowed_live_prefix = false;
+    st->active_decode_comp_id[0] = '\0';
     for (auto &sl : st->kv_slots) clear_session_slot(sl);
 
     if (failed_cur != NULL) {
@@ -1834,11 +1949,42 @@ Ds41PendingReq *pick_next_request(ServerState *st)
         }
     }
 
-    /* 3. Resume oldest in-progress preempted request (prefill or decode) before starting a new long prefill. */
+    /* 3a. Among paused decodes, prefer the oldest one with <= kSmallDecodeRemaining (128) tokens
+     *     left under max_gen so brief interrupted streams finish promptly without long mid-stream
+     *     silences, counting a bypass on older queued requests to keep starvation strictly bounded. */
+    if (st->cfg.preempt_enabled) {
+        auto small_dec_it = st->ready_queue.end();
+        for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
+            Ds41PendingReq *cand = *it;
+            if (cand->state == DS41_REQ_DECODE_PREEMPTED && cand->decode_em != NULL &&
+                cand->max_gen <= cand->decode_em->gen_ids.size() + kSmallDecodeRemaining) {
+                if (small_dec_it == st->ready_queue.end() || cand->req_seq < (*small_dec_it)->req_seq) {
+                    small_dec_it = it;
+                }
+            }
+        }
+        if (small_dec_it != st->ready_queue.end()) {
+            Ds41PendingReq *r = *small_dec_it;
+            for (Ds41PendingReq *other : st->ready_queue) {
+                if (other != r && other->req_seq < r->req_seq) {
+                    other->bypass_count++;
+                }
+            }
+            r->bypass_count = 0u;
+            st->ready_queue.erase(small_dec_it);
+            return r;
+        }
+    }
+
+    /* 3b. Resume least-recently-run paused request (round-robin across overlapping large-max_tokens
+     *     streams, tie-broken by oldest req_seq) before starting a brand-new long cold prefill. */
     auto pre_it = st->ready_queue.end();
     for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
-        if ((*it)->state == DS41_REQ_PREEMPTED || (*it)->state == DS41_REQ_DECODE_PREEMPTED) {
-            if (pre_it == st->ready_queue.end() || (*it)->req_seq < (*pre_it)->req_seq) {
+        Ds41PendingReq *cand = *it;
+        if (cand->state == DS41_REQ_PREEMPTED || cand->state == DS41_REQ_DECODE_PREEMPTED) {
+            if (pre_it == st->ready_queue.end() ||
+                cand->last_run_seq < (*pre_it)->last_run_seq ||
+                (cand->last_run_seq == (*pre_it)->last_run_seq && cand->req_seq < (*pre_it)->req_seq)) {
                 pre_it = it;
             }
         }
@@ -1976,10 +2122,17 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
         pthread_mutex_unlock(&st->mu);
 
         park_active_slot(st);
+        if (is_backend_device_faulted(st)) {
+            quarantine_and_drain_all(st, r, "decode_resume_failed",
+                                     "worker device fault while parking active slot");
+            return DS41_RUN_QUARANTINED;
+        }
+        bool dev_fault = false;
         prep_ok = restore_parked_snapshot_to_worker(st, r->preempt_snap, r->preempt_disk_path,
-                                                    r->preempt_disk_bytes, err, sizeof(err));
+                                                    r->preempt_disk_bytes, err, sizeof(err), &dev_fault);
         if (prep_ok && r->decode_use_dspark) {
             prep_ok = ds41_dspark_restore_snapshot(st->dspark, r->decode_dspark_snap, err, sizeof(err));
+            if (!prep_ok && ds41_dspark_is_device_faulted(st->dspark)) dev_fault = true;
         } else if (prep_ok && st->dspark) {
             ds41_dspark_reset(st->dspark);
         }
@@ -1995,6 +2148,8 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
         if (prep_ok) {
             st->cached_seq_ids = std::move(r->decode_cached_ids);
             st->cached_seq_valid = r->decode_claim_kv_slot && !st->cached_seq_ids.empty();
+            st->borrowed_live_prefix = false;
+            snprintf(st->active_decode_comp_id, sizeof(st->active_decode_comp_id), "%s", r->comp_id);
             st->active_slot = -1;
             r->state = DS41_REQ_ACTIVE;
             update_slot_telemetry(st, 0u, 0u);
@@ -2002,7 +2157,13 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
             r->decode_cached_ids.clear();
             st->cached_seq_ids.clear();
             st->cached_seq_valid = false;
+            st->borrowed_live_prefix = false;
+            st->active_decode_comp_id[0] = '\0';
             st->active_slot = -1;
+            if (dev_fault || is_backend_device_faulted(st)) {
+                quarantine_and_drain_all(st, r, "decode_resume_failed", err);
+                return DS41_RUN_QUARANTINED;
+            }
             update_slot_telemetry(st, 0u, 0u);
             if (r->sse_started) send_sse_error_and_done(r->fd, "server_error", "decode_resume_failed", err);
             else send_http_error(r->fd, 500, "Internal Server Error", "server_error", "decode_resume_failed", err);
@@ -2016,15 +2177,26 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
         if (r->state == DS41_REQ_PREEMPTED) {
             /* Park any resident completed session, then restore this request's exact mid-prefill snapshot. */
             park_active_slot(st);
+            if (is_backend_device_faulted(st)) {
+                quarantine_and_drain_all(st, r, "prefill_resume_failed",
+                                         "worker device fault while parking active slot");
+                return DS41_RUN_QUARANTINED;
+            }
+            bool dev_fault = false;
             prep_ok = restore_parked_snapshot_to_worker(st, r->preempt_snap, r->preempt_disk_path,
-                                                        r->preempt_disk_bytes, err, sizeof(err));
+                                                        r->preempt_disk_bytes, err, sizeof(err), &dev_fault);
+            if (!prep_ok && (dev_fault || is_backend_device_faulted(st))) {
+                quarantine_and_drain_all(st, r, "prefill_resume_failed", err);
+                return DS41_RUN_QUARANTINED;
+            }
             if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
             r->state = DS41_REQ_ACTIVE;
             update_slot_telemetry(st, 0u, 0u);
         } else {
-            /* Fresh request: score warm RAM/disk/resident slots, reserve selected slot before
-             * parking outgoing active slot, restore & truncate on hit, or reset. */
+            /* Fresh request: score warm RAM/disk/resident slots AND any live prefix left on GPU
+             * by a just-yielded decode; reserve selected slot before parking outgoing active slot. */
             sync_active_slot_metadata(st);
+            if (!r->has_first_est) (void)estimate_request_work_tokens(st, r);
             r->reused_len = 0u;
             r->cache_src_slot = -1;
             r->cache_src_tier = "none";
@@ -2034,8 +2206,34 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 int best_slot = -1;
                 uint32_t best_keep = 0u;
                 find_best_prefix_slot(st, r->prompt.ids, r->prompt.count, &best_slot, &best_keep);
+                const uint32_t live_keep = st->borrowed_live_prefix
+                    ? score_live_worker_prefix(st, r->prompt.ids, r->prompt.count) : 0u;
 
-                if (best_slot >= 0 && best_keep >= 64u) {
+                if (live_keep >= 64u && live_keep >= best_keep) {
+                    /* Direct zero-copy reuse of live GPU prefix left by a just-yielded decode!
+                     * The paused decode already holds its own private snapshot + boundary_ckpt. */
+                    char hit_owner[64];
+                    snprintf(hit_owner, sizeof(hit_owner), "%s",
+                             st->active_decode_comp_id[0] ? st->active_decode_comp_id : "unknown");
+                    st->borrowed_live_prefix = false;
+                    st->cached_seq_valid = false;
+                    st->cached_seq_ids.clear();
+                    st->active_decode_comp_id[0] = '\0';
+                    prep_ok = ds41_worker_truncate(st->worker, live_keep, err, sizeof(err));
+                    if (!prep_ok && is_backend_device_faulted(st)) {
+                        quarantine_and_drain_all(st, r, "truncate_failed", err);
+                        return DS41_RUN_QUARANTINED;
+                    }
+                    if (prep_ok) {
+                        r->reused_len = live_keep;
+                        r->cache_src_slot = -1;
+                        r->cache_src_tier = "live-yield";
+                        snprintf(r->cache_src_comp_id, sizeof(r->cache_src_comp_id), "%s", hit_owner);
+                        if (st->dspark) ds41_dspark_reset(st->dspark);
+                    }
+                } else if (best_slot >= 0 && best_keep >= 64u) {
+                    st->borrowed_live_prefix = false;
+                    st->active_decode_comp_id[0] = '\0';
                     const int hit_slot = best_slot;
                     Ds41SessionSlot &target = st->kv_slots[(size_t)best_slot];
                     const char *hit_tier = (best_slot == st->active_slot)
@@ -2057,11 +2255,25 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                         clear_session_slot(target);
 
                         park_active_slot(st);
+                        if (is_backend_device_faulted(st)) {
+                            ds41_session_snapshot_destroy(reserved_snap);
+                            if (!reserved_disk_path.empty()) (void)unlink(reserved_disk_path.c_str());
+                            quarantine_and_drain_all(st, r, "park_failed",
+                                                     "worker device fault while parking active slot");
+                            return DS41_RUN_QUARANTINED;
+                        }
 
+                        bool dev_fault = false;
                         if (restore_parked_snapshot_to_worker(st, reserved_snap, reserved_disk_path,
-                                                              reserved_disk_bytes, err, sizeof(err))) {
+                                                              reserved_disk_bytes, err, sizeof(err), &dev_fault)) {
                             slot_sw_inc++;
                         } else {
+                            ds41_session_snapshot_destroy(reserved_snap);
+                            if (!reserved_disk_path.empty()) (void)unlink(reserved_disk_path.c_str());
+                            if (dev_fault || is_backend_device_faulted(st)) {
+                                quarantine_and_drain_all(st, r, "slot_restore_failed", err);
+                                return DS41_RUN_QUARANTINED;
+                            }
                             fprintf(stderr, "[WARN] restore slot %d failed: %s\n", best_slot, err);
                             best_keep = 0u;
                         }
@@ -2076,6 +2288,10 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                     }
                     if (best_keep >= 64u) {
                         prep_ok = ds41_worker_truncate(st->worker, best_keep, err, sizeof(err));
+                        if (!prep_ok && is_backend_device_faulted(st)) {
+                            quarantine_and_drain_all(st, r, "truncate_failed", err);
+                            return DS41_RUN_QUARANTINED;
+                        }
                         if (prep_ok) {
                             r->reused_len = best_keep;
                             r->cache_src_slot = hit_slot;
@@ -2093,7 +2309,16 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 r->cache_src_tier = "none";
                 r->cache_src_comp_id[0] = '\0';
                 park_active_slot(st);
+                if (is_backend_device_faulted(st)) {
+                    quarantine_and_drain_all(st, r, "park_failed",
+                                             "worker device fault while parking active slot");
+                    return DS41_RUN_QUARANTINED;
+                }
                 prep_ok = ds41_worker_reset_state(st->worker, false, err, sizeof(err));
+                if (!prep_ok && is_backend_device_faulted(st)) {
+                    quarantine_and_drain_all(st, r, "reset_failed", err);
+                    return DS41_RUN_QUARANTINED;
+                }
                 if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
             }
             update_slot_telemetry(st, slot_sw_inc, slot_ev_inc);
@@ -2192,6 +2417,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                     r->state = DS41_REQ_PREEMPTED;
                     r->preempt_count++;
                     r->bypass_count = 0u;
+                    r->last_run_seq = ++st->dispatch_seq;
                     st->ready_queue.push_back(r);
                     pthread_mutex_lock(&st->mu);
                     st->prefill_preemptions++;
@@ -2204,6 +2430,12 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                             ds41_prefill_cursor_remaining_tokens(r->pf_cursor),
                             r->preempt_count);
                     return DS41_RUN_PREEMPTED; /* re-queued cleanly; caller must NOT destroy r */
+                }
+                if (is_backend_device_faulted(st)) {
+                    ds41_prefill_cursor_destroy(r->pf_cursor);
+                    r->pf_cursor = NULL;
+                    quarantine_and_drain_all(st, r, "prefill_snapshot_failed", perr);
+                    return DS41_RUN_QUARANTINED;
                 }
                 fprintf(stderr, "[WARN] preempt snapshot for %s failed: %s (continuing)\n", r->comp_id, perr);
             }
@@ -2230,10 +2462,16 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
             st->active_slot = -1;
             st->cached_seq_ids.assign(r->prompt.ids, r->prompt.ids + r->prompt.count);
             st->cached_seq_valid = true;
+            st->borrowed_live_prefix = false;
+            snprintf(st->active_decode_comp_id, sizeof(st->active_decode_comp_id), "%s", r->comp_id);
             const uint32_t wmma_even = ds41_worker_wmma_prefix_len(st->worker) & ~1u;
             if (wmma_even >= 64u) {
                 char ck_err[256];
                 if (!ds41_worker_save_boundary_checkpoint(st->worker, wmma_even, 256u, ck_err, sizeof(ck_err))) {
+                    if (is_backend_device_faulted(st)) {
+                        quarantine_and_drain_all(st, r, "boundary_ckpt_failed", ck_err);
+                        return DS41_RUN_QUARANTINED;
+                    }
                     fprintf(stderr, "[WARN] boundary checkpoint at %u failed: %s\n", wmma_even, ck_err);
                 }
             }
@@ -2241,6 +2479,8 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
             st->active_slot = -1;
             st->cached_seq_ids.clear();
             st->cached_seq_valid = false;
+            st->borrowed_live_prefix = false;
+            st->active_decode_comp_id[0] = '\0';
         }
 
         /* Inject trailing prompt L37/38/39 features into DSpark SWA ring! */
@@ -2436,20 +2676,25 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
             r->decode_anchor = next_id;
         }
 
-        /* Cooperative decode-boundary preemption: yield at committed DSpark/token boundaries when
-         * a short/warm waiting request arrives so it never stalls behind a multi-minute reply. */
+        /* Cooperative decode-boundary preemption: yield at committed DSpark/token boundaries either
+         * (a) promptly to a short/warm waiting request, or (b) after a context-scaled round-robin
+         * quantum to another paused decode peer when this reply still has > 128 tokens remaining. */
         service_queued_requests(st);
         const uint32_t slice_toks = (uint32_t)(em.gen_ids.size() - slice_start_gen);
         const uint32_t min_slice = (r->decode_preempt_count == 0u)
             ? kDecodePreemptFirstSliceTokens : kDecodePreemptSliceTokens;
         const uint32_t rem_gen_now = (em.gen_ids.size() < r->max_gen)
             ? (r->max_gen - (uint32_t)em.gen_ids.size()) : 0u;
-        if (!em.stopped && rem_gen_now >= kDecodePreemptMinRemaining &&
-            slice_toks >= min_slice &&
-            st->cfg.preempt_enabled &&
-            !st->kv_disk_degraded && !st->kv_park_over_budget &&
-            r->decode_preempt_count < kMaxDecodePreemptionsPerReq &&
-            has_short_waiting_request(st)) {
+        const bool can_yield_now = !em.stopped && rem_gen_now >= kDecodePreemptMinRemaining &&
+            st->cfg.preempt_enabled && !st->kv_disk_degraded && !st->kv_park_over_budget &&
+            r->decode_preempt_count < kMaxDecodePreemptionsPerReq;
+        const bool yield_for_waiting = can_yield_now && (slice_toks >= min_slice) &&
+            has_short_waiting_request(st);
+        const bool yield_for_rr = can_yield_now && !yield_for_waiting &&
+            (rem_gen_now > kSmallDecodeRemaining) &&
+            (slice_toks >= decode_rr_slice_tokens_for_pos(ds41_worker_seq_pos(st->worker))) &&
+            has_decode_preempted_peer(st);
+        if (yield_for_waiting || yield_for_rr) {
             char perr[256];
             perr[0] = '\0';
             ds41_session_snapshot *wsnap = NULL;
@@ -2464,9 +2709,17 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 ds41_boundary_checkpoint_destroy(r->decode_boundary_ckpt);
                 r->decode_boundary_ckpt = NULL;
                 (void)ds41_worker_detach_boundary_checkpoint(st->worker, &r->decode_boundary_ckpt);
-                r->decode_cached_ids = std::move(st->cached_seq_ids);
-                st->cached_seq_valid = false;
-                st->cached_seq_ids.clear();
+                /* Keep a private copy of cached_seq_ids on `r` while leaving st->cached_seq_ids
+                 * live on GPU as `borrowed_live_prefix` so an immediate duplicate-prompt retry
+                 * can truncate directly without waiting or duplicating snapshots. */
+                r->decode_cached_ids = st->cached_seq_ids;
+                st->borrowed_live_prefix = r->decode_claim_kv_slot && st->cached_seq_valid &&
+                                           !st->cached_seq_ids.empty();
+                if (!st->borrowed_live_prefix) {
+                    st->cached_seq_valid = false;
+                    st->cached_seq_ids.clear();
+                    st->active_decode_comp_id[0] = '\0';
+                }
                 st->active_slot = -1;
 
                 struct timespec t_yield;
@@ -2478,18 +2731,25 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 r->state = DS41_REQ_DECODE_PREEMPTED;
                 r->decode_preempt_count++;
                 r->bypass_count = 0u;
+                r->last_run_seq = ++st->dispatch_seq;
                 st->ready_queue.push_back(r);
                 pthread_mutex_lock(&st->mu);
                 st->decode_preemptions++;
                 pthread_mutex_unlock(&st->mu);
                 enforce_park_ram_budget(st);
-                fprintf(stderr, "[PREEMPT-DEC %s] yielded at gen=%zu/%u seq_pos=%u (slice=%u tok, count=%u)\n",
-                        r->comp_id, em.gen_ids.size(), r->max_gen,
+                update_slot_telemetry(st, 0u, 0u);
+                fprintf(stderr, "[PREEMPT-DEC %s] yielded(%s) at gen=%zu/%u seq_pos=%u (slice=%u tok, count=%u)\n",
+                        r->comp_id, yield_for_waiting ? "wait" : "rr",
+                        em.gen_ids.size(), r->max_gen,
                         ds41_worker_seq_pos(st->worker), slice_toks, r->decode_preempt_count);
                 return DS41_RUN_PREEMPTED;
             }
             ds41_session_snapshot_destroy(wsnap);
             ds41_dspark_snapshot_destroy(dsnap);
+            if (is_backend_device_faulted(st)) {
+                quarantine_and_drain_all(st, r, "decode_snapshot_failed", perr);
+                return DS41_RUN_QUARANTINED;
+            }
             fprintf(stderr, "[WARN] decode preempt snapshot for %s failed: %s (continuing)\n",
                     r->comp_id, perr);
         }
@@ -2593,14 +2853,18 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
         snprintf(src_buf, sizeof(src_buf), "slot%d/%s/%s",
                  r->cache_src_slot, r->cache_src_tier,
                  r->cache_src_comp_id[0] ? r->cache_src_comp_id : "unknown");
+    } else if (r->reused_len > 0u && r->cache_src_tier && strcmp(r->cache_src_tier, "live-yield") == 0) {
+        snprintf(src_buf, sizeof(src_buf), "live-yield/%s",
+                 r->cache_src_comp_id[0] ? r->cache_src_comp_id : "unknown");
     } else {
         snprintf(src_buf, sizeof(src_buf), "none");
     }
+    const size_t est_new = r->has_first_est ? r->first_est_new : r->pf_len;
     fprintf(stderr,
-            "[REQ %s] stream=%d temp=%.2f think=%d(%d) imgs=%zu(%.0fms) prompt=%u(cached=%u src=%s,new=%zu %.2fs %.1f t/s,preempt=%u,dec_preempt=%u) "
+            "[REQ %s] stream=%d temp=%.2f think=%d(%d) imgs=%zu(%.0fms) prompt=%u(cached=%u src=%s est_new=%zu,new=%zu %.2fs %.1f t/s,preempt=%u,dec_preempt=%u) "
             "gen=%u (%.2fs, %.2f t/s) wall=%.2fs queue=%.2fs(first=%.2fs) active=%.2fs dspark=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s MemAvail=%.2fGiB VmSwap=%lluKiB\n",
             r->comp_id, r->req.stream ? 1 : 0, r->req.temperature, r->thinking_open ? 1 : 0, r->think_budget,
-            r->raw_images.size(), r->vis_ms, prompt_toks, r->reused_len, src_buf, r->pf_len, pf_s, pf_tps,
+            r->raw_images.size(), r->vis_ms, prompt_toks, r->reused_len, src_buf, est_new, r->pf_len, pf_s, pf_tps,
             r->preempt_count, r->decode_preempt_count,
             comp_toks, gen_s, gen_tps, wall_s, queue_s, first_q_s, active_s,
             (unsigned long long)r->decode_sp_accepted, (unsigned long long)r->decode_sp_drafted, acc_pct,
@@ -2797,7 +3061,10 @@ void server_state_init(ServerState *st, const ServerConfig &cfg)
     st->active_slot = -1;
     st->cached_seq_ids.clear();
     st->cached_seq_valid = false;
+    st->borrowed_live_prefix = false;
+    st->active_decode_comp_id[0] = '\0';
     st->park_file_seq = 0u;
+    st->dispatch_seq = 0u;
     st->sample_logits_buf.clear();
     st->incoming.clear();
     st->ready_queue.clear();
@@ -2815,6 +3082,7 @@ void server_state_init(ServerState *st, const ServerConfig &cfg)
     st->kv_slot_switches = 0u;
     st->kv_slot_evictions = 0u;
     st->kv_parked_bytes = 0u;
+    st->kv_parked_aux_bytes = 0u;
     st->kv_parked_disk_bytes = 0u;
     st->kv_disk_spills = 0u;
     st->kv_disk_spill_failures = 0u;

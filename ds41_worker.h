@@ -139,6 +139,12 @@ bool ds41_worker_set_dspark_capture(ds41_worker *w,
 bool            ds41_worker_has_dspark_history(const ds41_worker *w,
                                                uint32_t           pos0,
                                                uint32_t           count);
+/* Same, checking only the live device ring (ignoring boundary_ckpt). */
+bool            ds41_worker_has_dspark_history_live(const ds41_worker *w,
+                                                    uint32_t           pos0,
+                                                    uint32_t           count);
+/* Return true if any device-mutating HIP copy, sync, or I/O drain fault has poisoned this worker. */
+bool            ds41_worker_is_device_faulted(const ds41_worker *w);
 /* Return device pointer to captured [count, 15360] F32 L37/38/39 features starting at *out_pos0. */
 const float    *ds41_worker_get_dspark_features(const ds41_worker *w,
                                                 uint32_t          *out_pos0,
@@ -222,6 +228,8 @@ void     ds41_prefill_cursor_destroy(ds41_prefill_cursor *cur);
  * and past any YOCO-skipped prefix). Returns true if truncated; false if caller should
  * reset_state() and prefill from 0. */
 bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_pos);
+/* Same, checking only the live 2048-row raw SWA ring (ignoring boundary_ckpt). */
+bool ds41_worker_can_truncate_live(const ds41_worker *w, uint32_t new_seq_pos);
 bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char *error, size_t error_size);
 
 /* Lightweight host-RAM prompt-boundary checkpoint (~13-25 MiB, 0 B GPU/GTT).
@@ -244,6 +252,7 @@ bool ds41_worker_detach_boundary_checkpoint(ds41_worker               *w,
 void ds41_worker_attach_boundary_checkpoint(ds41_worker              *w,
                                             ds41_boundary_checkpoint *ckpt);
 void ds41_boundary_checkpoint_destroy(ds41_boundary_checkpoint *ckpt);
+size_t ds41_boundary_checkpoint_bytes(const ds41_boundary_checkpoint *ckpt);
 
 /* Host-RAM / NVMe-tiered session parking snapshots (0 bytes GPU/GTT allocated; dynamically sized
  * to seq_pos). Captures exact compressed KV, indexer keys, trailing raw SWA ring rows, ratio-2

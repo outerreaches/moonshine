@@ -66,6 +66,8 @@ bool ds41_dspark_restore_snapshot(ds41_dspark                *d,
                                   char                       *error,
                                   size_t                      error_size);
 void ds41_dspark_snapshot_destroy(ds41_dspark_snapshot *snap);
+size_t ds41_dspark_snapshot_bytes(const ds41_dspark_snapshot *snap);
+bool ds41_dspark_is_device_faulted(const ds41_dspark *d);
 
 /* Inject `count` target [L37, L38, L39] hc_mean features (device ptr [count, 15360] F32)
  * at sequence positions [pos0 .. pos0 + count - 1] into DSpark's 3-layer SWA ring. */

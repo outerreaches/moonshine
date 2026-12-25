@@ -232,6 +232,9 @@ struct ds41_worker {
     uint32_t          raw_valid_from[DS41_LAYER_COUNT]{};
     std::vector<uint32_t> token_history;
 
+    /* Sticky flag set whenever a device-mutating HIP copy/sync or I/O drain fails. */
+    mutable bool      device_faulted = false;
+
     /* Lightweight host-RAM prompt-boundary checkpoint (~13-25 MiB) surviving >1,920-token decode wraps. */
     struct BoundaryCheckpoint {
         bool                  valid = false;
@@ -3307,8 +3310,15 @@ extern "C" void ds41_worker_destroy(ds41_worker *w)
 extern "C" bool ds41_worker_reset_state(ds41_worker *w, bool reset_cache, char *error, size_t error_size)
 {
     if (!w) { set_err(error, error_size, "null worker"); return false; }
+    if (w->device_faulted) {
+        set_err(error, error_size, "worker already in device-faulted state");
+        return false;
+    }
     join_and_invalidate_all_engram(w);
-    if (!drain_all_pf_io(w, error, error_size)) return false;
+    if (!drain_all_pf_io(w, error, error_size)) {
+        w->device_faulted = true;
+        return false;
+    }
     w->seq_pos = 0u;
     w->wmma_prefix_valid_to = 0u;
     w->yoco_valid_from = 0u;
@@ -3328,6 +3338,7 @@ extern "C" bool ds41_worker_reset_state(ds41_worker *w, bool reset_cache, char *
         w->rlens_paused = false;
         w->rlens_hot_streak = 0u;
         if (!ergo_expert_cache_reset(w->cache, error, error_size)) {
+            w->device_faulted = true;
             return false;
         }
     }
@@ -3498,6 +3509,20 @@ extern "C" bool ds41_worker_has_dspark_history(const ds41_worker *w,
         return true;
     }
     return false;
+}
+
+extern "C" bool ds41_worker_has_dspark_history_live(const ds41_worker *w,
+                                                    uint32_t           pos0,
+                                                    uint32_t           count)
+{
+    if (!w || !w->capture_dspark_features || !w->dspark_hist_d) return false;
+    if (count == 0u) return true;
+    return (pos0 >= w->dspark_hist_valid_from) && (pos0 + count <= w->dspark_hist_valid_to);
+}
+
+extern "C" bool ds41_worker_is_device_faulted(const ds41_worker *w)
+{
+    return w ? w->device_faulted : false;
 }
 
 extern "C" const float *ds41_worker_get_dspark_features(const ds41_worker *w,
@@ -3894,6 +3919,10 @@ extern "C" bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
         set_err(error, error_size, "null worker in save_boundary_checkpoint");
         return false;
     }
+    if (w->device_faulted) {
+        set_err(error, error_size, "worker already in device-faulted state");
+        return false;
+    }
     const uint32_t target = (pos == 0u) ? (w->wmma_prefix_valid_to & ~1u) : pos;
     if (target < 2u || (target & 1u) != 0u || target > w->seq_pos || !live_can_truncate_raw(w, target)) {
         set_err(error, error_size, "cannot checkpoint boundary pos=%u (seq_pos=%u, wmma=%u)",
@@ -3930,11 +3959,13 @@ extern "C" bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
             uint16_t *dst = next_ck.raw_kv_layers.data() + (size_t)l * layer_elems;
             if (hipMemcpyAsync(dst, w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM,
                                (size_t)first * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                w->device_faulted = true;
                 set_err(error, error_size, "boundary_ckpt raw_kv[%u] part1 D2H failed", l);
                 return false;
             }
             if (second > 0u && hipMemcpyAsync(dst + (size_t)first * DS41_ATTN_HEAD_DIM, w->raw_kv_ring[l],
                                               (size_t)second * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                w->device_faulted = true;
                 set_err(error, error_size, "boundary_ckpt raw_kv[%u] part2 D2H failed", l);
                 return false;
             }
@@ -3961,12 +3992,14 @@ extern "C" bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
                 if (hipMemcpyAsync(next_ck.dspark_hist.data(),
                                    w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
                                    (size_t)first * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                    w->device_faulted = true;
                     set_err(error, error_size, "boundary_ckpt dspark_hist part1 D2H failed");
                     return false;
                 }
                 if (second > 0u && hipMemcpyAsync(next_ck.dspark_hist.data() + (size_t)first * DS41_DSPARK_FEAT_DIM,
                                                   w->dspark_hist_d,
                                                   (size_t)second * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                    w->device_faulted = true;
                     set_err(error, error_size, "boundary_ckpt dspark_hist part2 D2H failed");
                     return false;
                 }
@@ -3975,6 +4008,7 @@ extern "C" bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
     }
 
     if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        w->device_faulted = true;
         set_err(error, error_size, "boundary_ckpt stream sync failed");
         return false;
     }
@@ -4031,16 +4065,34 @@ extern "C" void ds41_boundary_checkpoint_destroy(ds41_boundary_checkpoint *ckpt)
     delete ckpt;
 }
 
+extern "C" size_t ds41_boundary_checkpoint_bytes(const ds41_boundary_checkpoint *ckpt)
+{
+    if (!ckpt || !ckpt->ck.valid) return 0u;
+    return sizeof(ds41_boundary_checkpoint) +
+           ckpt->ck.raw_kv_layers.size() * sizeof(uint16_t) +
+           ckpt->ck.dspark_hist.size() * sizeof(float);
+}
+
 extern "C" bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_pos)
 {
     if (!w) return false;
     return live_can_truncate_raw(w, new_seq_pos) || ckpt_can_truncate_raw(w, new_seq_pos);
 }
 
+extern "C" bool ds41_worker_can_truncate_live(const ds41_worker *w, uint32_t new_seq_pos)
+{
+    if (!w) return false;
+    return live_can_truncate_raw(w, new_seq_pos);
+}
+
 extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char *error, size_t error_size)
 {
     if (!w) {
         set_err(error, error_size, "null worker in truncate");
+        return false;
+    }
+    if (w->device_faulted) {
+        set_err(error, error_size, "worker already in device-faulted state");
         return false;
     }
     const bool live_ok = live_can_truncate_raw(w, new_seq_pos);
@@ -4051,7 +4103,10 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
         return false;
     }
     join_and_invalidate_all_engram(w);
-    if (!drain_all_pf_io(w, error, error_size)) return false;
+    if (!drain_all_pf_io(w, error, error_size)) {
+        w->device_faulted = true;
+        return false;
+    }
 
     /* Prefer a valid boundary checkpoint not only when the live 2048-row raw ring wrapped past
      * the minimum 128-row SWA window, but also when the live ring partially wrapped (e.g. 1793..1920
@@ -4099,11 +4154,13 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
                 const uint16_t *src = ck.raw_kv_layers.data() + (size_t)l * layer_elems;
                 if (hipMemcpyAsync(w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM, src,
                                    (size_t)first * row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                    w->device_faulted = true;
                     set_err(error, error_size, "truncate boundary_ckpt raw_kv[%u] part1 H2D failed", l);
                     return false;
                 }
                 if (second > 0u && hipMemcpyAsync(w->raw_kv_ring[l], src + (size_t)first * DS41_ATTN_HEAD_DIM,
                                                   (size_t)second * row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                    w->device_faulted = true;
                     set_err(error, error_size, "truncate boundary_ckpt raw_kv[%u] part2 H2D failed", l);
                     return false;
                 }
@@ -4139,12 +4196,14 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
             if (hipMemcpyAsync(w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
                                ck.dspark_hist.data(),
                                (size_t)first * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                w->device_faulted = true;
                 set_err(error, error_size, "truncate boundary_ckpt dspark_hist part1 H2D failed");
                 return false;
             }
             if (second > 0u && hipMemcpyAsync(w->dspark_hist_d,
                                               ck.dspark_hist.data() + (size_t)first * DS41_DSPARK_FEAT_DIM,
                                               (size_t)second * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                w->device_faulted = true;
                 set_err(error, error_size, "truncate boundary_ckpt dspark_hist part2 H2D failed");
                 return false;
             }
@@ -4156,6 +4215,7 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
     }
 
     if (did_h2d && hipStreamSynchronize(w->stream) != hipSuccess) {
+        w->device_faulted = true;
         set_err(error, error_size, "truncate boundary_ckpt stream sync failed");
         return false;
     }
@@ -4188,6 +4248,10 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
         return false;
     }
     *out = nullptr;
+    if (w->device_faulted) {
+        set_err(error, error_size, "worker already in device-faulted state");
+        return false;
+    }
     if (w->seq_pos == 0u || w->token_history.size() != w->seq_pos) {
         set_err(error, error_size, "cannot snapshot empty or inconsistent worker state (seq_pos=%u)", w->seq_pos);
         return false;
@@ -4226,12 +4290,14 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
         const size_t ik_b = s->idx_k_bytes[k];
         if (kv_b > 0u && hipMemcpyAsync(s->comp_kv[k], w->comp_kv[k], kv_b,
                                         hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             ds41_session_snapshot_destroy(s);
             set_err(error, error_size, "save_snapshot comp_kv[%u] D2H failed", k);
             return false;
         }
         if (ik_b > 0u && hipMemcpyAsync(s->idx_k[k], w->idx_k[k], ik_b,
                                         hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             ds41_session_snapshot_destroy(s);
             set_err(error, error_size, "save_snapshot idx_k[%u] D2H failed", k);
             return false;
@@ -4249,12 +4315,14 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
             uint16_t *dst = s->raw_kv_layers + (size_t)l * layer_elems;
             if (hipMemcpyAsync(dst, w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM,
                                (size_t)first * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                w->device_faulted = true;
                 ds41_session_snapshot_destroy(s);
                 set_err(error, error_size, "save_snapshot raw_kv[%u] part1 D2H failed", l);
                 return false;
             }
             if (second > 0u && hipMemcpyAsync(dst + (size_t)first * DS41_ATTN_HEAD_DIM, w->raw_kv_ring[l],
                                               (size_t)second * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                w->device_faulted = true;
                 ds41_session_snapshot_destroy(s);
                 set_err(error, error_size, "save_snapshot raw_kv[%u] part2 D2H failed", l);
                 return false;
@@ -4267,6 +4335,7 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
     for (uint32_t c = 0u; c < 3u; ++c) {
         if (hipMemcpyAsync(s->carry_kv[c], w->carry_kv[c], carry_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess ||
             hipMemcpyAsync(s->carry_score[c], w->carry_score[c], carry_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             ds41_session_snapshot_destroy(s);
             set_err(error, error_size, "save_snapshot carry[%u] D2H failed", c);
             return false;
@@ -4284,6 +4353,7 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
         if (hipMemcpyAsync(s->dspark_hist,
                            w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
                            (size_t)first * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             ds41_session_snapshot_destroy(s);
             set_err(error, error_size, "save_snapshot dspark_hist part1 D2H failed");
             return false;
@@ -4291,6 +4361,7 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
         if (second > 0u && hipMemcpyAsync(s->dspark_hist + (size_t)first * DS41_DSPARK_FEAT_DIM,
                                           w->dspark_hist_d,
                                           (size_t)second * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             ds41_session_snapshot_destroy(s);
             set_err(error, error_size, "save_snapshot dspark_hist part2 D2H failed");
             return false;
@@ -4298,6 +4369,7 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
     }
 
     if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        w->device_faulted = true;
         ds41_session_snapshot_destroy(s);
         set_err(error, error_size, "save_snapshot stream sync failed");
         return false;
@@ -4315,26 +4387,37 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
         set_err(error, error_size, "invalid restore_snapshot arguments");
         return false;
     }
-    if (snap->compact_kv != w->compact_kv || snap->seq_pos > w->max_context) {
-        set_err(error, error_size, "snapshot incompatible with worker (compact=%d/%d, seq=%u/%u)",
-                (int)snap->compact_kv, (int)w->compact_kv, snap->seq_pos, w->max_context);
+    if (w->device_faulted) {
+        set_err(error, error_size, "worker already in device-faulted state");
+        return false;
+    }
+    if (snap->compact_kv != w->compact_kv || snap->seq_pos == 0u || snap->seq_pos > w->max_context ||
+        snap->raw_count > kRawRingCap || snap->raw_from > snap->seq_pos || snap->token_history == nullptr) {
+        set_err(error, error_size, "snapshot incompatible with worker (compact=%d/%d, seq=%u/%u, raw=%u..+%u)",
+                (int)snap->compact_kv, (int)w->compact_kv, snap->seq_pos, w->max_context,
+                snap->raw_from, snap->raw_count);
         return false;
     }
 
     join_and_invalidate_all_engram(w);
-    if (!drain_all_pf_io(w, error, error_size)) return false;
+    if (!drain_all_pf_io(w, error, error_size)) {
+        w->device_faulted = true;
+        return false;
+    }
 
     /* 1. Restore compressed KV & indexer keys [0..n_rows). */
     for (uint32_t k = 0u; k < DS41_KV_SOURCE_COUNT; ++k) {
         if (snap->comp_kv_bytes[k] > 0u &&
             hipMemcpyAsync(w->comp_kv[k], snap->comp_kv[k], snap->comp_kv_bytes[k],
                            hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             set_err(error, error_size, "restore_snapshot comp_kv[%u] H2D failed", k);
             return false;
         }
         if (snap->idx_k_bytes[k] > 0u &&
             hipMemcpyAsync(w->idx_k[k], snap->idx_k[k], snap->idx_k_bytes[k],
                            hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             set_err(error, error_size, "restore_snapshot idx_k[%u] H2D failed", k);
             return false;
         }
@@ -4352,11 +4435,13 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
             const uint16_t *src = snap->raw_kv_layers + (size_t)l * layer_elems;
             if (hipMemcpyAsync(w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM, src,
                                (size_t)first * row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                w->device_faulted = true;
                 set_err(error, error_size, "restore_snapshot raw_kv[%u] part1 H2D failed", l);
                 return false;
             }
             if (second > 0u && hipMemcpyAsync(w->raw_kv_ring[l], src + (size_t)first * DS41_ATTN_HEAD_DIM,
                                               (size_t)second * row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                w->device_faulted = true;
                 set_err(error, error_size, "restore_snapshot raw_kv[%u] part2 H2D failed", l);
                 return false;
             }
@@ -4368,6 +4453,7 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
     for (uint32_t c = 0u; c < 3u; ++c) {
         if (hipMemcpyAsync(w->carry_kv[c], snap->carry_kv[c], carry_b, hipMemcpyHostToDevice, w->stream) != hipSuccess ||
             hipMemcpyAsync(w->carry_score[c], snap->carry_score[c], carry_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             set_err(error, error_size, "restore_snapshot carry[%u] H2D failed", c);
             return false;
         }
@@ -4388,12 +4474,14 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
         if (hipMemcpyAsync(w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
                            snap->dspark_hist,
                            (size_t)first * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             set_err(error, error_size, "restore_snapshot dspark_hist part1 H2D failed");
             return false;
         }
         if (second > 0u && hipMemcpyAsync(w->dspark_hist_d,
                                           snap->dspark_hist + (size_t)first * DS41_DSPARK_FEAT_DIM,
                                           (size_t)second * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            w->device_faulted = true;
             set_err(error, error_size, "restore_snapshot dspark_hist part2 H2D failed");
             return false;
         }
@@ -4402,6 +4490,7 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
     }
 
     if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        w->device_faulted = true;
         set_err(error, error_size, "restore_snapshot stream sync failed");
         return false;
     }
