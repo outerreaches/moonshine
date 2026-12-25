@@ -217,6 +217,7 @@ struct Ds41PendingReq {
     std::vector<uint32_t>              decode_cached_ids;
     ds41_dspark_snapshot              *decode_dspark_snap = NULL;
     ds41_boundary_checkpoint          *decode_boundary_ckpt = NULL;
+    bool                               decode_ckpt_clone_failed = false;
 
     struct timespec                    t_admit{};
     struct timespec                    t_last_ka{};
@@ -1124,6 +1125,7 @@ void park_active_slot(ServerState *st)
         ds41_worker_clear_boundary_checkpoint(st->worker);
     }
     st->borrowed_live_prefix = false;
+    st->live_ckpt_clone_failed = false;
     st->active_decode_comp_id[0] = '\0';
     if (st->active_slot < 0 || (size_t)st->active_slot >= st->kv_slots.size()) {
         st->active_slot = -1;
@@ -1302,7 +1304,7 @@ bool can_clone_live_boundary_ckpt(const ServerState *st)
     if (!st || st->kv_park_over_budget || st->live_ckpt_clone_failed) return false;
     if (!ds41_worker_has_boundary_checkpoint(st->worker, NULL)) return false;
     ds41_memory_stats ms{};
-    if (ds41_worker_get_memory_stats(&ms) && ms.mem_available_bytes > 0u &&
+    if (!ds41_worker_get_memory_stats(&ms) ||
         ms.mem_available_bytes < kLiveCkptCloneMinAvailBytes) {
         return false;
     }
@@ -1949,6 +1951,7 @@ void quarantine_and_drain_all(ServerState *st, Ds41PendingReq *failed_cur,
     st->cached_seq_valid = false;
     st->cached_seq_ids.clear();
     st->borrowed_live_prefix = false;
+    st->live_ckpt_clone_failed = false;
     st->active_decode_comp_id[0] = '\0';
     for (auto &sl : st->kv_slots) clear_session_slot(sl);
 
@@ -2182,7 +2185,17 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
     }
 
     if (!r->greedy && st->sample_logits_buf.size() < (size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE) {
-        st->sample_logits_buf.resize((size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE);
+        try {
+            st->sample_logits_buf.resize((size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE);
+        } catch (const std::bad_alloc &) {
+            if (r->sse_started) {
+                send_sse_error_and_done(r->fd, "server_error", "oom", "out of memory allocating sampling buffer");
+            } else {
+                send_http_error(r->fd, 500, "Internal Server Error", "server_error", "oom",
+                                "out of memory allocating sampling buffer");
+            }
+            return DS41_RUN_FINISHED;
+        }
     }
 
     uint64_t slot_sw_inc = 0u;
@@ -2223,6 +2236,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
             st->cached_seq_ids = std::move(r->decode_cached_ids);
             st->cached_seq_valid = r->decode_claim_kv_slot && !st->cached_seq_ids.empty();
             st->borrowed_live_prefix = false;
+            st->live_ckpt_clone_failed = r->decode_ckpt_clone_failed;
             snprintf(st->active_decode_comp_id, sizeof(st->active_decode_comp_id), "%s", r->comp_id);
             st->active_slot = -1;
             r->state = DS41_REQ_ACTIVE;
@@ -2232,6 +2246,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
             st->cached_seq_ids.clear();
             st->cached_seq_valid = false;
             st->borrowed_live_prefix = false;
+            st->live_ckpt_clone_failed = false;
             st->active_decode_comp_id[0] = '\0';
             st->active_slot = -1;
             if (dev_fault || is_backend_device_faulted(st)) {
@@ -2554,6 +2569,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 r->decode_claim_kv_slot = false;
             }
             st->borrowed_live_prefix = false;
+            st->live_ckpt_clone_failed = r->decode_ckpt_clone_failed;
             snprintf(st->active_decode_comp_id, sizeof(st->active_decode_comp_id), "%s", r->comp_id);
             const uint32_t wmma_even = ds41_worker_wmma_prefix_len(st->worker) & ~1u;
             if (r->decode_claim_kv_slot && wmma_even >= 64u) {
@@ -2788,6 +2804,14 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
             ? kDecodePreemptFirstSliceTokens : kDecodePreemptSliceTokens;
         const uint32_t rem_gen_now = (em.gen_ids.size() < r->max_gen)
             ? (r->max_gen - (uint32_t)em.gen_ids.size()) : 0u;
+        /* Once a capped writer completes a protected full RR turn while another paused decode peer
+         * is waiting, reopen interruptions so neither the peer nor waiting lookups are locked out
+         * for the writer's entire remaining reply (single-writer lifetime cap stays unchanged). */
+        if (r->waiting_interruptions >= kMaxDecodePreemptionsPerReq &&
+            slice_toks >= decode_rr_slice_tokens_for_pos(ds41_worker_seq_pos(st->worker)) &&
+            has_decode_preempted_peer(st)) {
+            r->waiting_interruptions = 0u;
+        }
         const bool can_yield_now = !em.stopped && rem_gen_now >= kDecodePreemptMinRemaining &&
             st->cfg.preempt_enabled && !st->kv_disk_degraded && !st->kv_park_over_budget &&
             r->waiting_interruptions < kMaxDecodePreemptionsPerReq;
@@ -2862,10 +2886,12 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                     if (live_ck != NULL) {
                         ds41_worker_attach_boundary_checkpoint(st->worker, live_ck);
                     } else {
-                        st->live_ckpt_clone_failed = true;
-                        fprintf(stderr, "[WARN] boundary_ckpt clone for live-yield failed (OOM); disabling live ckpt clone until current decode finishes\n");
+                        r->decode_ckpt_clone_failed = true;
+                        fprintf(stderr, "[WARN] boundary_ckpt clone for live-yield failed (OOM); disabling live ckpt clone for %s\n",
+                                r->comp_id);
                     }
                 }
+                st->live_ckpt_clone_failed = false;
                 st->borrowed_live_prefix = can_borrow;
                 if (!st->borrowed_live_prefix) {
                     st->cached_seq_valid = false;
@@ -3500,6 +3526,20 @@ int main(int argc, char **argv)
         return 1;
     }
     g_listen_fd = lfd;
+
+    try {
+        st.sample_logits_buf.resize((size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE);
+    } catch (const std::bad_alloc &) {
+        fprintf(stderr, "[ERROR] failed to pre-allocate sampling logits buffer (%zu bytes)\n",
+                (size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE * sizeof(float));
+        close(lfd);
+        ds41_vision_destroy(st.vision);
+        ds41_dspark_destroy(st.dspark);
+        ds41_worker_destroy(st.worker);
+        ds41_tokenizer_destroy(st.tok);
+        server_state_cleanup_slots_and_queues(&st);
+        return 1;
+    }
 
     pthread_mutex_lock(&st.mu);
     st.ready = true;

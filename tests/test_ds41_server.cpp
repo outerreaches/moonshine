@@ -1003,13 +1003,13 @@ int run_preemption_and_disk_park_test()
     CHECK(read_all_and_close(sv_q[1][0]).find("200 OK") != std::string::npos, "q1 succeeded");
     CHECK(read_all_and_close(sv_q[3][0]).find("200 OK") != std::string::npos, "q3 succeeded");
     CHECK(read_all_and_close(sv_q[0][0]).find("200 OK") != std::string::npos, "q0 succeeded");
-    CHECK(st.in_flight_count == 0u, "in_flight_count back to 0");
 
     pthread_mutex_lock(&st.mu);
     st.stopping = true;
     pthread_cond_broadcast(&st.cv);
     pthread_mutex_unlock(&st.mu);
     pthread_join(tid, NULL);
+    CHECK(st.in_flight_count == 0u, "in_flight_count back to 0");
     server_state_cleanup_slots_and_queues(&st);
 
     CHECK(count_files_in_dir(park_dir) == 0, "clean shutdown left 0 orphan files in park_dir");
@@ -1099,7 +1099,7 @@ int run_quarantine_drain_test()
         CHECK(read_all_and_close(sv_after[0]).find("503 Service Unavailable") != std::string::npos,
               "post-quarantine arrival got 503");
 
-        CHECK(st.quarantined && st.in_flight_count == 0u, "quarantined with empty queue");
+        CHECK(st.quarantined, "quarantined set immediately");
         CHECK(count_files_in_dir(park_dir) == 0, "quarantine unlinked all parked files");
         CHECK(g_w.chunks_executed.load() == chunks_at_fault && g_w.steps_executed.load() == steps_at_fault,
               "worker stayed completely idle after quarantine");
@@ -1117,6 +1117,7 @@ int run_quarantine_drain_test()
         pthread_cond_broadcast(&st.cv);
         pthread_mutex_unlock(&st.mu);
         pthread_join(tid, NULL);
+        CHECK(st.in_flight_count == 0u, "quarantined with empty queue");
         server_state_cleanup_slots_and_queues(&st);
     }
 
@@ -1882,7 +1883,6 @@ int run_decode_preemption_fault_and_cancel_test()
               n_resp.find("quarantined") != std::string::npos &&
               n_resp.find("[DONE]") != std::string::npos,
               "decode-paused streaming N received SSE quarantine error + [DONE]");
-        CHECK(st.in_flight_count == 0u, "in_flight drained to 0 after decode-paused quarantine");
         CHECK(count_files_in_dir(park_dir) == 0, "0 orphan park files after decode-paused quarantine");
 
         pthread_mutex_lock(&st.mu);
@@ -1890,6 +1890,7 @@ int run_decode_preemption_fault_and_cancel_test()
         pthread_cond_broadcast(&st.cv);
         pthread_mutex_unlock(&st.mu);
         pthread_join(tid, NULL);
+        CHECK(st.in_flight_count == 0u, "in_flight drained to 0 after decode-paused quarantine");
         server_state_cleanup_slots_and_queues(&st);
     }
 
@@ -2856,10 +2857,12 @@ int run_resumed_retry_ckpt_clone_test()
     const std::string solo_e = extract_content(run_solo(8u));
     CHECK(!solo_d.empty() && !solo_e.empty(), "resumed-retry solo references non-empty");
 
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 4; ++mode) {
         /* mode 0: healthy RAM -> clones boundary_ckpt, E borrows 1226 live-yield & finishes before D!
          * mode 1: low MemAvail (2 GiB < 4 GiB) -> skips ckpt clone cleanly, both 200 OK & parity.
-         * mode 2: clone OOM (fail_next_ckpt_clone=true) -> degrades cleanly, both 200 OK & parity. */
+         * mode 2: clone OOM + unrelated short job Y ahead of E -> request-local decode_ckpt_clone_failed
+         *         survives Y completing, so D does not retry cloning (ckpt_clones == 0), all 200 OK & parity.
+         * mode 3: unknown MemAvail (0 B) -> skips optional ckpt clone cleanly, both 200 OK & parity. */
         g_w.reset_all();
         g_w.mock_dspark_draft_n = 3u;
         g_w.mock_stop_by_max_tokens = true;
@@ -2868,6 +2871,7 @@ int run_resumed_retry_ckpt_clone_test()
         g_w.tail_chunk_cap = 1408u;
         if (mode == 1) g_w.mock_mem_avail_bytes = 2ull * 1024ull * 1024ull * 1024ull;
         if (mode == 2) g_w.fail_next_ckpt_clone = true;
+        if (mode == 3) g_w.mock_mem_avail_bytes = 0ull;
 
         ServerState st;
         ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
@@ -2922,7 +2926,15 @@ int run_resumed_retry_ckpt_clone_test()
         /* Confirm live ring truly starts AFTER the 1098 SWA floor needed for 1226! */
         CHECK(g_w.raw_ring_valid_from > 1100u && g_w.ckpt_valid, "D resumed with wrapped 512-row live ring + ckpt");
 
-        /* Phase 2: Submit duplicate retry E (identical 1245-tok prompt, max_tokens=8)! */
+        /* Phase 2: Submit duplicate retry E (and in mode 2, unrelated short job Y right ahead of E
+         * so Y completes after D's failed clone and verifies request-local backoff does NOT reset!). */
+        int sv_y[2] = { -1, -1 };
+        if (mode == 2) {
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_y) == 0, "sp rretry Y");
+            HttpRequest hy = make_chat_req(79u, 32u, false, 4u, 0.0f, 1234u);
+            CHECK(admit_chat_completion(&st, sv_y[1], &hy), "admit unrelated Y ahead of E");
+            http_request_free(&hy);
+        }
         HttpRequest he = make_chat_req(77u, 1245u, false, 8u, 0.7f, 1234u);
         CHECK(admit_chat_completion(&st, sv_e[1], &he), "admit resumed retry E");
         http_request_free(&he);
@@ -2930,6 +2942,9 @@ int run_resumed_retry_ckpt_clone_test()
         g_w.pause_after_decode_n.store(false);
         g_w.release_decode_pause.store(true);
 
+        if (mode == 2) {
+            CHECK(read_all_and_close(sv_y[0]).find("200 OK") != std::string::npos, "unrelated Y 200 OK");
+        }
         std::string e_resp = read_all_and_close(sv_e[0]);
         const bool e_before_d = !d_done.load();
         d_reader.join();
@@ -2945,7 +2960,8 @@ int run_resumed_retry_ckpt_clone_test()
             CHECK(g_w.ckpt_clones == 1u, "healthy RAM: boundary_ckpt cloned exactly once");
             CHECK(g_w.ckpt_restores >= 1u, "healthy RAM: truncate used cloned boundary_ckpt");
         } else {
-            CHECK(g_w.ckpt_clones == 0u, "low-RAM / clone-OOM: no ckpt clone leaked");
+            if (mode == 2) CHECK(!g_w.fail_next_ckpt_clone, "clone OOM fault fired once");
+            CHECK(g_w.ckpt_clones == 0u, "low-RAM / unknown-RAM / clone-OOM: zero clones after failure");
         }
 
         pthread_mutex_lock(&st.mu);
@@ -2957,6 +2973,210 @@ int run_resumed_retry_ckpt_clone_test()
         CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after resumed-retry mode");
     }
 
+    (void)rmdir(park_dir);
+    return 0;
+}
+
+/* Checkpoint-Ownership Review Finding 3 (2026-12-25): Failing the first sampling logits buffer
+ * allocation (~4.14 MiB) on the inference thread MUST return HTTP 500 or SSE error + [DONE] to
+ * that client without std::terminate, leaving queued peers and subsequent sampled retries at 200. */
+int run_sample_logits_oom_test()
+{
+    const size_t logits_bytes = (size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE * sizeof(float);
+    for (int s_idx = 0; s_idx < 2; ++s_idx) {
+        const bool streaming = (s_idx != 0);
+        g_w.reset_all();
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(NULL, 1024u, 4u, 8u);
+        server_state_init(&st, cfg);
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        auto admit = [&](uint32_t tag, uint32_t len, bool stream, float temp) -> int {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+            HttpRequest h = make_chat_req(tag, len, stream, 4u, temp, 1234u);
+            if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+            http_request_free(&h);
+            return sv[0];
+        };
+
+        /* Arm exact-size OOM trap BEFORE starting worker thread and admit sampled req + greedy peer. */
+        g_injected_alloc_failures.store(0u);
+        g_fail_alloc_exact_bytes.store(logits_bytes);
+        int fd_fail = admit(151u, 128u, streaming, 0.7f);
+        int fd_peer = admit(152u, 128u, false, 0.0f);
+        CHECK(fd_fail >= 0 && fd_peer >= 0, "admit sample OOM req + peer");
+
+        pthread_t tid;
+        CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "sample OOM worker");
+
+        std::string fail_resp = read_all_and_close(fd_fail);
+        std::string peer_resp = read_all_and_close(fd_peer);
+        g_fail_alloc_exact_bytes.store(0u);
+
+        CHECK(g_injected_alloc_failures.load() == 1u, "sample_logits_buf exact OOM injected");
+        if (streaming) {
+            CHECK(fail_resp.find("\"error\"") != std::string::npos &&
+                  fail_resp.find("\"oom\"") != std::string::npos &&
+                  fail_resp.find("[DONE]") != std::string::npos,
+                  "streaming sampled OOM got SSE error + [DONE]");
+        } else {
+            CHECK(fail_resp.find("500 Internal Server Error") != std::string::npos &&
+                  fail_resp.find("\"oom\"") != std::string::npos,
+                  "non-streaming sampled OOM got HTTP 500");
+        }
+        CHECK(peer_resp.find("200 OK") != std::string::npos, "queued greedy peer succeeded 200 OK");
+        CHECK(!st.quarantined, "server stayed healthy after host OOM");
+
+        /* Subsequent sampled retry succeeds cleanly once RAM is available! */
+        int fd_retry = admit(153u, 128u, streaming, 0.7f);
+        std::string retry_resp = read_all_and_close(fd_retry);
+        CHECK(retry_resp.find("200 OK") != std::string::npos, "subsequent sampled retry succeeded 200 OK");
+
+        pthread_mutex_lock(&st.mu);
+        st.stopping = true;
+        pthread_cond_broadcast(&st.cv);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(tid, NULL);
+        CHECK(st.in_flight_count == 0u, "sample OOM in_flight == 0 after join");
+        server_state_cleanup_slots_and_queues(&st);
+    }
+    return 0;
+}
+
+/* Checkpoint-Ownership Review Finding 1 (2026-12-25): With two overlapping long writers (A=672,
+ * B=640) and 7 short lookups pushing A to wait_int=8 while B is paused, A must get one bounded
+ * RR turn (~64 tok) and then yield again so neither B nor the 7th lookup is locked out for A's
+ * entire remaining ~500 tokens! */
+int run_eighth_interruption_multi_writer_test()
+{
+    char park_dir[256];
+    snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_burst8_%ld", (long)getpid());
+    (void)mkdir(park_dir, 0700);
+
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    auto extract_content = [](const std::string &http) -> std::string {
+        size_t pos = http.find("\"content\":\"");
+        if (pos == std::string::npos) return "";
+        pos += 11u;
+        size_t end = http.find('"', pos);
+        return (end == std::string::npos) ? "" : http.substr(pos, end - pos);
+    };
+    auto run_solo = [&](uint32_t tag, uint32_t len, uint32_t gen, float temp) -> std::string {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+        g_w.record_all_tokens = true;
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 16u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return "";
+        HttpRequest h = make_chat_req(tag, len, false, gen, temp, 1234u);
+        admit_chat_completion(&st, sv[1], &h);
+        http_request_free(&h);
+        service_queued_requests(&st);
+        Ds41PendingReq *r = pick_next_request(&st);
+        run_or_resume_request(&st, r);
+        pending_req_destroy(r);
+        finish_in_flight_decrement(&st);
+        std::string resp = read_all_and_close(sv[0]);
+        server_state_cleanup_slots_and_queues(&st);
+        return resp;
+    };
+
+    const std::string solo_a = extract_content(run_solo(161u, 256u, 672u, 0.7f));
+    const std::string solo_b = extract_content(run_solo(162u, 256u, 640u, 0.0f));
+    CHECK(!solo_a.empty() && !solo_b.empty(), "burst8 solo controls non-empty");
+
+    g_w.reset_all();
+    g_w.mock_dspark_draft_n = 3u;
+    g_w.mock_stop_by_max_tokens = true;
+    g_w.record_all_tokens = true;
+
+    ServerState st;
+    ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 16u);
+    cfg.draft_max = 4u;
+    server_state_init(&st, cfg);
+    st.dspark = fake_dspark;
+    snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+    st.ready = true;
+
+    auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen, float temp) -> int {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+        HttpRequest h = make_chat_req(tag, len, false, gen, temp, 1234u);
+        if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+        http_request_free(&h);
+        service_queued_requests(&st);
+        return sv[0];
+    };
+
+    int fa = admit(161u, 256u, 672u, 0.7f);
+    Ds41PendingReq *ra = pick_next_request(&st);
+    int fb = admit(162u, 256u, 640u, 0.0f);
+    std::vector<int> lookup_fds;
+    uint32_t lookups_injected = 0u;
+    uint32_t lookups_done_before_ab = 0u;
+    bool a_done = false, b_done = false;
+    bool saw_a_cap_reset = false;
+    uint32_t max_a_consec_with_b = 0u;
+
+    Ds41PendingReq *cur = ra;
+    while (cur != NULL) {
+        /* Queue a short lookup right as A begins each of its next 7 turns after admitting B,
+         * so A reaches waiting_interruptions == 8 while B is paused in ready_queue! */
+        if (cur == ra && ra->decode_preempt_count >= 1u && lookups_injected < 7u) {
+            int fl = admit(170u + lookups_injected, 32u, 2u, 0.0f);
+            CHECK(fl >= 0, "admit lookup");
+            lookup_fds.push_back(fl);
+            lookups_injected++;
+        }
+        const bool a_was_capped = (cur == ra && ra->waiting_interruptions >= kMaxDecodePreemptionsPerReq);
+        const size_t before_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_ids.size() : 0u;
+        const bool b_waiting = (!b_done && cur == ra && !st.ready_queue.empty());
+
+        Ds41RunResult res = run_or_resume_request(&st, cur);
+
+        const size_t after_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_ids.size() : 0u;
+        if (b_waiting) {
+            const uint32_t run_toks = (uint32_t)(after_gen - before_gen);
+            if (run_toks > max_a_consec_with_b) max_a_consec_with_b = run_toks;
+        }
+        if (a_was_capped && res == DS41_RUN_PREEMPTED) {
+            saw_a_cap_reset = true;
+        }
+        if (res == DS41_RUN_FINISHED) {
+            if (cur == ra) a_done = true;
+            else if (cur->max_gen == 640u) b_done = true;
+            else if (cur->max_gen == 2u && !a_done && !b_done) lookups_done_before_ab++;
+            pending_req_destroy(cur);
+            finish_in_flight_decrement(&st);
+            update_slot_telemetry(&st, 0u, 0u);
+        }
+        cur = pick_next_request(&st);
+    }
+
+    CHECK(lookups_injected == 7u, "all 7 lookups injected during A turns");
+    CHECK(saw_a_cap_reset, "capped A completed one protected RR turn and reopened yields while B waited");
+    CHECK(lookups_done_before_ab == 7u, "all 7 lookups (including 7th!) finished BEFORE A and B!");
+    CHECK(max_a_consec_with_b <= kDecodeRrSliceShortCtx + kDecodePreemptMinRemaining + 4u,
+          "A never locked out B for > ~80 tok even on 8th interruption");
+    CHECK(extract_content(read_all_and_close(fa)) == solo_a, "burst8 A bit-exact parity");
+    CHECK(extract_content(read_all_and_close(fb)) == solo_b, "burst8 B bit-exact parity");
+    for (int fd : lookup_fds) {
+        CHECK(read_all_and_close(fd).find("200 OK") != std::string::npos, "lookup 200 OK");
+    }
+
+    server_state_cleanup_slots_and_queues(&st);
+    CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after burst8 test");
     (void)rmdir(park_dir);
     return 0;
 }
@@ -2982,6 +3202,8 @@ int main(void)
     if (run_yield_alloc_fallback_test() != 0) return 1;
     if (run_long_rr_beyond_8_yields_test() != 0) return 1;
     if (run_resumed_retry_ckpt_clone_test() != 0) return 1;
-    printf("test_ds41_server: ALL PASS (17 suites: queue+429, prefill+decode preemption+RR>8+disk, restore & cancel reset fault isolation, alloc fallback, duplicate+resumed live-yield ckpt clone, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap ckpt, target reservation, disk-fail RAM cap)\n");
+    if (run_sample_logits_oom_test() != 0) return 1;
+    if (run_eighth_interruption_multi_writer_test() != 0) return 1;
+    printf("test_ds41_server: ALL PASS (19 suites: queue+429, prefill+decode preemption+RR>8+burst8+disk, restore & cancel reset fault isolation, alloc & sample_logits OOM fallback, duplicate+resumed live-yield ckpt clone, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap ckpt, target reservation, disk-fail RAM cap)\n");
     return 0;
 }

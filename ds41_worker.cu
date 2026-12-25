@@ -4079,9 +4079,7 @@ extern "C" ds41_boundary_checkpoint *ds41_boundary_checkpoint_clone(const ds41_b
 {
     if (!ckpt || !ckpt->ck.valid) return nullptr;
     try {
-        ds41_boundary_checkpoint *copy = new ds41_boundary_checkpoint();
-        copy->ck = ckpt->ck;
-        return copy;
+        return new ds41_boundary_checkpoint(*ckpt);
     } catch (const std::bad_alloc &) {
         return nullptr;
     }
