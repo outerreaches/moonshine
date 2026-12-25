@@ -131,6 +131,7 @@ typedef struct {
     uint64_t       admit_seq;
     nc5f_req_state state;
     uint32_t       prompt_len;
+    uint32_t       admit_pages; /* Required physical pages (default ceil(prompt_len/256), updated by worker estimate) */
     uint32_t       done_tokens;
     uint32_t       slot_id;
     bool           has_slot;
@@ -187,6 +188,7 @@ void nc5f_scheduler_pick_next(nc5f_scheduler    *sched,
 
 bool nc5f_scheduler_on_started(nc5f_scheduler *sched, uint64_t req_id, uint32_t slot_id, uint32_t reused_len);
 bool nc5f_scheduler_update_prompt_len(nc5f_scheduler *sched, uint64_t req_id, uint32_t prompt_len);
+bool nc5f_scheduler_set_admit_pages(nc5f_scheduler *sched, uint64_t req_id, uint32_t admit_pages);
 bool nc5f_scheduler_on_prefill_progress(nc5f_scheduler *sched, uint64_t req_id, uint32_t done_tokens);
 bool nc5f_scheduler_on_prefill_done(nc5f_scheduler *sched, uint64_t req_id);
 bool nc5f_scheduler_on_finish(nc5f_scheduler *sched, uint64_t req_id, bool cancelled);

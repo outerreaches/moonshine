@@ -382,6 +382,52 @@ int main(void)
         }
     }
 
+    /* 8. Per-waiter worker admission page estimate (active-prefix CoW fork vs unrelated defer) */
+    {
+        nc5f_scheduler_config cfg;
+        nc5f_scheduler_config_init(&cfg);
+        cfg.max_batch = 2u;
+        cfg.decode_per_prefill_chunk = 4u;
+
+        nc5f_scheduler sched;
+        nc5f_scheduler_init(&sched, &cfg);
+
+        /* Active slot 0 decodes 8,192 tokens (32/64 pages used -> 32 reclaimable pages, 1 slot free). */
+        CHECK(nc5f_scheduler_admit(&sched, 1u, 8192u, false) == NC5F_ADMIT_OK, "admit active 1");
+        nc5f_sched_action act;
+        nc5f_scheduler_pick_next(&sched, 2u, 64u, &act);
+        CHECK(nc5f_scheduler_on_started(&sched, 1u, 0u, 0u), "active 1 started");
+        CHECK(nc5f_scheduler_on_prefill_done(&sched, 1u), "active 1 decoding");
+
+        /* Unrelated 8,256-tok waiter (33 pages > 32 reclaimable) MUST remain deferred without spinning. */
+        CHECK(nc5f_scheduler_admit(&sched, 2u, 8256u, false) == NC5F_ADMIT_OK, "admit unrelated 2");
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            nc5f_scheduler_pick_next(&sched, 1u, 32u, &act);
+            CHECK(act.kind == NC5F_ACTION_RUN_DECODE, "unrelated 33p waiter stays deferred");
+        }
+
+        /* Matching 8,256-tok continuation shares 32 pages with active slot 0 -> worker estimates 1 page! */
+        CHECK(nc5f_scheduler_admit(&sched, 3u, 8256u, false) == NC5F_ADMIT_OK, "admit forkable 3");
+        CHECK(nc5f_scheduler_set_admit_pages(&sched, 3u, 1u), "set_admit_pages(3, 1)");
+        CHECK(nc5f_scheduler_set_admit_pages(&sched, 2u, UINT32_MAX), "mark unrelated 2 infeasible");
+        uint32_t start_round = 0u;
+        for (uint32_t i = 1u; i <= 12u; ++i) {
+            nc5f_scheduler_pick_next(&sched, 1u, 32u, &act);
+            if (act.kind == NC5F_ACTION_START_WAITING) {
+                CHECK(act.req_id == 3u, "picked forkable waiter 3, not unrelated 2");
+                start_round = i;
+                break;
+            }
+            CHECK(act.kind == NC5F_ACTION_RUN_DECODE, "decode before interleaved start");
+        }
+        CHECK(start_round == 5u, "forkable continuation admitted on round 5 (matching 4:1 cadence)");
+
+        /* Updating prompt_len resets admit_pages to conservative ceil(prompt_len / 256). */
+        CHECK(nc5f_scheduler_update_prompt_len(&sched, 2u, 256u), "update_prompt_len resets admit_pages");
+        CHECK(nc5f_scheduler_on_started(&sched, 3u, 1u, 8192u), "started 3");
+        CHECK(nc5f_scheduler_on_prefill_done(&sched, 3u), "3 decoding");
+    }
+
     printf("test_nc5f_scheduler: OK\n");
     return 0;
 }

@@ -198,6 +198,7 @@ static nc5f_admit_result insert_waiting_entry(nc5f_scheduler *sched,
             r->admit_seq = sched->next_admit_seq++;
             r->state = NC5F_REQ_WAITING;
             r->prompt_len = prompt_len;
+            r->admit_pages = nc5f_kv_pages_for_tokens(prompt_len);
             r->has_vision = has_vision;
             return NC5F_ADMIT_OK;
         }
@@ -279,8 +280,7 @@ static nc5f_sched_req *find_waiting_fifo(nc5f_scheduler *sched,
         nc5f_sched_req *r = &sched->reqs[i];
         if (!r->in_use || r->state != NC5F_REQ_WAITING || r->cancel_requested) continue;
         if (short_only && r->prompt_len > sched->cfg.preempt_max_short_tokens) continue;
-        const uint32_t need_pages = nc5f_kv_pages_for_tokens(r->prompt_len);
-        if (need_pages > reclaimable_pages) continue;
+        if (r->admit_pages > reclaimable_pages) continue;
         if (!best || r->admit_seq < best->admit_seq) best = r;
     }
     return best;
@@ -503,7 +503,16 @@ bool nc5f_scheduler_update_prompt_len(nc5f_scheduler *sched, uint64_t req_id, ui
     nc5f_sched_req *r = find_req(sched, req_id);
     if (!r) return false;
     r->prompt_len = prompt_len;
+    r->admit_pages = nc5f_kv_pages_for_tokens(prompt_len);
     if (r->done_tokens > prompt_len) r->done_tokens = prompt_len;
+    return true;
+}
+
+bool nc5f_scheduler_set_admit_pages(nc5f_scheduler *sched, uint64_t req_id, uint32_t admit_pages)
+{
+    nc5f_sched_req *r = find_req(sched, req_id);
+    if (!r || r->state != NC5F_REQ_WAITING) return false;
+    r->admit_pages = admit_pages;
     return true;
 }
 

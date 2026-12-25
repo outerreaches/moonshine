@@ -1540,10 +1540,12 @@ static void plan_admission_refsim(const nc5f_worker    *w,
                                   const nc5f_slot_info *infos,
                                   uint32_t              need_total_pages,
                                   bool                  allow_prefix_hit,
-                                  nc5f_slot_plan       *out_plan)
+                                  nc5f_slot_plan       *out_plan,
+                                  uint32_t             *out_net_pages_opt = nullptr)
 {
     memset(out_plan, 0, sizeof *out_plan);
     out_plan->status = NC5F_SELECT_DEFER_SLOTS;
+    if (out_net_pages_opt) *out_net_pages_opt = need_total_pages;
     const uint32_t n_slots = w->num_kv_slots;
     if (n_slots == 0u) return;
 
@@ -1643,6 +1645,80 @@ static void plan_admission_refsim(const nc5f_worker    *w,
     out_plan->reset_chosen = reset_chosen;
     out_plan->reused_len = reused_len;
     out_plan->evict_count = evict_n;
+    if (out_net_pages_opt) *out_net_pages_opt = extra_new + need_cow;
+}
+
+/* Shared read-only admission planner used by BOTH nc5f_worker_estimate_admission_mm()
+ * and nc5f_worker_acquire_slot_for_prompt_mm() so scheduler feasibility matches worker
+ * admission identically (active-slot CoW fork, parked prefix reuse, vision span identity,
+ * and partial-page CoW copies). */
+static void compute_admission_plan_mm(const nc5f_worker      *w,
+                                      const uint32_t         *prompt_ids,
+                                      size_t                  n_prompt,
+                                      const nc5f_vision_span *vision_spans_opt,
+                                      size_t                  n_vision_spans,
+                                      bool                    allow_prefix_reuse,
+                                      nc5f_slot_info         *infos_out,
+                                      bool                   *use_snap_out,
+                                      int32_t                *out_active_fork_src,
+                                      uint32_t               *out_active_fork_len,
+                                      nc5f_slot_plan         *out_plan,
+                                      uint32_t               *out_net_pages)
+{
+    *out_active_fork_src = -1;
+    *out_active_fork_len = 0u;
+    const uint32_t need_pages = nc5f_kv_pages_for_tokens(static_cast<uint32_t>(n_prompt));
+    *out_net_pages = need_pages;
+
+    build_slot_infos_mm(w, prompt_ids, n_prompt, vision_spans_opt, n_vision_spans,
+                        allow_prefix_reuse, infos_out, use_snap_out);
+
+    uint32_t best_parked_match = 0u;
+    for (uint32_t i = 0u; i < w->num_kv_slots; ++i) {
+        if (infos_out[i].state == NC5F_SLOT_PARKED && infos_out[i].match_len > best_parked_match) {
+            best_parked_match = infos_out[i].match_len;
+        }
+    }
+
+    int32_t active_fork_src = -1;
+    uint32_t active_fork_len = 0u;
+    if (allow_prefix_reuse) {
+        for (uint32_t i = 0u; i < w->num_kv_slots; ++i) {
+            const SessionSlot &sl = w->slots[i];
+            if (sl.state != NC5F_SLOT_ACTIVE) continue;
+            if (!sl.prefix_snap_valid || sl.prefix_snap_blob == nullptr || sl.prefix_snap_tokens.empty()) continue;
+            const uint32_t slen = static_cast<uint32_t>(sl.prefix_snap_tokens.size());
+            if (slen <= best_parked_match || slen <= active_fork_len || slen >= n_prompt) continue;
+            const uint32_t cur_seq = (i == w->active_slot_id) ? w->seq_pos : sl.seq_pos;
+            const uint32_t cur_mtp = (i == w->active_slot_id) ? w->mtp.kv_pos : sl.mtp_kv_pos;
+            if (cur_seq < slen || (w->mtp.loaded && cur_mtp < slen)) continue;
+            if (sl.pages_held < nc5f_kv_pages_for_tokens(slen)) continue;
+            if (memcmp(sl.prefix_snap_tokens.data(), prompt_ids, static_cast<size_t>(slen) * sizeof(uint32_t)) == 0 &&
+                vision_spans_match_prefix(sl.prefix_snap_vision_spans, slen, vision_spans_opt, n_vision_spans)) {
+                active_fork_src = static_cast<int32_t>(i);
+                active_fork_len = slen;
+            }
+        }
+    }
+
+    if (active_fork_src >= 0) {
+        const uint32_t shared_full = active_fork_len >> NC5F_KV_PAGE_SHIFT;
+        const uint32_t fork_need_new = (need_pages > shared_full) ? (need_pages - shared_full) : 0u;
+        nc5f_slot_plan fplan{};
+        uint32_t fnet = fork_need_new;
+        plan_admission_refsim(w, infos_out, fork_need_new, false, &fplan, &fnet);
+        if (fplan.status == NC5F_SELECT_OK) {
+            *out_active_fork_src = active_fork_src;
+            *out_active_fork_len = active_fork_len;
+            *out_plan = fplan;
+            *out_net_pages = fnet;
+            return;
+        }
+    }
+
+    uint32_t pnet = need_pages;
+    plan_admission_refsim(w, infos_out, need_pages, true, out_plan, &pnet);
+    *out_net_pages = (out_plan->status == NC5F_SELECT_OK) ? pnet : need_pages;
 }
 
 extern "C" uint64_t nc5f_worker_vm_swap_kib(void) { return read_proc_status_kib("VmSwap:"); }
@@ -5750,128 +5826,96 @@ extern "C" bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker            *w
     sync_active_slot_meta(w);
     nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
     bool use_snap[NC5F_SCHED_MAX_SLOTS]{};
-    build_slot_infos_mm(w, prompt_ids, n_prompt, vision_spans_opt, n_vision_spans,
-                        allow_prefix_reuse, infos, use_snap);
-
-    /* Find best PARKED match length, and check if an ACTIVE slot has a longer immutable
-     * prompt-boundary checkpoint suitable for zero-copy CoW KV page fork! */
-    uint32_t best_parked_match = 0u;
-    for (uint32_t i = 0u; i < w->num_kv_slots; ++i) {
-        if (infos[i].state == NC5F_SLOT_PARKED && infos[i].match_len > best_parked_match) {
-            best_parked_match = infos[i].match_len;
-        }
-    }
-
     int32_t active_fork_src = -1;
     uint32_t active_fork_len = 0u;
-    if (allow_prefix_reuse) {
-        for (uint32_t i = 0u; i < w->num_kv_slots; ++i) {
-            const SessionSlot &sl = w->slots[i];
-            if (sl.state != NC5F_SLOT_ACTIVE) continue;
-            if (!sl.prefix_snap_valid || sl.prefix_snap_blob == nullptr || sl.prefix_snap_tokens.empty()) continue;
-            const uint32_t slen = static_cast<uint32_t>(sl.prefix_snap_tokens.size());
-            if (slen <= best_parked_match || slen <= active_fork_len || slen >= n_prompt) continue;
-            const uint32_t cur_seq = (i == w->active_slot_id) ? w->seq_pos : sl.seq_pos;
-            const uint32_t cur_mtp = (i == w->active_slot_id) ? w->mtp.kv_pos : sl.mtp_kv_pos;
-            if (cur_seq < slen || (w->mtp.loaded && cur_mtp < slen)) continue;
-            if (sl.pages_held < nc5f_kv_pages_for_tokens(slen)) continue;
-            if (memcmp(sl.prefix_snap_tokens.data(), prompt_ids, static_cast<size_t>(slen) * sizeof(uint32_t)) == 0 &&
-                vision_spans_match_prefix(sl.prefix_snap_vision_spans, slen, vision_spans_opt, n_vision_spans)) {
-                active_fork_src = static_cast<int32_t>(i);
-                active_fork_len = slen;
-            }
-        }
-    }
+    nc5f_slot_plan plan{};
+    uint32_t net_pages = 0u;
+    compute_admission_plan_mm(w, prompt_ids, n_prompt, vision_spans_opt, n_vision_spans,
+                              allow_prefix_reuse, infos, use_snap,
+                              &active_fork_src, &active_fork_len, &plan, &net_pages);
 
     const uint32_t need_pages = nc5f_kv_pages_for_tokens(static_cast<uint32_t>(n_prompt));
 
     /* Active-slot CoW fork path: shares full 256-token KV pages (0 duplicate pages) + restores GDP snapshot! */
-    if (active_fork_src >= 0) {
+    if (active_fork_src >= 0 && plan.status == NC5F_SELECT_OK) {
         const uint32_t shared_full = active_fork_len >> NC5F_KV_PAGE_SHIFT;
-        const uint32_t fork_need_new = (need_pages > shared_full) ? (need_pages - shared_full) : 0u;
-        nc5f_slot_plan fplan{};
-        plan_admission_refsim(w, infos, fork_need_new, false, &fplan);
-        if (fplan.status == NC5F_SELECT_OK) {
-            for (uint32_t i = 0u; i < fplan.evict_count; ++i) {
-                const uint32_t vid = fplan.evict_slots[i];
-                if (vid == w->active_slot_id) {
-                    w->seq_pos = 0u;
-                    w->mtp.kv_pos = 0u;
-                    w->last_batch_B = 0u;
-                }
-                clear_session_slot_meta(w, vid, true);
-                w->slot_evictions++;
+        const nc5f_slot_plan &fplan = plan;
+        for (uint32_t i = 0u; i < fplan.evict_count; ++i) {
+            const uint32_t vid = fplan.evict_slots[i];
+            if (vid == w->active_slot_id) {
+                w->seq_pos = 0u;
+                w->mtp.kv_pos = 0u;
+                w->last_batch_B = 0u;
             }
-            const uint32_t sid = fplan.chosen_slot;
-            if (fplan.reset_chosen) w->slot_evictions++;
-            clear_session_slot_meta(w, sid, fplan.reset_chosen);
-
-            const SessionSlot &src = w->slots[static_cast<uint32_t>(active_fork_src)];
-            SessionSlot &dst = w->slots[sid];
-            if (shared_full > 0u) {
-                if (!nc5f_kv_pool_fork_cow(&w->kv_pool, dst.block_table_h.data(), w->kv_pool_pages,
-                                           &dst.pages_held, src.block_table_h.data(), shared_full)) {
-                    set_err(error, error_size, "active-slot CoW fork failed (shared_full=%u)", shared_full);
-                    return false;
-                }
-            }
-            if (!nc5f_kv_pool_ensure_pages(&w->kv_pool, dst.block_table_h.data(), w->kv_pool_pages,
-                                           &dst.pages_held, need_pages)) {
-                nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
-                set_err(error, error_size, "active-slot CoW ensure_pages failed (need=%u)", need_pages);
-                return false;
-            }
-            if (hipMemcpyAsync(dst.block_table_d, dst.block_table_h.data(),
-                               static_cast<size_t>(need_pages) * sizeof(int32_t),
-                               hipMemcpyHostToDevice, w->stream) != hipSuccess) {
-                nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
-                set_err(error, error_size, "active-slot CoW block_table H2D failed");
-                return false;
-            }
-            const uint32_t tail = active_fork_len & NC5F_KV_PAGE_MASK;
-            if (tail > 0u) {
-                if (!copy_kv_page_d2d(w, src.block_table_h[shared_full], dst.block_table_h[shared_full],
-                                      tail, error, error_size)) {
-                    nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
-                    return false;
-                }
-            }
-            uint32_t lane = 0u;
-            if (!ensure_slot_in_gdp_lane(w, sid, 0u, LANE_LOAD_UNINIT, &lane, error, error_size)) {
-                nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
-                return false;
-            }
-            bind_active_pointers_to_lane(w, lane);
-            w->active_slot_id = sid;
-            w->last_batch_B = 0u;
-            memset(w->stage_ev_armed, 0, sizeof w->stage_ev_armed);
-            if (!restore_blob_to_gpu_gdp(w, src.prefix_snap_blob, error, error_size)) {
-                nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
-                return false;
-            }
-            w->seq_pos = active_fork_len;
-            w->mtp.kv_pos = active_fork_len;
-            dst.seq_pos = active_fork_len;
-            dst.mtp_kv_pos = active_fork_len;
-            dst.live_tokens = src.prefix_snap_tokens;
-            dst.live_vision_spans = src.prefix_snap_vision_spans;
-            dst.registered_vision_spans = src.prefix_snap_vision_spans;
-            dst.live_has_vision = !dst.live_vision_spans.empty();
-            dst.live_vision_untracked = false;
-            const size_t copy_h = std::min(static_cast<size_t>(shared_full), src.page_hashes.size());
-            dst.page_hashes.assign(src.page_hashes.begin(), src.page_hashes.begin() + copy_h);
-            dst.state = NC5F_SLOT_ACTIVE;
-            dst.last_used_seq = ++w->slot_use_seq;
-            *out_status = NC5F_SELECT_OK;
-            *out_slot_id = sid;
-            *out_reused_len = active_fork_len;
-            return true;
+            clear_session_slot_meta(w, vid, true);
+            w->slot_evictions++;
         }
-        /* If active fork couldn't fit, fall through to normal parked-slot admission. */
+        const uint32_t sid = fplan.chosen_slot;
+        if (fplan.reset_chosen) w->slot_evictions++;
+        clear_session_slot_meta(w, sid, fplan.reset_chosen);
+
+        const SessionSlot &src = w->slots[static_cast<uint32_t>(active_fork_src)];
+        SessionSlot &dst = w->slots[sid];
+        if (shared_full > 0u) {
+            if (!nc5f_kv_pool_fork_cow(&w->kv_pool, dst.block_table_h.data(), w->kv_pool_pages,
+                                       &dst.pages_held, src.block_table_h.data(), shared_full)) {
+                set_err(error, error_size, "active-slot CoW fork failed (shared_full=%u)", shared_full);
+                return false;
+            }
+        }
+        if (!nc5f_kv_pool_ensure_pages(&w->kv_pool, dst.block_table_h.data(), w->kv_pool_pages,
+                                       &dst.pages_held, need_pages)) {
+            nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
+            set_err(error, error_size, "active-slot CoW ensure_pages failed (need=%u)", need_pages);
+            return false;
+        }
+        if (hipMemcpyAsync(dst.block_table_d, dst.block_table_h.data(),
+                           static_cast<size_t>(need_pages) * sizeof(int32_t),
+                           hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
+            set_err(error, error_size, "active-slot CoW block_table H2D failed");
+            return false;
+        }
+        const uint32_t tail = active_fork_len & NC5F_KV_PAGE_MASK;
+        if (tail > 0u) {
+            if (!copy_kv_page_d2d(w, src.block_table_h[shared_full], dst.block_table_h[shared_full],
+                                  tail, error, error_size)) {
+                nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
+                return false;
+            }
+        }
+        uint32_t lane = 0u;
+        if (!ensure_slot_in_gdp_lane(w, sid, 0u, LANE_LOAD_UNINIT, &lane, error, error_size)) {
+            nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
+            return false;
+        }
+        bind_active_pointers_to_lane(w, lane);
+        w->active_slot_id = sid;
+        w->last_batch_B = 0u;
+        memset(w->stage_ev_armed, 0, sizeof w->stage_ev_armed);
+        if (!restore_blob_to_gpu_gdp(w, src.prefix_snap_blob, error, error_size)) {
+            nc5f_kv_pool_release_all(&w->kv_pool, dst.block_table_h.data(), &dst.pages_held);
+            return false;
+        }
+        w->seq_pos = active_fork_len;
+        w->mtp.kv_pos = active_fork_len;
+        dst.seq_pos = active_fork_len;
+        dst.mtp_kv_pos = active_fork_len;
+        dst.live_tokens = src.prefix_snap_tokens;
+        dst.live_vision_spans = src.prefix_snap_vision_spans;
+        dst.registered_vision_spans = src.prefix_snap_vision_spans;
+        dst.live_has_vision = !dst.live_vision_spans.empty();
+        dst.live_vision_untracked = false;
+        const size_t copy_h = std::min(static_cast<size_t>(shared_full), src.page_hashes.size());
+        dst.page_hashes.assign(src.page_hashes.begin(), src.page_hashes.begin() + copy_h);
+        dst.state = NC5F_SLOT_ACTIVE;
+        dst.last_used_seq = ++w->slot_use_seq;
+        *out_status = NC5F_SELECT_OK;
+        *out_slot_id = sid;
+        *out_reused_len = active_fork_len;
+        return true;
     }
 
-    nc5f_slot_plan plan{};
-    plan_admission_refsim(w, infos, need_pages, true, &plan);
     *out_status = plan.status;
     if (plan.status != NC5F_SELECT_OK) {
         return true; /* Clean deferral: caller keeps request waiting. */
@@ -5943,6 +5987,39 @@ extern "C" bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker            *w
     sl.last_used_seq = ++w->slot_use_seq;
     *out_slot_id = sid;
     return true;
+}
+
+extern "C" nc5f_select_status nc5f_worker_estimate_admission_mm(const nc5f_worker      *w,
+                                                                const uint32_t         *prompt_ids,
+                                                                size_t                  n_prompt,
+                                                                const nc5f_vision_span *vision_spans_opt,
+                                                                size_t                  n_vision_spans,
+                                                                bool                    allow_prefix_reuse,
+                                                                uint32_t               *out_est_pages,
+                                                                uint32_t               *out_est_reused_len)
+{
+    const uint32_t full_pages = nc5f_kv_pages_for_tokens(static_cast<uint32_t>(n_prompt));
+    if (out_est_pages) *out_est_pages = full_pages;
+    if (out_est_reused_len) *out_est_reused_len = 0u;
+    if (!w || !prompt_ids || n_prompt == 0u || n_prompt > w->max_context) {
+        return NC5F_SELECT_DEFER_PAGES;
+    }
+    nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
+    bool use_snap[NC5F_SCHED_MAX_SLOTS]{};
+    int32_t active_fork_src = -1;
+    uint32_t active_fork_len = 0u;
+    nc5f_slot_plan plan{};
+    uint32_t net_pages = full_pages;
+    compute_admission_plan_mm(w, prompt_ids, n_prompt, vision_spans_opt, n_vision_spans,
+                              allow_prefix_reuse, infos, use_snap,
+                              &active_fork_src, &active_fork_len, &plan, &net_pages);
+    if (out_est_pages) *out_est_pages = net_pages;
+    if (out_est_reused_len) {
+        if (plan.status == NC5F_SELECT_OK) {
+            *out_est_reused_len = (active_fork_src >= 0) ? active_fork_len : plan.reused_len;
+        }
+    }
+    return plan.status;
 }
 
 extern "C" bool nc5f_worker_acquire_slot_for_prompt(nc5f_worker        *w,

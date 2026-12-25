@@ -1622,6 +1622,25 @@ void *inference_worker_thread(void *arg)
         /* Drain incoming under the SAME lock as pick_next so a newly published request
          * is always present in live_reqs before the scheduler can select it! */
         drain_incoming_locked();
+        /* Refresh exact per-waiter admission page cost (active-slot CoW fork, parked prefix
+         * reuse, vision span identity, and boundary CoW copy) whenever the pool or prefixes
+         * may have changed, while keeping infeasible waiters deferred without spinning. */
+        for (uint32_t qi = 0u; qi < st->sched.cfg.max_queue; ++qi) {
+            const nc5f_sched_req &sr = st->sched.reqs[qi];
+            if (!sr.in_use || sr.state != NC5F_REQ_WAITING || sr.cancel_requested) continue;
+            auto wit = live_reqs.find(sr.req_id);
+            if (wit == live_reqs.end()) continue;
+            const ActiveRequest *wr = wit->second;
+            if (!wr->prompt_rendered || wr->prompt.count == 0u || !wr->prompt.ids) continue;
+            uint32_t est_pages = nc5f_kv_pages_for_tokens((uint32_t)wr->prompt.count);
+            const nc5f_select_status est_st = nc5f_worker_estimate_admission_mm(
+                st->worker, wr->prompt.ids, wr->prompt.count,
+                wr->vision_spans.empty() ? NULL : wr->vision_spans.data(),
+                wr->vision_spans.size(),
+                st->cfg.prefix_reuse, &est_pages, NULL);
+            if (est_st == NC5F_SELECT_DEFER_PAGES) est_pages = UINT32_MAX;
+            (void)nc5f_scheduler_set_admit_pages(&st->sched, sr.req_id, est_pages);
+        }
         is_quarantined = st->quarantined;
         nc5f_scheduler_pick_next(&st->sched, recl_slots, recl_pages, &act);
         if (act.kind == NC5F_ACTION_IDLE && (!is_quarantined || live_reqs.empty()) &&
@@ -2007,37 +2026,53 @@ void *inference_worker_thread(void *arg)
                 uint32_t k = st->cfg.mtp_k;
                 const uint32_t rem_gen = r->max_gen - (uint32_t)r->em.gen_ids.size();
                 const uint32_t rem_ctx = max_ctx - cur_pos - 1u;
-                if (k + 1u > rem_ctx) k = (rem_ctx > 0u) ? (rem_ctx - 1u) : 0u;
-                if (rem_gen == 1u) k = 0u;
+                if (rem_ctx > 0u && k > rem_ctx - 1u) k = rem_ctx - 1u;
+                if (rem_gen > 0u && k > rem_gen - 1u) k = rem_gen - 1u;
 
-                if (k > 0u) {
-                    nc5f_spec_stats sp{};
-                    step_ok = nc5f_worker_speculate_sample_step(st->worker, r->last_tok, k,
-                                                                &r->sparams, &sp, err, sizeof err);
-                    if (step_ok) {
-                        r->mtp_drafted += sp.k_drafted;
-                        r->mtp_accepted += sp.accepted_drafts;
-                        r->dec_hits += sp.cache_hits;
-                        r->dec_misses += sp.cache_misses;
-                        for (uint32_t j = 0u; j < sp.emitted_tokens && !r->em.stopped && r->em.gen_ids.size() < r->max_gen; ++j) {
-                            r->em.push_token(sp.emitted_ids[j]);
-                            r->last_tok = sp.emitted_ids[j];
-                        }
-                    }
-                } else {
-                    nc5f_step_stats ss{};
-                    step_ok = nc5f_worker_step_token(st->worker, r->last_tok, true, NULL, &ss, err, sizeof err);
-                    if (step_ok) {
-                        r->dec_hits += ss.cache_hits;
-                        r->dec_misses += ss.cache_misses;
-                        uint32_t next_id = ss.next_token_id;
-                        if (!r->greedy) {
-                            step_ok = nc5f_worker_sample_last_logits(st->worker, &r->sparams, &next_id, err, sizeof err);
-                        }
+                /* Step down draft length K -> K-1 -> 0 ONLY on explicit pre-execution KV
+                 * capacity exhaustion (before seq_pos advances), preserving sampler state.
+                 * Never retry GPU failures or any step that has already advanced state. */
+                const nc5f_sample_params saved_sparams = r->sparams;
+                for (;;) {
+                    err[0] = '\0';
+                    if (k > 0u) {
+                        nc5f_spec_stats sp{};
+                        step_ok = nc5f_worker_speculate_sample_step(st->worker, r->last_tok, k,
+                                                                    &r->sparams, &sp, err, sizeof err);
                         if (step_ok) {
-                            r->em.push_token(next_id);
-                            r->last_tok = next_id;
+                            r->mtp_drafted += sp.k_drafted;
+                            r->mtp_accepted += sp.accepted_drafts;
+                            r->dec_hits += sp.cache_hits;
+                            r->dec_misses += sp.cache_misses;
+                            for (uint32_t j = 0u; j < sp.emitted_tokens && !r->em.stopped && r->em.gen_ids.size() < r->max_gen; ++j) {
+                                r->em.push_token(sp.emitted_ids[j]);
+                                r->last_tok = sp.emitted_ids[j];
+                            }
+                            break;
                         }
+                        if (strstr(err, "KV page pool exhausted") != NULL &&
+                            nc5f_worker_seq_pos(st->worker) == cur_pos) {
+                            r->sparams = saved_sparams;
+                            k--;
+                            continue;
+                        }
+                        break;
+                    } else {
+                        nc5f_step_stats ss{};
+                        step_ok = nc5f_worker_step_token(st->worker, r->last_tok, true, NULL, &ss, err, sizeof err);
+                        if (step_ok) {
+                            r->dec_hits += ss.cache_hits;
+                            r->dec_misses += ss.cache_misses;
+                            uint32_t next_id = ss.next_token_id;
+                            if (!r->greedy) {
+                                step_ok = nc5f_worker_sample_last_logits(st->worker, &r->sparams, &next_id, err, sizeof err);
+                            }
+                            if (step_ok) {
+                                r->em.push_token(next_id);
+                                r->last_tok = next_id;
+                            }
+                        }
+                        break;
                     }
                 }
             } else {

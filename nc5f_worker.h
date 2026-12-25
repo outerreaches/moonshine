@@ -339,6 +339,22 @@ bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker            *w,
                                             size_t                  error_size);
 
 /*
+ * Read-only admission estimator matching nc5f_worker_acquire_slot_for_prompt_mm():
+ * Evaluates active-slot CoW fork (text + image identity, usable GDP checkpoint, partial-page
+ * copy) and parked-slot prefix reuse + refsim eviction without mutating worker or KV pool state.
+ * Sets *out_est_pages to the net new physical pages required when feasible (NC5F_SELECT_OK),
+ * or to the unshared prompt page cost when deferred.
+ */
+nc5f_select_status nc5f_worker_estimate_admission_mm(const nc5f_worker      *w,
+                                                     const uint32_t         *prompt_ids,
+                                                     size_t                  n_prompt,
+                                                     const nc5f_vision_span *vision_spans_opt,
+                                                     size_t                  n_vision_spans,
+                                                     bool                    allow_prefix_reuse,
+                                                     uint32_t               *out_est_pages,
+                                                     uint32_t               *out_est_reused_len);
+
+/*
  * Register the cryptographic image_sha256 spans for the currently active slot before
  * multimodal prefill chunks so vision turns can save prefix checkpoints, park cleanly,
  * and participate in content-addressed Radix CoW KV page deduplication.
