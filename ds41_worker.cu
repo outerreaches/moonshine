@@ -232,6 +232,27 @@ struct ds41_worker {
     uint32_t          raw_valid_from[DS41_LAYER_COUNT]{};
     std::vector<uint32_t> token_history;
 
+    /* Lightweight host-RAM prompt-boundary checkpoint (~13-25 MiB) surviving >1,920-token decode wraps. */
+    struct BoundaryCheckpoint {
+        bool                  valid = false;
+        uint32_t              pos = 0u;
+        uint32_t              yoco_valid_from = 0u;
+        uint32_t              raw_from = 0u;
+        uint32_t              raw_count = 0u;
+        uint32_t              raw_valid_from[DS41_LAYER_COUNT]{};
+        std::vector<uint16_t> raw_kv_layers; /* [40, raw_count, 512] FP16 */
+        uint32_t              dh_from = 0u;
+        uint32_t              dh_to = 0u;
+        std::vector<float>    dspark_hist;   /* [dh_to - dh_from, 15360] F32 */
+        void clear() {
+            valid = false;
+            pos = yoco_valid_from = raw_from = raw_count = dh_from = dh_to = 0u;
+            memset(raw_valid_from, 0, sizeof(raw_valid_from));
+            std::vector<uint16_t>().swap(raw_kv_layers);
+            std::vector<float>().swap(dspark_hist);
+        }
+    } boundary_ckpt;
+
     /* Streams & events */
     hipStream_t       stream = nullptr;
     hipStream_t       expert_stream = nullptr;
@@ -3302,6 +3323,7 @@ extern "C" bool ds41_worker_reset_state(ds41_worker *w, bool reset_cache, char *
     w->dspark_hist_valid_to = 0u;
     memset(w->raw_valid_from, 0, sizeof(w->raw_valid_from));
     w->token_history.clear();
+    w->boundary_ckpt.clear();
     if (reset_cache) {
         w->rlens_paused = false;
         w->rlens_hot_streak = 0u;
@@ -3470,7 +3492,12 @@ extern "C" bool ds41_worker_has_dspark_history(const ds41_worker *w,
 {
     if (!w || !w->capture_dspark_features || !w->dspark_hist_d) return false;
     if (count == 0u) return true;
-    return (pos0 >= w->dspark_hist_valid_from) && (pos0 + count <= w->dspark_hist_valid_to);
+    if ((pos0 >= w->dspark_hist_valid_from) && (pos0 + count <= w->dspark_hist_valid_to)) return true;
+    if (w->boundary_ckpt.valid && !w->boundary_ckpt.dspark_hist.empty() &&
+        pos0 >= w->boundary_ckpt.dh_from && pos0 + count <= w->boundary_ckpt.dh_to) {
+        return true;
+    }
+    return false;
 }
 
 extern "C" const float *ds41_worker_get_dspark_features(const ds41_worker *w,
@@ -3637,6 +3664,7 @@ extern "C" bool ds41_worker_prefill_begin(ds41_worker             *w,
         }
     }
 
+    w->boundary_ckpt.clear();
     join_and_invalidate_all_engram(w);
     *out_cursor = cur;
     return true;
@@ -3822,14 +3850,11 @@ static inline uint32_t ds41_oldest_valid_raw_row(const ds41_worker *w)
     return (w->raw_ring_valid_from > from_cur) ? w->raw_ring_valid_from : from_cur;
 }
 
-extern "C" bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_pos)
+static bool live_can_truncate_raw(const ds41_worker *w, uint32_t new_seq_pos)
 {
     if (!w) return false;
     if (new_seq_pos == 0u || new_seq_pos > w->seq_pos) return false;
     if ((new_seq_pos & 1u) != 0u) return false; /* even boundary -> zero ratio-2 carry needed! */
-    /* Next query at position `new_seq_pos` attends to SWA raw rows starting at
-     * max(0, new_seq_pos - DS41_ATTN_SWA_WINDOW). Require every needed row to be
-     * >= both the monotone raw KV ring overwrite bound and every layer's YOCO bound. */
     const uint32_t swa_first_needed =
         (new_seq_pos > DS41_ATTN_SWA_WINDOW) ? (new_seq_pos - DS41_ATTN_SWA_WINDOW) : 0u;
     const uint32_t ring_floor = ds41_oldest_valid_raw_row(w);
@@ -3843,18 +3868,234 @@ extern "C" bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_
     return true;
 }
 
+static bool ckpt_can_truncate_raw(const ds41_worker *w, uint32_t new_seq_pos)
+{
+    if (!w || !w->boundary_ckpt.valid) return false;
+    const auto &ck = w->boundary_ckpt;
+    if (new_seq_pos == 0u || (new_seq_pos & 1u) != 0u) return false;
+    if (new_seq_pos > ck.pos || ck.pos > w->seq_pos || w->token_history.size() < ck.pos) return false;
+    const uint32_t swa_first_needed =
+        (new_seq_pos > DS41_ATTN_SWA_WINDOW) ? (new_seq_pos - DS41_ATTN_SWA_WINDOW) : 0u;
+    if (ck.raw_from > 0u && swa_first_needed < ck.raw_from) return false;
+    for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+        const uint32_t layer_floor = (ck.raw_valid_from[l] > ck.raw_from) ? ck.raw_valid_from[l] : ck.raw_from;
+        if (layer_floor > 0u && swa_first_needed < layer_floor) return false;
+    }
+    return true;
+}
+
+extern "C" bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
+                                                     uint32_t     pos,
+                                                     uint32_t     max_raw_rows,
+                                                     char        *error,
+                                                     size_t       error_size)
+{
+    if (!w) {
+        set_err(error, error_size, "null worker in save_boundary_checkpoint");
+        return false;
+    }
+    const uint32_t target = (pos == 0u) ? (w->wmma_prefix_valid_to & ~1u) : pos;
+    if (target < 2u || (target & 1u) != 0u || target > w->seq_pos || !live_can_truncate_raw(w, target)) {
+        set_err(error, error_size, "cannot checkpoint boundary pos=%u (seq_pos=%u, wmma=%u)",
+                target, w->seq_pos, w->wmma_prefix_valid_to);
+        return false;
+    }
+
+    const uint32_t raw_cap = (max_raw_rows == 0u)
+        ? 256u
+        : ((max_raw_rows < DS41_ATTN_SWA_WINDOW) ? DS41_ATTN_SWA_WINDOW
+                                                 : ((max_raw_rows > kRawRingCap) ? kRawRingCap : max_raw_rows));
+    const uint32_t oldest_valid = ds41_oldest_valid_raw_row(w);
+    uint32_t raw_from = (target > raw_cap) ? (target - raw_cap) : 0u;
+    if (raw_from < oldest_valid) raw_from = oldest_valid;
+    const uint32_t raw_count = target - raw_from;
+
+    ds41_worker::BoundaryCheckpoint next_ck{};
+    next_ck.pos = target;
+    next_ck.yoco_valid_from = w->yoco_valid_from;
+    next_ck.raw_from = raw_from;
+    next_ck.raw_count = raw_count;
+    for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+        next_ck.raw_valid_from[l] = (w->raw_valid_from[l] > raw_from) ? w->raw_valid_from[l] : raw_from;
+    }
+
+    if (raw_count > 0u) {
+        const size_t layer_elems = (size_t)raw_count * DS41_ATTN_HEAD_DIM;
+        next_ck.raw_kv_layers.resize((size_t)DS41_LAYER_COUNT * layer_elems);
+        const uint32_t start_slot = raw_from % kRawRingCap;
+        const uint32_t first = (raw_count <= (kRawRingCap - start_slot)) ? raw_count : (kRawRingCap - start_slot);
+        const uint32_t second = raw_count - first;
+        const size_t row_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
+        for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+            uint16_t *dst = next_ck.raw_kv_layers.data() + (size_t)l * layer_elems;
+            if (hipMemcpyAsync(dst, w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM,
+                               (size_t)first * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                set_err(error, error_size, "boundary_ckpt raw_kv[%u] part1 D2H failed", l);
+                return false;
+            }
+            if (second > 0u && hipMemcpyAsync(dst + (size_t)first * DS41_ATTN_HEAD_DIM, w->raw_kv_ring[l],
+                                              (size_t)second * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                set_err(error, error_size, "boundary_ckpt raw_kv[%u] part2 D2H failed", l);
+                return false;
+            }
+        }
+    }
+
+    if (w->capture_dspark_features && w->dspark_hist_d != nullptr &&
+        w->dspark_hist_valid_to > w->dspark_hist_valid_from) {
+        const uint32_t dh_cap = (raw_cap > DS41_DSPARK_INJECT_KEEP) ? raw_cap : DS41_DSPARK_INJECT_KEEP;
+        const uint32_t dh_to = (target < w->dspark_hist_valid_to) ? target : w->dspark_hist_valid_to;
+        if (dh_to > w->dspark_hist_valid_from) {
+            uint32_t dh_from = (dh_to > dh_cap) ? (dh_to - dh_cap) : 0u;
+            if (dh_from < w->dspark_hist_valid_from) dh_from = w->dspark_hist_valid_from;
+            const uint32_t dh_cnt = dh_to - dh_from;
+            if (dh_cnt > 0u) {
+                next_ck.dh_from = dh_from;
+                next_ck.dh_to = dh_to;
+                next_ck.dspark_hist.resize((size_t)dh_cnt * DS41_DSPARK_FEAT_DIM);
+                const uint32_t start_slot = dh_from % ds41_worker::kDsparkHistCap;
+                const uint32_t first = (dh_cnt <= (ds41_worker::kDsparkHistCap - start_slot))
+                    ? dh_cnt : (ds41_worker::kDsparkHistCap - start_slot);
+                const uint32_t second = dh_cnt - first;
+                const size_t feat_row_b = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
+                if (hipMemcpyAsync(next_ck.dspark_hist.data(),
+                                   w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
+                                   (size_t)first * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                    set_err(error, error_size, "boundary_ckpt dspark_hist part1 D2H failed");
+                    return false;
+                }
+                if (second > 0u && hipMemcpyAsync(next_ck.dspark_hist.data() + (size_t)first * DS41_DSPARK_FEAT_DIM,
+                                                  w->dspark_hist_d,
+                                                  (size_t)second * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                    set_err(error, error_size, "boundary_ckpt dspark_hist part2 D2H failed");
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "boundary_ckpt stream sync failed");
+        return false;
+    }
+    next_ck.valid = true;
+    w->boundary_ckpt = std::move(next_ck);
+    return true;
+}
+
+extern "C" void ds41_worker_clear_boundary_checkpoint(ds41_worker *w)
+{
+    if (w) w->boundary_ckpt.clear();
+}
+
+extern "C" bool ds41_worker_has_boundary_checkpoint(const ds41_worker *w, uint32_t *out_pos)
+{
+    if (!w || !w->boundary_ckpt.valid) {
+        if (out_pos) *out_pos = 0u;
+        return false;
+    }
+    if (out_pos) *out_pos = w->boundary_ckpt.pos;
+    return true;
+}
+
+extern "C" bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_pos)
+{
+    if (!w) return false;
+    return live_can_truncate_raw(w, new_seq_pos) || ckpt_can_truncate_raw(w, new_seq_pos);
+}
+
 extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char *error, size_t error_size)
 {
-    if (!w || !ds41_worker_can_truncate(w, new_seq_pos)) {
+    if (!w) {
+        set_err(error, error_size, "null worker in truncate");
+        return false;
+    }
+    const bool live_ok = live_can_truncate_raw(w, new_seq_pos);
+    const bool ckpt_ok = ckpt_can_truncate_raw(w, new_seq_pos);
+    if (!live_ok && !ckpt_ok) {
         set_err(error, error_size, "cannot truncate DS4.1 worker from %u to %u",
-                w ? w->seq_pos : 0u, new_seq_pos);
+                w->seq_pos, new_seq_pos);
         return false;
     }
     join_and_invalidate_all_engram(w);
     if (!drain_all_pf_io(w, error, error_size)) return false;
-    /* Preserve monotone raw ring overwrite bound across truncation. */
-    const uint32_t ring_floor = ds41_oldest_valid_raw_row(w);
-    if (ring_floor > w->raw_ring_valid_from) w->raw_ring_valid_from = ring_floor;
+
+    bool did_h2d = false;
+    if (!live_ok) {
+        /* Live 2048-row raw SWA ring wrapped during a long decode: restore lightweight boundary checkpoint! */
+        const auto &ck = w->boundary_ckpt;
+        if (ck.raw_count > 0u) {
+            const size_t layer_elems = (size_t)ck.raw_count * DS41_ATTN_HEAD_DIM;
+            const uint32_t start_slot = ck.raw_from % kRawRingCap;
+            const uint32_t first = (ck.raw_count <= (kRawRingCap - start_slot))
+                ? ck.raw_count : (kRawRingCap - start_slot);
+            const uint32_t second = ck.raw_count - first;
+            const size_t row_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
+            for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+                const uint16_t *src = ck.raw_kv_layers.data() + (size_t)l * layer_elems;
+                if (hipMemcpyAsync(w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM, src,
+                                   (size_t)first * row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                    set_err(error, error_size, "truncate boundary_ckpt raw_kv[%u] part1 H2D failed", l);
+                    return false;
+                }
+                if (second > 0u && hipMemcpyAsync(w->raw_kv_ring[l], src + (size_t)first * DS41_ATTN_HEAD_DIM,
+                                                  (size_t)second * row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                    set_err(error, error_size, "truncate boundary_ckpt raw_kv[%u] part2 H2D failed", l);
+                    return false;
+                }
+            }
+            did_h2d = true;
+        }
+        w->raw_ring_valid_from = ck.raw_from;
+        memcpy(w->raw_valid_from, ck.raw_valid_from, sizeof(w->raw_valid_from));
+        w->yoco_valid_from = ck.yoco_valid_from;
+    } else {
+        /* Preserve monotone raw ring overwrite bound across live truncation. */
+        const uint32_t ring_floor = ds41_oldest_valid_raw_row(w);
+        if (ring_floor > w->raw_ring_valid_from) w->raw_ring_valid_from = ring_floor;
+    }
+
+    /* Restore DSpark history tail from boundary checkpoint whenever live DSpark ring wrapped past it. */
+    bool restored_dspark = false;
+    if (w->capture_dspark_features && w->dspark_hist_d != nullptr &&
+        w->boundary_ckpt.valid && !w->boundary_ckpt.dspark_hist.empty() &&
+        new_seq_pos > w->boundary_ckpt.dh_from) {
+        const auto &ck = w->boundary_ckpt;
+        const uint32_t ck_end = (new_seq_pos < ck.dh_to) ? new_seq_pos : ck.dh_to;
+        const bool need_dspark_restore = !live_ok ||
+            (w->dspark_hist_valid_from > ck.dh_from) ||
+            (w->dspark_hist_valid_to < ck_end);
+        if (need_dspark_restore && ck_end > ck.dh_from) {
+            const uint32_t dh_cnt = ck_end - ck.dh_from;
+            const uint32_t start_slot = ck.dh_from % ds41_worker::kDsparkHistCap;
+            const uint32_t first = (dh_cnt <= (ds41_worker::kDsparkHistCap - start_slot))
+                ? dh_cnt : (ds41_worker::kDsparkHistCap - start_slot);
+            const uint32_t second = dh_cnt - first;
+            const size_t feat_row_b = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
+            if (hipMemcpyAsync(w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
+                               ck.dspark_hist.data(),
+                               (size_t)first * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                set_err(error, error_size, "truncate boundary_ckpt dspark_hist part1 H2D failed");
+                return false;
+            }
+            if (second > 0u && hipMemcpyAsync(w->dspark_hist_d,
+                                              ck.dspark_hist.data() + (size_t)first * DS41_DSPARK_FEAT_DIM,
+                                              (size_t)second * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                set_err(error, error_size, "truncate boundary_ckpt dspark_hist part2 H2D failed");
+                return false;
+            }
+            w->dspark_hist_valid_from = ck.dh_from;
+            w->dspark_hist_valid_to = ck_end;
+            restored_dspark = true;
+            did_h2d = true;
+        }
+    }
+
+    if (did_h2d && hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "truncate boundary_ckpt stream sync failed");
+        return false;
+    }
+
     w->seq_pos = new_seq_pos;
     if (w->wmma_prefix_valid_to > new_seq_pos) w->wmma_prefix_valid_to = new_seq_pos;
     w->token_history.resize(new_seq_pos);
@@ -3864,8 +4105,11 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
     w->verify_hist_committed = false;
     w->dspark_feat_pos0 = 0u;
     w->dspark_feat_count = 0u;
-    if (w->dspark_hist_valid_to > new_seq_pos) w->dspark_hist_valid_to = new_seq_pos;
-    if (w->dspark_hist_valid_from > w->dspark_hist_valid_to) w->dspark_hist_valid_from = w->dspark_hist_valid_to;
+    if (!restored_dspark) {
+        if (w->dspark_hist_valid_to > new_seq_pos) w->dspark_hist_valid_to = new_seq_pos;
+        if (w->dspark_hist_valid_from > w->dspark_hist_valid_to) w->dspark_hist_valid_from = w->dspark_hist_valid_to;
+    }
+    w->boundary_ckpt.clear();
     return true;
 }
 
@@ -4104,6 +4348,7 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
     w->raw_ring_valid_from = snap->raw_from;
     memcpy(w->raw_valid_from, snap->raw_valid_from, sizeof(w->raw_valid_from));
     w->token_history.assign(snap->token_history, snap->token_history + snap->seq_pos);
+    w->boundary_ckpt.clear();
     w->verify_pos0 = 0u;
     w->verify_B = 0u;
     w->verify_rollback_valid = false;
@@ -4226,6 +4471,7 @@ extern "C" bool ds41_worker_tile_kv_to_pos(ds41_worker *w,
     }
     join_and_invalidate_all_engram(w);
     if (!drain_all_pf_io(w, error, error_size)) return false;
+    w->boundary_ckpt.clear();
 
     const uint32_t src_pos = w->seq_pos;
     const size_t kv_row_b = w->compact_kv ? DS41_NVFP4_ROW_BYTES : DS41_FP16_ROW_BYTES;
