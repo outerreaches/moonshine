@@ -102,7 +102,11 @@ bool ds41_worker_verify_tokens(ds41_worker     *w,
                                size_t           error_size);
 
 /* Roll back sequence position, token history, and ratio-2 carry state to `new_seq_pos`
- * within the most recent verify window [verify_pos0 .. verify_pos0 + verify_B]. */
+ * within the most recent verify window [verify_pos0 .. verify_pos0 + verify_B].
+ * Single-finalization contract: the first call commits accepted DSpark features for
+ * [verify_pos0 .. new_seq_pos) and closes the verify window. Repeating the call at the
+ * already-finalized seq_pos is an idempotent no-op returning true; any subsequent call
+ * with a different target returns false without mutating worker state. */
 bool ds41_worker_rollback(ds41_worker *w,
                           uint32_t     new_seq_pos,
                           char        *error,
@@ -182,11 +186,100 @@ void ds41_worker_reset_rlens_screen(ds41_worker *w);
 void ds41_worker_print_rlens_screen(const ds41_worker *w);
 
 uint32_t ds41_worker_seq_pos(const ds41_worker *w);
+uint32_t ds41_worker_wmma_prefix_len(const ds41_worker *w);
 uint32_t ds41_worker_max_context(const ds41_worker *w);
 uint32_t ds41_worker_prefill_chunk_cap(const ds41_worker *w);
 bool     ds41_worker_yoco_enabled(const ds41_worker *w);
 bool     ds41_worker_is_compact_kv(const ds41_worker *w);
 bool     ds41_worker_get_memory_stats(ds41_memory_stats *out);
+
+/* Minimum chunk size that runs full prefill WMMA across ALL 40 layers, including
+ * sparse attention (T > 16), dense/shared GEMMs (T > 8), and ratio-2 indexer_attn_k
+ * (n_emit = floor(T/2) > 8 at even pos0 -> T >= 18). */
+#define DS41_MIN_FULL_WMMA_CHUNK 18u
+
+/* Compute the even YOCO tail-skip boundary for a fresh prefill from pos 0 so neither
+ * the skipped prefix nor the non-skipped tail ends in a short (< 18-row) chunk when
+ * chunk_cap >= 36. */
+static inline size_t ds41_yoco_compute_skip_end(size_t   n_prompt,
+                                                uint32_t chunk_cap,
+                                                bool     yoco_on)
+{
+    if (!yoco_on || n_prompt <= DS41_YOCO_TAIL_CONE) return 0u;
+    size_t skip_end = (n_prompt - DS41_YOCO_TAIL_CONE) & ~(size_t)1u;
+    if (chunk_cap >= (2u * DS41_MIN_FULL_WMMA_CHUNK)) {
+        while (skip_end > 0u) {
+            const size_t s_rem = skip_end % chunk_cap;
+            const size_t t_rem = (n_prompt - skip_end) % chunk_cap;
+            const bool s_bad = (s_rem >= 1u && s_rem < DS41_MIN_FULL_WMMA_CHUNK);
+            const bool t_bad = (t_rem >= 1u && t_rem < DS41_MIN_FULL_WMMA_CHUNK);
+            if (!s_bad && !t_bad) break;
+            skip_end = (skip_end >= 2u) ? (skip_end - 2u) : 0u;
+        }
+    } else if (skip_end < DS41_MIN_FULL_WMMA_CHUNK) {
+        skip_end = 0u;
+    }
+    return skip_end;
+}
+
+/* Align prefix reuse keep length (even, <= max_keep) so reused prefill matches fresh
+ * prefill's final-chunk arithmetic regime bit-for-bit:
+ *   - If fresh prefill ends on a short chunk (1..17 rows), preserve the EXACT fresh
+ *     final chunk boundary (suffix ends with `fresh_last_T` rows) or fall back to 0.
+ *   - If fresh prefill ends in full WMMA (>= 18 rows), keep every suffix chunk >= 18 rows. */
+static inline uint32_t ds41_align_prefix_keep(size_t   n_prompt,
+                                              uint32_t max_keep,
+                                              uint32_t chunk_cap,
+                                              bool     yoco_on)
+{
+    if (n_prompt == 0u || max_keep == 0u || chunk_cap == 0u) return 0u;
+    const size_t skip_end = ds41_yoco_compute_skip_end(n_prompt, chunk_cap, yoco_on);
+    const size_t fresh_tail = n_prompt - skip_end;
+    const uint32_t fresh_last_T = (uint32_t)(((fresh_tail - 1u) % chunk_cap) + 1u);
+
+    if (fresh_last_T < DS41_MIN_FULL_WMMA_CHUNK) {
+        const uint32_t max_boundary = (uint32_t)(n_prompt - fresh_last_T);
+        if (max_boundary == 0u) return 0u;
+        const uint32_t lim = (max_keep < max_boundary) ? max_keep : max_boundary;
+        const uint32_t back_chunks = (max_boundary - lim + chunk_cap - 1u) / chunk_cap;
+        if ((uint64_t)back_chunks * chunk_cap >= max_boundary) return 0u;
+        uint32_t k = max_boundary - back_chunks * chunk_cap;
+        if ((k & 1u) != 0u) {
+            if ((chunk_cap & 1u) != 0u && k > chunk_cap) k -= chunk_cap;
+            else return 0u;
+        }
+        return k;
+    }
+
+    if (n_prompt <= DS41_MIN_FULL_WMMA_CHUNK) return 0u;
+    const uint32_t lim = (uint32_t)(n_prompt - DS41_MIN_FULL_WMMA_CHUNK);
+    uint32_t k = (max_keep < lim) ? max_keep : lim;
+    k &= ~1u;
+    if (k > 0u) {
+        const uint32_t pf = (uint32_t)n_prompt - k;
+        const uint32_t rem = pf % chunk_cap;
+        if (rem > 0u && rem < DS41_MIN_FULL_WMMA_CHUNK) {
+            const uint32_t bump = ((DS41_MIN_FULL_WMMA_CHUNK - rem + 1u) & ~1u);
+            k = (k >= bump) ? (k - bump) : 0u;
+            if (k > 0u) {
+                const uint32_t rem2 = ((uint32_t)n_prompt - k) % chunk_cap;
+                if (rem2 > 0u && rem2 < DS41_MIN_FULL_WMMA_CHUNK) k = 0u;
+            }
+        }
+    }
+    return k;
+}
+
+/* Decline weak prefix hits when restarting from 0 with YOCO tail-skip saves strictly > 20%
+ * relative to reuse layer-token work: (reuse - restart) / reuse > 0.20 <=> 4 * reuse > 5 * restart. */
+static inline bool ds41_should_yoco_restart(size_t n_prompt, uint32_t keep_len, bool yoco_on)
+{
+    if (!yoco_on || n_prompt <= DS41_YOCO_TAIL_CONE || keep_len == 0u) return false;
+    const uint64_t reuse_work   = 40ull * (uint64_t)(n_prompt - keep_len);
+    const uint64_t restart_work = 21ull * (uint64_t)n_prompt +
+                                  19ull * (uint64_t)DS41_YOCO_TAIL_CONE;
+    return (reuse_work * 4ull) > (restart_work * 5ull);
+}
 
 #ifdef __cplusplus
 }

@@ -2096,8 +2096,8 @@ tools/ds41_server: tools/ds41_server.o ds41_worker.o ds41_dspark.o ds41_vision.o
 		vendor/wuffs/wuffs-image.o vendor/wuffs/wuffs-v0.4-impl.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas $(ICU_LDLIBS) -lpthread -lm
 
-tests/test_ds41_architecture: tests/test_ds41_architecture.c ds41_architecture.o nc5f_gguf.o
-	$(CC) $(DS41_CFLAGS) -o $@ $^ -lm
+tests/test_ds41_architecture: tests/test_ds41_architecture.c ds41_architecture.o nc5f_gguf.o ds41_worker.h ds41_architecture.h
+	$(CC) $(DS41_CFLAGS) -o $@ $(filter %.c %.o,$^) -lm
 
 tests/test_ds41_tokenizer: tests/test_ds41_tokenizer.c ds41_tokenizer.o nc5f_gguf.o ergo_tokenizer.o k3_json.o
 	$(CC) $(DS41_CFLAGS) -o $@ $^ $(ICU_LDLIBS) -lm

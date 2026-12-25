@@ -828,14 +828,19 @@ struct StreamEmitter {
             if (!in_think) {
                 if (state == ST_CONTENT) flush_content(true);
                 else if (state >= ST_TOOL_NAME) flush_tool_call(true);
+                tc_name.clear();
+                tc_args.clear();
             }
             in_think = true;
             state = ST_THINK;
             return;
         }
         if (id == NC5F_TOKEN_THINK_END) {
-            flush_reasoning(true);
+            if (in_think) flush_reasoning(true);
             in_think = false;
+            /* Discard any incomplete tool call buffers on an unmatched [/THINK] boundary. */
+            tc_name.clear();
+            tc_args.clear();
             state = ST_CONTENT;
             return;
         }
@@ -846,6 +851,8 @@ struct StreamEmitter {
             if (in_think) return;
             if (state == ST_CONTENT) flush_content(true);
             else if (state >= ST_TOOL_NAME) flush_tool_call(true);
+            tc_name.clear();
+            tc_args.clear();
             state = ST_TOOL_NAME;
             return;
         }

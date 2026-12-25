@@ -1,4 +1,5 @@
 #include "ds41_architecture.h"
+#include "ds41_worker.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -83,11 +84,77 @@ static void test_byte_contract(void)
     assert(DS41_STATIC_TENSOR_BYTES + DS41_ROUTED_TENSOR_BYTES == DS41_TOTAL_TENSOR_BYTES);
 }
 
+static void test_prefix_and_yoco_policy(void)
+{
+    /* Verify YOCO strict >20% saving threshold (4 * reuse > 5 * restart). */
+    assert(!ds41_should_yoco_restart(5000u, 300u, true));    /* 18.28% saving <= 20% -> keep reuse */
+    assert(!ds41_should_yoco_restart(5000u, 300u, false));   /* YOCO off -> keep reuse */
+    assert(ds41_should_yoco_restart(10772u, 780u, true));    /* 31.23% saving > 20% -> restart */
+    assert(ds41_should_yoco_restart(11725u, 780u, true));    /* 32.6% saving > 20% -> restart */
+    /* Exact 20.0% boundary: restart = 0.8 * reuse -> must NOT restart (strict > 20%). */
+    /* 21*N + 19*2560 = 32*(N - K) => for N=4096: restart = 86016 + 48640 = 134656,
+     * 134656 / 32 = 4208 > N; for N=8192: restart = 172032 + 48640 = 220672 = 32 * 6896 => K = 1296! */
+    assert(!ds41_should_yoco_restart(8192u, 1296u, true));   /* exact 20.000% saving -> false */
+    assert(ds41_should_yoco_restart(8192u, 1294u, true));    /* 20.023% saving > 20% -> true */
+
+    /* Verify fresh-aligned prefix parity across chunk=512 and chunk=1024 for N=1..4200. */
+    const uint32_t chunks[2] = { 512u, 1024u };
+    for (int ci = 0; ci < 2; ++ci) {
+        const uint32_t C = chunks[ci];
+        for (int yi = 0; yi < 2; ++yi) {
+            const bool yoco = (yi != 0);
+            for (size_t N = 1u; N <= 4200u; ++N) {
+                const size_t skip = ds41_yoco_compute_skip_end(N, C, yoco);
+                assert((skip & 1u) == 0u);
+                if (skip > 0u) {
+                    assert(N > DS41_YOCO_TAIL_CONE && skip <= N - DS41_YOCO_TAIL_CONE);
+                    const size_t s_rem = skip % C;
+                    const size_t t_rem = (N - skip) % C;
+                    assert(s_rem == 0u || s_rem >= DS41_MIN_FULL_WMMA_CHUNK);
+                    assert(t_rem == 0u || t_rem >= DS41_MIN_FULL_WMMA_CHUNK);
+                }
+                const uint32_t fresh_last_T = (uint32_t)((((N - skip) - 1u) % C) + 1u);
+                /* Check exact repeat and partial lcp probes. */
+                const size_t lcps[4] = { N, (N > 10u) ? (N - 10u) : 0u, (N > 133u) ? (N - 133u) : 0u, (N / 2u) };
+                for (int li = 0; li < 4; ++li) {
+                    const uint32_t k = ds41_align_prefix_keep(N, (uint32_t)lcps[li], C, yoco);
+                    assert(k <= lcps[li] && (k & 1u) == 0u);
+                    if (k > 0u) {
+                        const uint32_t pf = (uint32_t)N - k;
+                        const uint32_t last_T = ((pf - 1u) % C) + 1u;
+                        if (fresh_last_T < DS41_MIN_FULL_WMMA_CHUNK) {
+                            /* Short fresh tail MUST match fresh_last_T identically! */
+                            assert(last_T == fresh_last_T);
+                        } else {
+                            /* Full-WMMA fresh tail MUST keep every reused chunk >= 18 rows! */
+                            assert(pf >= DS41_MIN_FULL_WMMA_CHUNK);
+                            assert(last_T >= DS41_MIN_FULL_WMMA_CHUNK);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Spot-check key review boundary cases explicitly. */
+    assert(ds41_align_prefix_keep(1025u, 1024u, 1024u, true) == 1024u); /* 1024 + 1 */
+    assert(ds41_align_prefix_keep(1040u, 1024u, 1024u, true) == 1024u); /* 1024 + 16 */
+    assert(ds41_align_prefix_keep(1041u, 1024u, 1024u, true) == 1024u); /* 1024 + 17 (n_emit=8) */
+    assert(ds41_align_prefix_keep(1042u, 1042u, 1024u, true) == 1024u); /* 1024 + 18 (full WMMA) */
+    assert(ds41_align_prefix_keep(1040u, 136u,  1024u, true) == 0u);    /* short-tail fallback to fresh */
+    assert(ds41_align_prefix_keep(1040u, 600u,  512u,  true) == 512u);  /* 512 + 512 + 16 */
+    assert(ds41_align_prefix_keep(2064u, 2048u, 1024u, true) == 2048u); /* 1024 + 1024 + 16 */
+    assert(ds41_align_prefix_keep(476u,  460u,  512u,  true) == 458u);  /* Shell -> 18 rows */
+    assert(ds41_align_prefix_keep(477u,  460u,  512u,  true) == 458u);  /* Find  -> 19 rows (n_emit=9) */
+    assert(ds41_align_prefix_keep(482u,  460u,  512u,  true) == 460u);  /* Plan  -> 22 rows */
+}
+
 int main(int argc, char **argv)
 {
     test_layer_topology();
     test_mxfp4_repack_and_zero_gauge();
     test_byte_contract();
+    test_prefix_and_yoco_policy();
 
     if (argc >= 2) {
         char err[512];

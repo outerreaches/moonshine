@@ -220,6 +220,7 @@ struct ds41_worker {
     bool              force_raw_gguf = false;
 
     uint32_t          seq_pos = 0u;
+    uint32_t          wmma_prefix_valid_to = 0u;  /* contiguous [0..N) computed in full-WMMA prefill (T >= 18) */
     uint32_t          raw_ring_valid_from = 0u; /* oldest un-overwritten row in 2048-row raw KV ring */
     uint32_t          raw_valid_from[DS41_LAYER_COUNT]{};
     std::vector<uint32_t> token_history;
@@ -2798,6 +2799,9 @@ static bool step_chunk_internal(ds41_worker               *w,
         w->token_history.insert(w->token_history.end(), token_ids, token_ids + T);
     }
     w->seq_pos += T;
+    if (!exact_verify && !is_image_batch && T >= DS41_MIN_FULL_WMMA_CHUNK && pos0 == w->wmma_prefix_valid_to) {
+        w->wmma_prefix_valid_to = pos0 + T;
+    }
     if (tail_skip) {
         for (uint32_t l = DS41_YOCO_TAIL_FIRST + 1u; l < DS41_LAYER_COUNT; ++l) {
             w->raw_valid_from[l] = w->seq_pos;
@@ -3227,6 +3231,7 @@ extern "C" bool ds41_worker_reset_state(ds41_worker *w, bool reset_cache, char *
     join_and_invalidate_all_engram(w);
     if (!drain_all_pf_io(w, error, error_size)) return false;
     w->seq_pos = 0u;
+    w->wmma_prefix_valid_to = 0u;
     w->raw_ring_valid_from = 0u;
     w->verify_pos0 = 0u;
     w->verify_B = 0u;
@@ -3310,22 +3315,26 @@ extern "C" bool ds41_worker_rollback(ds41_worker *w,
 {
     if (!w) { set_err(error, error_size, "null worker"); return false; }
     if (new_seq_pos == w->seq_pos) {
-        /* Full-accept verify step: still commit accepted speculative features into dspark_hist_d once! */
-        if (w->capture_dspark_features && w->dspark_hist_d != nullptr && w->dspark_feat_d != nullptr &&
-            w->verify_rollback_valid && !w->verify_hist_committed &&
-            w->dspark_feat_pos0 == w->verify_pos0 && new_seq_pos >= w->verify_pos0) {
-            const uint32_t commit = new_seq_pos - w->verify_pos0;
-            if (!copy_linear_to_dspark_ring(w, w->dspark_feat_d, w->verify_pos0, commit, error, error_size)) {
-                return false;
+        /* Full-accept verify step (or idempotent repeat at current seq_pos):
+         * commit accepted speculative features once and close the verify window. */
+        if (w->verify_rollback_valid) {
+            if (w->capture_dspark_features && w->dspark_hist_d != nullptr && w->dspark_feat_d != nullptr &&
+                !w->verify_hist_committed && w->dspark_feat_pos0 == w->verify_pos0 && new_seq_pos >= w->verify_pos0) {
+                const uint32_t commit = new_seq_pos - w->verify_pos0;
+                if (!copy_linear_to_dspark_ring(w, w->dspark_feat_d, w->verify_pos0, commit, error, error_size)) {
+                    return false;
+                }
+                commit_dspark_hist_range(w, w->verify_pos0, commit);
+                w->verify_hist_committed = true;
             }
-            commit_dspark_hist_range(w, w->verify_pos0, commit);
-            w->verify_hist_committed = true;
+            w->verify_rollback_valid = false;
         }
         return true;
     }
     if (!w->verify_rollback_valid || new_seq_pos < w->verify_pos0 || new_seq_pos > w->verify_pos0 + w->verify_B) {
-        set_err(error, error_size, "invalid rollback target %u (valid verify window [%u..%u])",
-                new_seq_pos, w->verify_pos0, w->verify_pos0 + w->verify_B);
+        set_err(error, error_size, "invalid rollback target %u (seq_pos=%u, active_window=%d [%u..%u])",
+                new_seq_pos, w->seq_pos, w->verify_rollback_valid ? 1 : 0,
+                w->verify_pos0, w->verify_pos0 + w->verify_B);
         return false;
     }
 
@@ -3346,19 +3355,23 @@ extern "C" bool ds41_worker_rollback(ds41_worker *w,
         }
     }
 
+    if (w->capture_dspark_features && w->dspark_feat_pos0 == w->verify_pos0 &&
+        w->dspark_hist_d != nullptr && w->dspark_feat_d != nullptr && !w->verify_hist_committed) {
+        const uint32_t commit = new_seq_pos - w->verify_pos0;
+        if (!copy_linear_to_dspark_ring(w, w->dspark_feat_d, w->verify_pos0, commit, error, error_size)) {
+            return false;
+        }
+        commit_dspark_hist_range(w, w->verify_pos0, commit);
+        w->verify_hist_committed = true;
+    }
+
     w->token_history.resize(new_seq_pos);
     w->seq_pos = new_seq_pos;
+    if (w->wmma_prefix_valid_to > new_seq_pos) w->wmma_prefix_valid_to = new_seq_pos;
     if (w->capture_dspark_features && w->dspark_feat_pos0 == w->verify_pos0) {
-        const uint32_t commit = new_seq_pos - w->verify_pos0;
-        w->dspark_feat_count = commit;
-        if (w->dspark_hist_d != nullptr && w->dspark_feat_d != nullptr && !w->verify_hist_committed) {
-            if (!copy_linear_to_dspark_ring(w, w->dspark_feat_d, w->verify_pos0, commit, error, error_size)) {
-                return false;
-            }
-            commit_dspark_hist_range(w, w->verify_pos0, commit);
-            w->verify_hist_committed = true;
-        }
+        w->dspark_feat_count = new_seq_pos - w->verify_pos0;
     }
+    w->verify_rollback_valid = false;
     return true;
 }
 
@@ -3461,10 +3474,9 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
         : 0u;
     const size_t keep_start = n_prompt - keep_n;
 
-    size_t skip_end = 0u;
-    if (w->enable_yoco_tail_skip && w->seq_pos == 0u && n_prompt > DS41_YOCO_TAIL_CONE) {
-        skip_end = n_prompt - DS41_YOCO_TAIL_CONE;
-    }
+    const size_t skip_end = (w->seq_pos == 0u)
+        ? ds41_yoco_compute_skip_end(n_prompt, w->chunk_cap, w->enable_yoco_tail_skip)
+        : 0u;
 
     struct ChunkPlan {
         const uint32_t *tids_ptr;
@@ -3645,6 +3657,7 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
     const uint32_t ring_floor = ds41_oldest_valid_raw_row(w);
     if (ring_floor > w->raw_ring_valid_from) w->raw_ring_valid_from = ring_floor;
     w->seq_pos = new_seq_pos;
+    if (w->wmma_prefix_valid_to > new_seq_pos) w->wmma_prefix_valid_to = new_seq_pos;
     w->token_history.resize(new_seq_pos);
     w->verify_pos0 = 0u;
     w->verify_B = 0u;
@@ -3711,6 +3724,7 @@ extern "C" void ds41_worker_print_rlens_screen(const ds41_worker *w)
 }
 
 extern "C" uint32_t ds41_worker_seq_pos(const ds41_worker *w) { return w ? w->seq_pos : 0u; }
+extern "C" uint32_t ds41_worker_wmma_prefix_len(const ds41_worker *w) { return w ? w->wmma_prefix_valid_to : 0u; }
 extern "C" uint32_t ds41_worker_max_context(const ds41_worker *w) { return w ? w->max_context : 0u; }
 extern "C" uint32_t ds41_worker_prefill_chunk_cap(const ds41_worker *w) { return w ? w->chunk_cap : 0u; }
 extern "C" bool     ds41_worker_yoco_enabled(const ds41_worker *w) { return w ? w->enable_yoco_tail_skip : false; }

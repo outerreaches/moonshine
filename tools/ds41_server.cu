@@ -944,45 +944,25 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         }
     }
 
-    /* 1. Smart multi-turn KV prefix reuse (with committed DSpark feature ring + WMMA >=17 suffix guard +
-     * YOCO weak-prefix restart rule) OR clean state reset (keeps warm expert cache). */
-    auto align_wmma_keep = [](size_t n_prompt, uint32_t max_keep, uint32_t chunk_cap) -> uint32_t {
-        constexpr uint32_t kMinWmmaSuffix = 17u; /* T <= 16 switches attention from F16 WMMA to F32 split-K! */
-        if (n_prompt <= kMinWmmaSuffix || max_keep == 0u) return 0u;
-        const uint32_t lim = static_cast<uint32_t>(n_prompt - kMinWmmaSuffix);
-        uint32_t k = (max_keep < lim) ? max_keep : lim;
-        k &= ~1u; /* even boundary -> zero ratio-2 carry needed! */
-        if (chunk_cap > 0u && k > 0u) {
-            const uint32_t pf = static_cast<uint32_t>(n_prompt) - k;
-            const uint32_t rem = pf % chunk_cap;
-            if (rem > 0u && rem <= 16u) {
-                const uint32_t bump = ((17u - rem + 1u) & ~1u);
-                k = (k >= bump) ? (k - bump) : 0u;
-            }
-        }
-        return k;
-    };
-    auto should_yoco_restart = [](size_t n_prompt, uint32_t keep_len, bool yoco_on) -> bool {
-        if (!yoco_on || n_prompt <= DS41_YOCO_TAIL_CONE || keep_len == 0u) return false;
-        const uint64_t reuse_work   = 40ull * static_cast<uint64_t>(n_prompt - keep_len);
-        const uint64_t restart_work = 21ull * static_cast<uint64_t>(n_prompt) +
-                                      19ull * static_cast<uint64_t>(DS41_YOCO_TAIL_CONE);
-        /* Decline weak prefix hits when restarting from 0 with YOCO tail-skip saves > 20% layer-token work. */
-        return (reuse_work * 5ull) > (restart_work * 6ull);
-    };
-
+    /* 1. Smart multi-turn KV prefix reuse (committed DSpark feature ring + fresh-aligned chunk/WMMA parity
+     * across all 40 layers + strict >20% YOCO weak-prefix restart rule) OR clean state reset. */
     uint32_t reused_len = 0u;
     bool prep_ok = false;
     if (raw_images.empty() && st->cfg.prefix_reuse && st->cached_seq_valid && !st->cached_seq_ids.empty()) {
         size_t lcp = 0u;
         const size_t lim = std::min(st->cached_seq_ids.size(), prompt.count);
         while (lcp < lim && st->cached_seq_ids[lcp] == prompt.ids[lcp]) lcp++;
+        /* Only retain prefix rows originally computed in full-WMMA prefill (never decode/short-tail KV)
+         * so every reused prompt matches fresh prefill's exact arithmetic regime bit-for-bit. */
+        const size_t wmma_lcp = std::min(lcp, static_cast<size_t>(ds41_worker_wmma_prefix_len(st->worker)));
         const uint32_t chunk_cap = ds41_worker_prefill_chunk_cap(st->worker);
+        const bool yoco_on = ds41_worker_yoco_enabled(st->worker);
 
         uint32_t keep = 0u;
         if (st->dspark != NULL) {
-            /* Fast path: reuse committed DSpark feature ring so we only prefill the fresh >=17-row suffix! */
-            const uint32_t k_fast = align_wmma_keep(prompt.count, static_cast<uint32_t>(lcp), chunk_cap);
+            /* Fast path: reuse committed DSpark feature ring so we only prefill the aligned fresh suffix! */
+            const uint32_t k_fast = ds41_align_prefix_keep(prompt.count, static_cast<uint32_t>(wmma_lcp),
+                                                           chunk_cap, yoco_on);
             if (k_fast >= 64u && ds41_worker_can_truncate(st->worker, k_fast)) {
                 const uint32_t need_from = (prompt.count > DS41_DSPARK_INJECT_KEEP)
                     ? static_cast<uint32_t>(prompt.count - DS41_DSPARK_INJECT_KEEP) : 0u;
@@ -991,18 +971,19 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
                 if (hist_ok) keep = k_fast;
             }
             /* Fallback: ordinary DSpark reuse (re-evaluate trailing 133 rows to rebuild features). */
-            if (keep == 0u && lcp > DS41_DSPARK_INJECT_KEEP) {
-                const uint32_t k_ord = align_wmma_keep(prompt.count,
-                                                       static_cast<uint32_t>(lcp - DS41_DSPARK_INJECT_KEEP),
-                                                       chunk_cap);
+            if (keep == 0u && wmma_lcp > DS41_DSPARK_INJECT_KEEP) {
+                const uint32_t k_ord = ds41_align_prefix_keep(prompt.count,
+                                                              static_cast<uint32_t>(wmma_lcp - DS41_DSPARK_INJECT_KEEP),
+                                                              chunk_cap, yoco_on);
                 if (k_ord >= 64u && ds41_worker_can_truncate(st->worker, k_ord)) keep = k_ord;
             }
         } else {
-            const uint32_t k_plain = align_wmma_keep(prompt.count, static_cast<uint32_t>(lcp), chunk_cap);
+            const uint32_t k_plain = ds41_align_prefix_keep(prompt.count, static_cast<uint32_t>(wmma_lcp),
+                                                            chunk_cap, yoco_on);
             if (k_plain >= 64u && ds41_worker_can_truncate(st->worker, k_plain)) keep = k_plain;
         }
 
-        if (keep >= 64u && should_yoco_restart(prompt.count, keep, ds41_worker_yoco_enabled(st->worker))) {
+        if (keep >= 64u && ds41_should_yoco_restart(prompt.count, keep, yoco_on)) {
             keep = 0u; /* Restart from 0 to unlock YOCO tail-skip (keeps warm expert cache!). */
         }
 

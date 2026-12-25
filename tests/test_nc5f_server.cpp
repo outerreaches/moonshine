@@ -670,6 +670,20 @@ static int test_unified_tool_parser_and_parity()
                         "tool_calls", 1u, "", "{}") == 0,
           "case 10c explicit {} object accepted");
 
+    /* 11. Unmatched [/THINK] inside an incomplete tool call must discard pending tc_name/tc_args
+     * so a subsequent malformed [TOOL_CALLS] [ARGS] {...} cannot inherit the stale name! */
+    CHECK(run_tool_case(req_weather,
+                        { NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_THINK_END,
+                          NC5F_TOKEN_TOOL_CALLS, NC5F_TOKEN_ARGS, 2003u, NC5F_TOKEN_EOS },
+                        "stop", 0u, "", NULL) == 0,
+          "case 11a unmatched [/THINK] clears pending tool name");
+    CHECK(run_tool_case(req_weather,
+                        { NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_THINK_END,
+                          NC5F_TOKEN_TOOL_CALLS, NC5F_TOKEN_ARGS, 2003u,
+                          NC5F_TOKEN_TOOL_CALLS, 2000u, NC5F_TOKEN_ARGS, 2004u, NC5F_TOKEN_EOS },
+                        "tool_calls", 1u, "", "Lyon") == 0,
+          "case 11b unmatched [/THINK] drops stale call but preserves following valid call");
+
     return 0;
 }
 
