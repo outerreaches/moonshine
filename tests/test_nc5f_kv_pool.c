@@ -200,6 +200,96 @@ int main(void)
         CHECK(nc5f_kv_pool_check_invariants(&pool), "final radix invariants");
     }
 
+    /* 7. Exact physical-refcount dry-run simulator (shared CoW eviction planning) +
+     *    cross-page mid-image vision hash spans (review regression suite). */
+    {
+        nc5f_kv_pool p64;
+        CHECK(nc5f_kv_pool_init(&p64, 64u), "init 64-page pool");
+        int32_t btA[64], btB[64], btC[64];
+        for (int i = 0; i < 64; ++i) { btA[i] = -1; btB[i] = -1; btC[i] = -1; }
+        uint32_t nA = 0u, nB = 0u, nC = 0u;
+
+        /* 7a. Two parked slots share 8 full pages + 1 private page each -> 10 phys used, 54 free.
+         *     Exclusive-only sum would be 54 + 1 + 1 = 56 < 60 (livelock!),
+         *     whereas physical-refcount dry-run credits the 8 shared pages on the 2nd victim -> 64! */
+        CHECK(nc5f_kv_pool_ensure_pages(&p64, btA, 64u, &nA, 9u), "7a alloc A=9");
+        CHECK(nc5f_kv_pool_fork_cow(&p64, btB, 64u, &nB, btA, 8u), "7a share B=8");
+        CHECK(nc5f_kv_pool_ensure_pages(&p64, btB, 64u, &nB, 9u), "7a grow B=9");
+        CHECK(nc5f_kv_pool_free_pages(&p64) == 54u && nc5f_kv_pool_shared_pages(&p64) == 8u, "7a 54 free, 8 shared");
+        CHECK(nc5f_kv_pool_exclusive_pages(&p64, btA, nA) == 1u &&
+              nc5f_kv_pool_exclusive_pages(&p64, btB, nB) == 1u, "7a exclusive=1 each");
+
+        nc5f_kv_refsim sim;
+        CHECK(nc5f_kv_refsim_init(&sim, &p64), "7a refsim init");
+        CHECK(sim.sim_free == 54u, "7a sim_free=54");
+        nc5f_kv_refsim_release_tail(&sim, btA, nA, 0u);
+        CHECK(sim.sim_free == 55u, "7a evict A -> +1 private = 55");
+        nc5f_kv_refsim_release_tail(&sim, btB, nB, 0u);
+        CHECK(sim.sim_free == 64u, "7a evict B -> +1 private +8 shared = 64");
+        nc5f_kv_refsim_free(&sim);
+        CHECK(nc5f_kv_pool_free_pages(&p64) == 54u && nc5f_kv_pool_check_invariants(&p64), "7a pool untouched");
+
+        /* 7b. Decode growth when free==0 and 2 parked slots share 8 pages (no private pages left):
+         *     Active C holds 56 private pages; A and B share the remaining 8 pages (refcount=2, 0 exclusive!).
+         *     Growing C by 1 page needs both A and B evicted to free 8 pages! */
+        nc5f_kv_pool_truncate_pages(&p64, btA, &nA, 8u);
+        nc5f_kv_pool_truncate_pages(&p64, btB, &nB, 8u);
+        CHECK(nc5f_kv_pool_ensure_pages(&p64, btC, 64u, &nC, 56u), "7b alloc C=56 -> free==0");
+        CHECK(nc5f_kv_pool_free_pages(&p64) == 0u, "7b free==0");
+        CHECK(nc5f_kv_pool_exclusive_pages(&p64, btA, nA) == 0u &&
+              nc5f_kv_pool_exclusive_pages(&p64, btB, nB) == 0u, "7b 0 exclusive on A and B");
+        CHECK(nc5f_kv_refsim_init(&sim, &p64), "7b refsim init");
+        nc5f_kv_refsim_release_tail(&sim, btA, nA, 0u);
+        CHECK(sim.sim_free == 0u, "7b evict A -> 0 freed yet");
+        nc5f_kv_refsim_release_tail(&sim, btB, nB, 0u);
+        CHECK(sim.sim_free == 8u, "7b evict B -> 8 shared freed");
+        nc5f_kv_refsim_free(&sim);
+
+        /* 7c. CoW detach when free==0 and peer eviction drops need_cow 1 -> 0:
+         *     Active A and parked B share page 0 (refcount=2); active C fills remaining pages -> free==0.
+         *     A wants to write logical page 0: before evicting B, need_cow==1 (> sim_free==0);
+         *     after evicting B, refcount[btA[0]] drops 2->1 so need_cow drops 1->0 (0 pages needed!). */
+        nc5f_kv_pool_release_all(&p64, btC, &nC);
+        nc5f_kv_pool_release_all(&p64, btA, &nA);
+        nc5f_kv_pool_release_all(&p64, btB, &nB);
+        CHECK(nc5f_kv_pool_ensure_pages(&p64, btA, 64u, &nA, 1u), "7c alloc A=1");
+        CHECK(nc5f_kv_pool_fork_cow(&p64, btB, 64u, &nB, btA, 1u), "7c share B=1");
+        CHECK(nc5f_kv_pool_ensure_pages(&p64, btC, 64u, &nC, 63u), "7c alloc C=63 -> free==0");
+        CHECK(nc5f_kv_pool_free_pages(&p64) == 0u, "7c free==0");
+        const int32_t *w_bts[1] = { btA };
+        const uint32_t w_cnt[1] = { nA };
+        const uint32_t w_lp0[1] = { 0u };
+        const uint32_t w_lp1[1] = { 0u };
+        CHECK(nc5f_kv_refsim_init(&sim, &p64), "7c refsim init");
+        CHECK(nc5f_kv_refsim_count_cow_needed(&sim, w_bts, w_cnt, w_lp0, w_lp1, 1u) == 1u, "7c need_cow=1 before peer evict");
+        nc5f_kv_refsim_release_tail(&sim, btB, nB, 0u);
+        CHECK(sim.sim_free == 0u, "7c peer evict freed 0 phys pages");
+        CHECK(nc5f_kv_refsim_count_cow_needed(&sim, w_bts, w_cnt, w_lp0, w_lp1, 1u) == 0u, "7c need_cow dropped 1->0");
+        nc5f_kv_refsim_free(&sim);
+        CHECK(nc5f_kv_pool_check_invariants(&p64), "7c invariants");
+        nc5f_kv_pool_free(&p64);
+
+        /* 7d. Cross-page mid-image vision span [224, 800) crossing pages 0, 1, 2:
+         *     Two different images with identical placeholder token IDs MUST produce distinct
+         *     radix hashes on BOTH page 0 [0..256) and page 1 [256..512)! */
+        uint32_t img_toks[256];
+        for (uint32_t i = 0u; i < 256u; ++i) img_toks[i] = 10u; /* [IMG] placeholder */
+        nc5f_vision_span spA, spB;
+        memset(spA.sha256, 0x11, 32u); spA.start_pos = 224u; spA.n_tokens = 576u;
+        memset(spB.sha256, 0x22, 32u); spB.start_pos = 224u; spB.n_tokens = 576u;
+        nc5f_kv_page_hash p0_plain, p0_A, p0_B, p1_plain, p1_A, p1_B;
+        nc5f_kv_page_compute_hash(NULL, img_toks, 0u, NULL, 0u, &p0_plain);
+        nc5f_kv_page_compute_hash(NULL, img_toks, 0u, &spA, 1u, &p0_A);
+        nc5f_kv_page_compute_hash(NULL, img_toks, 0u, &spB, 1u, &p0_B);
+        CHECK(memcmp(p0_plain.bytes, p0_A.bytes, 32u) != 0, "7d page0 imgA != plain");
+        CHECK(memcmp(p0_A.bytes, p0_B.bytes, 32u) != 0, "7d page0 imgA != imgB");
+        nc5f_kv_page_compute_hash(&p0_plain, img_toks, 1u, NULL, 0u, &p1_plain);
+        nc5f_kv_page_compute_hash(&p0_A,     img_toks, 1u, &spA, 1u, &p1_A);
+        nc5f_kv_page_compute_hash(&p0_B,     img_toks, 1u, &spB, 1u, &p1_B);
+        CHECK(memcmp(p1_plain.bytes, p1_A.bytes, 32u) != 0, "7d page1 imgA != plain");
+        CHECK(memcmp(p1_A.bytes, p1_B.bytes, 32u) != 0, "7d page1 imgA != imgB");
+    }
+
     nc5f_kv_pool_free(&pool);
     printf("test_nc5f_kv_pool: OK\n");
     return 0;

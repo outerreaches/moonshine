@@ -160,6 +160,36 @@ uint32_t nc5f_kv_pool_reclaimable_pages(const nc5f_kv_pool    *pool,
                                         const uint32_t        *active_counts,
                                         uint32_t               n_active);
 
+/*
+ * Pure-C physical-refcount dry-run simulator for exact shared CoW page eviction planning.
+ * Zero mutation to the live nc5f_kv_pool until the caller commits the planned victim list.
+ */
+typedef struct {
+    const nc5f_kv_pool *pool;
+    uint16_t           *sim_ref;   /* [pool->total_pages] copy of refcounts */
+    uint32_t            sim_free;  /* Simulated free physical pages */
+} nc5f_kv_refsim;
+
+bool     nc5f_kv_refsim_init(nc5f_kv_refsim *sim, const nc5f_kv_pool *pool);
+void     nc5f_kv_refsim_free(nc5f_kv_refsim *sim);
+
+/* Simulate releasing block_table[keep_pages .. cur_pages): credits sim_free for every
+ * physical page whose simulated refcount drops to 0. */
+void     nc5f_kv_refsim_release_tail(nc5f_kv_refsim *sim,
+                                     const int32_t  *block_table,
+                                     uint32_t        cur_pages,
+                                     uint32_t        keep_pages);
+
+/* Exact number of CoW copy pages needed across `n_ranges` planned writes (bts[i], lp0s[i]..lp1s[i]
+ * inclusive) given current simulated refcounts. Automatically drops to 0 for any page whose last
+ * peer has already been released in `sim`. */
+uint32_t nc5f_kv_refsim_count_cow_needed(const nc5f_kv_refsim *sim,
+                                         const int32_t *const *bts,
+                                         const uint32_t       *cur_pages,
+                                         const uint32_t       *lp0s,
+                                         const uint32_t       *lp1s,
+                                         uint32_t              n_ranges);
+
 /* Validate internal consistency (for unit tests and debug assertions). */
 bool nc5f_kv_pool_check_invariants(const nc5f_kv_pool *pool);
 

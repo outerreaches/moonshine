@@ -1089,6 +1089,11 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
             while (lcp < lim && sl.token_ids[lcp] == prompt.ids[lcp]) lcp++;
             const uint32_t wmma_cap = is_live ? ds41_worker_wmma_prefix_len(st->worker)
                                               : ds41_session_snapshot_wmma_prefix_len(sl.snapshot);
+            const uint32_t yoco_floor = is_live ? ds41_worker_yoco_valid_from(st->worker)
+                                                : ds41_session_snapshot_yoco_valid_from(sl.snapshot);
+            if (!ds41_yoco_rewind_safe(yoco_floor, prompt.count, chunk_cap, yoco_on, st->dspark != NULL)) {
+                return 0u;
+            }
             const size_t wmma_lcp = std::min(lcp, (size_t)wmma_cap);
             if (wmma_lcp < 64u) return 0u;
 

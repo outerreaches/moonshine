@@ -221,6 +221,7 @@ struct ds41_worker {
 
     uint32_t          seq_pos = 0u;
     uint32_t          wmma_prefix_valid_to = 0u;  /* contiguous [0..N) computed in full-WMMA prefill (T >= 18) */
+    uint32_t          yoco_valid_from = 0u;       /* upper-YOCO (L21..39) skip floor, independent of raw ring */
     uint32_t          raw_ring_valid_from = 0u; /* oldest un-overwritten row in 2048-row raw KV ring */
     uint32_t          raw_valid_from[DS41_LAYER_COUNT]{};
     std::vector<uint32_t> token_history;
@@ -2803,6 +2804,7 @@ static bool step_chunk_internal(ds41_worker               *w,
         w->wmma_prefix_valid_to = pos0 + T;
     }
     if (tail_skip) {
+        if (w->seq_pos > w->yoco_valid_from) w->yoco_valid_from = w->seq_pos;
         for (uint32_t l = DS41_YOCO_TAIL_FIRST + 1u; l < DS41_LAYER_COUNT; ++l) {
             w->raw_valid_from[l] = w->seq_pos;
         }
@@ -3232,6 +3234,7 @@ extern "C" bool ds41_worker_reset_state(ds41_worker *w, bool reset_cache, char *
     if (!drain_all_pf_io(w, error, error_size)) return false;
     w->seq_pos = 0u;
     w->wmma_prefix_valid_to = 0u;
+    w->yoco_valid_from = 0u;
     w->raw_ring_valid_from = 0u;
     w->verify_pos0 = 0u;
     w->verify_B = 0u;
@@ -3674,6 +3677,7 @@ struct ds41_session_snapshot {
     bool                  compact_kv = true;
     uint32_t              seq_pos = 0u;
     uint32_t              wmma_prefix_valid_to = 0u;
+    uint32_t              yoco_valid_from = 0u;
     uint32_t              raw_from = 0u;
     uint32_t              raw_count = 0u;
     uint32_t              raw_valid_from[DS41_LAYER_COUNT]{};
@@ -3702,6 +3706,11 @@ extern "C" size_t ds41_session_snapshot_bytes(const ds41_session_snapshot *snap)
 extern "C" uint32_t ds41_session_snapshot_wmma_prefix_len(const ds41_session_snapshot *snap)
 {
     return snap ? snap->wmma_prefix_valid_to : 0u;
+}
+
+extern "C" uint32_t ds41_session_snapshot_yoco_valid_from(const ds41_session_snapshot *snap)
+{
+    return snap ? snap->yoco_valid_from : 0u;
 }
 
 extern "C" bool ds41_session_snapshot_can_truncate(const ds41_session_snapshot *snap, uint32_t new_seq_pos)
@@ -3763,6 +3772,7 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
     s->compact_kv = w->compact_kv;
     s->seq_pos = w->seq_pos;
     s->wmma_prefix_valid_to = w->wmma_prefix_valid_to;
+    s->yoco_valid_from = w->yoco_valid_from;
     s->raw_from = raw_from;
     s->raw_count = raw_count;
     for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
@@ -3979,6 +3989,7 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
 
     w->seq_pos = snap->seq_pos;
     w->wmma_prefix_valid_to = snap->wmma_prefix_valid_to;
+    w->yoco_valid_from = snap->yoco_valid_from;
     w->raw_ring_valid_from = snap->raw_from;
     memcpy(w->raw_valid_from, snap->raw_valid_from, sizeof(w->raw_valid_from));
     w->token_history = snap->token_history;
@@ -4046,6 +4057,7 @@ extern "C" void ds41_worker_print_rlens_screen(const ds41_worker *w)
 
 extern "C" uint32_t ds41_worker_seq_pos(const ds41_worker *w) { return w ? w->seq_pos : 0u; }
 extern "C" uint32_t ds41_worker_wmma_prefix_len(const ds41_worker *w) { return w ? w->wmma_prefix_valid_to : 0u; }
+extern "C" uint32_t ds41_worker_yoco_valid_from(const ds41_worker *w) { return w ? w->yoco_valid_from : 0u; }
 extern "C" uint32_t ds41_worker_max_context(const ds41_worker *w) { return w ? w->max_context : 0u; }
 extern "C" uint32_t ds41_worker_prefill_chunk_cap(const ds41_worker *w) { return w ? w->chunk_cap : 0u; }
 extern "C" bool     ds41_worker_yoco_enabled(const ds41_worker *w) { return w ? w->enable_yoco_tail_skip : false; }

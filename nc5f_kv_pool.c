@@ -42,8 +42,8 @@ void nc5f_kv_page_compute_hash(const nc5f_kv_page_hash *parent_hash_opt,
     if (!out_hash || !page_tokens_256) return;
     k3_sha256_ctx ctx;
     k3_sha256_init(&ctx);
-    static const char kDomain[9] = "NC5F_RKV1";
-    k3_sha256_update(&ctx, kDomain, sizeof kDomain);
+    static const char kDomain[] = "NC5F_RKV1";
+    k3_sha256_update(&ctx, kDomain, 9u);
     uint8_t u4[4];
     put_u32_le(u4, page_idx);
     k3_sha256_update(&ctx, u4, 4u);
@@ -482,6 +482,91 @@ uint32_t nc5f_kv_pool_reclaimable_pages(const nc5f_kv_pool    *pool,
     }
     free(pinned);
     return (pool->total_pages >= active_unique) ? (pool->total_pages - active_unique) : 0u;
+}
+
+bool nc5f_kv_refsim_init(nc5f_kv_refsim *sim, const nc5f_kv_pool *pool)
+{
+    if (!sim || !pool || pool->total_pages == 0u || !pool->refcount) return false;
+    memset(sim, 0, sizeof *sim);
+    sim->sim_ref = (uint16_t *)malloc((size_t)pool->total_pages * sizeof(uint16_t));
+    if (!sim->sim_ref) return false;
+    memcpy(sim->sim_ref, pool->refcount, (size_t)pool->total_pages * sizeof(uint16_t));
+    sim->pool = pool;
+    sim->sim_free = pool->free_count;
+    return true;
+}
+
+void nc5f_kv_refsim_free(nc5f_kv_refsim *sim)
+{
+    if (!sim) return;
+    free(sim->sim_ref);
+    memset(sim, 0, sizeof *sim);
+}
+
+void nc5f_kv_refsim_release_tail(nc5f_kv_refsim *sim,
+                                 const int32_t  *block_table,
+                                 uint32_t        cur_pages,
+                                 uint32_t        keep_pages)
+{
+    if (!sim || !sim->pool || !sim->sim_ref || !block_table || keep_pages >= cur_pages) return;
+    const uint32_t total = sim->pool->total_pages;
+    for (uint32_t i = keep_pages; i < cur_pages; ++i) {
+        const int32_t phys = block_table[i];
+        if (phys >= 0 && (uint32_t)phys < total && sim->sim_ref[phys] > 0u) {
+            sim->sim_ref[phys]--;
+            if (sim->sim_ref[phys] == 0u) {
+                sim->sim_free++;
+            }
+        }
+    }
+}
+
+uint32_t nc5f_kv_refsim_count_cow_needed(const nc5f_kv_refsim *sim,
+                                         const int32_t *const *bts,
+                                         const uint32_t       *cur_pages,
+                                         const uint32_t       *lp0s,
+                                         const uint32_t       *lp1s,
+                                         uint32_t              n_ranges)
+{
+    if (!sim || !sim->pool || !sim->sim_ref || n_ranges == 0u ||
+        !bts || !cur_pages || !lp0s || !lp1s) {
+        return 0u;
+    }
+    const uint32_t total = sim->pool->total_pages;
+    uint16_t *touches = (uint16_t *)calloc(total, sizeof(uint16_t));
+    if (!touches) {
+        /* Conservative OOM fallback: upper bound without deduping multi-touch pages */
+        uint32_t upper = 0u;
+        for (uint32_t r = 0u; r < n_ranges; ++r) {
+            if (!bts[r] || lp0s[r] > lp1s[r]) continue;
+            const uint32_t lim = (lp1s[r] < cur_pages[r]) ? lp1s[r] : (cur_pages[r] > 0u ? cur_pages[r] - 1u : 0u);
+            if (cur_pages[r] == 0u || lp0s[r] > lim) continue;
+            for (uint32_t lp = lp0s[r]; lp <= lim; ++lp) {
+                const int32_t phys = bts[r][lp];
+                if (phys >= 0 && (uint32_t)phys < total && sim->sim_ref[phys] > 1u) upper++;
+            }
+        }
+        return upper;
+    }
+    for (uint32_t r = 0u; r < n_ranges; ++r) {
+        if (!bts[r] || cur_pages[r] == 0u || lp0s[r] > lp1s[r]) continue;
+        const uint32_t lim = (lp1s[r] < cur_pages[r]) ? lp1s[r] : (cur_pages[r] - 1u);
+        for (uint32_t lp = lp0s[r]; lp <= lim; ++lp) {
+            const int32_t phys = bts[r][lp];
+            if (phys >= 0 && (uint32_t)phys < total && touches[phys] < UINT16_MAX) {
+                touches[phys]++;
+            }
+        }
+    }
+    uint32_t copies = 0u;
+    for (uint32_t p = 0u; p < total; ++p) {
+        if (touches[p] > 0u && sim->sim_ref[p] > 1u) {
+            const uint32_t max_detach = (uint32_t)(sim->sim_ref[p] - 1u);
+            copies += ((uint32_t)touches[p] < max_detach) ? (uint32_t)touches[p] : max_detach;
+        }
+    }
+    free(touches);
+    return copies;
 }
 
 bool nc5f_kv_pool_check_invariants(const nc5f_kv_pool *pool)

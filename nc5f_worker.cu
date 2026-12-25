@@ -1114,6 +1114,16 @@ static void clear_session_slot_meta(nc5f_worker *w, uint32_t slot_id, bool free_
     if (sl.state != NC5F_SLOT_ACTIVE) sl.state = NC5F_SLOT_EMPTY;
 }
 
+static bool slot_has_straddling_vision_span(const SessionSlot &sl, uint32_t seq_pos)
+{
+    for (const auto &sp : sl.registered_vision_spans) {
+        if (sp.n_tokens > 0u && sp.start_pos < seq_pos && sp.start_pos + sp.n_tokens > seq_pos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool vision_spans_match_prefix(const std::vector<nc5f_vision_span> &cand_spans,
                                       uint32_t                             cand_len,
                                       const nc5f_vision_span              *req_spans,
@@ -1165,7 +1175,8 @@ static void build_slot_infos_mm(const nc5f_worker      *w,
             continue;
         }
         uint32_t live_len = 0u;
-        if (!sl.live_vision_untracked && cur_seq > 0u && sl.live_tokens.size() == cur_seq &&
+        if (!sl.live_vision_untracked && !slot_has_straddling_vision_span(sl, cur_seq) &&
+            cur_seq > 0u && sl.live_tokens.size() == cur_seq &&
             (!w->mtp.loaded || cur_mtp == cur_seq) &&
             cur_seq < n_prompt &&
             memcmp(sl.live_tokens.data(), prompt_ids_opt, static_cast<size_t>(cur_seq) * sizeof(uint32_t)) == 0 &&
@@ -1203,13 +1214,29 @@ static void build_slot_infos(const nc5f_worker *w,
                         allow_prefix_reuse, out_infos, out_use_snap_opt);
 }
 
-static bool ensure_multislot_pages_atomic(nc5f_worker    *w,
-                                          const uint32_t *slot_ids,
-                                          const uint32_t *need_tokens,
-                                          uint32_t        B,
-                                          uint64_t        extra_exclude_mask,
-                                          char           *error,
-                                          size_t          error_size)
+static bool copy_kv_page_d2d(nc5f_worker *w,
+                             int32_t      src_phys,
+                             int32_t      dst_phys,
+                             uint32_t     n_rows,
+                             char        *error,
+                             size_t       error_size);
+
+/*
+ * Unified atomic physical-refcount dry-run for growth + CoW detach across B in [1..kMaxBatch] slots.
+ * Simulates releasing PARKED victims over true physical refcounts (crediting shared pages when their
+ * last owner is evicted and recalculating remaining CoW copies after each simulated eviction), commits
+ * evictions ONLY once guaranteed satisfiable, allocates new pages, and detaches/unpublishes any shared
+ * or radix-indexed pages in [start_pos[b]..end_pos[b]). Emits canonical "KV page pool exhausted" on
+ * genuine capacity exhaustion with zero mutation to pool or slot state.
+ */
+static bool ensure_multislot_pages_and_writable_atomic(nc5f_worker    *w,
+                                                       const uint32_t *slot_ids,
+                                                       const uint32_t *start_pos,
+                                                       const uint32_t *end_pos,
+                                                       uint32_t        B,
+                                                       uint64_t        extra_exclude_mask,
+                                                       char           *error,
+                                                       size_t          error_size)
 {
     if (B == 0u || B > kMaxBatch) {
         set_err(error, error_size, "invalid atomic page reservation B=%u", B);
@@ -1222,44 +1249,86 @@ static bool ensure_multislot_pages_atomic(nc5f_worker    *w,
     uint32_t total_delta = 0u;
     uint64_t excl = extra_exclude_mask;
 
+    const int32_t *cow_bts[kMaxBatch]{};
+    uint32_t       cow_cur[kMaxBatch]{};
+    uint32_t       cow_lp0[kMaxBatch]{};
+    uint32_t       cow_lp1[kMaxBatch]{};
+    uint32_t       n_cow_ranges = 0u;
+
     for (uint32_t b = 0u; b < B; ++b) {
-        if (need_tokens[b] > w->max_context) {
+        if (end_pos[b] > w->max_context) {
             set_err(error, error_size, "need_tokens=%u exceeds max_context=%u",
-                    need_tokens[b], w->max_context);
+                    end_pos[b], w->max_context);
             return false;
         }
         const uint32_t sid = slot_ids[b];
         const SessionSlot &sl = w->slots[sid];
-        need_pages[b] = nc5f_kv_pages_for_tokens(need_tokens[b]);
+        need_pages[b] = nc5f_kv_pages_for_tokens(end_pos[b]);
         old_pages[b] = sl.pages_held;
         delta[b] = (need_pages[b] > old_pages[b]) ? (need_pages[b] - old_pages[b]) : 0u;
         total_delta += delta[b];
         excl |= (UINT64_C(1) << sid);
-    }
-    if (total_delta == 0u) return true;
 
-    /* Phase 1: Dry-run victim planning (zero mutation until total_delta is guaranteed satisfiable!). */
-    uint32_t avail_free = nc5f_kv_pool_free_pages(&w->kv_pool);
+        if (end_pos[b] > start_pos[b] && old_pages[b] > 0u) {
+            const uint32_t lp0 = start_pos[b] >> NC5F_KV_PAGE_SHIFT;
+            const uint32_t lp1 = (end_pos[b] - 1u) >> NC5F_KV_PAGE_SHIFT;
+            if (lp0 < old_pages[b]) {
+                cow_bts[n_cow_ranges] = sl.block_table_h.data();
+                cow_cur[n_cow_ranges] = old_pages[b];
+                cow_lp0[n_cow_ranges] = lp0;
+                cow_lp1[n_cow_ranges] = (lp1 < old_pages[b]) ? lp1 : (old_pages[b] - 1u);
+                n_cow_ranges++;
+            }
+        }
+    }
+
+    /* Fast path: zero new pages and zero shared CoW pages in planned write ranges -> no dry-run malloc! */
+    bool any_shared_write = false;
+    for (uint32_t r = 0u; r < n_cow_ranges && !any_shared_write; ++r) {
+        for (uint32_t lp = cow_lp0[r]; lp <= cow_lp1[r]; ++lp) {
+            const int32_t phys = cow_bts[r][lp];
+            if (phys >= 0 && static_cast<uint32_t>(phys) < w->kv_pool.total_pages &&
+                w->kv_pool.refcount[phys] > 1u) {
+                any_shared_write = true;
+                break;
+            }
+        }
+    }
+
+    /* Phase 1: Physical-refcount dry-run (zero mutation until total_delta + need_cow is satisfiable!). */
     uint32_t evict_list[NC5F_SCHED_MAX_SLOTS];
     uint32_t evict_count = 0u;
-    if (total_delta > avail_free) {
-        nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
-        build_slot_infos(w, nullptr, 0u, false, infos, nullptr);
-        while (total_delta > avail_free) {
-            const int32_t vic = nc5f_slot_pick_victim(infos, w->num_kv_slots, w->slot_use_seq + 1u,
-                                                      w->protect_min_tokens, excl);
-            if (vic < 0) {
-                set_err(error, error_size,
-                        "KV page pool exhausted (need %u more pages, free=%u/%u)",
-                        total_delta, nc5f_kv_pool_free_pages(&w->kv_pool), w->kv_pool_pages);
-                return false;
-            }
-            excl |= (UINT64_C(1) << static_cast<uint32_t>(vic));
-            avail_free += infos[vic].pages_held;
-            infos[vic].state = NC5F_SLOT_EMPTY;
-            infos[vic].pages_held = 0u;
-            evict_list[evict_count++] = static_cast<uint32_t>(vic);
+    if (total_delta > 0u || any_shared_write) {
+        nc5f_kv_refsim sim{};
+        if (!nc5f_kv_refsim_init(&sim, &w->kv_pool)) {
+            set_err(error, error_size, "OOM initializing KV refsim");
+            return false;
         }
+        uint32_t need_cow = nc5f_kv_refsim_count_cow_needed(&sim, cow_bts, cow_cur, cow_lp0, cow_lp1, n_cow_ranges);
+        if (sim.sim_free < total_delta + need_cow) {
+            nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
+            build_slot_infos(w, nullptr, 0u, false, infos, nullptr);
+            while (sim.sim_free < total_delta + need_cow) {
+                const int32_t vic = nc5f_slot_pick_victim(infos, w->num_kv_slots, w->slot_use_seq + 1u,
+                                                          w->protect_min_tokens, excl);
+                if (vic < 0) {
+                    nc5f_kv_refsim_free(&sim);
+                    set_err(error, error_size,
+                            "KV page pool exhausted (need %u new + %u cow, free=%u/%u)",
+                            total_delta, need_cow, nc5f_kv_pool_free_pages(&w->kv_pool), w->kv_pool_pages);
+                    return false;
+                }
+                const uint32_t uvid = static_cast<uint32_t>(vic);
+                excl |= (UINT64_C(1) << uvid);
+                infos[uvid].state = NC5F_SLOT_EMPTY;
+                infos[uvid].pages_held = 0u;
+                nc5f_kv_refsim_release_tail(&sim, w->slots[uvid].block_table_h.data(),
+                                            w->slots[uvid].pages_held, 0u);
+                need_cow = nc5f_kv_refsim_count_cow_needed(&sim, cow_bts, cow_cur, cow_lp0, cow_lp1, n_cow_ranges);
+                evict_list[evict_count++] = uvid;
+            }
+        }
+        nc5f_kv_refsim_free(&sim);
     }
 
     /* Phase 2: Commit planned PARKED victim evictions. */
@@ -1274,7 +1343,7 @@ static bool ensure_multislot_pages_atomic(nc5f_worker    *w,
         w->slot_evictions++;
     }
 
-    /* Phase 3: Allocate physical pages and sync H2D block tables (rolling back on error). */
+    /* Phase 3: Allocate new physical pages and sync H2D block tables (rolling back on error). */
     for (uint32_t b = 0u; b < B; ++b) {
         if (delta[b] == 0u) continue;
         SessionSlot &sl = w->slots[slot_ids[b]];
@@ -1300,23 +1369,55 @@ static bool ensure_multislot_pages_atomic(nc5f_worker    *w,
             return false;
         }
     }
+
+    /* Phase 4: Detach any remaining shared CoW pages & unpublish radix-indexed pages before writing. */
+    for (uint32_t b = 0u; b < B; ++b) {
+        if (end_pos[b] <= start_pos[b]) continue;
+        SessionSlot &sl = w->slots[slot_ids[b]];
+        const uint32_t lp0 = start_pos[b] >> NC5F_KV_PAGE_SHIFT;
+        const uint32_t lp1 = (end_pos[b] - 1u) >> NC5F_KV_PAGE_SHIFT;
+        for (uint32_t lp = lp0; lp <= lp1; ++lp) {
+            const int32_t phys = sl.block_table_h[lp];
+            if (phys < 0 || static_cast<uint32_t>(phys) >= w->kv_pool.total_pages) {
+                set_err(error, error_size, "invalid block_table[%u]=%d", lp, phys);
+                return false;
+            }
+            if (w->kv_pool.refcount[phys] > 1u || w->kv_pool.has_hash[phys]) {
+                int32_t src_p = -1, dst_p = -1;
+                if (!nc5f_kv_pool_cow_detach_page(&w->kv_pool, sl.block_table_h.data(), sl.pages_held,
+                                                  lp, &src_p, &dst_p)) {
+                    set_err(error, error_size, "KV page pool exhausted during CoW detach lp=%u", lp);
+                    return false;
+                }
+                if (src_p != dst_p) {
+                    const uint32_t keep_rows = (lp == lp0) ? (start_pos[b] & NC5F_KV_PAGE_MASK) : 0u;
+                    if (keep_rows > 0u) {
+                        if (!copy_kv_page_d2d(w, src_p, dst_p, keep_rows, error, error_size)) {
+                            return false;
+                        }
+                    }
+                    if (hipMemcpyAsync(sl.block_table_d + lp, sl.block_table_h.data() + lp,
+                                       sizeof(int32_t), hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                        set_err(error, error_size, "CoW block_table H2D sync failed lp=%u", lp);
+                        return false;
+                    }
+                }
+                if (sl.page_hashes.size() > lp) sl.page_hashes.resize(lp);
+            }
+        }
+    }
     return true;
 }
 
-static bool ensure_slot_pages_for(nc5f_worker *w,
-                                  uint32_t     slot_id,
-                                  uint32_t     need_tokens,
-                                  uint64_t     extra_exclude_mask,
-                                  char        *error,
-                                  size_t       error_size)
+static bool ensure_active_slot_writable(nc5f_worker *w,
+                                        uint32_t     start_pos,
+                                        uint32_t     end_pos,
+                                        char        *error,
+                                        size_t       error_size)
 {
-    return ensure_multislot_pages_atomic(w, &slot_id, &need_tokens, 1u, extra_exclude_mask,
-                                         error, error_size);
-}
-
-static bool ensure_active_slot_pages(nc5f_worker *w, uint32_t need_tokens, char *error, size_t error_size)
-{
-    return ensure_slot_pages_for(w, w->active_slot_id, need_tokens, 0u, error, error_size);
+    const uint32_t sid = w->active_slot_id;
+    return ensure_multislot_pages_and_writable_atomic(w, &sid, &start_pos, &end_pos, 1u, 0u,
+                                                      error, error_size);
 }
 
 static void truncate_active_slot_pages(nc5f_worker *w, uint32_t keep_tokens)
@@ -1371,88 +1472,6 @@ static bool copy_kv_page_d2d(nc5f_worker *w,
     return true;
 }
 
-static bool ensure_slot_pages_writable_range(nc5f_worker *w,
-                                             uint32_t     slot_id,
-                                             uint32_t     start_pos,
-                                             uint32_t     end_pos,
-                                             uint64_t     extra_exclude_mask,
-                                             char        *error,
-                                             size_t       error_size)
-{
-    if (end_pos <= start_pos) return true;
-    SessionSlot &sl = w->slots[slot_id];
-    const uint32_t lp0 = start_pos >> NC5F_KV_PAGE_SHIFT;
-    const uint32_t lp1 = (end_pos - 1u) >> NC5F_KV_PAGE_SHIFT;
-    if (lp1 >= sl.pages_held) {
-        set_err(error, error_size, "slot %u missing KV pages for write [%u..%u) (held=%u)",
-                slot_id, start_pos, end_pos, sl.pages_held);
-        return false;
-    }
-
-    uint32_t need_cow = 0u;
-    for (uint32_t lp = lp0; lp <= lp1; ++lp) {
-        const int32_t phys = sl.block_table_h[lp];
-        if (phys >= 0 && static_cast<uint32_t>(phys) < w->kv_pool.total_pages &&
-            w->kv_pool.refcount[phys] > 1u) {
-            need_cow++;
-        }
-    }
-    if (need_cow > nc5f_kv_pool_free_pages(&w->kv_pool)) {
-        nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
-        build_slot_infos(w, nullptr, 0u, false, infos, nullptr);
-        uint64_t excl = extra_exclude_mask | (UINT64_C(1) << slot_id);
-        while (need_cow > nc5f_kv_pool_free_pages(&w->kv_pool)) {
-            const int32_t vic = nc5f_slot_pick_victim(infos, w->num_kv_slots, w->slot_use_seq + 1u,
-                                                      w->protect_min_tokens, excl);
-            if (vic < 0) {
-                set_err(error, error_size, "KV pool exhausted during CoW detach (need=%u free=%u)",
-                        need_cow, nc5f_kv_pool_free_pages(&w->kv_pool));
-                return false;
-            }
-            excl |= (UINT64_C(1) << static_cast<uint32_t>(vic));
-            infos[vic].state = NC5F_SLOT_EMPTY;
-            if (static_cast<uint32_t>(vic) == w->active_slot_id) {
-                w->seq_pos = 0u;
-                w->mtp.kv_pos = 0u;
-                w->last_batch_B = 0u;
-            }
-            clear_session_slot_meta(w, static_cast<uint32_t>(vic), true);
-            w->slot_evictions++;
-        }
-    }
-
-    for (uint32_t lp = lp0; lp <= lp1; ++lp) {
-        const int32_t phys = sl.block_table_h[lp];
-        if (phys < 0 || static_cast<uint32_t>(phys) >= w->kv_pool.total_pages) {
-            set_err(error, error_size, "invalid block_table[%u]=%d", lp, phys);
-            return false;
-        }
-        if (w->kv_pool.refcount[phys] > 1u || w->kv_pool.has_hash[phys]) {
-            int32_t src_p = -1, dst_p = -1;
-            if (!nc5f_kv_pool_cow_detach_page(&w->kv_pool, sl.block_table_h.data(), sl.pages_held,
-                                              lp, &src_p, &dst_p)) {
-                set_err(error, error_size, "kv_pool_cow_detach_page failed lp=%u", lp);
-                return false;
-            }
-            if (src_p != dst_p) {
-                const uint32_t keep_rows = (lp == lp0) ? (start_pos & NC5F_KV_PAGE_MASK) : 0u;
-                if (keep_rows > 0u) {
-                    if (!copy_kv_page_d2d(w, src_p, dst_p, keep_rows, error, error_size)) {
-                        return false;
-                    }
-                }
-                if (hipMemcpyAsync(sl.block_table_d + lp, sl.block_table_h.data() + lp,
-                                   sizeof(int32_t), hipMemcpyHostToDevice, w->stream) != hipSuccess) {
-                    set_err(error, error_size, "CoW block_table H2D sync failed lp=%u", lp);
-                    return false;
-                }
-            }
-            if (sl.page_hashes.size() > lp) sl.page_hashes.resize(lp);
-        }
-    }
-    return true;
-}
-
 static void sync_slot_live_vision_spans(SessionSlot &sl, uint32_t seq_pos)
 {
     sl.live_vision_spans.clear();
@@ -1475,6 +1494,15 @@ static bool publish_completed_radix_pages(nc5f_worker *w,
     if (full_pages <= sl.page_hashes.size()) return true;
 
     sync_slot_live_vision_spans(sl, sl.seq_pos);
+    /* Hash with registered_vision_spans (not only completed live_vision_spans!) so any
+     * full 256-token page overlapping an in-progress image ALWAYS encodes its image SHA-256! */
+    const nc5f_vision_span *hash_spans = !sl.registered_vision_spans.empty()
+        ? sl.registered_vision_spans.data()
+        : (sl.live_vision_spans.empty() ? nullptr : sl.live_vision_spans.data());
+    const size_t hash_span_count = !sl.registered_vision_spans.empty()
+        ? sl.registered_vision_spans.size()
+        : sl.live_vision_spans.size();
+
     for (uint32_t lp = static_cast<uint32_t>(sl.page_hashes.size()); lp < full_pages; ++lp) {
         if (lp >= sl.pages_held) break;
         nc5f_kv_page_hash h{};
@@ -1482,8 +1510,8 @@ static bool publish_completed_radix_pages(nc5f_worker *w,
         nc5f_kv_page_compute_hash(parent,
                                   sl.live_tokens.data() + (static_cast<size_t>(lp) << NC5F_KV_PAGE_SHIFT),
                                   lp,
-                                  sl.live_vision_spans.empty() ? nullptr : sl.live_vision_spans.data(),
-                                  sl.live_vision_spans.size(),
+                                  hash_spans,
+                                  hash_span_count,
                                   &h);
         bool deduped = false;
         if (!nc5f_kv_pool_radix_publish_or_dedup(&w->kv_pool, sl.block_table_h.data(),
@@ -1501,6 +1529,120 @@ static bool publish_completed_radix_pages(nc5f_worker *w,
         }
     }
     return true;
+}
+
+/*
+ * Exact physical-refcount admission dry-run over live `w->kv_pool` and `nc5f_slot_pick_victim()`.
+ * Guarantees progress whenever reclaimable physical pages >= required pages, even when parked slots
+ * share CoW pages with each other or with active slots.
+ */
+static void plan_admission_refsim(const nc5f_worker    *w,
+                                  const nc5f_slot_info *infos,
+                                  uint32_t              need_total_pages,
+                                  bool                  allow_prefix_hit,
+                                  nc5f_slot_plan       *out_plan)
+{
+    memset(out_plan, 0, sizeof *out_plan);
+    out_plan->status = NC5F_SELECT_DEFER_SLOTS;
+    const uint32_t n_slots = w->num_kv_slots;
+    if (n_slots == 0u) return;
+
+    int32_t best_match = -1;
+    if (allow_prefix_hit) {
+        for (uint32_t i = 0u; i < n_slots; ++i) {
+            if (infos[i].state != NC5F_SLOT_PARKED || infos[i].match_len == 0u) continue;
+            if (best_match < 0 ||
+                infos[i].match_len > infos[best_match].match_len ||
+                (infos[i].match_len == infos[best_match].match_len &&
+                 infos[i].last_used_seq > infos[best_match].last_used_seq)) {
+                best_match = static_cast<int32_t>(i);
+            }
+        }
+    }
+
+    int32_t chosen = -1;
+    bool is_hit = false;
+    bool reset_chosen = false;
+    uint32_t reused_len = 0u;
+    uint32_t kept_pages = 0u;
+
+    if (best_match >= 0) {
+        chosen = best_match;
+        is_hit = true;
+        reused_len = infos[chosen].match_len;
+        kept_pages = nc5f_kv_pages_for_tokens(reused_len);
+    } else {
+        for (uint32_t i = 0u; i < n_slots; ++i) {
+            if (infos[i].state == NC5F_SLOT_EMPTY) {
+                chosen = static_cast<int32_t>(i);
+                break;
+            }
+        }
+        if (chosen < 0) {
+            chosen = nc5f_slot_pick_victim(infos, n_slots, w->slot_use_seq + 1u,
+                                           w->protect_min_tokens, 0u);
+            if (chosen < 0) {
+                out_plan->status = NC5F_SELECT_DEFER_SLOTS;
+                return;
+            }
+            reset_chosen = true;
+        }
+    }
+
+    nc5f_kv_refsim sim{};
+    if (!nc5f_kv_refsim_init(&sim, &w->kv_pool)) {
+        out_plan->status = NC5F_SELECT_DEFER_PAGES;
+        return;
+    }
+
+    if (is_hit) {
+        const SessionSlot &csl = w->slots[static_cast<uint32_t>(chosen)];
+        if (csl.pages_held > kept_pages) {
+            nc5f_kv_refsim_release_tail(&sim, csl.block_table_h.data(), csl.pages_held, kept_pages);
+        }
+    } else if (reset_chosen) {
+        const SessionSlot &csl = w->slots[static_cast<uint32_t>(chosen)];
+        nc5f_kv_refsim_release_tail(&sim, csl.block_table_h.data(), csl.pages_held, 0u);
+    }
+
+    const uint32_t extra_new = (need_total_pages > kept_pages) ? (need_total_pages - kept_pages) : 0u;
+    const bool has_boundary_cow = is_hit && ((reused_len & NC5F_KV_PAGE_MASK) != 0u) && (kept_pages > 0u);
+    const int32_t *cb_bt = has_boundary_cow ? w->slots[static_cast<uint32_t>(chosen)].block_table_h.data() : nullptr;
+    const uint32_t cb_cur = kept_pages;
+    const uint32_t cb_lp = has_boundary_cow ? (reused_len >> NC5F_KV_PAGE_SHIFT) : 0u;
+
+    auto calc_cow = [&]() -> uint32_t {
+        if (!has_boundary_cow) return 0u;
+        return nc5f_kv_refsim_count_cow_needed(&sim, &cb_bt, &cb_cur, &cb_lp, &cb_lp, 1u);
+    };
+
+    uint32_t need_cow = calc_cow();
+    uint64_t exclude_mask = UINT64_C(1) << static_cast<uint32_t>(chosen);
+    uint32_t evict_n = 0u;
+
+    while (sim.sim_free < extra_new + need_cow) {
+        const int32_t vic = nc5f_slot_pick_victim(infos, n_slots, w->slot_use_seq + 1u,
+                                                  w->protect_min_tokens, exclude_mask);
+        if (vic < 0) {
+            nc5f_kv_refsim_free(&sim);
+            out_plan->status = NC5F_SELECT_DEFER_PAGES;
+            return;
+        }
+        const uint32_t uvid = static_cast<uint32_t>(vic);
+        exclude_mask |= (UINT64_C(1) << uvid);
+        out_plan->evict_slots[evict_n++] = uvid;
+        nc5f_kv_refsim_release_tail(&sim, w->slots[uvid].block_table_h.data(),
+                                    w->slots[uvid].pages_held, 0u);
+        need_cow = calc_cow();
+    }
+
+    nc5f_kv_refsim_free(&sim);
+    out_plan->status = NC5F_SELECT_OK;
+    out_plan->chosen_slot = static_cast<uint32_t>(chosen);
+    out_plan->is_prefix_hit = is_hit;
+    out_plan->reset_chosen = reset_chosen;
+    out_plan->reused_len = reused_len;
+    out_plan->evict_count = evict_n;
 }
 
 extern "C" uint64_t nc5f_worker_vm_swap_kib(void) { return read_proc_status_kib("VmSwap:"); }
@@ -3201,11 +3343,7 @@ extern "C" bool nc5f_worker_step_batch(nc5f_worker     *w,
         set_err(error, error_size, "seq_pos=%u + B=%u exceeds max_context=%u", w->seq_pos, B, w->max_context);
         return false;
     }
-    if (!ensure_active_slot_pages(w, w->seq_pos + B, error, error_size)) {
-        return false;
-    }
-    if (!ensure_slot_pages_writable_range(w, w->active_slot_id, w->seq_pos, w->seq_pos + B, 0u,
-                                          error, error_size)) {
+    if (!ensure_active_slot_writable(w, w->seq_pos, w->seq_pos + B, error, error_size)) {
         return false;
     }
     if (save_snapshots && B > 1u && !w->has_snapshots) {
@@ -3374,14 +3512,9 @@ extern "C" bool nc5f_worker_step_multislot(nc5f_worker     *w,
     /* Pre-reserve physical KV pages for all B slots atomically before mutating any state. */
     uint32_t need_toks[kMaxBatch]{};
     for (uint32_t b = 0u; b < B; ++b) need_toks[b] = pre_pos[b] + 1u;
-    if (!ensure_multislot_pages_atomic(w, slot_ids, need_toks, B, batch_slot_mask, error, error_size)) {
+    if (!ensure_multislot_pages_and_writable_atomic(w, slot_ids, pre_pos, need_toks, B,
+                                                    batch_slot_mask, error, error_size)) {
         return false;
-    }
-    for (uint32_t b = 0u; b < B; ++b) {
-        if (!ensure_slot_pages_writable_range(w, slot_ids[b], pre_pos[b], pre_pos[b] + 1u,
-                                              batch_slot_mask, error, error_size)) {
-            return false;
-        }
     }
 
     /* Bind all B slots to distinct GPU GDP lanes without evicting any batch peer. */
@@ -4279,11 +4412,7 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
         set_err(error, error_size, "prefill chunk exceeds max_context=%u", w->max_context);
         return false;
     }
-    if (!ensure_active_slot_pages(w, w->seq_pos + T, error, error_size)) {
-        return false;
-    }
-    if (!ensure_slot_pages_writable_range(w, w->active_slot_id, w->seq_pos, w->seq_pos + T, 0u,
-                                          error, error_size)) {
+    if (!ensure_active_slot_writable(w, w->seq_pos, w->seq_pos + T, error, error_size)) {
         return false;
     }
     for (uint32_t t = 0u; t < T; ++t) {
@@ -5120,11 +5249,7 @@ extern "C" bool nc5f_worker_speculate_step(nc5f_worker     *w,
         set_err(error, error_size, "speculate exceeds max_context");
         return false;
     }
-    if (!ensure_active_slot_pages(w, w->seq_pos + K + 1u, error, error_size)) {
-        return false;
-    }
-    if (!ensure_slot_pages_writable_range(w, w->active_slot_id, w->seq_pos, w->seq_pos + K + 1u, 0u,
-                                          error, error_size)) {
+    if (!ensure_active_slot_writable(w, w->seq_pos, w->seq_pos + K + 1u, error, error_size)) {
         return false;
     }
 
@@ -5341,11 +5466,7 @@ extern "C" bool nc5f_worker_speculate_sample_step(nc5f_worker        *w,
         set_err(error, error_size, "speculate_sample exceeds max_context");
         return false;
     }
-    if (!ensure_active_slot_pages(w, w->seq_pos + K + 1u, error, error_size)) {
-        return false;
-    }
-    if (!ensure_slot_pages_writable_range(w, w->active_slot_id, w->seq_pos, w->seq_pos + K + 1u, 0u,
-                                          error, error_size)) {
+    if (!ensure_active_slot_writable(w, w->seq_pos, w->seq_pos + K + 1u, error, error_size)) {
         return false;
     }
 
@@ -5554,7 +5675,8 @@ extern "C" bool nc5f_worker_save_prefix_checkpoint(nc5f_worker *w,
     SessionSlot &sl = active_slot(w);
     sl.seq_pos = w->seq_pos;
     sl.mtp_kv_pos = w->mtp.kv_pos;
-    if (sl.live_vision_untracked || w->seq_pos == 0u || sl.live_tokens.size() != w->seq_pos) {
+    if (sl.live_vision_untracked || slot_has_straddling_vision_span(sl, w->seq_pos) ||
+        w->seq_pos == 0u || sl.live_tokens.size() != w->seq_pos) {
         sl.prefix_snap_valid = false;
         sl.prefix_snap_tokens.clear();
         sl.prefix_snap_vision_spans.clear();
@@ -5665,15 +5787,10 @@ extern "C" bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker            *w
 
     /* Active-slot CoW fork path: shares full 256-token KV pages (0 duplicate pages) + restores GDP snapshot! */
     if (active_fork_src >= 0) {
-        nc5f_slot_info fork_infos[NC5F_SCHED_MAX_SLOTS];
-        memcpy(fork_infos, infos, sizeof fork_infos);
-        for (uint32_t i = 0u; i < w->num_kv_slots; ++i) fork_infos[i].match_len = 0u;
-
         const uint32_t shared_full = active_fork_len >> NC5F_KV_PAGE_SHIFT;
         const uint32_t fork_need_new = (need_pages > shared_full) ? (need_pages - shared_full) : 0u;
         nc5f_slot_plan fplan{};
-        nc5f_slot_plan_admission(fork_infos, w->num_kv_slots, w->slot_use_seq + 1u, w->protect_min_tokens,
-                                 nc5f_kv_pool_free_pages(&w->kv_pool), fork_need_new, &fplan);
+        plan_admission_refsim(w, infos, fork_need_new, false, &fplan);
         if (fplan.status == NC5F_SELECT_OK) {
             for (uint32_t i = 0u; i < fplan.evict_count; ++i) {
                 const uint32_t vid = fplan.evict_slots[i];
@@ -5754,8 +5871,7 @@ extern "C" bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker            *w
     }
 
     nc5f_slot_plan plan{};
-    nc5f_slot_plan_admission(infos, w->num_kv_slots, w->slot_use_seq + 1u, w->protect_min_tokens,
-                             nc5f_kv_pool_free_pages(&w->kv_pool), need_pages, &plan);
+    plan_admission_refsim(w, infos, need_pages, true, &plan);
     *out_status = plan.status;
     if (plan.status != NC5F_SELECT_OK) {
         return true; /* Clean deferral: caller keeps request waiting. */
@@ -5819,8 +5935,8 @@ extern "C" bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker            *w
         *out_reused_len = 0u;
     }
 
-    /* 3. Reserve physical KV pages for the entire prompt before starting prefill. */
-    if (!ensure_active_slot_pages(w, static_cast<uint32_t>(n_prompt), error, error_size)) {
+    /* 3. Reserve physical KV pages for the entire prompt & detach any shared boundary page up front. */
+    if (!ensure_active_slot_writable(w, *out_reused_len, static_cast<uint32_t>(n_prompt), error, error_size)) {
         return false;
     }
     sl.state = NC5F_SLOT_ACTIVE;
@@ -5859,7 +5975,8 @@ extern "C" bool nc5f_worker_release_slot(nc5f_worker *w,
         sl.seq_pos = w->seq_pos;
         sl.mtp_kv_pos = w->mtp.kv_pos;
     }
-    if (keep_parked && sl.seq_pos > 0u && !sl.live_vision_untracked) {
+    if (keep_parked && sl.seq_pos > 0u && !sl.live_vision_untracked &&
+        !slot_has_straddling_vision_span(sl, sl.seq_pos)) {
         const uint32_t keep_pages = nc5f_kv_pages_for_tokens(sl.seq_pos);
         if (sl.pages_held > keep_pages) {
             nc5f_kv_pool_truncate_pages(&w->kv_pool, sl.block_table_h.data(), &sl.pages_held, keep_pages);
@@ -6016,11 +6133,7 @@ extern "C" bool nc5f_worker_tile_kv_to_pos(nc5f_worker *w,
                 w ? w->seq_pos : 0u, target_pos, w ? w->max_context : 0u);
         return false;
     }
-    if (!ensure_active_slot_pages(w, target_pos, error, error_size)) {
-        return false;
-    }
-    if (!ensure_slot_pages_writable_range(w, w->active_slot_id, w->seq_pos, target_pos, 0u,
-                                          error, error_size)) {
+    if (!ensure_active_slot_writable(w, w->seq_pos, target_pos, error, error_size)) {
         return false;
     }
     const uint32_t src_len = w->seq_pos;

@@ -147,6 +147,29 @@ static void test_prefix_and_yoco_policy(void)
     assert(ds41_align_prefix_keep(476u,  460u,  512u,  true) == 458u);  /* Shell -> 18 rows */
     assert(ds41_align_prefix_keep(477u,  460u,  512u,  true) == 458u);  /* Find  -> 19 rows (n_emit=9) */
     assert(ds41_align_prefix_keep(482u,  460u,  512u,  true) == 460u);  /* Plan  -> 22 rows */
+
+    /* YOCO shorter-prompt rewind exact light-cone guard:
+     *   - Final logits (L39 output at N-1): 19 upper SWA layers (L21..39) -> N - 2414 >= yoco_valid_from
+     *   - DSpark features (L39 input = L38 output at N-133): 18 upper SWA layers -> N - 2419 >= yoco_valid_from */
+    const uint32_t yoco_10772 = (uint32_t)ds41_yoco_compute_skip_end(10772u, 1024u, true);
+    assert(yoco_10772 == 8212u);
+    assert(ds41_yoco_rewind_safe(0u, 10440u, 1024u, true, true));
+    assert(ds41_yoco_rewind_safe(yoco_10772, 10772u, 1024u, true, true));
+    assert(ds41_yoco_rewind_safe(yoco_10772, 12000u, 1024u, true, true));
+    assert(!ds41_yoco_rewind_safe(yoco_10772, 10440u, 1024u, true, false));
+    assert(!ds41_yoco_rewind_safe(yoco_10772, 10440u, 1024u, true, true));
+    assert(ds41_yoco_rewind_safe(yoco_10772, 10678u, 1024u, true, false));
+    assert(ds41_yoco_rewind_safe(yoco_10772, 10678u, 1024u, true, true));
+    assert(ds41_yoco_rewind_safe(yoco_10772, 10677u, 1024u, true, true));
+    /* Exact single-token boundaries at yoco_valid_from = 8212 */
+    assert(ds41_yoco_rewind_safe(yoco_10772, 10631u, 1024u, true, true));
+    assert(!ds41_yoco_rewind_safe(yoco_10772, 10630u, 1024u, true, true));
+    assert(ds41_yoco_rewind_safe(yoco_10772, 10630u, 1024u, true, false));
+    assert(ds41_yoco_rewind_safe(yoco_10772, 10626u, 1024u, true, false));
+    assert(!ds41_yoco_rewind_safe(yoco_10772, 10625u, 1024u, true, false));
+    assert(!ds41_yoco_rewind_safe(yoco_10772, 10625u, 1024u, true, true));
+    assert(!ds41_yoco_rewind_safe(8212u, 2000u, 1024u, false, false));
+    assert(!ds41_yoco_rewind_safe(8212u, 2414u, 1024u, false, false));
 }
 
 int main(int argc, char **argv)

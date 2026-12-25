@@ -33,7 +33,9 @@ extern "C" {
 #define DS41_MAX_VERIFY_TOKENS     8u
 #define DS41_DSPARK_TARGET_LAYERS  3u
 #define DS41_DSPARK_FEAT_DIM      (DS41_DSPARK_TARGET_LAYERS * DS41_HIDDEN_SIZE)
+#ifndef DS41_DSPARK_INJECT_KEEP
 #define DS41_DSPARK_INJECT_KEEP   133u /* SWA 128 + block_size 5 */
+#endif
 
 typedef struct {
     uint32_t slot;        /* resident or scratch slot index in expert_pool */

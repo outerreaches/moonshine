@@ -2060,7 +2060,7 @@ tests/test_nc5n_vision: $(NC5N_DIR)/test_nc5f_vision.o $(NC5N_VISION_OBJS) $(NC5
 nc5n: tools/nc5n_server tools/nc5n_bench tools/transcode_nc5n_mzg2_layer tests/test_nc5n_architecture tests/test_nc5n_vision
 
 # ---- DeepSeek-V4.1-Flash-1214 (ds41) ----
-DS41_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -I.
+DS41_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -fPIC -Wall -Wextra -I.
 DS41_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I$(ROCM_HOME)/include
 
 ds41_architecture.o: ds41_architecture.c ds41_architecture.h nc5f_gguf.h

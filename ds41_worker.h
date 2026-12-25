@@ -199,6 +199,7 @@ bool     ds41_session_snapshot_has_dspark_history(const ds41_session_snapshot *s
                                                   uint32_t                     pos0,
                                                   uint32_t                     count);
 uint32_t ds41_session_snapshot_wmma_prefix_len(const ds41_session_snapshot *snap);
+uint32_t ds41_session_snapshot_yoco_valid_from(const ds41_session_snapshot *snap);
 
 /* Optional diagnostic hook: capture the last token's post-layer inpL [4, 5120] F32 after layer `layer`
  * (pass layer < 0 to disable). `out_buf_20480` must stay valid during step/prefill. */
@@ -210,6 +211,7 @@ void ds41_worker_print_rlens_screen(const ds41_worker *w);
 
 uint32_t ds41_worker_seq_pos(const ds41_worker *w);
 uint32_t ds41_worker_wmma_prefix_len(const ds41_worker *w);
+uint32_t ds41_worker_yoco_valid_from(const ds41_worker *w);
 uint32_t ds41_worker_max_context(const ds41_worker *w);
 uint32_t ds41_worker_prefill_chunk_cap(const ds41_worker *w);
 bool     ds41_worker_yoco_enabled(const ds41_worker *w);
@@ -291,6 +293,42 @@ static inline uint32_t ds41_align_prefix_keep(size_t   n_prompt,
         }
     }
     return k;
+}
+
+/* Exact upper-YOCO SWA causal reach (L20 computes raw_kv/comp_kv/idx_k for all 0..N-1 even
+ * during tail_skip, so L20 output / L21 input is exact for all p >= yoco_valid_from):
+ *   - Final logits (L39 output at p = n_prompt - 1): crosses 19 upper SWA layers (L21..39),
+ *     reach = 19 * 127 = 2413 -> exact iff yoco_valid_from <= n_prompt - 2414.
+ *   - DSpark target features (L37/38/39 layer INPUTS = L36/37/38 outputs at p = n_prompt - 133):
+ *     worst case is L39 input = L38 output, crossing 18 upper SWA layers (L21..38),
+ *     reach = 18 * 127 = 2286 -> exact iff yoco_valid_from <= n_prompt - 2419.
+ * Checking both bounds strictly keeps 10,772 -> 10,678 / 10,677 warm and bit-exact (0.000000
+ * across all 129,280 logits and all 133 DSpark rows) while rejecting out-of-cone rewinds
+ * such as 10,772 -> 10,440. */
+#ifndef DS41_DSPARK_INJECT_KEEP
+#define DS41_DSPARK_INJECT_KEEP 133u /* SWA 128 + block_size 5 */
+#endif
+#define DS41_YOCO_UPPER_SWA_REACH \
+    ((DS41_LAYER_COUNT - (DS41_YOCO_TAIL_FIRST + 1u)) * (DS41_ATTN_SWA_WINDOW - 1u))
+#define DS41_YOCO_DSPARK_SWA_REACH \
+    ((DS41_LAYER_COUNT - 1u - (DS41_YOCO_TAIL_FIRST + 1u)) * (DS41_ATTN_SWA_WINDOW - 1u))
+
+static inline bool ds41_yoco_rewind_safe(uint32_t yoco_valid_from,
+                                         size_t   n_prompt,
+                                         uint32_t chunk_cap,
+                                         bool     yoco_on,
+                                         bool     has_dspark)
+{
+    if (yoco_valid_from == 0u || n_prompt == 0u) return true;
+    const size_t fresh_skip = ds41_yoco_compute_skip_end(n_prompt, chunk_cap, yoco_on);
+    if ((size_t)yoco_valid_from <= fresh_skip) return true;
+    const size_t logit_req = 1u + (size_t)DS41_YOCO_UPPER_SWA_REACH; /* 2414 */
+    if (n_prompt < logit_req || (size_t)yoco_valid_from > (n_prompt - logit_req)) return false;
+    if (has_dspark) {
+        const size_t dspark_req = (size_t)DS41_DSPARK_INJECT_KEEP + (size_t)DS41_YOCO_DSPARK_SWA_REACH; /* 2419 */
+        if (n_prompt < dspark_req || (size_t)yoco_valid_from > (n_prompt - dspark_req)) return false;
+    }
+    return true;
 }
 
 /* Decline weak prefix hits when restarting from 0 with YOCO tail-skip saves strictly > 20%
