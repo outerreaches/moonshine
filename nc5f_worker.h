@@ -342,6 +342,27 @@ void     nc5f_worker_cache_stats(const nc5f_worker *w, ergo_expert_cache_stats *
 /* Benchmark-only helper: tile existing real prefilled DSA KV/idx rows [0..seq_pos) up to target_pos. */
 bool nc5f_worker_tile_kv_to_pos(nc5f_worker *w, uint32_t target_pos, char *error, size_t error_size);
 
+/* Optional diagnostic callback invoked right after each sparse DSA indexer top-K selection
+ * (zero overhead when NULL; phase: 0 = decode/verify, 1 = prefill, 2 = MTP). */
+typedef void (*nc5f_dsa_trace_cb)(void          *user,
+                                  uint32_t       phase,
+                                  uint32_t       dsa_layer_idx,
+                                  uint32_t       pos0,
+                                  uint32_t       batch,
+                                  const int32_t *topk_ids_BxK,
+                                  uint32_t       k);
+
+void nc5f_worker_set_dsa_trace_cb(nc5f_worker *w, nc5f_dsa_trace_cb cb, void *user);
+
+/* Copy `n_rows` logical BF16 K and V rows [0..n_rows) for DSA layer `dsa_idx` to host buffers. */
+bool nc5f_worker_copy_dsa_kv_rows(const nc5f_worker *w,
+                                  uint32_t           dsa_idx,
+                                  uint32_t           n_rows,
+                                  uint16_t          *out_k_bf16,
+                                  uint16_t          *out_v_bf16,
+                                  char              *error,
+                                  size_t             error_size);
+
 #ifdef __cplusplus
 }
 #endif

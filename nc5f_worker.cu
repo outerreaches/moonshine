@@ -813,6 +813,9 @@ struct nc5f_worker {
     uint32_t  dsa_idx_score_batch = 1u;
     int32_t  *dsa_topk_idx = nullptr;     /* [kMaxChunk, 2048] */
     float    *dsa_splitk_buf = nullptr;   /* [kMaxBatch * 8 * Q_HEADS * 258] */
+    nc5f_dsa_trace_cb    dsa_trace_cb = nullptr;
+    void                *dsa_trace_user = nullptr;
+    std::vector<int32_t> dsa_trace_host;
 };
 
 static inline size_t gdp_blob_total_bytes(void)
@@ -2125,6 +2128,16 @@ static bool run_attention_block_batch(nc5f_worker *w,
                 set_err(error, error_size, "DSA indexer top_k_batch failed L%u", layer);
                 return false;
             }
+            if (w->dsa_trace_cb) {
+                const size_t n_elems = static_cast<size_t>(B) * NC5F_DSA_INDEXER_TOP_K;
+                if (w->dsa_trace_host.size() < n_elems) w->dsa_trace_host.resize(n_elems);
+                if (hipMemcpyAsync(w->dsa_trace_host.data(), w->dsa_topk_idx,
+                                   n_elems * sizeof(int32_t), hipMemcpyDeviceToHost, s) == hipSuccess &&
+                    hipStreamSynchronize(s) == hipSuccess) {
+                    w->dsa_trace_cb(w->dsa_trace_user, 0u, di, w->seq_pos, B,
+                                    w->dsa_trace_host.data(), NC5F_DSA_INDEXER_TOP_K);
+                }
+            }
         }
         if (!nc5f_rocm_dsa_mqa_decode_batch_paged_bf16(
                 w->dsa_attn_val, w->dsa_splitk_buf, w->dsa_q,
@@ -3349,6 +3362,16 @@ static bool run_mtp_step_internal(nc5f_worker *w,
             return false;
         }
         idx_ptr = w->dsa_topk_idx;
+        if (w->dsa_trace_cb) {
+            const size_t n_elems = NC5F_DSA_INDEXER_TOP_K;
+            if (w->dsa_trace_host.size() < n_elems) w->dsa_trace_host.resize(n_elems);
+            if (hipMemcpyAsync(w->dsa_trace_host.data(), w->dsa_topk_idx,
+                               n_elems * sizeof(int32_t), hipMemcpyDeviceToHost, s) == hipSuccess &&
+                hipStreamSynchronize(s) == hipSuccess) {
+                w->dsa_trace_cb(w->dsa_trace_user, 2u, NC5F_DSA_LAYER_COUNT, pos, 1u,
+                                w->dsa_trace_host.data(), NC5F_DSA_INDEXER_TOP_K);
+            }
+        }
     }
 
     if (!nc5f_rocm_dsa_mqa_decode_batch_paged_bf16(w->dsa_attn_val, w->dsa_splitk_buf, w->dsa_q,
@@ -3596,6 +3619,16 @@ static bool run_attention_block_chunk(nc5f_worker *w,
                     w->seq_pos, T, NC5F_DSA_INDEXER_TOP_K, bt_d, s)) {
                 set_err(error, error_size, "prefill DSA indexer topk_batch failed L%u", layer);
                 return false;
+            }
+            if (w->dsa_trace_cb) {
+                const size_t n_elems = static_cast<size_t>(T) * NC5F_DSA_INDEXER_TOP_K;
+                if (w->dsa_trace_host.size() < n_elems) w->dsa_trace_host.resize(n_elems);
+                if (hipMemcpyAsync(w->dsa_trace_host.data(), w->dsa_topk_idx,
+                                   n_elems * sizeof(int32_t), hipMemcpyDeviceToHost, s) == hipSuccess &&
+                    hipStreamSynchronize(s) == hipSuccess) {
+                    w->dsa_trace_cb(w->dsa_trace_user, 1u, di, w->seq_pos, T,
+                                    w->dsa_trace_host.data(), NC5F_DSA_INDEXER_TOP_K);
+                }
             }
             pf_prof_end(w, nc5f_worker::PF_DSA_CORE, &pt);
         }
@@ -5562,5 +5595,59 @@ extern "C" bool nc5f_worker_tile_kv_to_pos(nc5f_worker *w,
     msl.prefix_snap_tokens.clear();
     msl.live_tokens.clear();
     msl.live_has_vision = false;
+    return true;
+}
+
+extern "C" void nc5f_worker_set_dsa_trace_cb(nc5f_worker *w, nc5f_dsa_trace_cb cb, void *user)
+{
+    if (!w) return;
+    w->dsa_trace_cb = cb;
+    w->dsa_trace_user = user;
+}
+
+extern "C" bool nc5f_worker_copy_dsa_kv_rows(const nc5f_worker *w,
+                                             uint32_t           dsa_idx,
+                                             uint32_t           n_rows,
+                                             uint16_t          *out_k_bf16,
+                                             uint16_t          *out_v_bf16,
+                                             char              *error,
+                                             size_t             error_size)
+{
+    if (!w || dsa_idx >= NC5F_DSA_LAYER_COUNT || !out_k_bf16 || !out_v_bf16) {
+        set_err(error, error_size, "invalid copy_dsa_kv_rows arguments");
+        return false;
+    }
+    if (n_rows > w->seq_pos) {
+        set_err(error, error_size, "n_rows %u exceeds seq_pos %u", n_rows, w->seq_pos);
+        return false;
+    }
+    const SessionSlot &sl = w->slots[w->active_slot_id];
+    const int32_t *bt = sl.block_table_h.data();
+    uint32_t copied = 0u;
+    while (copied < n_rows) {
+        const uint32_t pg_off = copied & NC5F_KV_PAGE_MASK;
+        const uint32_t take = std::min(n_rows - copied, NC5F_KV_PAGE_SIZE - pg_off);
+        const int32_t phys_pg = bt[copied >> NC5F_KV_PAGE_SHIFT];
+        if (phys_pg < 0) {
+            set_err(error, error_size, "unmapped KV page at pos %u", copied);
+            return false;
+        }
+        const uint32_t p_src = (static_cast<uint32_t>(phys_pg) << NC5F_KV_PAGE_SHIFT) | pg_off;
+        const size_t bytes = static_cast<size_t>(take) * NC5F_DSA_HEAD_DIM * sizeof(uint16_t);
+        if (hipMemcpyAsync(out_k_bf16 + static_cast<size_t>(copied) * NC5F_DSA_HEAD_DIM,
+                           w->dsa_k_cache[dsa_idx] + static_cast<size_t>(p_src) * NC5F_DSA_HEAD_DIM,
+                           bytes, hipMemcpyDeviceToHost, w->stream) != hipSuccess ||
+            hipMemcpyAsync(out_v_bf16 + static_cast<size_t>(copied) * NC5F_DSA_HEAD_DIM,
+                           w->dsa_v_cache[dsa_idx] + static_cast<size_t>(p_src) * NC5F_DSA_HEAD_DIM,
+                           bytes, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            set_err(error, error_size, "copy_dsa_kv_rows D2H failed at pos %u", copied);
+            return false;
+        }
+        copied += take;
+    }
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "copy_dsa_kv_rows sync failed");
+        return false;
+    }
     return true;
 }
