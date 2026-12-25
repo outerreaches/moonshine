@@ -3983,6 +3983,10 @@ extern "C" bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
     return true;
 }
 
+struct ds41_boundary_checkpoint {
+    ds41_worker::BoundaryCheckpoint ck;
+};
+
 extern "C" void ds41_worker_clear_boundary_checkpoint(ds41_worker *w)
 {
     if (w) w->boundary_ckpt.clear();
@@ -3996,6 +4000,35 @@ extern "C" bool ds41_worker_has_boundary_checkpoint(const ds41_worker *w, uint32
     }
     if (out_pos) *out_pos = w->boundary_ckpt.pos;
     return true;
+}
+
+extern "C" bool ds41_worker_detach_boundary_checkpoint(ds41_worker               *w,
+                                                       ds41_boundary_checkpoint **out)
+{
+    if (!out) return false;
+    *out = nullptr;
+    if (!w || !w->boundary_ckpt.valid) return false;
+    ds41_boundary_checkpoint *p = new (std::nothrow) ds41_boundary_checkpoint();
+    if (!p) return false;
+    p->ck = std::move(w->boundary_ckpt);
+    w->boundary_ckpt.clear();
+    *out = p;
+    return true;
+}
+
+extern "C" void ds41_worker_attach_boundary_checkpoint(ds41_worker              *w,
+                                                       ds41_boundary_checkpoint *ckpt)
+{
+    if (!ckpt) return;
+    if (w && ckpt->ck.valid) {
+        w->boundary_ckpt = std::move(ckpt->ck);
+    }
+    delete ckpt;
+}
+
+extern "C" void ds41_boundary_checkpoint_destroy(ds41_boundary_checkpoint *ckpt)
+{
+    delete ckpt;
 }
 
 extern "C" bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_pos)
@@ -4020,16 +4053,47 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
     join_and_invalidate_all_engram(w);
     if (!drain_all_pf_io(w, error, error_size)) return false;
 
+    /* Prefer a valid boundary checkpoint not only when the live 2048-row raw ring wrapped past
+     * the minimum 128-row SWA window, but also when the live ring partially wrapped (e.g. 1793..1920
+     * decode rows past boundary) so the checkpoint retains strictly deeper raw history without
+     * regressing any per-layer validity floor. Otherwise parking at the boundary would clear the
+     * richer checkpoint and lose edited-return reuse. */
+    bool use_ckpt_raw = false;
+    if (ckpt_ok) {
+        if (!live_ok) {
+            use_ckpt_raw = true;
+        } else {
+            const auto &ck = w->boundary_ckpt;
+            const uint32_t live_floor = ds41_oldest_valid_raw_row(w);
+            if (ck.raw_from < live_floor) {
+                bool no_layer_regression = true;
+                for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+                    const uint32_t lf = (w->raw_valid_from[l] > live_floor) ? w->raw_valid_from[l] : live_floor;
+                    const uint32_t cf = (ck.raw_valid_from[l] > ck.raw_from) ? ck.raw_valid_from[l] : ck.raw_from;
+                    if (cf > lf) {
+                        no_layer_regression = false;
+                        break;
+                    }
+                }
+                if (no_layer_regression) use_ckpt_raw = true;
+            }
+        }
+    }
+
     bool did_h2d = false;
-    if (!live_ok) {
-        /* Live 2048-row raw SWA ring wrapped during a long decode: restore lightweight boundary checkpoint! */
+    if (use_ckpt_raw) {
+        /* Restore lightweight boundary checkpoint rows [ck.raw_from .. new_seq_pos). */
         const auto &ck = w->boundary_ckpt;
-        if (ck.raw_count > 0u) {
+        const uint32_t restore_count =
+            (new_seq_pos > ck.raw_from)
+                ? (((new_seq_pos - ck.raw_from) < ck.raw_count) ? (new_seq_pos - ck.raw_from) : ck.raw_count)
+                : 0u;
+        if (restore_count > 0u) {
             const size_t layer_elems = (size_t)ck.raw_count * DS41_ATTN_HEAD_DIM;
             const uint32_t start_slot = ck.raw_from % kRawRingCap;
-            const uint32_t first = (ck.raw_count <= (kRawRingCap - start_slot))
-                ? ck.raw_count : (kRawRingCap - start_slot);
-            const uint32_t second = ck.raw_count - first;
+            const uint32_t first = (restore_count <= (kRawRingCap - start_slot))
+                ? restore_count : (kRawRingCap - start_slot);
+            const uint32_t second = restore_count - first;
             const size_t row_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
             for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
                 const uint16_t *src = ck.raw_kv_layers.data() + (size_t)l * layer_elems;
@@ -4062,7 +4126,7 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
         new_seq_pos > w->boundary_ckpt.dh_from) {
         const auto &ck = w->boundary_ckpt;
         const uint32_t ck_end = (new_seq_pos < ck.dh_to) ? new_seq_pos : ck.dh_to;
-        const bool need_dspark_restore = !live_ok ||
+        const bool need_dspark_restore = use_ckpt_raw ||
             (w->dspark_hist_valid_from > ck.dh_from) ||
             (w->dspark_hist_valid_to < ck_end);
         if (need_dspark_restore && ck_end > ck.dh_from) {

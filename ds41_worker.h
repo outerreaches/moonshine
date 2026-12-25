@@ -230,6 +230,8 @@ bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char *error, siz
  * prefixes [0..pos) are strictly append-only past an even `pos`, ds41_worker_can_truncate() and
  * ds41_worker_truncate() transparently recover the exact boundary even after a >1,920-token reply
  * (including rolled-back speculative verification writes) wraps the 2,048-row raw SWA ring. */
+typedef struct ds41_boundary_checkpoint ds41_boundary_checkpoint;
+
 bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
                                           uint32_t     pos,
                                           uint32_t     max_raw_rows,
@@ -237,6 +239,11 @@ bool ds41_worker_save_boundary_checkpoint(ds41_worker *w,
                                           size_t       error_size);
 void ds41_worker_clear_boundary_checkpoint(ds41_worker *w);
 bool ds41_worker_has_boundary_checkpoint(const ds41_worker *w, uint32_t *out_pos);
+bool ds41_worker_detach_boundary_checkpoint(ds41_worker               *w,
+                                            ds41_boundary_checkpoint **out);
+void ds41_worker_attach_boundary_checkpoint(ds41_worker              *w,
+                                            ds41_boundary_checkpoint *ckpt);
+void ds41_boundary_checkpoint_destroy(ds41_boundary_checkpoint *ckpt);
 
 /* Host-RAM / NVMe-tiered session parking snapshots (0 bytes GPU/GTT allocated; dynamically sized
  * to seq_pos). Captures exact compressed KV, indexer keys, trailing raw SWA ring rows, ratio-2

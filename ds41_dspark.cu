@@ -819,6 +819,78 @@ extern "C" uint32_t ds41_dspark_injected_pos(const ds41_dspark *d)
     return d ? d->injected_pos : 0u;
 }
 
+struct ds41_dspark_snapshot {
+    uint32_t injected_valid_from;
+    uint32_t injected_pos;
+    uint16_t kv_ring[DS41_DSPARK_LAYERS][kDsparkRingCap * DS41_ATTN_HEAD_DIM];
+};
+
+extern "C" bool ds41_dspark_save_snapshot(const ds41_dspark     *d,
+                                          ds41_dspark_snapshot **out,
+                                          char                  *error,
+                                          size_t                 error_size)
+{
+    if (!d || !out) {
+        set_err(error, error_size, "invalid ds41_dspark_save_snapshot arguments");
+        return false;
+    }
+    *out = nullptr;
+    ds41_dspark_snapshot *s = new (std::nothrow) ds41_dspark_snapshot();
+    if (!s) {
+        set_err(error, error_size, "oom allocating ds41_dspark_snapshot");
+        return false;
+    }
+    s->injected_valid_from = d->injected_valid_from;
+    s->injected_pos = d->injected_pos;
+    const size_t layer_b = (size_t)kDsparkRingCap * DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
+    for (uint32_t l = 0u; l < DS41_DSPARK_LAYERS; ++l) {
+        if (hipMemcpyAsync(s->kv_ring[l], d->kv_ring[l], layer_b,
+                           hipMemcpyDeviceToHost, d->stream) != hipSuccess) {
+            delete s;
+            set_err(error, error_size, "ds41_dspark_save_snapshot kv_ring[%u] D2H failed", l);
+            return false;
+        }
+    }
+    if (hipStreamSynchronize(d->stream) != hipSuccess) {
+        delete s;
+        set_err(error, error_size, "ds41_dspark_save_snapshot stream sync failed");
+        return false;
+    }
+    *out = s;
+    return true;
+}
+
+extern "C" bool ds41_dspark_restore_snapshot(ds41_dspark                *d,
+                                             const ds41_dspark_snapshot *snap,
+                                             char                       *error,
+                                             size_t                      error_size)
+{
+    if (!d || !snap) {
+        set_err(error, error_size, "invalid ds41_dspark_restore_snapshot arguments");
+        return false;
+    }
+    const size_t layer_b = (size_t)kDsparkRingCap * DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
+    for (uint32_t l = 0u; l < DS41_DSPARK_LAYERS; ++l) {
+        if (hipMemcpyAsync(d->kv_ring[l], snap->kv_ring[l], layer_b,
+                           hipMemcpyHostToDevice, d->stream) != hipSuccess) {
+            set_err(error, error_size, "ds41_dspark_restore_snapshot kv_ring[%u] H2D failed", l);
+            return false;
+        }
+    }
+    if (hipStreamSynchronize(d->stream) != hipSuccess) {
+        set_err(error, error_size, "ds41_dspark_restore_snapshot stream sync failed");
+        return false;
+    }
+    d->injected_valid_from = snap->injected_valid_from;
+    d->injected_pos = snap->injected_pos;
+    return true;
+}
+
+extern "C" void ds41_dspark_snapshot_destroy(ds41_dspark_snapshot *snap)
+{
+    delete snap;
+}
+
 extern "C" bool ds41_dspark_inject(ds41_dspark *d,
                                    const float *target_feat_dev,
                                    uint32_t     pos0,

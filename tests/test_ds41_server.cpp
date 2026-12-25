@@ -12,6 +12,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #define CHECK(cond, msg) do { \
@@ -35,26 +36,43 @@ struct MockDs41Worker {
     uint32_t              raw_ring_valid_from = 0u;
     std::vector<uint32_t> token_history;
 
-    /* Boundary checkpoint mirror (models Finding 3 raw SWA ring wrap recovery) */
+    /* Boundary checkpoint mirror (models Finding 3 & Review Bug 1 raw SWA ring wrap recovery) */
     bool                  ckpt_valid = false;
     uint32_t              ckpt_pos = 0u;
     uint32_t              ckpt_raw_from = 0u;
     uint32_t              ckpt_saves = 0u;
     uint32_t              ckpt_restores = 0u;
+    uint32_t              ckpt_detaches = 0u;
+    uint32_t              ckpt_attaches = 0u;
+
+    /* DSpark mock state for decode-time preemption tests */
+    uint32_t              dspark_injected_pos = 0u;
+    uint32_t              dspark_tag_sig = 0u;
+    uint32_t              dspark_snap_saves = 0u;
+    uint32_t              dspark_snap_restores = 0u;
+    uint32_t              mock_dspark_draft_n = 0u; /* > 0 -> emit deterministic drafts & verify blocks */
 
     /* Decode length + failure / synchronization injection knobs */
     uint32_t              mock_decode_tokens = 1u; /* total generated tokens per turn */
-    uint32_t              mock_parser_pushed = 0u;
+    bool                  mock_stop_by_max_tokens = false;
+    bool                  record_all_tokens = false;
+    std::unordered_map<const ds41_stream_parser *, uint32_t> parser_pushed;
     uint32_t              chunk_sleep_ms = 0u;
     std::atomic<uint32_t> chunks_executed{0u};
     std::atomic<uint32_t> steps_executed{0u};
+    std::atomic<uint32_t> verify_blocks_executed{0u};
     std::atomic<uint32_t> saves_executed{0u};
     std::atomic<uint32_t> restores_executed{0u};
     std::atomic<bool>     fail_next_chunk{false};
+    std::atomic<bool>     fail_next_decode{false};
     std::atomic<bool>     pause_after_chunk0{false};
     std::atomic<bool>     pause_on_any_chunk{false};
+    std::atomic<bool>     pause_after_decode_n{false};
+    uint32_t              pause_decode_target_steps = 0u;
     std::atomic<bool>     hit_chunk0{false};
     std::atomic<bool>     release_chunk0{false};
+    std::atomic<bool>     hit_decode_pause{false};
+    std::atomic<bool>     release_decode_pause{false};
     std::vector<uint32_t> completed_order;
     pthread_mutex_t       order_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -74,17 +92,33 @@ struct MockDs41Worker {
         ckpt_raw_from = 0u;
         ckpt_saves = 0u;
         ckpt_restores = 0u;
+        ckpt_detaches = 0u;
+        ckpt_attaches = 0u;
+        dspark_injected_pos = 0u;
+        dspark_tag_sig = 0u;
+        dspark_snap_saves = 0u;
+        dspark_snap_restores = 0u;
+        mock_dspark_draft_n = 0u;
         mock_decode_tokens = 1u;
+        mock_stop_by_max_tokens = false;
+        record_all_tokens = false;
+        parser_pushed.clear();
         chunk_sleep_ms = 0u;
         chunks_executed = 0u;
         steps_executed = 0u;
+        verify_blocks_executed = 0u;
         saves_executed = 0u;
         restores_executed = 0u;
         fail_next_chunk = false;
+        fail_next_decode = false;
         pause_after_chunk0 = false;
         pause_on_any_chunk = false;
+        pause_after_decode_n = false;
+        pause_decode_target_steps = 0u;
         hit_chunk0 = false;
         release_chunk0 = false;
+        hit_decode_pause = false;
+        release_decode_pause = false;
         pthread_mutex_lock(&order_mu);
         completed_order.clear();
         pthread_mutex_unlock(&order_mu);
@@ -94,6 +128,17 @@ struct MockDs41Worker {
 static MockDs41Worker g_w;
 
 } /* namespace */
+
+struct ds41_boundary_checkpoint {
+    bool     valid = false;
+    uint32_t pos = 0u;
+    uint32_t raw_from = 0u;
+};
+
+struct ds41_dspark_snapshot {
+    uint32_t injected_pos = 0u;
+    uint32_t tag_sig = 0u;
+};
 
 struct ds41_prefill_cursor {
     std::vector<uint32_t> tokens;
@@ -162,7 +207,7 @@ bool ds41_stream_parser_init(ds41_stream_parser *p, const ds41_tokenizer *, bool
 {
     memset(p, 0, sizeof(*p));
     p->finish_reason = "stop";
-    g_w.mock_parser_pushed = 0u;
+    g_w.parser_pushed[p] = 0u;
     return true;
 }
 
@@ -170,16 +215,26 @@ bool ds41_stream_parser_push(ds41_stream_parser *p, uint32_t id, ds41_stream_del
 {
     memset(d, 0, sizeof(*d));
     static char s_buf[64];
-    int n = snprintf(s_buf, sizeof(s_buf), "tok_%u", id);
+    int n = snprintf(s_buf, sizeof(s_buf), "%stok_%u", (p->content != NULL) ? "," : "", id);
     if (p->content == NULL) {
         p->content = (char *)malloc((size_t)n + 1u);
         memcpy(p->content, s_buf, (size_t)n + 1u);
         p->content_size = (size_t)n;
         d->content_delta = s_buf;
         d->content_delta_len = (size_t)n;
+    } else if (g_w.record_all_tokens) {
+        const size_t new_sz = p->content_size + (size_t)n;
+        char *nb = (char *)realloc(p->content, new_sz + 1u);
+        if (nb) {
+            memcpy(nb + p->content_size, s_buf, (size_t)n + 1u);
+            p->content = nb;
+            p->content_size = new_sz;
+            d->content_delta = s_buf;
+            d->content_delta_len = (size_t)n;
+        }
     }
-    g_w.mock_parser_pushed++;
-    if (g_w.mock_parser_pushed >= g_w.mock_decode_tokens) {
+    const uint32_t pushed = ++g_w.parser_pushed[p];
+    if (!g_w.mock_stop_by_max_tokens && pushed >= g_w.mock_decode_tokens) {
         p->stopped = true;
         p->finish_reason = "stop";
     }
@@ -195,6 +250,7 @@ bool ds41_stream_parser_finish(ds41_stream_parser *, ds41_stream_delta *d, char 
 void ds41_stream_parser_free(ds41_stream_parser *p)
 {
     if (!p) return;
+    g_w.parser_pushed.erase(p);
     free(p->content);
     p->content = NULL;
     p->content_size = 0u;
@@ -206,15 +262,83 @@ bool ds41_vision_is_streamed(const ds41_vision *) { return true; }
 bool ds41_vision_encode_memory(ds41_vision *, const uint8_t *, size_t, ds41_vision_output *, char *, size_t) { return false; }
 void ds41_vision_output_free(ds41_vision_output *) {}
 
+static uint32_t mock_next_tok_for(uint32_t tag, uint32_t pos, uint32_t anchor)
+{
+    return ((tag * 131u + pos * 17u + anchor * 7u) % 4096u) + 100u;
+}
+
+static void mock_fill_logits(float *logits, uint32_t base_tok)
+{
+    if (!logits) return;
+    for (uint32_t v = 0u; v < DS41_VOCAB_SIZE; ++v) logits[v] = -20.0f;
+    /* Place 4 competing top candidates so T > 0 sampling exercises rng_state deterministically! */
+    const uint32_t c0 = base_tok % DS41_VOCAB_SIZE;
+    const uint32_t c1 = (base_tok + 1u) % DS41_VOCAB_SIZE;
+    const uint32_t c2 = (base_tok + 2u) % DS41_VOCAB_SIZE;
+    const uint32_t c3 = (base_tok + 3u) % DS41_VOCAB_SIZE;
+    logits[c0] = 2.4f;
+    logits[c1] = 2.0f;
+    logits[c2] = 1.6f;
+    logits[c3] = 1.2f;
+}
+
 bool ds41_dspark_create(ds41_dspark **, const char *, const uint16_t *, void *, char *, size_t) { return false; }
 void ds41_dspark_destroy(ds41_dspark *) {}
-void ds41_dspark_reset(ds41_dspark *) {}
-bool ds41_dspark_inject(ds41_dspark *, const float *, uint32_t, uint32_t, char *, size_t) { return true; }
-bool ds41_dspark_draft(ds41_dspark *, uint32_t, uint32_t, uint32_t, float, uint32_t *, uint32_t *n, float *, float *, double *, char *, size_t)
+void ds41_dspark_reset(ds41_dspark *)
 {
-    if (n) *n = 0u;
+    g_w.dspark_injected_pos = 0u;
+    g_w.dspark_tag_sig = 0u;
+}
+bool ds41_dspark_inject(ds41_dspark *, const float *, uint32_t pos0, uint32_t cnt, char *, size_t)
+{
+    if (cnt > 0u) g_w.dspark_injected_pos = pos0 + cnt;
+    else g_w.dspark_injected_pos = g_w.seq_pos;
+    g_w.dspark_tag_sig = g_w.token_history.empty() ? 0u : (g_w.token_history[0] / 100000u);
     return true;
 }
+bool ds41_dspark_draft(ds41_dspark *, uint32_t anchor, uint32_t pos0, uint32_t want_draft, float,
+                       uint32_t *out_drafts, uint32_t *n, float *, float *, double *, char *err, size_t err_size)
+{
+    const uint32_t w_tag = g_w.token_history.empty() ? 0u : (g_w.token_history[0] / 100000u);
+    /* Verify DSpark KV ring state strictly matches active worker sequence (catches missing restore!). */
+    if (g_w.dspark_tag_sig != w_tag || g_w.dspark_injected_pos != pos0) {
+        if (err && err_size > 0u) {
+            snprintf(err, err_size, "mock dspark state mismatch (sig=%u/%u, pos=%u/%u)",
+                     g_w.dspark_tag_sig, w_tag, g_w.dspark_injected_pos, pos0);
+        }
+        return false;
+    }
+    uint32_t emit = g_w.mock_dspark_draft_n;
+    if (emit > want_draft) emit = want_draft;
+    uint32_t prev = anchor;
+    for (uint32_t i = 0u; i < emit; ++i) {
+        uint32_t dtok = mock_next_tok_for(w_tag, pos0 + i, prev);
+        /* Deliberately reject the last draft slot on odd pos0 to exercise rollback + speculative overshoots! */
+        if (i + 1u == emit && (pos0 & 1u) != 0u) dtok = (dtok + 1u) % 4096u + 100u;
+        out_drafts[i] = dtok;
+        prev = dtok;
+    }
+    if (n) *n = emit;
+    return true;
+}
+bool ds41_dspark_save_snapshot(const ds41_dspark *, ds41_dspark_snapshot **out, char *, size_t)
+{
+    ds41_dspark_snapshot *s = new ds41_dspark_snapshot();
+    s->injected_pos = g_w.dspark_injected_pos;
+    s->tag_sig = g_w.dspark_tag_sig;
+    g_w.dspark_snap_saves++;
+    *out = s;
+    return true;
+}
+bool ds41_dspark_restore_snapshot(ds41_dspark *, const ds41_dspark_snapshot *snap, char *, size_t)
+{
+    if (!snap) return false;
+    g_w.dspark_injected_pos = snap->injected_pos;
+    g_w.dspark_tag_sig = snap->tag_sig;
+    g_w.dspark_snap_restores++;
+    return true;
+}
+void ds41_dspark_snapshot_destroy(ds41_dspark_snapshot *snap) { delete snap; }
 
 void ds41_worker_config_init(ds41_worker_config *c) { memset(c, 0, sizeof(*c)); }
 bool ds41_worker_create(ds41_worker **, const ds41_worker_config *, char *, size_t) { return false; }
@@ -309,6 +433,40 @@ bool ds41_worker_has_boundary_checkpoint(const ds41_worker *, uint32_t *out_pos)
     return g_w.ckpt_valid;
 }
 
+bool ds41_worker_detach_boundary_checkpoint(ds41_worker *, ds41_boundary_checkpoint **out)
+{
+    if (!out) return false;
+    *out = NULL;
+    if (!g_w.ckpt_valid) return false;
+    ds41_boundary_checkpoint *p = new ds41_boundary_checkpoint();
+    p->valid = true;
+    p->pos = g_w.ckpt_pos;
+    p->raw_from = g_w.ckpt_raw_from;
+    g_w.ckpt_valid = false;
+    g_w.ckpt_pos = 0u;
+    g_w.ckpt_raw_from = 0u;
+    g_w.ckpt_detaches++;
+    *out = p;
+    return true;
+}
+
+void ds41_worker_attach_boundary_checkpoint(ds41_worker *, ds41_boundary_checkpoint *ckpt)
+{
+    if (!ckpt) return;
+    if (ckpt->valid) {
+        g_w.ckpt_valid = true;
+        g_w.ckpt_pos = ckpt->pos;
+        g_w.ckpt_raw_from = ckpt->raw_from;
+        g_w.ckpt_attaches++;
+    }
+    delete ckpt;
+}
+
+void ds41_boundary_checkpoint_destroy(ds41_boundary_checkpoint *ckpt)
+{
+    delete ckpt;
+}
+
 bool ds41_worker_can_truncate(const ds41_worker *, uint32_t new_pos)
 {
     return mock_live_can_truncate(new_pos) || mock_ckpt_can_truncate(new_pos);
@@ -319,12 +477,13 @@ bool ds41_worker_truncate(ds41_worker *, uint32_t new_pos, char *, size_t)
     const bool live_ok = mock_live_can_truncate(new_pos);
     const bool ckpt_ok = mock_ckpt_can_truncate(new_pos);
     if (!live_ok && !ckpt_ok) return false;
-    if (!live_ok) {
+    const uint32_t live_floor = mock_oldest_raw();
+    const bool use_ckpt = ckpt_ok && (!live_ok || g_w.ckpt_raw_from < live_floor);
+    if (use_ckpt) {
         g_w.raw_ring_valid_from = g_w.ckpt_raw_from;
         g_w.ckpt_restores++;
     } else {
-        const uint32_t rf = mock_oldest_raw();
-        if (rf > g_w.raw_ring_valid_from) g_w.raw_ring_valid_from = rf;
+        if (live_floor > g_w.raw_ring_valid_from) g_w.raw_ring_valid_from = live_floor;
     }
     g_w.seq_pos = new_pos;
     if (g_w.wmma_len > new_pos) g_w.wmma_len = new_pos;
@@ -354,7 +513,7 @@ bool ds41_worker_prefill_begin(ds41_worker *, const ds41_prefill_span *spans, si
 
 bool ds41_worker_prefill_step_chunk(ds41_worker *, ds41_prefill_cursor *cur, bool,
                                     uint32_t *out_first_token, float *out_first_logit,
-                                    float *, bool *out_done, bool *out_safe_to_preempt,
+                                    float *out_last_logits_f32_opt, bool *out_done, bool *out_safe_to_preempt,
                                     ds41_step_stats *, char *err, size_t err_size)
 {
     if (g_w.fail_next_chunk.exchange(false)) {
@@ -394,8 +553,10 @@ bool ds41_worker_prefill_step_chunk(ds41_worker *, ds41_prefill_cursor *cur, boo
         for (size_t i = 0u; i < g_w.token_history.size(); ++i) {
             if (g_w.token_history[i] != tag * 100000u + (uint32_t)i) expected_mismatch++;
         }
-        if (out_first_token) *out_first_token = expected_mismatch ? 999999u : (tag * 1000u + (uint32_t)g_w.token_history.size());
+        const uint32_t first_id = expected_mismatch ? 999999u : (tag * 1000u + (uint32_t)g_w.token_history.size());
+        if (out_first_token) *out_first_token = first_id;
         if (out_first_logit) *out_first_logit = 10.0f;
+        if (out_last_logits_f32_opt) mock_fill_logits(out_last_logits_f32_opt, first_id);
         pthread_mutex_lock(&g_w.order_mu);
         g_w.completed_order.push_back(tag);
         pthread_mutex_unlock(&g_w.order_mu);
@@ -411,8 +572,15 @@ uint32_t ds41_prefill_cursor_done_chunks(const ds41_prefill_cursor *c) { return 
 size_t ds41_prefill_cursor_remaining_tokens(const ds41_prefill_cursor *c) { return c ? (c->tokens.size() - c->off) : 0u; }
 void ds41_prefill_cursor_destroy(ds41_prefill_cursor *c) { delete c; }
 
-bool ds41_worker_step_token(ds41_worker *, uint32_t tok, bool, float *, ds41_step_stats *st, char *, size_t)
+bool ds41_worker_step_token(ds41_worker *, uint32_t tok, bool, float *out_logits, ds41_step_stats *st, char *err, size_t err_size)
 {
+    if (g_w.fail_next_decode.exchange(false)) {
+        if (err && err_size > 0u) snprintf(err, err_size, "injected mock GPU decode fault");
+        return false;
+    }
+    const uint32_t cur_pos = g_w.seq_pos;
+    const uint32_t tag = g_w.token_history.empty() ? 0u : (g_w.token_history[0] / 100000u);
+    const uint32_t next_id = mock_next_tok_for(tag, cur_pos, tok);
     g_w.steps_executed++;
     if (g_w.seq_pos + 1u > 2048u) {
         const uint32_t oldest = (g_w.seq_pos + 1u) - 2048u;
@@ -420,11 +588,54 @@ bool ds41_worker_step_token(ds41_worker *, uint32_t tok, bool, float *, ds41_ste
     }
     g_w.token_history.push_back(tok);
     g_w.seq_pos++;
-    if (st) st->next_token_id = 1u;
+    if (st) st->next_token_id = next_id;
+    if (out_logits) mock_fill_logits(out_logits, next_id);
+    if (g_w.pause_after_decode_n.load() && g_w.steps_executed.load() == g_w.pause_decode_target_steps) {
+        g_w.hit_decode_pause.store(true);
+        while (!g_w.release_decode_pause.load()) usleep(2000);
+    }
     return true;
 }
-bool ds41_worker_verify_tokens(ds41_worker *, const uint32_t *, uint32_t, uint32_t *, float *, float *, ds41_step_stats *, char *, size_t) { return false; }
-bool ds41_worker_rollback(ds41_worker *, uint32_t, char *, size_t) { return true; }
+
+bool ds41_worker_verify_tokens(ds41_worker *, const uint32_t *batch, uint32_t B,
+                               uint32_t *out_ids, float *, float *out_all_logits,
+                               ds41_step_stats *, char *err, size_t err_size)
+{
+    if (g_w.fail_next_decode.exchange(false)) {
+        if (err && err_size > 0u) snprintf(err, err_size, "injected mock GPU verify fault");
+        return false;
+    }
+    const uint32_t pos0 = g_w.seq_pos;
+    const uint32_t tag = g_w.token_history.empty() ? 0u : (g_w.token_history[0] / 100000u);
+    if (pos0 + B > 2048u) {
+        const uint32_t oldest = (pos0 + B) - 2048u;
+        if (oldest > g_w.raw_ring_valid_from) g_w.raw_ring_valid_from = oldest;
+    }
+    for (uint32_t j = 0u; j < B; ++j) {
+        const uint32_t nxt = mock_next_tok_for(tag, pos0 + j, batch[j]);
+        out_ids[j] = nxt;
+        if (out_all_logits) mock_fill_logits(out_all_logits + (size_t)j * DS41_VOCAB_SIZE, nxt);
+        g_w.token_history.push_back(batch[j]);
+    }
+    g_w.seq_pos += B;
+    g_w.verify_blocks_executed++;
+    g_w.steps_executed += B;
+    if (g_w.pause_after_decode_n.load() &&
+        g_w.verify_blocks_executed.load() == g_w.pause_decode_target_steps) {
+        g_w.hit_decode_pause.store(true);
+        while (!g_w.release_decode_pause.load()) usleep(2000);
+    }
+    return true;
+}
+
+bool ds41_worker_rollback(ds41_worker *, uint32_t new_seq_pos, char *, size_t)
+{
+    if (new_seq_pos > g_w.seq_pos) return false;
+    g_w.seq_pos = new_seq_pos;
+    if (g_w.wmma_len > new_seq_pos) g_w.wmma_len = new_seq_pos;
+    g_w.token_history.resize(new_seq_pos);
+    return true;
+}
 
 bool ds41_worker_save_snapshot(const ds41_worker *, uint32_t max_raw_rows, ds41_session_snapshot **out, char *err, size_t err_size)
 {
@@ -433,7 +644,9 @@ bool ds41_worker_save_snapshot(const ds41_worker *, uint32_t max_raw_rows, ds41_
     uint32_t raw_from = (g_w.seq_pos > cap) ? (g_w.seq_pos - cap) : 0u;
     if (raw_from < mock_oldest_raw()) raw_from = mock_oldest_raw();
     const uint32_t raw_cnt = g_w.seq_pos - raw_from;
-    ds41_session_snapshot *s = ds41_session_snapshot_alloc(g_w.compact_kv, g_w.seq_pos, raw_from, raw_cnt, 0u, 0u, err, err_size);
+    const uint32_t dh_from = (g_w.mock_dspark_draft_n > 0u) ? raw_from : 0u;
+    const uint32_t dh_to   = (g_w.mock_dspark_draft_n > 0u) ? g_w.seq_pos : 0u;
+    ds41_session_snapshot *s = ds41_session_snapshot_alloc(g_w.compact_kv, g_w.seq_pos, raw_from, raw_cnt, dh_from, dh_to, err, err_size);
     if (!s) return false;
     s->wmma_prefix_valid_to = g_w.wmma_len;
     s->yoco_valid_from = g_w.yoco_valid_from;
@@ -484,16 +697,27 @@ int count_files_in_dir(const char *dir)
     return n;
 }
 
-HttpRequest make_chat_req(uint32_t tag, uint32_t len, bool stream, uint32_t max_tokens = 8u)
+HttpRequest make_chat_req(uint32_t tag, uint32_t len, bool stream, uint32_t max_tokens = 8u,
+                          float temperature = 0.0f, uint64_t seed = 0u)
 {
     HttpRequest r{};
     strcpy(r.method, "POST");
     strcpy(r.path, "/v1/chat/completions");
     char body[512];
-    int n = snprintf(body, sizeof(body),
+    int n = 0;
+    if (seed != 0u) {
+        n = snprintf(body, sizeof(body),
                      "{\"model\":\"DeepSeek-V4.1-Flash-1214\",\"stream\":%s,\"max_tokens\":%u,"
+                     "\"temperature\":%.3f,\"seed\":%llu,"
                      "\"messages\":[{\"role\":\"user\",\"content\":\"TAG:%u:LEN:%u\"}]}",
-                     stream ? "true" : "false", max_tokens, tag, len);
+                     stream ? "true" : "false", max_tokens, temperature, (unsigned long long)seed, tag, len);
+    } else {
+        n = snprintf(body, sizeof(body),
+                     "{\"model\":\"DeepSeek-V4.1-Flash-1214\",\"stream\":%s,\"max_tokens\":%u,"
+                     "\"temperature\":%.3f,"
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"TAG:%u:LEN:%u\"}]}",
+                     stream ? "true" : "false", max_tokens, temperature, tag, len);
+    }
     r.body = (char *)malloc((size_t)n + 1u);
     memcpy(r.body, body, (size_t)n + 1u);
     r.body_size = (size_t)n;
@@ -1061,6 +1285,637 @@ int run_disk_spill_failure_budget_test()
     return 0;
 }
 
+/* Review Bug 3: A request held on st.tok_mu while quarantine fires MUST receive the quarantine
+ * error (SSE error + [DONE] when streaming; HTTP 503 with code="quarantined" when non-streaming),
+ * release its in_flight reservation, and dispatch 0 worker chunks. */
+int run_intake_quarantine_race_test()
+{
+    for (int s = 0; s < 2; ++s) {
+        const bool streaming = (s == 1);
+        g_w.reset_all();
+        ServerState st;
+        server_state_init(&st, make_test_cfg(NULL, 1024u, 4u, 8u));
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp intake_q");
+        HttpRequest h = make_chat_req(2u, 128u, streaming);
+
+        pthread_mutex_lock(&st.tok_mu);
+        bool admitted = false;
+        std::thread intake([&]() {
+            admitted = admit_chat_completion(&st, sv[1], &h);
+            if (!admitted) close(sv[1]);
+        });
+        for (;;) {
+            pthread_mutex_lock(&st.mu);
+            const uint32_t res = st.in_flight_count;
+            pthread_mutex_unlock(&st.mu);
+            if (res == 1u) break;
+            usleep(200);
+        }
+        quarantine_and_drain_all(&st, NULL, "prefill_failed", "injected fault during intake");
+        pthread_mutex_unlock(&st.tok_mu);
+        intake.join();
+        http_request_free(&h);
+
+        std::string ans = read_all_and_close(sv[0]);
+        CHECK(!admitted, "quarantined intake rejected");
+        CHECK(st.in_flight_count == 0u, "quarantined intake released reservation");
+        CHECK(g_w.chunks_executed.load() == 0u, "quarantined intake dispatched 0 chunks");
+        CHECK(ans.find("\"error\"") != std::string::npos, "quarantined intake sent error JSON");
+        CHECK(ans.find("quarantined") != std::string::npos, "quarantined intake reported quarantined code/reason");
+        if (streaming) {
+            CHECK(ans.find("[DONE]") != std::string::npos, "streaming quarantined intake sent [DONE]");
+        } else {
+            CHECK(ans.find("503 Service Unavailable") != std::string::npos, "non-streaming quarantined intake sent 503");
+        }
+        server_state_cleanup_slots_and_queues(&st);
+    }
+    return 0;
+}
+
+/* Review Bug 2: On A -> B -> A with a tight RAM budget (enough for 1 snapshot) and even when
+ * --kv-park-dir disappears mid-run, detaching the selected incoming target slot BEFORE parking
+ * the outgoing active slot MUST preserve 100% reuse with 0 disk spills, 0 failures, 0 evictions! */
+int run_target_slot_reservation_test()
+{
+    for (int mode = 0; mode < 3; ++mode) {
+        const bool healthy = (mode != 2);
+        const uint32_t budget = (mode == 0) ? 64u : 24u;
+        char park_dir[256];
+        snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_res_%ld_%d", (long)getpid(), mode);
+        (void)mkdir(park_dir, 0700);
+        g_w.reset_all();
+
+        ServerState st;
+        server_state_init(&st, make_test_cfg(park_dir, budget, 4u, 8u));
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        auto run_one = [&](uint32_t tag, uint32_t len, uint32_t *out_reused, int *out_src_slot,
+                           std::string *out_src_tier, std::string *out_src_cid) -> bool {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return false;
+            HttpRequest h = make_chat_req(tag, len, false);
+            if (!admit_chat_completion(&st, sv[1], &h)) { http_request_free(&h); return false; }
+            http_request_free(&h);
+            service_queued_requests(&st);
+            Ds41PendingReq *r = pick_next_request(&st);
+            if (!r) return false;
+            Ds41RunResult res = run_or_resume_request(&st, r);
+            if (res != DS41_RUN_FINISHED) return false;
+            if (out_reused) *out_reused = r->reused_len;
+            if (out_src_slot) *out_src_slot = r->cache_src_slot;
+            if (out_src_tier) *out_src_tier = r->cache_src_tier ? r->cache_src_tier : "";
+            if (out_src_cid) *out_src_cid = r->cache_src_comp_id;
+            pending_req_destroy(r);
+            finish_in_flight_decrement(&st);
+            update_slot_telemetry(&st, 0u, 0u);
+            std::string ans = read_all_and_close(sv[0]);
+            return ans.find("200 OK") != std::string::npos;
+        };
+
+        uint32_t reused = 0u;
+        int src_slot = -1;
+        std::string src_tier, src_cid;
+        CHECK(run_one(11u, 512u, &reused, &src_slot, &src_tier, &src_cid), "A1 ok");
+        CHECK(reused == 0u && src_slot == -1 && src_tier == "none", "A1 cold telemetry");
+        CHECK(run_one(12u, 512u, &reused, &src_slot, &src_tier, &src_cid), "B1 ok");
+        CHECK(st.kv_disk_spills == 0u && st.kv_parked_bytes <= 24ull * 1024ull * 1024ull, "A parked in RAM");
+        if (!healthy) CHECK(rmdir(park_dir) == 0, "remove park_dir to simulate spill failure");
+
+        CHECK(run_one(11u, 576u, &reused, &src_slot, &src_tier, &src_cid), "A2 ok");
+        CHECK(reused == 512u, "A2 preserved all 512 reused tokens without self-eviction");
+        CHECK(src_slot == 0 && src_tier == "ram" && src_cid == "chatcmpl-ds41-1",
+              "A2 logged exact cache source slot/tier/comp_id");
+        CHECK(st.kv_disk_spills == 0u, "A2 caused 0 unnecessary disk spills");
+        CHECK(st.kv_disk_reloads == 0u, "A2 caused 0 unnecessary disk reloads");
+        CHECK(st.kv_disk_spill_failures == 0u, "A2 caused 0 disk spill failures");
+        CHECK(st.kv_slot_evictions == 0u, "A2 caused 0 slot evictions");
+
+        server_state_cleanup_slots_and_queues(&st);
+        if (healthy) CHECK(rmdir(park_dir) == 0, "clean park_dir");
+    }
+    return 0;
+}
+
+/* Review Bug 1 (CPU model): Parking after partial raw-ring wrap (1793..1920 rows past boundary)
+ * MUST still prefer the richer 256-row boundary checkpoint over the narrowed live ring so edited
+ * returns needing > 128 raw rows (e.g. 122 rewind + 128 SWA = 250) hit 100% after parking + disk! */
+int run_partial_wrap_edited_return_test()
+{
+    char park_dir[256];
+    snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_pwrap_%ld", (long)getpid());
+    (void)mkdir(park_dir, 0700);
+
+    constexpr uint32_t N = 10772u;
+    constexpr uint32_t kEdit = 10650u;
+    constexpr uint32_t kWaters[] = { 1792u, 1798u, 1799u, 1820u, 1900u, 1920u, 1921u, 2049u, 2299u };
+
+    for (uint32_t water : kWaters) {
+        g_w.reset_all();
+        g_w.chunk_cap = 1024u;
+        g_w.tail_chunk_cap = 1408u;
+
+        ServerState st;
+        server_state_init(&st, make_test_cfg(park_dir, 0u, 4u, 8u));
+        st.ready = true;
+
+        g_w.seq_pos = N;
+        g_w.wmma_len = N;
+        g_w.raw_ring_valid_from = N - 2048u;
+        g_w.token_history.resize(N);
+        for (uint32_t i = 0u; i < N; ++i) g_w.token_history[i] = 700000u + i;
+        char err[256];
+        CHECK(ds41_worker_save_boundary_checkpoint(NULL, N, 256u, err, sizeof(err)), "save boundary ckpt");
+
+        /* Simulate decode advancing `water` rows past N (including speculative overshoots). */
+        g_w.seq_pos = N + water;
+        g_w.raw_ring_valid_from = g_w.seq_pos - 2048u;
+        g_w.token_history.resize(g_w.seq_pos, 10u);
+
+        st.active_slot = 0;
+        st.cached_seq_valid = true;
+        st.cached_seq_ids = g_w.token_history;
+        st.kv_slots[0].valid = true;
+        st.kv_slots[0].token_ids = st.cached_seq_ids;
+        st.kv_slots[0].wmma_len = N;
+
+        /* Park active slot (truncates to N, saves 512-cap snapshot, spills to NVMe at 0 MiB budget). */
+        park_active_slot(&st);
+        CHECK(st.kv_slots[0].valid && !st.kv_slots[0].disk_path.empty(), "spilled parked slot to disk");
+        CHECK(st.kv_slots[0].meta.raw_count >= 256u, "parked snapshot kept full 256 raw rows across partial wrap");
+
+        /* Score an edited return (10,678 tokens sharing 10,650 -> needs 122 rewind + 128 SWA = 250 raw rows). */
+        std::vector<uint32_t> ret_ids(10678u);
+        for (uint32_t i = 0u; i < 10678u; ++i) ret_ids[i] = 700000u + i;
+        ret_ids[kEdit] = 999999u;
+        int best_slot = -1;
+        uint32_t best_keep = 0u;
+        find_best_prefix_slot(&st, ret_ids.data(), ret_ids.size(), &best_slot, &best_keep);
+        CHECK(best_slot == 0 && best_keep == kEdit, "edited return after parking reused full 10650 tokens");
+
+        server_state_cleanup_slots_and_queues(&st);
+    }
+    CHECK(count_files_in_dir(park_dir) == 0, "0 orphan park files after partial wrap test");
+    (void)rmdir(park_dir);
+    return 0;
+}
+
+/* Decode-time preemption: verify greedy (T=0) AND sampled (T=0.8, seed=1234) parity with DSpark ON,
+ * forced NVMe disk spill/reload (--kv-park-ram-mib 0), low-latency short arrival during long decode,
+ * and preserved boundary checkpoint recovery after decode-preempted 2050-token reply! */
+int run_decode_preemption_parity_and_disk_test()
+{
+    char park_dir[256];
+    snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_decpre_%ld", (long)getpid());
+    (void)mkdir(park_dir, 0700);
+
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool sampled = (mode == 1);
+        const float temp = sampled ? 0.8f : 0.0f;
+        const uint64_t seed = sampled ? 1234ull : 0ull;
+        const uint32_t kGenLen = 40u;
+
+        /* 1. Uninterrupted baseline of N (TAG 30, 512 tok, gen=40, DSpark draft_n=3). */
+        std::string baseline_body;
+        {
+            g_w.reset_all();
+            g_w.mock_dspark_draft_n = 3u;
+            g_w.mock_stop_by_max_tokens = true;
+            g_w.record_all_tokens = true;
+
+            ServerState st;
+            ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+            cfg.draft_max = 4u;
+            server_state_init(&st, cfg);
+            st.dspark = fake_dspark;
+            snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+            st.ready = true;
+
+            pthread_t tid;
+            CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "base worker");
+
+            int sv[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp base");
+            HttpRequest hn = make_chat_req(30u, 512u, false, kGenLen, temp, seed);
+            CHECK(admit_chat_completion(&st, sv[1], &hn), "admit base N");
+            http_request_free(&hn);
+            std::string r = read_all_and_close(sv[0]);
+            CHECK(r.find("200 OK") != std::string::npos, "base N 200");
+            const size_t pos = r.find("\"content\":\"");
+            CHECK(pos != std::string::npos, "base N has content");
+            const size_t end = r.find("\"", pos + 11u);
+            baseline_body = r.substr(pos + 11u, end - (pos + 11u));
+
+            pthread_mutex_lock(&st.mu);
+            st.stopping = true;
+            pthread_cond_broadcast(&st.cv);
+            pthread_mutex_unlock(&st.mu);
+            pthread_join(tid, NULL);
+            server_state_cleanup_slots_and_queues(&st);
+        }
+
+        /* 2. Preempted run: warm session T (TAG 31, 512 tok) is parked on NVMe (park_ram=0 MiB).
+         *    N (TAG 30, 512 tok, gen=40) enters decode; after verify block 2 we inject warm return T2
+         *    (TAG 31, 544 tok -> 512 cached, 32 new). N MUST yield to T2 via NVMe spill, T2 MUST finish
+         *    BEFORE N, and N MUST resume with bit-identical token stream to baseline_body! */
+        {
+            g_w.reset_all();
+            g_w.mock_dspark_draft_n = 3u;
+            g_w.mock_stop_by_max_tokens = true;
+            g_w.record_all_tokens = true;
+
+            ServerState st;
+            ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+            cfg.draft_max = 4u;
+            server_state_init(&st, cfg);
+            st.dspark = fake_dspark;
+            snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+            st.ready = true;
+
+            pthread_t tid;
+            CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "pre worker");
+
+            /* Warm up T1 so T is resident, then let N park T onto NVMe. */
+            int sv_t1[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_t1) == 0, "sp t1");
+            HttpRequest ht1 = make_chat_req(31u, 512u, false, 4u, 0.0f, 0u);
+            CHECK(admit_chat_completion(&st, sv_t1[1], &ht1), "admit T1");
+            http_request_free(&ht1);
+            CHECK(read_all_and_close(sv_t1[0]).find("200 OK") != std::string::npos, "T1 200");
+
+            /* Pause N right after its 2nd DSpark verify block (after T1's blocks). */
+            const uint32_t vbase = g_w.verify_blocks_executed.load();
+            g_w.pause_decode_target_steps = vbase + 2u;
+            g_w.hit_decode_pause.store(false);
+            g_w.release_decode_pause.store(false);
+            g_w.pause_after_decode_n.store(true);
+
+            int sv_n[2], sv_t2[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_n) == 0, "sp N");
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_t2) == 0, "sp T2");
+
+            HttpRequest hn = make_chat_req(30u, 512u, false, kGenLen, temp, seed);
+            CHECK(admit_chat_completion(&st, sv_n[1], &hn), "admit N");
+            http_request_free(&hn);
+
+            std::atomic<bool> n_done{false};
+            std::atomic<bool> t2_finished_before_n{false};
+            std::string n_resp;
+            std::thread n_reader([&]() {
+                n_resp = read_all_and_close(sv_n[0]);
+                n_done.store(true);
+            });
+
+            while (!g_w.hit_decode_pause.load()) usleep(2000);
+
+            /* Submit warm T2 while N is mid-decode! */
+            HttpRequest ht2 = make_chat_req(31u, 544u, false, 6u, 0.0f, 0u);
+            CHECK(admit_chat_completion(&st, sv_t2[1], &ht2), "admit T2 during N decode");
+            http_request_free(&ht2);
+
+            g_w.pause_after_decode_n.store(false);
+            g_w.release_decode_pause.store(true);
+
+            std::string t2_resp = read_all_and_close(sv_t2[0]);
+            t2_finished_before_n.store(!n_done.load());
+            n_reader.join();
+
+            CHECK(t2_resp.find("200 OK") != std::string::npos, "T2 200 OK");
+            CHECK(t2_resp.find("\"cached_tokens\":512") != std::string::npos, "T2 reloaded warm 512 tokens from NVMe");
+            CHECK(t2_finished_before_n.load(), "warm T2 preempted N mid-decode and finished BEFORE N!");
+            CHECK(st.decode_preemptions >= 1u, "decode_preemptions incremented");
+            CHECK(g_w.dspark_snap_saves >= 1u && g_w.dspark_snap_restores >= 1u,
+                  "DSpark KV snapshot saved and restored across decode preemption");
+            CHECK(g_w.ckpt_detaches >= 1u && g_w.ckpt_attaches >= 1u,
+                  "boundary checkpoint detached and re-attached across decode preemption");
+            CHECK(st.kv_disk_spills >= 2u && st.kv_disk_reloads >= 2u,
+                  "both T and decode-paused N spilled to and reloaded from NVMe");
+
+            CHECK(n_resp.find("200 OK") != std::string::npos, "resumed N 200 OK");
+            const size_t pos = n_resp.find("\"content\":\"");
+            CHECK(pos != std::string::npos, "resumed N has content");
+            const size_t end = n_resp.find("\"", pos + 11u);
+            std::string resumed_body = n_resp.substr(pos + 11u, end - (pos + 11u));
+            CHECK(resumed_body == baseline_body,
+                  "decode-preempted N matches uninterrupted baseline token-for-token (greedy & sampled!)");
+
+            /* /health exposes decode_preemptions > 0 */
+            int svh[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, svh) == 0, "sp dec health");
+            handle_health(svh[1], &st);
+            close(svh[1]);
+            std::string hresp = read_all_and_close(svh[0]);
+            CHECK(hresp.find("\"decode_preemptions\":1") != std::string::npos, "health exposes decode_preemptions");
+
+            pthread_mutex_lock(&st.mu);
+            st.stopping = true;
+            pthread_cond_broadcast(&st.cv);
+            pthread_mutex_unlock(&st.mu);
+            pthread_join(tid, NULL);
+            server_state_cleanup_slots_and_queues(&st);
+            CHECK(count_files_in_dir(park_dir) == 0, "0 orphan disk files after decode preemption");
+        }
+    }
+
+    /* 3. Verify a decode-preempted 2050-token reply STILL preserves its boundary checkpoint and
+     *    gives 100% prompt reuse on continuation after wrapping the 2048-row raw SWA ring! */
+    {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        pthread_t tid;
+        CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "long decpre worker");
+
+        g_w.pause_decode_target_steps = 3u;
+        g_w.hit_decode_pause.store(false);
+        g_w.release_decode_pause.store(false);
+        g_w.pause_after_decode_n.store(true);
+
+        int sv_n[2], sv_s[2], sv_n2[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_n) == 0, "sp ln");
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_s) == 0, "sp ls");
+        HttpRequest hn = make_chat_req(40u, 1024u, false, 2050u, 0.0f, 0u);
+        CHECK(admit_chat_completion(&st, sv_n[1], &hn), "admit long N");
+        http_request_free(&hn);
+
+        std::string ln_resp;
+        std::thread n_reader([&]() { ln_resp = read_all_and_close(sv_n[0]); });
+        while (!g_w.hit_decode_pause.load()) usleep(2000);
+
+        HttpRequest hs = make_chat_req(41u, 128u, false, 4u, 0.0f, 0u);
+        CHECK(admit_chat_completion(&st, sv_s[1], &hs), "admit short S during 2050-tok decode");
+        http_request_free(&hs);
+        g_w.pause_after_decode_n.store(false);
+        g_w.release_decode_pause.store(true);
+
+        CHECK(read_all_and_close(sv_s[0]).find("200 OK") != std::string::npos, "short S 200");
+        n_reader.join();
+        CHECK(ln_resp.find("200 OK") != std::string::npos, "2050-tok N 200");
+        CHECK(st.decode_preemptions >= 1u, "2050-tok N yielded mid-decode");
+        CHECK(g_w.ckpt_detaches >= 1u && g_w.ckpt_attaches >= 1u, "2050-tok N preserved boundary ckpt");
+        CHECK(g_w.raw_ring_valid_from > (1024u - DS41_ATTN_SWA_WINDOW), "2050-tok N wrapped raw ring after resume");
+
+        /* Continuation of N MUST recover 1024 prompt tokens via the re-attached boundary checkpoint! */
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_n2) == 0, "sp ln2");
+        HttpRequest hn2 = make_chat_req(40u, 1088u, false, 8u, 0.0f, 0u);
+        CHECK(admit_chat_completion(&st, sv_n2[1], &hn2), "admit N continuation");
+        http_request_free(&hn2);
+        std::string ln2_resp = read_all_and_close(sv_n2[0]);
+        CHECK(ln2_resp.find("\"cached_tokens\":1024") != std::string::npos,
+              "continuation after decode-preempted 2050-tok reply reused all 1024 prompt tokens!");
+
+        pthread_mutex_lock(&st.mu);
+        st.stopping = true;
+        pthread_cond_broadcast(&st.cv);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(tid, NULL);
+        server_state_cleanup_slots_and_queues(&st);
+    }
+
+    CHECK(count_files_in_dir(park_dir) == 0, "0 orphan files after decode preemption suite");
+    (void)rmdir(park_dir);
+    return 0;
+}
+
+/* Decode-time preemption safety: client disconnect while paused in decode (0 orphans), and
+ * quarantine fault during interrupting request while a streaming request is paused in decode! */
+int run_decode_preemption_fault_and_cancel_test()
+{
+    char park_dir[256];
+    snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_decfault_%ld", (long)getpid());
+    (void)mkdir(park_dir, 0700);
+
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    /* Case A: Quarantine while streaming N is paused in DS41_REQ_DECODE_PREEMPTED -> N MUST receive
+     * SSE error + [DONE], release in_flight, and leave 0 orphan park files! */
+    {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        pthread_t tid;
+        CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "df worker");
+
+        g_w.pause_decode_target_steps = 3u;
+        g_w.hit_decode_pause.store(false);
+        g_w.release_decode_pause.store(false);
+        g_w.pause_after_decode_n.store(true);
+
+        int sv_n[2], sv_s[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_n) == 0, "sp dfn");
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_s) == 0, "sp dfs");
+        HttpRequest hn = make_chat_req(60u, 512u, true, 128u, 0.0f, 0u);
+        CHECK(admit_chat_completion(&st, sv_n[1], &hn), "admit streaming N");
+        http_request_free(&hn);
+
+        std::string n_resp;
+        std::thread n_reader([&]() { n_resp = read_all_and_close(sv_n[0]); });
+        while (!g_w.hit_decode_pause.load()) usleep(2000);
+
+        /* Inject GPU prefill fault on the interrupting short request S! */
+        g_w.fail_next_chunk.store(true);
+        HttpRequest hs = make_chat_req(61u, 128u, false, 4u, 0.0f, 0u);
+        CHECK(admit_chat_completion(&st, sv_s[1], &hs), "admit faulting S");
+        http_request_free(&hs);
+
+        g_w.pause_after_decode_n.store(false);
+        g_w.release_decode_pause.store(true);
+
+        std::string s_resp = read_all_and_close(sv_s[0]);
+        n_reader.join();
+
+        CHECK(s_resp.find("500 Internal Server Error") != std::string::npos, "faulting S got 500");
+        CHECK(n_resp.find("\"error\"") != std::string::npos &&
+              n_resp.find("quarantined") != std::string::npos &&
+              n_resp.find("[DONE]") != std::string::npos,
+              "decode-paused streaming N received SSE quarantine error + [DONE]");
+        CHECK(st.in_flight_count == 0u, "in_flight drained to 0 after decode-paused quarantine");
+        CHECK(count_files_in_dir(park_dir) == 0, "0 orphan park files after decode-paused quarantine");
+
+        pthread_mutex_lock(&st.mu);
+        st.stopping = true;
+        pthread_cond_broadcast(&st.cv);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(tid, NULL);
+        server_state_cleanup_slots_and_queues(&st);
+    }
+
+    /* Case B: Client disconnects while N is paused in DS41_REQ_DECODE_PREEMPTED on NVMe ->
+     * service_queued_requests drops N cleanly with 0 orphan files and in_flight == 0. */
+    {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        pthread_t tid;
+        CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "dc worker");
+
+        g_w.pause_decode_target_steps = 3u;
+        g_w.hit_decode_pause.store(false);
+        g_w.release_decode_pause.store(false);
+        g_w.pause_after_decode_n.store(true);
+
+        int sv_n[2], sv_s[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_n) == 0, "sp dcn");
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_s) == 0, "sp dcs");
+        HttpRequest hn = make_chat_req(70u, 512u, true, 128u, 0.0f, 0u);
+        CHECK(admit_chat_completion(&st, sv_n[1], &hn), "admit cancel N");
+        http_request_free(&hn);
+        while (!g_w.hit_decode_pause.load()) usleep(2000);
+
+        /* Pause S on its chunk so we can close N's socket while N is sitting in ready_queue! */
+        g_w.pause_on_any_chunk.store(true);
+        g_w.hit_chunk0.store(false);
+        g_w.release_chunk0.store(false);
+
+        HttpRequest hs = make_chat_req(71u, 128u, false, 4u, 0.0f, 0u);
+        CHECK(admit_chat_completion(&st, sv_s[1], &hs), "admit S");
+        http_request_free(&hs);
+
+        g_w.pause_after_decode_n.store(false);
+        g_w.release_decode_pause.store(true);
+
+        while (!g_w.hit_chunk0.load()) usleep(2000);
+        CHECK(st.decode_preemptions >= 1u, "N yielded before disconnect");
+        close(sv_n[0]); /* disconnect N while paused on NVMe! */
+
+        g_w.pause_on_any_chunk.store(false);
+        g_w.release_chunk0.store(true);
+        CHECK(read_all_and_close(sv_s[0]).find("200 OK") != std::string::npos, "S 200");
+
+        for (int tries = 0; tries < 200; ++tries) {
+            pthread_mutex_lock(&st.mu);
+            const uint32_t inf = st.in_flight_count;
+            pthread_mutex_unlock(&st.mu);
+            if (inf == 0u) break;
+            usleep(5000);
+        }
+        CHECK(st.in_flight_count == 0u, "disconnected decode-paused N cleaned up to in_flight=0");
+        CHECK(count_files_in_dir(park_dir) == 0, "0 orphan park files after decode-paused disconnect");
+
+        pthread_mutex_lock(&st.mu);
+        st.stopping = true;
+        pthread_cond_broadcast(&st.cv);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(tid, NULL);
+        server_state_cleanup_slots_and_queues(&st);
+    }
+
+    /* Case C: Continuous short replenishment while N is decoding MUST NOT starve N;
+     * N's decode preemptions are capped at kMaxDecodePreemptionsPerReq (8) and N finishes cleanly! */
+    {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        pthread_t tid;
+        CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "starve dec worker");
+
+        g_w.pause_decode_target_steps = 3u;
+        g_w.hit_decode_pause.store(false);
+        g_w.release_decode_pause.store(false);
+        g_w.pause_after_decode_n.store(true);
+
+        int sv_n[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_n) == 0, "sp stn");
+        HttpRequest hn = make_chat_req(80u, 512u, false, 300u, 0.0f, 0u);
+        CHECK(admit_chat_completion(&st, sv_n[1], &hn), "admit long dec N");
+        http_request_free(&hn);
+
+        std::atomic<bool> n_done{false};
+        std::string n_resp;
+        std::thread n_reader([&]() {
+            n_resp = read_all_and_close(sv_n[0]);
+            n_done.store(true);
+        });
+        while (!g_w.hit_decode_pause.load()) usleep(2000);
+
+        int sv_cur[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_cur) == 0, "sp st0");
+        HttpRequest h0 = make_chat_req(300u, 128u, false, 4u, 0.0f, 0u);
+        CHECK(admit_chat_completion(&st, sv_cur[1], &h0), "admit first short");
+        http_request_free(&h0);
+
+        g_w.pause_after_decode_n.store(false);
+        g_w.release_decode_pause.store(true);
+
+        for (int k = 1; k <= 80; ++k) {
+            int sv_next[2] = { -1, -1 };
+            if (k < 80) {
+                CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_next) == 0, "sp stn+");
+                HttpRequest hk = make_chat_req(300u + (uint32_t)k, 128u, false, 4u, 0.0f, 0u);
+                CHECK(admit_chat_completion(&st, sv_next[1], &hk), "admit repl short");
+                http_request_free(&hk);
+            }
+            CHECK(read_all_and_close(sv_cur[0]).find("200 OK") != std::string::npos, "repl short 200");
+            sv_cur[0] = sv_next[0];
+            sv_cur[1] = sv_next[1];
+            if (n_done.load() && sv_cur[0] >= 0) {
+                (void)read_all_and_close(sv_cur[0]);
+                break;
+            }
+        }
+        n_reader.join();
+        CHECK(n_done.load(), "decoding N completed under continuous short replenishment");
+        CHECK(n_resp.find("200 OK") != std::string::npos, "decoding N 200 OK");
+        CHECK(st.decode_preemptions >= 1u && st.decode_preemptions <= kMaxDecodePreemptionsPerReq,
+              "decode preemptions bounded by kMaxDecodePreemptionsPerReq (<= 8)");
+
+        pthread_mutex_lock(&st.mu);
+        st.stopping = true;
+        pthread_cond_broadcast(&st.cv);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(tid, NULL);
+        server_state_cleanup_slots_and_queues(&st);
+    }
+
+    CHECK(count_files_in_dir(park_dir) == 0, "0 orphan park files after Case C");
+    (void)rmdir(park_dir);
+    return 0;
+}
+
 } /* namespace */
 
 int main(void)
@@ -1070,6 +1925,11 @@ int main(void)
     if (run_short_replenishment_fairness_test() != 0) return 1;
     if (run_long_decode_boundary_checkpoint_test() != 0) return 1;
     if (run_disk_spill_failure_budget_test() != 0) return 1;
-    printf("test_ds41_server: ALL PASS (queue+429, preemption+disk, quarantine drain, short-replenish fairness, 2K-decode boundary ckpt, disk-fail RAM cap)\n");
+    if (run_intake_quarantine_race_test() != 0) return 1;
+    if (run_target_slot_reservation_test() != 0) return 1;
+    if (run_partial_wrap_edited_return_test() != 0) return 1;
+    if (run_decode_preemption_parity_and_disk_test() != 0) return 1;
+    if (run_decode_preemption_fault_and_cancel_test() != 0) return 1;
+    printf("test_ds41_server: ALL PASS (queue+429, prefill+decode preemption+disk, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap boundary ckpt, target reservation, disk-fail RAM cap)\n");
     return 0;
 }

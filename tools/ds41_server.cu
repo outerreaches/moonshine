@@ -42,9 +42,13 @@ constexpr uint32_t kMaxOutputCap          = 65536u;
 constexpr uint32_t kDefaultMaxQueue       = 16u;
 constexpr uint32_t kMaxQueueCap           = 64u;
 constexpr uint32_t kDefaultParkRamMiB     = 1024u;
-constexpr uint32_t kShortPrefillThreshold = 1024u;
-constexpr uint32_t kMaxPreemptionsPerReq  = 8u;
-constexpr uint32_t kMaxBypassesPerReq     = 8u;
+constexpr uint32_t kShortPrefillThreshold         = 1024u;
+constexpr uint32_t kMaxPreemptionsPerReq          = 8u;
+constexpr uint32_t kMaxDecodePreemptionsPerReq    = 8u;
+constexpr uint32_t kDecodePreemptFirstSliceTokens = 8u;
+constexpr uint32_t kDecodePreemptSliceTokens      = 16u;
+constexpr uint32_t kDecodePreemptMinRemaining     = 16u;
+constexpr uint32_t kMaxBypassesPerReq             = 8u;
 constexpr double   kSseKeepaliveSec       = 5.0;
 constexpr size_t   kMaxHeaders            = 64u * 1024u;
 constexpr size_t   kMaxBody               = 48u * 1024u * 1024u;
@@ -108,6 +112,7 @@ struct Ds41SessionSlot {
     std::vector<uint32_t>  token_ids;
     uint32_t               wmma_len = 0u;
     uint64_t               last_used_seq = 0u;
+    char                   owner_comp_id[64]{};
     ds41_session_snapshot *snapshot = NULL; /* non-NULL when parked in host RAM */
     std::string            disk_path;       /* non-empty when spilled to NVMe park dir */
     size_t                 disk_bytes = 0u;
@@ -130,10 +135,13 @@ void http_request_free(HttpRequest *r)
     memset(r, 0, sizeof(*r));
 }
 
+struct Ds41StreamEmitter;
+
 enum Ds41ReqState {
-    DS41_REQ_WAITING   = 0,
-    DS41_REQ_PREEMPTED = 1,
-    DS41_REQ_ACTIVE    = 2
+    DS41_REQ_WAITING          = 0,
+    DS41_REQ_PREEMPTED        = 1,
+    DS41_REQ_DECODE_PREEMPTED = 2,
+    DS41_REQ_ACTIVE           = 3
 };
 
 struct Ds41PendingReq {
@@ -165,47 +173,46 @@ struct Ds41PendingReq {
     size_t                             pf_len = 0u;
     bool                               greedy = true;
 
-    /* Cooperative chunk-boundary preemption & fairness state */
+    /* Per-turn cache-source & queue/active timing telemetry */
+    int                                cache_src_slot = -1;
+    const char                        *cache_src_tier = "none";
+    char                               cache_src_comp_id[64]{};
+    bool                               ever_dispatched = false;
+    struct timespec                    t_first_dispatch{};
+    double                             active_inf_s = 0.0;
+
+    /* Cooperative prefill/decode preemption & fairness state */
     ds41_prefill_cursor               *pf_cursor = NULL;
     ds41_session_snapshot             *preempt_snap = NULL;
     std::string                        preempt_disk_path;
     size_t                             preempt_disk_bytes = 0u;
     uint32_t                           preempt_count = 0u;
+    uint32_t                           decode_preempt_count = 0u;
     uint32_t                           bypass_count = 0u;
     double                             pf_accum_s = 0.0;
     ds41_step_stats                    pf_stats{};
+
+    /* Persistent decode state across DS41_REQ_DECODE_PREEMPTED yields */
+    Ds41StreamEmitter                 *decode_em = NULL;
+    bool                               decode_started = false;
+    bool                               decode_use_dspark = false;
+    bool                               decode_claim_kv_slot = false;
+    uint32_t                           decode_anchor = 0u;
+    nc5f_sample_params                 decode_sparams{};
+    double                             gen_accum_s = 0.0;
+    uint64_t                           decode_sp_drafted = 0u;
+    uint64_t                           decode_sp_accepted = 0u;
+    uint64_t                           decode_dec_hits = 0u;
+    uint64_t                           decode_dec_misses = 0u;
+    std::vector<uint32_t>              decode_cached_ids;
+    ds41_dspark_snapshot              *decode_dspark_snap = NULL;
+    ds41_boundary_checkpoint          *decode_boundary_ckpt = NULL;
 
     struct timespec                    t_admit{};
     struct timespec                    t_last_ka{};
 };
 
-void pending_req_destroy(Ds41PendingReq *r)
-{
-    if (!r) return;
-    ds41_prefill_cursor_destroy(r->pf_cursor);
-    r->pf_cursor = NULL;
-    ds41_session_snapshot_destroy(r->preempt_snap);
-    r->preempt_snap = NULL;
-    if (!r->preempt_disk_path.empty()) {
-        (void)unlink(r->preempt_disk_path.c_str());
-        r->preempt_disk_path.clear();
-        r->preempt_disk_bytes = 0u;
-    }
-    free(r->embd_overrides);
-    r->embd_overrides = NULL;
-    for (auto &vo : r->vis_outs) ds41_vision_output_free(&vo);
-    r->vis_outs.clear();
-    ergo_token_buffer_free(&r->prompt);
-    if (r->req_parsed) {
-        ergo_openai_request_free(&r->req);
-        r->req_parsed = false;
-    }
-    if (r->fd >= 0) {
-        close(r->fd);
-        r->fd = -1;
-    }
-    delete r;
-}
+void pending_req_destroy(Ds41PendingReq *r);
 
 struct ServerState {
     ServerConfig          cfg;
@@ -236,6 +243,7 @@ struct ServerState {
     bool                         stopping;
     bool                         ready;
     bool                         quarantined;
+    char                         quarantine_reason[256];
 
     uint64_t                     completion_seq;
     uint64_t                     requests_served;
@@ -254,6 +262,7 @@ struct ServerState {
     bool                         kv_disk_degraded;
     bool                         kv_park_over_budget;
     uint64_t                     prefill_preemptions;
+    uint64_t                     decode_preemptions;
     uint64_t                     total_completion_tokens;
     uint64_t                     vision_images_encoded;
 };
@@ -774,6 +783,40 @@ struct Ds41StreamEmitter {
     }
 };
 
+void pending_req_destroy(Ds41PendingReq *r)
+{
+    if (!r) return;
+    delete r->decode_em;
+    r->decode_em = NULL;
+    ds41_dspark_snapshot_destroy(r->decode_dspark_snap);
+    r->decode_dspark_snap = NULL;
+    ds41_boundary_checkpoint_destroy(r->decode_boundary_ckpt);
+    r->decode_boundary_ckpt = NULL;
+    ds41_prefill_cursor_destroy(r->pf_cursor);
+    r->pf_cursor = NULL;
+    ds41_session_snapshot_destroy(r->preempt_snap);
+    r->preempt_snap = NULL;
+    if (!r->preempt_disk_path.empty()) {
+        (void)unlink(r->preempt_disk_path.c_str());
+        r->preempt_disk_path.clear();
+        r->preempt_disk_bytes = 0u;
+    }
+    free(r->embd_overrides);
+    r->embd_overrides = NULL;
+    for (auto &vo : r->vis_outs) ds41_vision_output_free(&vo);
+    r->vis_outs.clear();
+    ergo_token_buffer_free(&r->prompt);
+    if (r->req_parsed) {
+        ergo_openai_request_free(&r->req);
+        r->req_parsed = false;
+    }
+    if (r->fd >= 0) {
+        close(r->fd);
+        r->fd = -1;
+    }
+    delete r;
+}
+
 /* Extract DS4.1 optional fields (reasoning_effort, enable_thinking, drop_thinking, response_format). */
 void extract_ds41_extras(const char *json, size_t json_size,
                          const char *default_effort,
@@ -867,6 +910,7 @@ void clear_session_slot(Ds41SessionSlot &sl)
     sl.valid = false;
     sl.token_ids.clear();
     sl.wmma_len = 0u;
+    sl.owner_comp_id[0] = '\0';
     memset(&sl.meta, 0, sizeof(sl.meta));
 }
 
@@ -1276,6 +1320,7 @@ void handle_health(int fd, ServerState *st)
     const uint32_t kv_used = st->kv_slots_used;
     const bool     kv_over_budget = st->kv_park_over_budget;
     const uint64_t pree = st->prefill_preemptions;
+    const uint64_t dec_pree = st->decode_preemptions;
     const uint64_t ctoks = st->total_completion_tokens;
     const uint64_t vimgs = st->vision_images_encoded;
     pthread_mutex_unlock(&st->mu);
@@ -1291,6 +1336,7 @@ void handle_health(int fd, ServerState *st)
         "\"max_queue\":%u,"
         "\"preempt_enabled\":%s,"
         "\"prefill_preemptions\":%llu,"
+        "\"decode_preemptions\":%llu,"
         "\"model\":\"%s\","
         "\"max_context\":%u,"
         "\"seq_pos\":%u,"
@@ -1333,6 +1379,7 @@ void handle_health(int fd, ServerState *st)
         st->cfg.max_queue,
         st->cfg.preempt_enabled ? "true" : "false",
         (unsigned long long)pree,
+        (unsigned long long)dec_pree,
         st->cfg.model_id,
         ds41_worker_max_context(st->worker),
         ds41_worker_seq_pos(st->worker),
@@ -1546,12 +1593,23 @@ bool admit_chat_completion(ServerState *st, int cfd, const HttpRequest *hreq)
 
     pthread_mutex_lock(&st->mu);
     if (st->stopping || g_stop || st->quarantined) {
+        const bool was_quarantined = st->quarantined;
+        char qmsg[256];
+        if (was_quarantined) {
+            snprintf(qmsg, sizeof(qmsg), "%s",
+                     st->quarantine_reason[0] ? st->quarantine_reason
+                                              : "worker quarantined after internal error");
+        } else {
+            snprintf(qmsg, sizeof(qmsg), "server is shutting down");
+        }
         if (st->in_flight_count > 0u) st->in_flight_count--;
         pthread_cond_broadcast(&st->cv);
         pthread_mutex_unlock(&st->mu);
-        if (!r->sse_started) {
-            send_http_error(cfd, 503, "Service Unavailable", "server_error",
-                            "server_stopping", "server is shutting down");
+        const char *code = was_quarantined ? "quarantined" : "server_stopping";
+        if (r->sse_started) {
+            send_sse_error_and_done(cfd, "server_error", code, qmsg);
+        } else {
+            send_http_error(cfd, 503, "Service Unavailable", "server_error", code, qmsg);
         }
         r->fd = -1;
         pending_req_destroy(r);
@@ -1618,6 +1676,9 @@ size_t estimate_request_work_tokens(const ServerState *st, const Ds41PendingReq 
     if (r->state == DS41_REQ_PREEMPTED && r->pf_cursor != NULL) {
         return ds41_prefill_cursor_remaining_tokens(r->pf_cursor);
     }
+    if (r->state == DS41_REQ_DECODE_PREEMPTED) {
+        return (size_t)kShortPrefillThreshold + 1u;
+    }
     if (!r->raw_images.empty() || !r->prompt_rendered) {
         return (size_t)kShortPrefillThreshold + 1u; /* treat unencoded multimodal as non-short */
     }
@@ -1634,6 +1695,31 @@ bool has_short_waiting_request(ServerState *st)
         if (estimate_request_work_tokens(st, r) <= kShortPrefillThreshold) return true;
     }
     return false;
+}
+
+void claim_active_slot_after_decode(ServerState *st, Ds41PendingReq *r)
+{
+    if (!r || !r->decode_claim_kv_slot || !st->cached_seq_valid || st->cached_seq_ids.empty() ||
+        st->kv_slots.empty()) {
+        st->active_slot = -1;
+        return;
+    }
+    uint64_t ev_inc = 0u;
+    const int victim = pick_victim_slot(st);
+    if (victim < 0) {
+        st->active_slot = -1;
+        return;
+    }
+    if (st->kv_slots[(size_t)victim].valid) ev_inc++;
+    clear_session_slot(st->kv_slots[(size_t)victim]);
+    st->active_slot = victim;
+    Ds41SessionSlot &asl = st->kv_slots[(size_t)victim];
+    asl.valid = true;
+    asl.token_ids = st->cached_seq_ids;
+    asl.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
+    asl.last_used_seq = r->req_seq;
+    snprintf(asl.owner_comp_id, sizeof(asl.owner_comp_id), "%s", r->comp_id);
+    update_slot_telemetry(st, 0u, ev_inc);
 }
 
 void fail_and_close_pending_req(ServerState *st, Ds41PendingReq *r,
@@ -1660,6 +1746,15 @@ void quarantine_and_drain_all(ServerState *st, Ds41PendingReq *failed_cur,
     pthread_mutex_lock(&st->mu);
     st->quarantined = true;
     st->phase = "quarantined";
+    if (failed_msg && failed_msg[0]) {
+        snprintf(st->quarantine_reason, sizeof(st->quarantine_reason),
+                 "worker quarantined after %s: %s",
+                 (failed_code && failed_code[0]) ? failed_code : "internal error",
+                 failed_msg);
+    } else if (!st->quarantine_reason[0]) {
+        snprintf(st->quarantine_reason, sizeof(st->quarantine_reason),
+                 "worker quarantined after internal error");
+    }
     drain_incoming_locked(st);
     pthread_cond_broadcast(&st->cv);
     pthread_mutex_unlock(&st->mu);
@@ -1692,13 +1787,17 @@ Ds41PendingReq *pick_next_request(ServerState *st)
 
     sync_active_slot_metadata(st);
 
-    /* 1. Strict anti-starvation for BOTH waiting and paused requests: once a request has been
-     *    preempted kMaxPreemptionsPerReq times OR bypassed by younger short jobs kMaxBypassesPerReq
-     *    times, schedule the oldest such job unconditionally for guaranteed forward progress. */
+    /* 1. Strict anti-starvation for waiting, prefill-paused, and decode-paused requests: once a
+     *    request hits its preemption cap OR has been bypassed by younger short jobs
+     *    kMaxBypassesPerReq times, schedule the oldest such job unconditionally. */
     auto starved_it = st->ready_queue.end();
     for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
         Ds41PendingReq *cand = *it;
-        if (cand->preempt_count >= kMaxPreemptionsPerReq || cand->bypass_count >= kMaxBypassesPerReq) {
+        const bool pf_capped = (cand->state == DS41_REQ_PREEMPTED &&
+                                cand->preempt_count >= kMaxPreemptionsPerReq);
+        const bool dec_capped = (cand->state == DS41_REQ_DECODE_PREEMPTED &&
+                                 cand->decode_preempt_count >= kMaxDecodePreemptionsPerReq);
+        if (pf_capped || dec_capped || cand->bypass_count >= kMaxBypassesPerReq) {
             if (starved_it == st->ready_queue.end() || cand->req_seq < (*starved_it)->req_seq) {
                 starved_it = it;
             }
@@ -1735,10 +1834,10 @@ Ds41PendingReq *pick_next_request(ServerState *st)
         }
     }
 
-    /* 3. Resume oldest in-progress preempted request before starting a brand-new long cold prefill. */
+    /* 3. Resume oldest in-progress preempted request (prefill or decode) before starting a new long prefill. */
     auto pre_it = st->ready_queue.end();
     for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
-        if ((*it)->state == DS41_REQ_PREEMPTED) {
+        if ((*it)->state == DS41_REQ_PREEMPTED || (*it)->state == DS41_REQ_DECODE_PREEMPTED) {
             if (pre_it == st->ready_queue.end() || (*it)->req_seq < (*pre_it)->req_seq) {
                 pre_it = it;
             }
@@ -1851,6 +1950,13 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
 
     if (g_stop || client_disconnected(r->fd)) return DS41_RUN_FINISHED;
 
+    struct timespec t_slice0;
+    clock_gettime(CLOCK_MONOTONIC, &t_slice0);
+    if (!r->ever_dispatched) {
+        r->ever_dispatched = true;
+        r->t_first_dispatch = t_slice0;
+    }
+
     if (!r->prompt_rendered) {
         if (!prepare_multimodal_on_worker(st, r, err, sizeof(err))) return DS41_RUN_FINISHED;
     }
@@ -1859,268 +1965,338 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
         st->sample_logits_buf.resize((size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE);
     }
 
-    pthread_mutex_lock(&st->mu);
-    st->phase = "prefill";
-    pthread_mutex_unlock(&st->mu);
-
     uint64_t slot_sw_inc = 0u;
     uint64_t slot_ev_inc = 0u;
     bool prep_ok = false;
 
-    if (r->state == DS41_REQ_PREEMPTED) {
-        /* Park any resident completed session, then restore this request's exact mid-prefill snapshot. */
+    if (r->state == DS41_REQ_DECODE_PREEMPTED) {
+        /* Resume mid-decode at exact committed token / DSpark block boundary. */
+        pthread_mutex_lock(&st->mu);
+        st->phase = "decode";
+        pthread_mutex_unlock(&st->mu);
+
         park_active_slot(st);
         prep_ok = restore_parked_snapshot_to_worker(st, r->preempt_snap, r->preempt_disk_path,
                                                     r->preempt_disk_bytes, err, sizeof(err));
-        if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
-        r->state = DS41_REQ_ACTIVE;
-        update_slot_telemetry(st, 0u, 0u);
+        if (prep_ok && r->decode_use_dspark) {
+            prep_ok = ds41_dspark_restore_snapshot(st->dspark, r->decode_dspark_snap, err, sizeof(err));
+        } else if (prep_ok && st->dspark) {
+            ds41_dspark_reset(st->dspark);
+        }
+        ds41_dspark_snapshot_destroy(r->decode_dspark_snap);
+        r->decode_dspark_snap = NULL;
+        if (prep_ok && r->decode_boundary_ckpt != NULL) {
+            ds41_worker_attach_boundary_checkpoint(st->worker, r->decode_boundary_ckpt);
+            r->decode_boundary_ckpt = NULL;
+        } else {
+            ds41_boundary_checkpoint_destroy(r->decode_boundary_ckpt);
+            r->decode_boundary_ckpt = NULL;
+        }
+        if (prep_ok) {
+            st->cached_seq_ids = std::move(r->decode_cached_ids);
+            st->cached_seq_valid = r->decode_claim_kv_slot && !st->cached_seq_ids.empty();
+            st->active_slot = -1;
+            r->state = DS41_REQ_ACTIVE;
+            update_slot_telemetry(st, 0u, 0u);
+        } else {
+            r->decode_cached_ids.clear();
+            st->cached_seq_ids.clear();
+            st->cached_seq_valid = false;
+            st->active_slot = -1;
+            update_slot_telemetry(st, 0u, 0u);
+            if (r->sse_started) send_sse_error_and_done(r->fd, "server_error", "decode_resume_failed", err);
+            else send_http_error(r->fd, 500, "Internal Server Error", "server_error", "decode_resume_failed", err);
+            return DS41_RUN_FINISHED;
+        }
     } else {
-        /* Fresh request: score warm RAM/disk/resident slots, restore & truncate on hit, or reset. */
-        sync_active_slot_metadata(st);
-        r->reused_len = 0u;
+        pthread_mutex_lock(&st->mu);
+        st->phase = "prefill";
+        pthread_mutex_unlock(&st->mu);
 
-        if (r->raw_images.empty() && st->cfg.prefix_reuse && !st->kv_slots.empty()) {
-            int best_slot = -1;
-            uint32_t best_keep = 0u;
-            find_best_prefix_slot(st, r->prompt.ids, r->prompt.count, &best_slot, &best_keep);
+        if (r->state == DS41_REQ_PREEMPTED) {
+            /* Park any resident completed session, then restore this request's exact mid-prefill snapshot. */
+            park_active_slot(st);
+            prep_ok = restore_parked_snapshot_to_worker(st, r->preempt_snap, r->preempt_disk_path,
+                                                        r->preempt_disk_bytes, err, sizeof(err));
+            if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
+            r->state = DS41_REQ_ACTIVE;
+            update_slot_telemetry(st, 0u, 0u);
+        } else {
+            /* Fresh request: score warm RAM/disk/resident slots, reserve selected slot before
+             * parking outgoing active slot, restore & truncate on hit, or reset. */
+            sync_active_slot_metadata(st);
+            r->reused_len = 0u;
+            r->cache_src_slot = -1;
+            r->cache_src_tier = "none";
+            r->cache_src_comp_id[0] = '\0';
 
-            if (best_slot >= 0 && best_keep >= 64u) {
-                if (best_slot != st->active_slot) {
-                    park_active_slot(st);
+            if (r->raw_images.empty() && st->cfg.prefix_reuse && !st->kv_slots.empty()) {
+                int best_slot = -1;
+                uint32_t best_keep = 0u;
+                find_best_prefix_slot(st, r->prompt.ids, r->prompt.count, &best_slot, &best_keep);
+
+                if (best_slot >= 0 && best_keep >= 64u) {
+                    const int hit_slot = best_slot;
                     Ds41SessionSlot &target = st->kv_slots[(size_t)best_slot];
-                    if (restore_parked_snapshot_to_worker(st, target.snapshot, target.disk_path,
-                                                          target.disk_bytes, err, sizeof(err))) {
-                        slot_sw_inc++;
-                        clear_session_slot(target); /* slot transitions into in-progress worker state */
-                    } else {
-                        fprintf(stderr, "[WARN] restore slot %d failed: %s\n", best_slot, err);
+                    const char *hit_tier = (best_slot == st->active_slot)
+                        ? "live"
+                        : (target.snapshot ? "ram" : (!target.disk_path.empty() ? "disk" : "none"));
+                    char hit_owner[64];
+                    snprintf(hit_owner, sizeof(hit_owner), "%s",
+                             target.owner_comp_id[0] ? target.owner_comp_id : "unknown");
+
+                    if (best_slot != st->active_slot) {
+                        /* Transfer ownership of selected target BEFORE park_active_slot() so
+                         * enforce_park_ram_budget() can never bounce or evict the incoming slot. */
+                        ds41_session_snapshot *reserved_snap = target.snapshot;
+                        std::string reserved_disk_path = std::move(target.disk_path);
+                        size_t reserved_disk_bytes = target.disk_bytes;
+                        target.snapshot = NULL;
+                        target.disk_path.clear();
+                        target.disk_bytes = 0u;
                         clear_session_slot(target);
-                        best_keep = 0u;
+
+                        park_active_slot(st);
+
+                        if (restore_parked_snapshot_to_worker(st, reserved_snap, reserved_disk_path,
+                                                              reserved_disk_bytes, err, sizeof(err))) {
+                            slot_sw_inc++;
+                        } else {
+                            fprintf(stderr, "[WARN] restore slot %d failed: %s\n", best_slot, err);
+                            best_keep = 0u;
+                        }
+                        ds41_session_snapshot_destroy(reserved_snap);
+                        if (!reserved_disk_path.empty()) (void)unlink(reserved_disk_path.c_str());
+                    } else {
+                        /* Detach active slot while mid-prefill so preemption can never alias stale metadata. */
+                        clear_session_slot(target);
+                        st->active_slot = -1;
+                        st->cached_seq_valid = false;
+                        st->cached_seq_ids.clear();
                     }
-                } else {
-                    /* Detach active slot while mid-prefill so preemption can never alias stale metadata. */
-                    clear_session_slot(st->kv_slots[(size_t)best_slot]);
-                    st->active_slot = -1;
-                    st->cached_seq_valid = false;
-                    st->cached_seq_ids.clear();
-                }
-                if (best_keep >= 64u) {
-                    prep_ok = ds41_worker_truncate(st->worker, best_keep, err, sizeof(err));
-                    if (prep_ok) {
-                        r->reused_len = best_keep;
-                        if (st->dspark) ds41_dspark_reset(st->dspark);
+                    if (best_keep >= 64u) {
+                        prep_ok = ds41_worker_truncate(st->worker, best_keep, err, sizeof(err));
+                        if (prep_ok) {
+                            r->reused_len = best_keep;
+                            r->cache_src_slot = hit_slot;
+                            r->cache_src_tier = hit_tier;
+                            snprintf(r->cache_src_comp_id, sizeof(r->cache_src_comp_id), "%s", hit_owner);
+                            if (st->dspark) ds41_dspark_reset(st->dspark);
+                        }
                     }
                 }
             }
+
+            if (!prep_ok) {
+                r->reused_len = 0u;
+                r->cache_src_slot = -1;
+                r->cache_src_tier = "none";
+                r->cache_src_comp_id[0] = '\0';
+                park_active_slot(st);
+                prep_ok = ds41_worker_reset_state(st->worker, false, err, sizeof(err));
+                if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
+            }
+            update_slot_telemetry(st, slot_sw_inc, slot_ev_inc);
+
+            if (prep_ok) {
+                r->pf_len = r->prompt.count - r->reused_len;
+                r->spans.clear();
+                if (r->raw_images.empty()) {
+                    r->spans.push_back({ r->prompt.ids + r->reused_len, NULL, r->pf_len });
+                } else {
+                    size_t i = 0u;
+                    while (i < r->prompt.count) {
+                        if (r->embd_overrides[i] == NULL) {
+                            size_t j = i;
+                            while (j < r->prompt.count && r->embd_overrides[j] == NULL) j++;
+                            r->spans.push_back({ r->prompt.ids + i, NULL, j - i });
+                            i = j;
+                        } else {
+                            const float *base = r->embd_overrides[i];
+                            size_t j = i + 1u;
+                            while (j < r->prompt.count && r->embd_overrides[j] != NULL &&
+                                   r->embd_overrides[j] == base + (j - i) * DS41_HIDDEN_SIZE) {
+                                j++;
+                            }
+                            r->spans.push_back({ NULL, base, j - i });
+                            i = j;
+                        }
+                    }
+                }
+                memset(&r->pf_stats, 0, sizeof(r->pf_stats));
+                prep_ok = ds41_worker_prefill_begin(st->worker, r->spans.data(), r->spans.size(),
+                                                    true, &r->pf_cursor, err, sizeof(err));
+            }
+            r->state = DS41_REQ_ACTIVE;
         }
 
         if (!prep_ok) {
-            r->reused_len = 0u;
-            park_active_slot(st);
-            prep_ok = ds41_worker_reset_state(st->worker, false, err, sizeof(err));
-            if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
-        }
-        update_slot_telemetry(st, slot_sw_inc, slot_ev_inc);
-
-        if (prep_ok) {
-            r->pf_len = r->prompt.count - r->reused_len;
-            r->spans.clear();
-            if (r->raw_images.empty()) {
-                r->spans.push_back({ r->prompt.ids + r->reused_len, NULL, r->pf_len });
-            } else {
-                size_t i = 0u;
-                while (i < r->prompt.count) {
-                    if (r->embd_overrides[i] == NULL) {
-                        size_t j = i;
-                        while (j < r->prompt.count && r->embd_overrides[j] == NULL) j++;
-                        r->spans.push_back({ r->prompt.ids + i, NULL, j - i });
-                        i = j;
-                    } else {
-                        const float *base = r->embd_overrides[i];
-                        size_t j = i + 1u;
-                        while (j < r->prompt.count && r->embd_overrides[j] != NULL &&
-                               r->embd_overrides[j] == base + (j - i) * DS41_HIDDEN_SIZE) {
-                            j++;
-                        }
-                        r->spans.push_back({ NULL, base, j - i });
-                        i = j;
-                    }
-                }
-            }
-            memset(&r->pf_stats, 0, sizeof(r->pf_stats));
-            prep_ok = ds41_worker_prefill_begin(st->worker, r->spans.data(), r->spans.size(),
-                                                true, &r->pf_cursor, err, sizeof(err));
-        }
-        r->state = DS41_REQ_ACTIVE;
-    }
-
-    if (!prep_ok) {
-        if (r->sse_started) send_sse_error_and_done(r->fd, "server_error", "reset_failed", err);
-        else send_http_error(r->fd, 500, "Internal Server Error", "server_error", "reset_failed", err);
-        return DS41_RUN_FINISHED;
-    }
-
-    /* 2. Chunk-stepped prefill with cooperative chunk-boundary preemption & disconnect polling. */
-    uint32_t first_tok = 0u;
-    float first_logit = 0.0f;
-    bool pf_done = false;
-    bool pf_ok = true;
-
-    while (!pf_done) {
-        if (g_stop || client_disconnected(r->fd)) {
-            ds41_worker_prefill_yield(st->worker);
-            (void)ds41_worker_reset_state(st->worker, false, err, sizeof(err));
+            if (r->sse_started) send_sse_error_and_done(r->fd, "server_error", "reset_failed", err);
+            else send_http_error(r->fd, 500, "Internal Server Error", "server_error", "reset_failed", err);
             return DS41_RUN_FINISHED;
         }
-        struct timespec tc0, tc1;
-        clock_gettime(CLOCK_MONOTONIC, &tc0);
-        bool safe_to_preempt = false;
-        pf_ok = ds41_worker_prefill_step_chunk(st->worker, r->pf_cursor, true,
-                                               &first_tok, &first_logit,
-                                               r->greedy ? NULL : st->sample_logits_buf.data(),
-                                               &pf_done, &safe_to_preempt, &r->pf_stats,
-                                               err, sizeof(err));
-        clock_gettime(CLOCK_MONOTONIC, &tc1);
-        r->pf_accum_s += elapsed_s(tc0, tc1);
 
-        if (!pf_ok) break;
+        /* 2. Chunk-stepped prefill with cooperative chunk-boundary preemption & disconnect polling. */
+        uint32_t first_tok = 0u;
+        float first_logit = 0.0f;
+        bool pf_done = false;
+        bool pf_ok = true;
 
-        /* Keep queued SSE clients alive and drop disconnected waiters between every chunk! */
-        service_queued_requests(st);
-        if (r->sse_started) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            if (elapsed_s(r->t_last_ka, now) >= kSseKeepaliveSec) {
-                if (!write_all_fd(r->fd, ": keepalive\n\n", 13u)) {
-                    ds41_worker_prefill_yield(st->worker);
-                    (void)ds41_worker_reset_state(st->worker, false, err, sizeof(err));
-                    return DS41_RUN_FINISHED;
+        while (!pf_done) {
+            if (g_stop || client_disconnected(r->fd)) {
+                ds41_worker_prefill_yield(st->worker);
+                (void)ds41_worker_reset_state(st->worker, false, err, sizeof(err));
+                return DS41_RUN_FINISHED;
+            }
+            struct timespec tc0, tc1;
+            clock_gettime(CLOCK_MONOTONIC, &tc0);
+            bool safe_to_preempt = false;
+            pf_ok = ds41_worker_prefill_step_chunk(st->worker, r->pf_cursor, true,
+                                                   &first_tok, &first_logit,
+                                                   r->greedy ? NULL : st->sample_logits_buf.data(),
+                                                   &pf_done, &safe_to_preempt, &r->pf_stats,
+                                                   err, sizeof(err));
+            clock_gettime(CLOCK_MONOTONIC, &tc1);
+            r->pf_accum_s += elapsed_s(tc0, tc1);
+
+            if (!pf_ok) break;
+
+            /* Keep queued SSE clients alive and drop disconnected waiters between every chunk! */
+            service_queued_requests(st);
+            if (r->sse_started) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                if (elapsed_s(r->t_last_ka, now) >= kSseKeepaliveSec) {
+                    if (!write_all_fd(r->fd, ": keepalive\n\n", 13u)) {
+                        ds41_worker_prefill_yield(st->worker);
+                        (void)ds41_worker_reset_state(st->worker, false, err, sizeof(err));
+                        return DS41_RUN_FINISHED;
+                    }
+                    r->t_last_ka = now;
                 }
-                r->t_last_ka = now;
+            }
+
+            if (!pf_done && safe_to_preempt && st->cfg.preempt_enabled &&
+                !st->kv_disk_degraded && !st->kv_park_over_budget &&
+                r->pf_len > kShortPrefillThreshold &&
+                ds41_prefill_cursor_remaining_tokens(r->pf_cursor) > 256u &&
+                r->preempt_count < kMaxPreemptionsPerReq &&
+                has_short_waiting_request(st)) {
+                ds41_worker_prefill_yield(st->worker);
+                char perr[256];
+                if (ds41_worker_save_snapshot(st->worker, 512u, &r->preempt_snap, perr, sizeof(perr))) {
+                    struct timespec t_yield;
+                    clock_gettime(CLOCK_MONOTONIC, &t_yield);
+                    r->active_inf_s += elapsed_s(t_slice0, t_yield);
+                    r->t_last_ka = t_yield;
+                    r->state = DS41_REQ_PREEMPTED;
+                    r->preempt_count++;
+                    r->bypass_count = 0u;
+                    st->ready_queue.push_back(r);
+                    pthread_mutex_lock(&st->mu);
+                    st->prefill_preemptions++;
+                    pthread_mutex_unlock(&st->mu);
+                    enforce_park_ram_budget(st);
+                    fprintf(stderr, "[PREEMPT %s] yielded at chunk %u/%u (rem=%zu tok, count=%u)\n",
+                            r->comp_id,
+                            ds41_prefill_cursor_done_chunks(r->pf_cursor),
+                            ds41_prefill_cursor_total_chunks(r->pf_cursor),
+                            ds41_prefill_cursor_remaining_tokens(r->pf_cursor),
+                            r->preempt_count);
+                    return DS41_RUN_PREEMPTED; /* re-queued cleanly; caller must NOT destroy r */
+                }
+                fprintf(stderr, "[WARN] preempt snapshot for %s failed: %s (continuing)\n", r->comp_id, perr);
             }
         }
 
-        if (!pf_done && safe_to_preempt && st->cfg.preempt_enabled &&
-            !st->kv_disk_degraded && !st->kv_park_over_budget &&
-            r->pf_len > kShortPrefillThreshold &&
-            ds41_prefill_cursor_remaining_tokens(r->pf_cursor) > 256u &&
-            r->preempt_count < kMaxPreemptionsPerReq &&
-            has_short_waiting_request(st)) {
-            ds41_worker_prefill_yield(st->worker);
-            char perr[256];
-            if (ds41_worker_save_snapshot(st->worker, 512u, &r->preempt_snap, perr, sizeof(perr))) {
-                r->state = DS41_REQ_PREEMPTED;
-                r->preempt_count++;
-                r->bypass_count = 0u;
-                st->ready_queue.push_back(r);
-                pthread_mutex_lock(&st->mu);
-                st->prefill_preemptions++;
-                pthread_mutex_unlock(&st->mu);
-                enforce_park_ram_budget(st);
-                fprintf(stderr, "[PREEMPT %s] yielded at chunk %u/%u (rem=%zu tok, count=%u)\n",
-                        r->comp_id,
-                        ds41_prefill_cursor_done_chunks(r->pf_cursor),
-                        ds41_prefill_cursor_total_chunks(r->pf_cursor),
-                        ds41_prefill_cursor_remaining_tokens(r->pf_cursor),
-                        r->preempt_count);
-                return DS41_RUN_PREEMPTED; /* re-queued cleanly; caller must NOT destroy r */
-            }
-            fprintf(stderr, "[WARN] preempt snapshot for %s failed: %s (continuing)\n", r->comp_id, perr);
+        ds41_prefill_cursor_destroy(r->pf_cursor);
+        r->pf_cursor = NULL;
+        free(r->embd_overrides);
+        r->embd_overrides = NULL;
+        for (auto &vo : r->vis_outs) ds41_vision_output_free(&vo);
+        r->vis_outs.clear();
+
+        if (!pf_ok) {
+            quarantine_and_drain_all(st, r, "prefill_failed", err);
+            return DS41_RUN_QUARANTINED;
         }
-    }
 
-    ds41_prefill_cursor_destroy(r->pf_cursor);
-    r->pf_cursor = NULL;
-    free(r->embd_overrides);
-    r->embd_overrides = NULL;
-    for (auto &vo : r->vis_outs) ds41_vision_output_free(&vo);
-    r->vis_outs.clear();
-
-    if (!pf_ok) {
-        quarantine_and_drain_all(st, r, "prefill_failed", err);
-        return DS41_RUN_QUARANTINED;
-    }
-
-    /* Claim a warm kv_slot now that prefill completed cleanly (text-only prompts), and save a
-     * lightweight ~13-25 MiB prompt-boundary checkpoint before decode so replies > 1,920 tokens
-     * never lose the reusable prompt when the 2,048-row raw SWA ring wraps. */
-    if (r->raw_images.empty() && st->cfg.prefix_reuse && !st->kv_slots.empty()) {
-        const int victim = pick_victim_slot(st);
-        if (victim >= 0) {
-            if (st->kv_slots[(size_t)victim].valid) slot_ev_inc++;
-            clear_session_slot(st->kv_slots[(size_t)victim]);
-            st->active_slot = victim;
+        /* Save a lightweight ~13-25 MiB prompt-boundary checkpoint right before decode so replies
+         * > 1,920 tokens never lose the reusable prompt when the 2,048-row raw SWA ring wraps.
+         * Defer claiming a kv_slot until decode completes/cancels so in-flight decoding never
+         * prematurely evicts a warm parked slot or aliases mid-decode preemption. */
+        r->decode_claim_kv_slot = (r->raw_images.empty() && st->cfg.prefix_reuse && !st->kv_slots.empty());
+        if (r->decode_claim_kv_slot) {
+            st->active_slot = -1;
             st->cached_seq_ids.assign(r->prompt.ids, r->prompt.ids + r->prompt.count);
             st->cached_seq_valid = true;
-            Ds41SessionSlot &asl = st->kv_slots[(size_t)victim];
-            asl.valid = true;
-            asl.token_ids = st->cached_seq_ids;
-            asl.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
-            asl.last_used_seq = r->req_seq;
-            update_slot_telemetry(st, 0u, slot_ev_inc);
-
-            const uint32_t wmma_even = asl.wmma_len & ~1u;
+            const uint32_t wmma_even = ds41_worker_wmma_prefix_len(st->worker) & ~1u;
             if (wmma_even >= 64u) {
                 char ck_err[256];
                 if (!ds41_worker_save_boundary_checkpoint(st->worker, wmma_even, 256u, ck_err, sizeof(ck_err))) {
                     fprintf(stderr, "[WARN] boundary checkpoint at %u failed: %s\n", wmma_even, ck_err);
                 }
             }
+        } else {
+            st->active_slot = -1;
+            st->cached_seq_ids.clear();
+            st->cached_seq_valid = false;
         }
-    } else {
-        st->active_slot = -1;
-        st->cached_seq_ids.clear();
-        st->cached_seq_valid = false;
-    }
 
-    /* Inject trailing prompt L37/38/39 features into DSpark SWA ring! */
-    const bool use_dspark = (st->dspark != NULL) && (st->cfg.draft_max > 0u);
-    if (use_dspark) {
-        uint32_t f_pos0 = 0u, f_cnt = 0u;
-        const float *f_dev = ds41_worker_get_dspark_features(st->worker, &f_pos0, &f_cnt);
-        if (!ds41_dspark_inject(st->dspark, f_dev, f_pos0, f_cnt, err, sizeof(err))) {
-            quarantine_and_drain_all(st, r, "dspark_failed", err);
-            return DS41_RUN_QUARANTINED;
+        /* Inject trailing prompt L37/38/39 features into DSpark SWA ring! */
+        r->decode_use_dspark = (st->dspark != NULL) && (st->cfg.draft_max > 0u);
+        if (r->decode_use_dspark) {
+            uint32_t f_pos0 = 0u, f_cnt = 0u;
+            const float *f_dev = ds41_worker_get_dspark_features(st->worker, &f_pos0, &f_cnt);
+            if (!ds41_dspark_inject(st->dspark, f_dev, f_pos0, f_cnt, err, sizeof(err))) {
+                quarantine_and_drain_all(st, r, "dspark_failed", err);
+                return DS41_RUN_QUARANTINED;
+            }
         }
-    }
 
-    /* 3. Autoregressive Decode: Greedy DSpark OR Lossless T > 0 Rejection Sampling! */
-    pthread_mutex_lock(&st->mu);
-    st->phase = "decode";
-    pthread_mutex_unlock(&st->mu);
+        /* 3. Initialize autoregressive decode state (preserved across decode preemptions). */
+        pthread_mutex_lock(&st->mu);
+        st->phase = "decode";
+        pthread_mutex_unlock(&st->mu);
 
-    const uint64_t rng = r->req.has_seed
-                             ? r->req.seed
-                             : ((uint64_t)r->created ^ (r->req_seq * UINT64_C(0x9e3779b97f4a7c15)));
-    nc5f_sample_params sparams;
-    sparams.temperature = r->req.temperature;
-    sparams.top_p = r->req.top_p;
-    sparams.top_k = r->req.top_k;
-    sparams.rng_state = rng ? rng : UINT64_C(0x123456789abcdef1);
+        const uint64_t rng = r->req.has_seed
+                                 ? r->req.seed
+                                 : ((uint64_t)r->created ^ (r->req_seq * UINT64_C(0x9e3779b97f4a7c15)));
+        r->decode_sparams.temperature = r->req.temperature;
+        r->decode_sparams.top_p = r->req.top_p;
+        r->decode_sparams.top_k = r->req.top_k;
+        r->decode_sparams.rng_state = rng ? rng : UINT64_C(0x123456789abcdef1);
 
-    if (!r->greedy) {
-        if (!sample_dense_logits(st->sample_logits_buf.data(), &sparams, &first_tok)) {
-            if (r->sse_started) send_sse_error_and_done(r->fd, "server_error", "sample_failed", "sampling failed");
-            else send_http_error(r->fd, 500, "Internal Server Error", "server_error", "sample_failed", "sampling failed");
+        if (!r->greedy) {
+            if (!sample_dense_logits(st->sample_logits_buf.data(), &r->decode_sparams, &first_tok)) {
+                if (r->sse_started) send_sse_error_and_done(r->fd, "server_error", "sample_failed", "sampling failed");
+                else send_http_error(r->fd, 500, "Internal Server Error", "server_error", "sample_failed", "sampling failed");
+                return DS41_RUN_FINISHED;
+            }
+        }
+
+        r->decode_em = new (std::nothrow) Ds41StreamEmitter();
+        if (!r->decode_em) {
+            if (r->sse_started) send_sse_error_and_done(r->fd, "server_error", "oom", "out of memory");
+            else send_http_error(r->fd, 500, "Internal Server Error", "server_error", "oom", "out of memory");
             return DS41_RUN_FINISHED;
         }
+        r->decode_em->init(st->tok, &r->req, r->fd, r->sse_started, r->thinking_open, r->comp_id, r->created,
+                           r->model_name.c_str(), st->system_fingerprint);
+        r->decode_em->push_token(first_tok);
+        r->decode_anchor = first_tok;
+        r->decode_started = true;
     }
 
     struct timespec t_gen0, t_gen1;
     clock_gettime(CLOCK_MONOTONIC, &t_gen0);
 
-    Ds41StreamEmitter em;
-    em.init(st->tok, &r->req, r->fd, r->sse_started, r->thinking_open, r->comp_id, r->created,
-            r->model_name.c_str(), st->system_fingerprint);
-    em.push_token(first_tok);
-    uint32_t anchor = first_tok;
-
+    Ds41StreamEmitter &em = *r->decode_em;
+    const size_t slice_start_gen = em.gen_ids.size();
+    const bool use_dspark = r->decode_use_dspark;
     const uint32_t max_ctx = ds41_worker_max_context(st->worker);
     bool decode_ok = true;
     bool cancelled = false;
-    uint64_t sp_drafted = 0u, sp_accepted = 0u;
-    uint64_t dec_hits = 0u, dec_misses = 0u;
 
     while (!em.stopped && em.gen_ids.size() < r->max_gen) {
         service_queued_requests(st);
@@ -2134,137 +2310,198 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
             break;
         }
 
+        uint32_t want_draft = 0u;
         if (use_dspark) {
             const uint32_t rem_gen = r->max_gen - (uint32_t)em.gen_ids.size();
             const uint32_t rem_ctx = max_ctx - cur_pos - 1u;
-            uint32_t want_draft = st->cfg.draft_max;
+            want_draft = st->cfg.draft_max;
             if (want_draft > rem_gen) want_draft = rem_gen;
             if (want_draft > rem_ctx) want_draft = rem_ctx;
-
-            if (want_draft > 0u) {
-                uint32_t drafts[DS41_DSPARK_BLOCK_SIZE]{};
-                uint32_t n_emit = 0u;
-                if (!ds41_dspark_draft(st->dspark, anchor, cur_pos, want_draft, st->cfg.draft_p_min,
-                                       drafts, &n_emit, NULL, NULL, NULL, err, sizeof(err))) {
-                    decode_ok = false;
-                    break;
-                }
-                sp_drafted += n_emit;
-
-                uint32_t batch[DS41_DSPARK_BLOCK_SIZE + 1u];
-                batch[0] = anchor;
-                for (uint32_t j = 0u; j < n_emit; ++j) batch[1u + j] = drafts[j];
-                const uint32_t B = 1u + n_emit;
-
-                uint32_t out_ids[DS41_DSPARK_BLOCK_SIZE + 1u]{};
-                ds41_step_stats vst{};
-                if (!ds41_worker_verify_tokens(st->worker, batch, B, out_ids, NULL,
-                                               r->greedy ? NULL : st->sample_logits_buf.data(),
-                                               &vst, err, sizeof(err))) {
-                    decode_ok = false;
-                    break;
-                }
-                dec_hits += vst.cache_hits;
-                dec_misses += vst.cache_misses;
-
-                uint32_t n_acc = 0u;
-                uint32_t bonus = 0u;
-                if (r->greedy) {
-                    while (n_acc < n_emit && out_ids[n_acc] == drafts[n_acc]) {
-                        n_acc++;
-                    }
-                    bonus = out_ids[n_acc];
-                } else {
-                    /* Exact lossless Leviathan/Chen rejection sampling with delta proposal q(drafts[j]) = 1. */
-                    bool rejected = false;
-                    for (uint32_t j = 0u; j < n_emit; ++j) {
-                        nc5f_sparse_dist p_t{};
-                        if (!nc5f_sparse_dist_from_dense(st->sample_logits_buf.data() + (size_t)j * DS41_VOCAB_SIZE,
-                                                         DS41_VOCAB_SIZE, sparams.temperature, sparams.top_k,
-                                                         sparams.top_p, &p_t)) {
-                            decode_ok = false;
-                            break;
-                        }
-                        uint32_t q_id = drafts[j];
-                        float    q_pr = 1.0f;
-                        nc5f_sparse_dist q_d = { &q_id, &q_pr, 1u, 1u };
-                        uint32_t repl = 0u;
-                        const bool acc = nc5f_spec_accept_or_resample(&p_t, &q_d, drafts[j], &sparams.rng_state, &repl);
-                        nc5f_sparse_dist_free(&p_t);
-                        if (acc) {
-                            n_acc++;
-                        } else {
-                            bonus = repl;
-                            rejected = true;
-                            break;
-                        }
-                    }
-                    if (!decode_ok) break;
-                    if (!rejected) {
-                        if (!sample_dense_logits(st->sample_logits_buf.data() + (size_t)n_emit * DS41_VOCAB_SIZE,
-                                                 &sparams, &bonus)) {
-                            decode_ok = false;
-                            break;
-                        }
-                    }
-                }
-                sp_accepted += n_acc;
-
-                const uint32_t commit = 1u + n_acc;
-                if (!ds41_worker_rollback(st->worker, cur_pos + commit, err, sizeof(err))) {
-                    decode_ok = false;
-                    break;
-                }
-                if (st->cached_seq_valid) {
-                    st->cached_seq_ids.insert(st->cached_seq_ids.end(), batch, batch + commit);
-                }
-
-                uint32_t f_pos0 = 0u, f_cnt = 0u;
-                const float *cf_dev = ds41_worker_get_dspark_features(st->worker, &f_pos0, &f_cnt);
-                if (!ds41_dspark_inject(st->dspark, cf_dev, f_pos0, f_cnt, err, sizeof(err))) {
-                    decode_ok = false;
-                    break;
-                }
-
-                for (uint32_t j = 0u; j < n_acc && !em.stopped && em.gen_ids.size() < r->max_gen; ++j) {
-                    em.push_token(drafts[j]);
-                }
-                if (!em.stopped && em.gen_ids.size() < r->max_gen) {
-                    em.push_token(bonus);
-                }
-                anchor = bonus;
-                continue;
-            }
         }
 
-        /* Single-token path (no DSpark, or final token before limit). */
-        ds41_step_stats ss{};
-        if (!ds41_worker_step_token(st->worker, anchor, true,
-                                    r->greedy ? NULL : st->sample_logits_buf.data(),
-                                    &ss, err, sizeof(err))) {
-            decode_ok = false;
-            break;
-        }
-        if (st->cached_seq_valid) st->cached_seq_ids.push_back(anchor);
-        dec_hits += ss.cache_hits;
-        dec_misses += ss.cache_misses;
-
-        uint32_t next_id = ss.next_token_id;
-        if (!r->greedy) {
-            if (!sample_dense_logits(st->sample_logits_buf.data(), &sparams, &next_id)) {
+        if (use_dspark && want_draft > 0u) {
+            uint32_t drafts[DS41_DSPARK_BLOCK_SIZE]{};
+            uint32_t n_emit = 0u;
+            if (!ds41_dspark_draft(st->dspark, r->decode_anchor, cur_pos, want_draft, st->cfg.draft_p_min,
+                                   drafts, &n_emit, NULL, NULL, NULL, err, sizeof(err))) {
                 decode_ok = false;
                 break;
             }
+            r->decode_sp_drafted += n_emit;
+
+            uint32_t batch[DS41_DSPARK_BLOCK_SIZE + 1u];
+            batch[0] = r->decode_anchor;
+            for (uint32_t j = 0u; j < n_emit; ++j) batch[1u + j] = drafts[j];
+            const uint32_t B = 1u + n_emit;
+
+            uint32_t out_ids[DS41_DSPARK_BLOCK_SIZE + 1u]{};
+            ds41_step_stats vst{};
+            if (!ds41_worker_verify_tokens(st->worker, batch, B, out_ids, NULL,
+                                           r->greedy ? NULL : st->sample_logits_buf.data(),
+                                           &vst, err, sizeof(err))) {
+                decode_ok = false;
+                break;
+            }
+            r->decode_dec_hits += vst.cache_hits;
+            r->decode_dec_misses += vst.cache_misses;
+
+            uint32_t n_acc = 0u;
+            uint32_t bonus = 0u;
+            if (r->greedy) {
+                while (n_acc < n_emit && out_ids[n_acc] == drafts[n_acc]) {
+                    n_acc++;
+                }
+                bonus = out_ids[n_acc];
+            } else {
+                /* Exact lossless Leviathan/Chen rejection sampling with delta proposal q(drafts[j]) = 1. */
+                bool rejected = false;
+                for (uint32_t j = 0u; j < n_emit; ++j) {
+                    nc5f_sparse_dist p_t{};
+                    if (!nc5f_sparse_dist_from_dense(st->sample_logits_buf.data() + (size_t)j * DS41_VOCAB_SIZE,
+                                                     DS41_VOCAB_SIZE, r->decode_sparams.temperature,
+                                                     r->decode_sparams.top_k, r->decode_sparams.top_p, &p_t)) {
+                        decode_ok = false;
+                        break;
+                    }
+                    uint32_t q_id = drafts[j];
+                    float    q_pr = 1.0f;
+                    nc5f_sparse_dist q_d = { &q_id, &q_pr, 1u, 1u };
+                    uint32_t repl = 0u;
+                    const bool acc = nc5f_spec_accept_or_resample(&p_t, &q_d, drafts[j],
+                                                                  &r->decode_sparams.rng_state, &repl);
+                    nc5f_sparse_dist_free(&p_t);
+                    if (acc) {
+                        n_acc++;
+                    } else {
+                        bonus = repl;
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!decode_ok) break;
+                if (!rejected) {
+                    if (!sample_dense_logits(st->sample_logits_buf.data() + (size_t)n_emit * DS41_VOCAB_SIZE,
+                                             &r->decode_sparams, &bonus)) {
+                        decode_ok = false;
+                        break;
+                    }
+                }
+            }
+            r->decode_sp_accepted += n_acc;
+
+            const uint32_t commit = 1u + n_acc;
+            if (!ds41_worker_rollback(st->worker, cur_pos + commit, err, sizeof(err))) {
+                decode_ok = false;
+                break;
+            }
+            if (st->cached_seq_valid) {
+                st->cached_seq_ids.insert(st->cached_seq_ids.end(), batch, batch + commit);
+            }
+
+            uint32_t f_pos0 = 0u, f_cnt = 0u;
+            const float *cf_dev = ds41_worker_get_dspark_features(st->worker, &f_pos0, &f_cnt);
+            if (!ds41_dspark_inject(st->dspark, cf_dev, f_pos0, f_cnt, err, sizeof(err))) {
+                decode_ok = false;
+                break;
+            }
+
+            for (uint32_t j = 0u; j < n_acc && !em.stopped && em.gen_ids.size() < r->max_gen; ++j) {
+                em.push_token(drafts[j]);
+            }
+            if (!em.stopped && em.gen_ids.size() < r->max_gen) {
+                em.push_token(bonus);
+            }
+            r->decode_anchor = bonus;
+        } else {
+            /* Single-token path (no DSpark, or final token before limit). */
+            ds41_step_stats ss{};
+            if (!ds41_worker_step_token(st->worker, r->decode_anchor, true,
+                                        r->greedy ? NULL : st->sample_logits_buf.data(),
+                                        &ss, err, sizeof(err))) {
+                decode_ok = false;
+                break;
+            }
+            if (st->cached_seq_valid) st->cached_seq_ids.push_back(r->decode_anchor);
+            r->decode_dec_hits += ss.cache_hits;
+            r->decode_dec_misses += ss.cache_misses;
+
+            uint32_t next_id = ss.next_token_id;
+            if (!r->greedy) {
+                if (!sample_dense_logits(st->sample_logits_buf.data(), &r->decode_sparams, &next_id)) {
+                    decode_ok = false;
+                    break;
+                }
+            }
+            em.push_token(next_id);
+            r->decode_anchor = next_id;
         }
-        em.push_token(next_id);
-        anchor = next_id;
+
+        /* Cooperative decode-boundary preemption: yield at committed DSpark/token boundaries when
+         * a short/warm waiting request arrives so it never stalls behind a multi-minute reply. */
+        service_queued_requests(st);
+        const uint32_t slice_toks = (uint32_t)(em.gen_ids.size() - slice_start_gen);
+        const uint32_t min_slice = (r->decode_preempt_count == 0u)
+            ? kDecodePreemptFirstSliceTokens : kDecodePreemptSliceTokens;
+        const uint32_t rem_gen_now = (em.gen_ids.size() < r->max_gen)
+            ? (r->max_gen - (uint32_t)em.gen_ids.size()) : 0u;
+        if (!em.stopped && rem_gen_now >= kDecodePreemptMinRemaining &&
+            slice_toks >= min_slice &&
+            st->cfg.preempt_enabled &&
+            !st->kv_disk_degraded && !st->kv_park_over_budget &&
+            r->decode_preempt_count < kMaxDecodePreemptionsPerReq &&
+            has_short_waiting_request(st)) {
+            char perr[256];
+            perr[0] = '\0';
+            ds41_session_snapshot *wsnap = NULL;
+            ds41_dspark_snapshot *dsnap = NULL;
+            bool snap_ok = ds41_worker_save_snapshot(st->worker, 512u, &wsnap, perr, sizeof(perr));
+            if (snap_ok && use_dspark) {
+                snap_ok = ds41_dspark_save_snapshot(st->dspark, &dsnap, perr, sizeof(perr));
+            }
+            if (snap_ok) {
+                r->preempt_snap = wsnap;
+                r->decode_dspark_snap = dsnap;
+                ds41_boundary_checkpoint_destroy(r->decode_boundary_ckpt);
+                r->decode_boundary_ckpt = NULL;
+                (void)ds41_worker_detach_boundary_checkpoint(st->worker, &r->decode_boundary_ckpt);
+                r->decode_cached_ids = std::move(st->cached_seq_ids);
+                st->cached_seq_valid = false;
+                st->cached_seq_ids.clear();
+                st->active_slot = -1;
+
+                struct timespec t_yield;
+                clock_gettime(CLOCK_MONOTONIC, &t_yield);
+                r->gen_accum_s += elapsed_s(t_gen0, t_yield);
+                r->active_inf_s += elapsed_s(t_slice0, t_yield);
+                r->t_last_ka = t_yield;
+
+                r->state = DS41_REQ_DECODE_PREEMPTED;
+                r->decode_preempt_count++;
+                r->bypass_count = 0u;
+                st->ready_queue.push_back(r);
+                pthread_mutex_lock(&st->mu);
+                st->decode_preemptions++;
+                pthread_mutex_unlock(&st->mu);
+                enforce_park_ram_budget(st);
+                fprintf(stderr, "[PREEMPT-DEC %s] yielded at gen=%zu/%u seq_pos=%u (slice=%u tok, count=%u)\n",
+                        r->comp_id, em.gen_ids.size(), r->max_gen,
+                        ds41_worker_seq_pos(st->worker), slice_toks, r->decode_preempt_count);
+                return DS41_RUN_PREEMPTED;
+            }
+            ds41_session_snapshot_destroy(wsnap);
+            ds41_dspark_snapshot_destroy(dsnap);
+            fprintf(stderr, "[WARN] decode preempt snapshot for %s failed: %s (continuing)\n",
+                    r->comp_id, perr);
+        }
     }
 
     clock_gettime(CLOCK_MONOTONIC, &t_gen1);
+    r->gen_accum_s += elapsed_s(t_gen0, t_gen1);
+    r->active_inf_s += elapsed_s(t_slice0, t_gen1);
 
     if (cancelled) {
-        /* Preserve the valid prompt prefix already cached in worker! */
-        sync_active_slot_metadata(st);
+        /* Preserve the valid prompt prefix + boundary checkpoint already cached in worker! */
+        claim_active_slot_after_decode(st, r);
         return DS41_RUN_FINISHED;
     }
     if (!decode_ok) {
@@ -2272,7 +2509,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
         return DS41_RUN_QUARANTINED;
     }
 
-    sync_active_slot_metadata(st);
+    claim_active_slot_after_decode(st, r);
     em.finalize_stream();
     const uint32_t prompt_toks = (uint32_t)r->prompt.count;
     const uint32_t comp_toks   = (uint32_t)em.gen_ids.size();
@@ -2331,23 +2568,42 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
     st->vision_images_encoded += r->raw_images.size();
     pthread_mutex_unlock(&st->mu);
 
+    struct timespec t_done;
+    clock_gettime(CLOCK_MONOTONIC, &t_done);
+    const double wall_s    = elapsed_s(r->t_admit, t_done);
+    const double first_q_s = elapsed_s(r->t_admit, r->t_first_dispatch);
+    const double active_s  = r->active_inf_s;
+    const double queue_s   = (wall_s > active_s) ? (wall_s - active_s) : 0.0;
+
     ds41_memory_stats ms{};
     (void)ds41_worker_get_memory_stats(&ms);
     const double pf_s  = r->pf_accum_s;
-    const double gen_s = elapsed_s(t_gen0, t_gen1);
+    const double gen_s = r->gen_accum_s;
     const double pf_tps  = (pf_s > 0.0) ? ((double)r->pf_len / pf_s) : 0.0;
     const double gen_tps = (gen_s > 0.0 && comp_toks > 1u) ? ((double)(comp_toks - 1u) / gen_s) : 0.0;
-    const double hit_pct = (dec_hits + dec_misses)
-                               ? (100.0 * (double)dec_hits / (double)(dec_hits + dec_misses))
+    const double hit_pct = (r->decode_dec_hits + r->decode_dec_misses)
+                               ? (100.0 * (double)r->decode_dec_hits /
+                                  (double)(r->decode_dec_hits + r->decode_dec_misses))
                                : 100.0;
-    const double acc_pct = sp_drafted ? (100.0 * (double)sp_accepted / (double)sp_drafted) : 0.0;
+    const double acc_pct = r->decode_sp_drafted
+                               ? (100.0 * (double)r->decode_sp_accepted / (double)r->decode_sp_drafted)
+                               : 0.0;
+    char src_buf[128];
+    if (r->reused_len > 0u && r->cache_src_slot >= 0) {
+        snprintf(src_buf, sizeof(src_buf), "slot%d/%s/%s",
+                 r->cache_src_slot, r->cache_src_tier,
+                 r->cache_src_comp_id[0] ? r->cache_src_comp_id : "unknown");
+    } else {
+        snprintf(src_buf, sizeof(src_buf), "none");
+    }
     fprintf(stderr,
-            "[REQ %s] stream=%d temp=%.2f think=%d(%d) imgs=%zu(%.0fms) prompt=%u(cached=%u,new=%zu %.2fs %.1f t/s,preempt=%u) "
-            "gen=%u (%.2fs, %.2f t/s) dspark=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s MemAvail=%.2fGiB VmSwap=%lluKiB\n",
+            "[REQ %s] stream=%d temp=%.2f think=%d(%d) imgs=%zu(%.0fms) prompt=%u(cached=%u src=%s,new=%zu %.2fs %.1f t/s,preempt=%u,dec_preempt=%u) "
+            "gen=%u (%.2fs, %.2f t/s) wall=%.2fs queue=%.2fs(first=%.2fs) active=%.2fs dspark=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s MemAvail=%.2fGiB VmSwap=%lluKiB\n",
             r->comp_id, r->req.stream ? 1 : 0, r->req.temperature, r->thinking_open ? 1 : 0, r->think_budget,
-            r->raw_images.size(), r->vis_ms, prompt_toks, r->reused_len, r->pf_len, pf_s, pf_tps, r->preempt_count,
-            comp_toks, gen_s, gen_tps,
-            (unsigned long long)sp_accepted, (unsigned long long)sp_drafted, acc_pct,
+            r->raw_images.size(), r->vis_ms, prompt_toks, r->reused_len, src_buf, r->pf_len, pf_s, pf_tps,
+            r->preempt_count, r->decode_preempt_count,
+            comp_toks, gen_s, gen_tps, wall_s, queue_s, first_q_s, active_s,
+            (unsigned long long)r->decode_sp_accepted, (unsigned long long)r->decode_sp_drafted, acc_pct,
             hit_pct, em.finish_reason,
             (double)ms.mem_available_bytes / (1024.0 * 1024.0 * 1024.0),
             (unsigned long long)(ms.vm_swap_bytes / 1024ull));
@@ -2516,7 +2772,7 @@ void print_usage(const char *prog)
             "  --kv-park-dir <dir>        Optional NVMe directory for disk-backed session parking\n"
             "  --kv-park-ram-mib <N>      Host-RAM budget for parked sessions before NVMe spill (default 1024)\n"
             "  --max-queue <1..64>        Max queued HTTP requests before HTTP 429 (default 16)\n"
-            "  --no-preempt               Disable chunk-boundary preemption of long prefills by short requests\n"
+            "  --no-preempt               Disable cooperative prefill and decode preemption by short requests\n"
             "  --no-engram                Disable Engram lookup (diagnostic)\n"
             "  --force-raw                Read routed experts raw from Shard 1 GGUF\n"
             "  --reasoning-effort <lvl>   Default reasoning_effort: none|low|high|max|1..100 (default high)\n"
@@ -2550,6 +2806,7 @@ void server_state_init(ServerState *st, const ServerConfig &cfg)
     st->stopping = false;
     st->ready = false;
     st->quarantined = false;
+    st->quarantine_reason[0] = '\0';
     st->completion_seq = 0u;
     st->requests_served = 0u;
     st->total_prompt_tokens = 0u;
@@ -2567,6 +2824,7 @@ void server_state_init(ServerState *st, const ServerConfig &cfg)
     st->kv_disk_degraded = false;
     st->kv_park_over_budget = false;
     st->prefill_preemptions = 0u;
+    st->decode_preemptions = 0u;
     st->total_completion_tokens = 0u;
     st->vision_images_encoded = 0u;
     pthread_mutex_init(&st->tok_mu, NULL);

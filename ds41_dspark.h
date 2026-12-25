@@ -35,7 +35,8 @@ extern "C" {
 #define DS41_DSPARK_EXPERTS     128u
 #define DS41_DSPARK_TOP_K       3u
 
-typedef struct ds41_dspark ds41_dspark;
+typedef struct ds41_dspark          ds41_dspark;
+typedef struct ds41_dspark_snapshot ds41_dspark_snapshot;
 
 /* Load dspark-1214.gguf into a single contiguous GPU arena (~5.0 GiB) sharing
  * the target worker's token_embd_bf16 and HIP stream. */
@@ -53,6 +54,18 @@ void ds41_dspark_reset(ds41_dspark *d);
 
 /* Snapshot / restore SWA ring metadata (for multi-turn prefix reuse in ds41_server). */
 uint32_t ds41_dspark_injected_pos(const ds41_dspark *d);
+
+/* Exact bit-for-bit 768 KiB host snapshot of DSpark's 3-layer FP16 SWA KV ring +
+ * validity bounds for decode-time preemption and resume across interleaved requests. */
+bool ds41_dspark_save_snapshot(const ds41_dspark     *d,
+                               ds41_dspark_snapshot **out,
+                               char                  *error,
+                               size_t                 error_size);
+bool ds41_dspark_restore_snapshot(ds41_dspark                *d,
+                                  const ds41_dspark_snapshot *snap,
+                                  char                       *error,
+                                  size_t                      error_size);
+void ds41_dspark_snapshot_destroy(ds41_dspark_snapshot *snap);
 
 /* Inject `count` target [L37, L38, L39] hc_mean features (device ptr [count, 15360] F32)
  * at sequence positions [pos0 .. pos0 + count - 1] into DSpark's 3-layer SWA ring. */
