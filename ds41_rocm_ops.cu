@@ -681,7 +681,7 @@ static __device__ __forceinline__ void dequant_q8_0_block32_bf16(ds41_bf16_t *ds
 }
 #endif
 
-/* Fast warp-per-row Q8_0 GEMV for T <= 4 (4 warps = 4 rows/block, zero LDS, zero __syncthreads). */
+/* Fast warp-per-row Q8_0 GEMV for T == 1 (4 warps = 4 rows/block, zero LDS, zero __syncthreads). */
 __global__ __launch_bounds__(128)
 void q8_0_gemv_4warp_f32_kernel(float         *out,
                                 const uint8_t *w_q8,
@@ -743,7 +743,27 @@ void q8_0_gate_up_swiglu_decode_f32_kernel(float         *out,
         out[row] = ds41_swiglu_clamp(ag, au, clamp_limit);
     }
 }
-/* Multi-token (2 <= NT <= 8) weight-reusing exact F32 Q8_0 GEMV (bit-exact to T=1!). */
+
+/* Cooperatively load 32 contiguous Q8_0 blocks (1,088 B = 68 x uint4) into per-warp LDS with
+ * coalesced 128-bit loads and wave-local barrier (ZERO s_barrier stall between warps!). */
+static __device__ __forceinline__ void load_q8_0_32_lds_wave(uint8_t       *sm_row,
+                                                             const uint8_t *src,
+                                                             uint32_t       lane)
+{
+    const uint4 *s4 = reinterpret_cast<const uint4 *>(src);
+    uint4 *d4 = reinterpret_cast<uint4 *>(sm_row);
+    d4[lane]       = s4[lane];
+    d4[lane + 32u] = s4[lane + 32u];
+    if (lane < 4u) d4[lane + 64u] = s4[lane + 64u];
+#if defined(__AMDGCN__)
+    __builtin_amdgcn_wave_barrier();
+#else
+    __syncwarp();
+#endif
+}
+
+/* Multi-token (2 <= NT <= 8) weight-reusing exact F32 Q8_0 GEMV (zero LDS, decodes int8->f32 ONCE across NT,
+ * bit-exact FMA order to T=1!). */
 template <uint32_t NT>
 __global__ __launch_bounds__(128)
 void q8_0_gemv_multi_f32_kernel(float         *out,
@@ -768,26 +788,36 @@ void q8_0_gemv_multi_f32_kernel(float         *out,
     for (uint32_t b = lane; b < nb; b += 32u) {
         const uint8_t *blk = wr + (size_t)b * 34u;
         uint16_t d_bits;
-        memcpy(&d_bits, blk, 2);
+        memcpy(&d_bits, blk, 2u);
         const float d = ds41_f16_bits_to_f32(d_bits);
-        uint32_t q[8];
-        memcpy(q, blk + 2, 32);
 
+        float s[NT];
         #pragma unroll
-        for (uint32_t t = 0u; t < NT; ++t) {
-            const float4 *x4 = reinterpret_cast<const float4 *>(in + (size_t)t * cols + (size_t)b * 32u);
-            float s = 0.0f;
+        for (uint32_t t = 0u; t < NT; ++t) s[t] = 0.0f;
+
+        const size_t b_col = (size_t)b * 32u;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t w;
+            memcpy(&w, blk + 2u + i * 4, 4u);
+            const float w0 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w        )));
+            const float w1 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >>  8u)));
+            const float w2 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 16u)));
+            const float w3 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 24u)));
+            const size_t col_off = b_col + (size_t)i * 4u;
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float4 xv = x4[i];
-                const uint32_t w = q[i];
-                s = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w        ))), xv.x, s);
-                s = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >>  8u))), xv.y, s);
-                s = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 16u))), xv.z, s);
-                s = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 24u))), xv.w, s);
+            for (uint32_t t = 0u; t < NT; ++t) {
+                const float4 xv = *reinterpret_cast<const float4 *>(in + (size_t)t * cols + col_off);
+                float st = s[t];
+                st = fmaf(w0, xv.x, st);
+                st = fmaf(w1, xv.y, st);
+                st = fmaf(w2, xv.z, st);
+                st = fmaf(w3, xv.w, st);
+                s[t] = st;
             }
-            acc[t] += s * d;
         }
+        #pragma unroll
+        for (uint32_t t = 0u; t < NT; ++t) acc[t] += s[t] * d;
     }
     #pragma unroll
     for (uint32_t t = 0u; t < NT; ++t) {
@@ -796,7 +826,7 @@ void q8_0_gemv_multi_f32_kernel(float         *out,
     }
 }
 
-/* Multi-token (2 <= NT <= 8) weight-reusing exact F32 fused Q8_0 gate + up + clamped SwiGLU. */
+/* Multi-token (2 <= NT <= 8) weight-reusing exact F32 fused Q8_0 gate + up + SwiGLU (zero LDS, single decode). */
 template <uint32_t NT>
 __global__ __launch_bounds__(128)
 void q8_0_gate_up_swiglu_multi_f32_kernel(float         *out,
@@ -825,34 +855,51 @@ void q8_0_gate_up_swiglu_multi_f32_kernel(float         *out,
         const uint8_t *blkg = wg + (size_t)b * 34u;
         const uint8_t *blku = wu + (size_t)b * 34u;
         uint16_t dg_bits, du_bits;
-        memcpy(&dg_bits, blkg, 2);
-        memcpy(&du_bits, blku, 2);
+        memcpy(&dg_bits, blkg, 2u);
+        memcpy(&du_bits, blku, 2u);
         const float dg = ds41_f16_bits_to_f32(dg_bits);
         const float du = ds41_f16_bits_to_f32(du_bits);
-        uint32_t qg[8], qu[8];
-        memcpy(qg, blkg + 2, 32);
-        memcpy(qu, blku + 2, 32);
 
+        float sg[NT], su[NT];
+        #pragma unroll
+        for (uint32_t t = 0u; t < NT; ++t) { sg[t] = 0.0f; su[t] = 0.0f; }
+
+        const size_t b_col = (size_t)b * 32u;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t wg_i, wu_i;
+            memcpy(&wg_i, blkg + 2u + i * 4, 4u);
+            memcpy(&wu_i, blku + 2u + i * 4, 4u);
+            const float g0 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wg_i        )));
+            const float g1 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wg_i >>  8u)));
+            const float g2 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wg_i >> 16u)));
+            const float g3 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wg_i >> 24u)));
+            const float u0 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wu_i        )));
+            const float u1 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wu_i >>  8u)));
+            const float u2 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wu_i >> 16u)));
+            const float u3 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wu_i >> 24u)));
+            const size_t col_off = b_col + (size_t)i * 4u;
+            #pragma unroll
+            for (uint32_t t = 0u; t < NT; ++t) {
+                const float4 xv = *reinterpret_cast<const float4 *>(in + (size_t)t * cols + col_off);
+                float stg = sg[t];
+                stg = fmaf(g0, xv.x, stg);
+                stg = fmaf(g1, xv.y, stg);
+                stg = fmaf(g2, xv.z, stg);
+                stg = fmaf(g3, xv.w, stg);
+                sg[t] = stg;
+                float stu = su[t];
+                stu = fmaf(u0, xv.x, stu);
+                stu = fmaf(u1, xv.y, stu);
+                stu = fmaf(u2, xv.z, stu);
+                stu = fmaf(u3, xv.w, stu);
+                su[t] = stu;
+            }
+        }
         #pragma unroll
         for (uint32_t t = 0u; t < NT; ++t) {
-            const float4 *x4 = reinterpret_cast<const float4 *>(in + (size_t)t * cols + (size_t)b * 32u);
-            float sg = 0.0f, su = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float4 xv = x4[i];
-                const uint32_t wg_i = qg[i];
-                const uint32_t wu_i = qu[i];
-                sg = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wg_i        ))), xv.x, sg);
-                sg = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wg_i >>  8u))), xv.y, sg);
-                sg = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wg_i >> 16u))), xv.z, sg);
-                sg = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wg_i >> 24u))), xv.w, sg);
-                su = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wu_i        ))), xv.x, su);
-                su = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wu_i >>  8u))), xv.y, su);
-                su = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wu_i >> 16u))), xv.z, su);
-                su = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(wu_i >> 24u))), xv.w, su);
-            }
-            ag[t] += sg * dg;
-            au[t] += su * du;
+            ag[t] += sg[t] * dg;
+            au[t] += su[t] * du;
         }
     }
     #pragma unroll
@@ -863,7 +910,7 @@ void q8_0_gate_up_swiglu_multi_f32_kernel(float         *out,
     }
 }
 
-/* Multi-token (2 <= NT <= 8) weight-reusing exact F32 grouped Q8_0 GEMV for attn_output_a. */
+/* Multi-token (2 <= NT <= 8) coalesced wave-LDS weight-reusing exact F32 grouped Q8_0 GEMV for attn_output_a. */
 template <uint32_t NT>
 __global__ __launch_bounds__(128)
 void q8_0_grouped_gemv_multi_f32_kernel(float         *out,
@@ -879,38 +926,92 @@ void q8_0_grouped_gemv_multi_f32_kernel(float         *out,
     const uint32_t g = blockIdx.y;
     if (row >= R || g >= G) return;
 
+    __shared__ alignas(16) uint8_t smW[4][1088];
     const uint32_t nb = C >> 5;
     const size_t row_bytes = (size_t)nb * 34u;
     const uint8_t *wr = w_q8 + ((size_t)g * R + row) * row_bytes;
     const size_t in_stride = (size_t)G * C;
     const size_t out_stride = (size_t)G * R;
+    const size_t grp_off = (size_t)g * C;
 
     float acc[NT];
     #pragma unroll
     for (uint32_t t = 0u; t < NT; ++t) acc[t] = 0.0f;
 
-    for (uint32_t b = lane; b < nb; b += 32u) {
-        const uint8_t *blk = wr + (size_t)b * 34u;
-        uint16_t d_bits;
-        memcpy(&d_bits, blk, 2);
-        const float d = ds41_f16_bits_to_f32(d_bits);
-        uint32_t q[8];
-        memcpy(q, blk + 2, 32);
+    const bool use_lds = ((reinterpret_cast<uintptr_t>(wr) & 15u) == 0u) && ((nb & 31u) == 0u);
+    if (use_lds) {
+        for (uint32_t b0 = 0u; b0 < nb; b0 += 32u) {
+            load_q8_0_32_lds_wave(smW[wid], wr + (size_t)b0 * 34u, lane);
+            const uint8_t *blk = smW[wid] + (size_t)lane * 34u;
+            uint16_t d_bits;
+            memcpy(&d_bits, blk, 2u);
+            const float d = ds41_f16_bits_to_f32(d_bits);
 
-        #pragma unroll
-        for (uint32_t t = 0u; t < NT; ++t) {
-            const float4 *x4 = reinterpret_cast<const float4 *>(in + (size_t)t * in_stride + (size_t)g * C + (size_t)b * 32u);
-            float s = 0.0f;
+            float s[NT];
+            #pragma unroll
+            for (uint32_t t = 0u; t < NT; ++t) s[t] = 0.0f;
+
+            const size_t b_col = grp_off + (size_t)(b0 + lane) * 32u;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float4 xv = x4[i];
-                const uint32_t w = q[i];
-                s = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w        ))), xv.x, s);
-                s = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >>  8u))), xv.y, s);
-                s = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 16u))), xv.z, s);
-                s = fmaf(static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 24u))), xv.w, s);
+                uint32_t w;
+                memcpy(&w, blk + 2u + i * 4, 4u);
+                const float w0 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w        )));
+                const float w1 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >>  8u)));
+                const float w2 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 16u)));
+                const float w3 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 24u)));
+                const size_t col_off = b_col + (size_t)i * 4u;
+                #pragma unroll
+                for (uint32_t t = 0u; t < NT; ++t) {
+                    const float4 xv = *reinterpret_cast<const float4 *>(in + (size_t)t * in_stride + col_off);
+                    float st = s[t];
+                    st = fmaf(w0, xv.x, st);
+                    st = fmaf(w1, xv.y, st);
+                    st = fmaf(w2, xv.z, st);
+                    st = fmaf(w3, xv.w, st);
+                    s[t] = st;
+                }
             }
-            acc[t] += s * d;
+            #pragma unroll
+            for (uint32_t t = 0u; t < NT; ++t) acc[t] += s[t] * d;
+#if defined(__AMDGCN__)
+            __builtin_amdgcn_wave_barrier();
+#endif
+        }
+    } else {
+        for (uint32_t b = lane; b < nb; b += 32u) {
+            const uint8_t *blk = wr + (size_t)b * 34u;
+            uint16_t d_bits;
+            memcpy(&d_bits, blk, 2u);
+            const float d = ds41_f16_bits_to_f32(d_bits);
+
+            float s[NT];
+            #pragma unroll
+            for (uint32_t t = 0u; t < NT; ++t) s[t] = 0.0f;
+
+            const size_t b_col = grp_off + (size_t)b * 32u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                uint32_t w;
+                memcpy(&w, blk + 2u + i * 4, 4u);
+                const float w0 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w        )));
+                const float w1 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >>  8u)));
+                const float w2 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 16u)));
+                const float w3 = static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(w >> 24u)));
+                const size_t col_off = b_col + (size_t)i * 4u;
+                #pragma unroll
+                for (uint32_t t = 0u; t < NT; ++t) {
+                    const float4 xv = *reinterpret_cast<const float4 *>(in + (size_t)t * in_stride + col_off);
+                    float st = s[t];
+                    st = fmaf(w0, xv.x, st);
+                    st = fmaf(w1, xv.y, st);
+                    st = fmaf(w2, xv.z, st);
+                    st = fmaf(w3, xv.w, st);
+                    s[t] = st;
+                }
+            }
+            #pragma unroll
+            for (uint32_t t = 0u; t < NT; ++t) acc[t] += s[t] * d;
         }
     }
     #pragma unroll

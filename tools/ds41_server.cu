@@ -87,7 +87,16 @@ struct ServerConfig {
     const char        *reasoning_effort;
     uint16_t           port;
     uint32_t           max_output_tokens;
+    uint32_t           kv_slots;
     bool               prefix_reuse;
+};
+
+struct Ds41SessionSlot {
+    bool                   valid = false;
+    std::vector<uint32_t>  token_ids;
+    uint32_t               wmma_len = 0u;
+    uint64_t               last_used_seq = 0u;
+    ds41_session_snapshot *snapshot = NULL; /* NULL while resident in worker; non-NULL when parked in host RAM */
 };
 
 struct HttpRequest {
@@ -114,9 +123,11 @@ struct ServerState {
     ds41_vision          *vision;
     char                  system_fingerprint[128];
 
-    /* Exact sequence history currently resident in worker KV (text-only prefix reuse). */
-    std::vector<uint32_t> cached_seq_ids;
-    bool                  cached_seq_valid;
+    /* Multi-slot host-RAM parked session table (0 B extra GTT; active_slot is resident in worker). */
+    std::vector<Ds41SessionSlot> kv_slots;
+    int                          active_slot;
+    std::vector<uint32_t>        cached_seq_ids;
+    bool                         cached_seq_valid;
 
     /* Reusable host logits buffer for T > 0 sampling ([DS41_MAX_VERIFY_TOKENS, 129280] F32). */
     std::vector<float>    sample_logits_buf;
@@ -131,6 +142,10 @@ struct ServerState {
     uint64_t              total_prompt_tokens;
     uint64_t              total_cached_tokens;
     uint64_t              prefix_reuse_hits;
+    uint64_t              kv_slot_switches;
+    uint64_t              kv_slot_evictions;
+    uint64_t              kv_parked_bytes;
+    uint32_t              kv_slots_used;
     uint64_t              total_completion_tokens;
     uint64_t              vision_images_encoded;
 
@@ -734,11 +749,15 @@ void handle_health(int fd, ServerState *st)
     const uint64_t ptoks = st->total_prompt_tokens;
     const uint64_t cached_toks = st->total_cached_tokens;
     const uint64_t phits = st->prefix_reuse_hits;
+    const uint64_t kv_sw = st->kv_slot_switches;
+    const uint64_t kv_ev = st->kv_slot_evictions;
+    const double   kv_parked_mib = (double)st->kv_parked_bytes / (1024.0 * 1024.0);
+    const uint32_t kv_used = st->kv_slots_used;
     const uint64_t ctoks = st->total_completion_tokens;
     const uint64_t vimgs = st->vision_images_encoded;
     pthread_mutex_unlock(&st->mu);
 
-    char body[2560];
+    char body[3072];
     const int n = snprintf(
         body, sizeof(body),
         "{"
@@ -758,6 +777,11 @@ void handle_health(int fd, ServerState *st)
         "\"vision\":%s,"
         "\"vision_stream\":%s,"
         "\"prefix_reuse\":%s,"
+        "\"kv_slots_total\":%u,"
+        "\"kv_slots_used\":%u,"
+        "\"kv_parked_mib\":%.2f,"
+        "\"kv_slot_switches\":%llu,"
+        "\"kv_slot_evictions\":%llu,"
         "\"requests_served\":%llu,"
         "\"total_prompt_tokens\":%llu,"
         "\"total_cached_tokens\":%llu,"
@@ -784,6 +808,11 @@ void handle_health(int fd, ServerState *st)
         st->vision ? "true" : "false",
         (st->vision && ds41_vision_is_streamed(st->vision)) ? "true" : "false",
         st->cfg.prefix_reuse ? "true" : "false",
+        st->cfg.kv_slots,
+        kv_used,
+        kv_parked_mib,
+        (unsigned long long)kv_sw,
+        (unsigned long long)kv_ev,
         (unsigned long long)reqs,
         (unsigned long long)ptoks,
         (unsigned long long)cached_toks,
@@ -944,64 +973,242 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         }
     }
 
-    /* 1. Smart multi-turn KV prefix reuse (committed DSpark feature ring + fresh-aligned chunk/WMMA parity
-     * across all 40 layers + strict >20% YOCO weak-prefix restart rule) OR clean state reset. */
+    /* 1. Smart multi-slot host-RAM prefix reuse (committed DSpark feature ring + fresh-aligned chunk/WMMA
+     * parity across all 40 layers + strict >20% YOCO weak-prefix restart + size-aware LRU session parking)
+     * OR clean state reset (always preserves warm expert cache). */
+    auto update_slot_telemetry = [&](uint64_t add_sw, uint64_t add_ev) {
+        uint64_t pbytes = 0u;
+        uint32_t used = 0u;
+        for (const auto &sl : st->kv_slots) {
+            if (sl.valid) used++;
+            if (sl.snapshot) pbytes += ds41_session_snapshot_bytes(sl.snapshot);
+        }
+        pthread_mutex_lock(&st->mu);
+        st->kv_slot_switches += add_sw;
+        st->kv_slot_evictions += add_ev;
+        st->kv_parked_bytes = pbytes;
+        st->kv_slots_used = used;
+        pthread_mutex_unlock(&st->mu);
+    };
+
+    auto park_active_slot = [&]() {
+        if (st->active_slot < 0 || (size_t)st->active_slot >= st->kv_slots.size()) return;
+        Ds41SessionSlot &cur = st->kv_slots[(size_t)st->active_slot];
+        ds41_session_snapshot_destroy(cur.snapshot);
+        cur.snapshot = NULL;
+        if (!st->cached_seq_valid || st->cached_seq_ids.empty()) {
+            cur.valid = false;
+            cur.token_ids.clear();
+            cur.wmma_len = 0u;
+            return;
+        }
+        /* Truncate active worker to its reusable even full-WMMA prefix before snapshotting so long
+         * assistant replies never waste trailing raw/DSpark snapshot rows on non-reusable decode rows. */
+        const uint32_t wmma_even = ds41_worker_wmma_prefix_len(st->worker) & ~1u;
+        const uint32_t cur_pos = ds41_worker_seq_pos(st->worker);
+        char perr[256];
+        if (wmma_even >= 64u && wmma_even < cur_pos) {
+            if (!ds41_worker_truncate(st->worker, wmma_even, perr, sizeof(perr))) {
+                cur.valid = false;
+                cur.token_ids.clear();
+                cur.wmma_len = 0u;
+                return;
+            }
+            if (st->cached_seq_ids.size() > wmma_even) st->cached_seq_ids.resize(wmma_even);
+        }
+        if (wmma_even < 64u || !ds41_worker_can_truncate(st->worker, wmma_even)) {
+            cur.valid = false;
+            cur.token_ids.clear();
+            cur.wmma_len = 0u;
+            return;
+        }
+        ds41_session_snapshot *snap = NULL;
+        if (!ds41_worker_save_snapshot(st->worker, 512u, &snap, perr, sizeof(perr))) {
+            fprintf(stderr, "[WARN] park slot %d failed: %s\n", st->active_slot, perr);
+            cur.valid = false;
+            cur.token_ids.clear();
+            cur.wmma_len = 0u;
+            return;
+        }
+        cur.valid = true;
+        cur.token_ids = st->cached_seq_ids;
+        cur.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
+        cur.snapshot = snap;
+    };
+
+    auto pick_victim_slot = [&]() -> int {
+        const int n = (int)st->kv_slots.size();
+        if (n <= 0) return -1;
+        for (int i = 0; i < n; ++i) {
+            if (!st->kv_slots[(size_t)i].valid) return i;
+        }
+        /* Two-tier size-aware LRU: evict small (< 2048 tok) sessions before large coding chats! */
+        constexpr uint32_t kProtectMinTokens = 2048u;
+        int best_small = -1;
+        int best_any = 0;
+        for (int i = 0; i < n; ++i) {
+            const Ds41SessionSlot &sl = st->kv_slots[(size_t)i];
+            if (sl.last_used_seq < st->kv_slots[(size_t)best_any].last_used_seq) best_any = i;
+            if (sl.wmma_len < kProtectMinTokens) {
+                if (best_small < 0 || sl.last_used_seq < st->kv_slots[(size_t)best_small].last_used_seq) {
+                    best_small = i;
+                }
+            }
+        }
+        return (best_small >= 0) ? best_small : best_any;
+    };
+
     uint32_t reused_len = 0u;
     bool prep_ok = false;
-    if (raw_images.empty() && st->cfg.prefix_reuse && st->cached_seq_valid && !st->cached_seq_ids.empty()) {
-        size_t lcp = 0u;
-        const size_t lim = std::min(st->cached_seq_ids.size(), prompt.count);
-        while (lcp < lim && st->cached_seq_ids[lcp] == prompt.ids[lcp]) lcp++;
-        /* Only retain prefix rows originally computed in full-WMMA prefill (never decode/short-tail KV)
-         * so every reused prompt matches fresh prefill's exact arithmetic regime bit-for-bit. */
-        const size_t wmma_lcp = std::min(lcp, static_cast<size_t>(ds41_worker_wmma_prefix_len(st->worker)));
+    uint64_t slot_sw_inc = 0u;
+    uint64_t slot_ev_inc = 0u;
+    int chosen_slot = st->active_slot;
+
+    /* Sync live active slot metadata from worker before scoring all slots. */
+    if (st->active_slot >= 0 && (size_t)st->active_slot < st->kv_slots.size()) {
+        Ds41SessionSlot &asl = st->kv_slots[(size_t)st->active_slot];
+        asl.valid = st->cached_seq_valid && !st->cached_seq_ids.empty();
+        if (asl.valid) {
+            asl.token_ids = st->cached_seq_ids;
+            asl.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
+        }
+    }
+
+    if (raw_images.empty() && st->cfg.prefix_reuse && !st->kv_slots.empty()) {
         const uint32_t chunk_cap = ds41_worker_prefill_chunk_cap(st->worker);
         const bool yoco_on = ds41_worker_yoco_enabled(st->worker);
 
-        uint32_t keep = 0u;
-        if (st->dspark != NULL) {
-            /* Fast path: reuse committed DSpark feature ring so we only prefill the aligned fresh suffix! */
-            const uint32_t k_fast = ds41_align_prefix_keep(prompt.count, static_cast<uint32_t>(wmma_lcp),
-                                                           chunk_cap, yoco_on);
-            if (k_fast >= 64u && ds41_worker_can_truncate(st->worker, k_fast)) {
-                const uint32_t need_from = (prompt.count > DS41_DSPARK_INJECT_KEEP)
-                    ? static_cast<uint32_t>(prompt.count - DS41_DSPARK_INJECT_KEEP) : 0u;
-                const bool hist_ok = (k_fast <= need_from) ||
-                    ds41_worker_has_dspark_history(st->worker, need_from, k_fast - need_from);
-                if (hist_ok) keep = k_fast;
+        auto score_slot = [&](int si) -> uint32_t {
+            const Ds41SessionSlot &sl = st->kv_slots[(size_t)si];
+            if (!sl.valid || sl.token_ids.empty()) return 0u;
+            const bool is_live = (si == st->active_slot);
+            if (!is_live && sl.snapshot == NULL) return 0u;
+
+            size_t lcp = 0u;
+            const size_t lim = std::min(sl.token_ids.size(), prompt.count);
+            while (lcp < lim && sl.token_ids[lcp] == prompt.ids[lcp]) lcp++;
+            const uint32_t wmma_cap = is_live ? ds41_worker_wmma_prefix_len(st->worker)
+                                              : ds41_session_snapshot_wmma_prefix_len(sl.snapshot);
+            const size_t wmma_lcp = std::min(lcp, (size_t)wmma_cap);
+            if (wmma_lcp < 64u) return 0u;
+
+            auto can_trunc = [&](uint32_t k) -> bool {
+                return is_live ? ds41_worker_can_truncate(st->worker, k)
+                               : ds41_session_snapshot_can_truncate(sl.snapshot, k);
+            };
+            auto has_hist = [&](uint32_t p0, uint32_t cnt) -> bool {
+                return is_live ? ds41_worker_has_dspark_history(st->worker, p0, cnt)
+                               : ds41_session_snapshot_has_dspark_history(sl.snapshot, p0, cnt);
+            };
+
+            uint32_t keep = 0u;
+            if (st->dspark != NULL) {
+                const uint32_t k_fast = ds41_align_prefix_keep(prompt.count, (uint32_t)wmma_lcp, chunk_cap, yoco_on);
+                if (k_fast >= 64u && can_trunc(k_fast)) {
+                    const uint32_t need_from = (prompt.count > DS41_DSPARK_INJECT_KEEP)
+                        ? (uint32_t)(prompt.count - DS41_DSPARK_INJECT_KEEP) : 0u;
+                    const bool hist_ok = (k_fast <= need_from) || has_hist(need_from, k_fast - need_from);
+                    if (hist_ok) keep = k_fast;
+                }
+                if (keep == 0u && wmma_lcp > DS41_DSPARK_INJECT_KEEP) {
+                    const uint32_t k_ord = ds41_align_prefix_keep(
+                        prompt.count, (uint32_t)(wmma_lcp - DS41_DSPARK_INJECT_KEEP), chunk_cap, yoco_on);
+                    if (k_ord >= 64u && can_trunc(k_ord)) keep = k_ord;
+                }
+            } else {
+                const uint32_t k_plain = ds41_align_prefix_keep(prompt.count, (uint32_t)wmma_lcp, chunk_cap, yoco_on);
+                if (k_plain >= 64u && can_trunc(k_plain)) keep = k_plain;
             }
-            /* Fallback: ordinary DSpark reuse (re-evaluate trailing 133 rows to rebuild features). */
-            if (keep == 0u && wmma_lcp > DS41_DSPARK_INJECT_KEEP) {
-                const uint32_t k_ord = ds41_align_prefix_keep(prompt.count,
-                                                              static_cast<uint32_t>(wmma_lcp - DS41_DSPARK_INJECT_KEEP),
-                                                              chunk_cap, yoco_on);
-                if (k_ord >= 64u && ds41_worker_can_truncate(st->worker, k_ord)) keep = k_ord;
+            if (keep >= 64u && ds41_should_yoco_restart(prompt.count, keep, yoco_on)) {
+                keep = 0u;
             }
-        } else {
-            const uint32_t k_plain = ds41_align_prefix_keep(prompt.count, static_cast<uint32_t>(wmma_lcp),
-                                                            chunk_cap, yoco_on);
-            if (k_plain >= 64u && ds41_worker_can_truncate(st->worker, k_plain)) keep = k_plain;
+            return (keep >= 64u) ? keep : 0u;
+        };
+
+        int best_slot = -1;
+        uint32_t best_keep = 0u;
+        for (int si = 0; si < (int)st->kv_slots.size(); ++si) {
+            const uint32_t k = score_slot(si);
+            if (k > best_keep ||
+                (k > 0u && k == best_keep &&
+                 (si == st->active_slot ||
+                  (best_slot != st->active_slot &&
+                   st->kv_slots[(size_t)si].last_used_seq > st->kv_slots[(size_t)best_slot].last_used_seq)))) {
+                best_keep = k;
+                best_slot = si;
+            }
         }
 
-        if (keep >= 64u && ds41_should_yoco_restart(prompt.count, keep, yoco_on)) {
-            keep = 0u; /* Restart from 0 to unlock YOCO tail-skip (keeps warm expert cache!). */
-        }
-
-        if (keep >= 64u) {
-            prep_ok = ds41_worker_truncate(st->worker, keep, err, sizeof(err));
-            if (prep_ok) {
-                reused_len = keep;
-                if (st->dspark) ds41_dspark_reset(st->dspark);
+        if (best_slot >= 0 && best_keep >= 64u) {
+            if (best_slot != st->active_slot) {
+                park_active_slot();
+                Ds41SessionSlot &target = st->kv_slots[(size_t)best_slot];
+                if (ds41_worker_restore_snapshot(st->worker, target.snapshot, err, sizeof(err))) {
+                    ds41_session_snapshot_destroy(target.snapshot);
+                    target.snapshot = NULL;
+                    st->active_slot = best_slot;
+                    st->cached_seq_ids = target.token_ids;
+                    st->cached_seq_valid = true;
+                    slot_sw_inc++;
+                } else {
+                    fprintf(stderr, "[WARN] restore slot %d failed: %s\n", best_slot, err);
+                    ds41_session_snapshot_destroy(target.snapshot);
+                    target.snapshot = NULL;
+                    target.valid = false;
+                    best_keep = 0u;
+                }
+            }
+            if (best_keep >= 64u) {
+                prep_ok = ds41_worker_truncate(st->worker, best_keep, err, sizeof(err));
+                if (prep_ok) {
+                    reused_len = best_keep;
+                    chosen_slot = st->active_slot;
+                    if (st->dspark) ds41_dspark_reset(st->dspark);
+                }
             }
         }
     }
+
     if (!prep_ok) {
         reused_len = 0u;
+        if (st->cfg.prefix_reuse && st->kv_slots.size() > 1u) {
+            if (raw_images.empty()) {
+                const int victim = pick_victim_slot();
+                if (victim != st->active_slot) {
+                    park_active_slot();
+                    if (victim >= 0 && st->kv_slots[(size_t)victim].valid) slot_ev_inc++;
+                    if (victim >= 0) {
+                        ds41_session_snapshot_destroy(st->kv_slots[(size_t)victim].snapshot);
+                        st->kv_slots[(size_t)victim].snapshot = NULL;
+                        st->kv_slots[(size_t)victim].valid = false;
+                        st->kv_slots[(size_t)victim].token_ids.clear();
+                        st->kv_slots[(size_t)victim].wmma_len = 0u;
+                    }
+                    st->active_slot = victim;
+                } else if (victim >= 0 && st->kv_slots[(size_t)victim].valid) {
+                    slot_ev_inc++;
+                    st->kv_slots[(size_t)victim].valid = false;
+                }
+                chosen_slot = st->active_slot;
+            } else {
+                /* Vision request: park active text session first so multimodal turns don't destroy a warm chat! */
+                park_active_slot();
+                st->active_slot = -1;
+                chosen_slot = -1;
+            }
+        } else {
+            chosen_slot = (!st->kv_slots.empty() && raw_images.empty()) ? 0 : -1;
+            st->active_slot = chosen_slot;
+        }
         st->cached_seq_valid = false;
         st->cached_seq_ids.clear();
         prep_ok = ds41_worker_reset_state(st->worker, false, err, sizeof(err));
         if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
     }
+    if (chosen_slot >= 0 && (size_t)chosen_slot < st->kv_slots.size()) {
+        st->kv_slots[(size_t)chosen_slot].last_used_seq = req_seq;
+    }
+    update_slot_telemetry(slot_sw_inc, slot_ev_inc);
     if (!prep_ok) {
         if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "reset_failed", err);
         free(embd_overrides);
@@ -1074,9 +1281,15 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
     }
 
     /* Update prefix history cache (text-only prompts). */
-    if (raw_images.empty()) {
+    if (raw_images.empty() && st->active_slot >= 0 && (size_t)st->active_slot < st->kv_slots.size()) {
         st->cached_seq_ids.assign(prompt.ids, prompt.ids + prompt.count);
         st->cached_seq_valid = true;
+        Ds41SessionSlot &asl = st->kv_slots[(size_t)st->active_slot];
+        asl.valid = true;
+        asl.token_ids = st->cached_seq_ids;
+        asl.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
+        asl.last_used_seq = req_seq;
+        update_slot_telemetry(0u, 0u);
     } else {
         st->cached_seq_ids.clear();
         st->cached_seq_valid = false;
@@ -1450,6 +1663,7 @@ void print_usage(const char *prog)
             "  --fp16-kv                  Use FP16 compressed KV (default: compact NVFP4+MXFP4)\n"
             "  --no-tail-skip             Disable YOCO tail-skip during prefill\n"
             "  --no-prefix-reuse          Disable multi-turn KV prefix reuse\n"
+            "  --kv-slots <1..16>         Host-RAM parked session slots (default 4; 0 B extra GTT)\n"
             "  --no-engram                Disable Engram lookup (diagnostic)\n"
             "  --force-raw                Read routed experts raw from Shard 1 GGUF\n"
             "  --reasoning-effort <lvl>   Default reasoning_effort: none|low|high|max|1..100 (default high)\n"
@@ -1479,6 +1693,7 @@ int main(int argc, char **argv)
     cfg.model_id = kDefaultModelId;
     cfg.reasoning_effort = "high";
     cfg.max_output_tokens = kDefaultMaxOutput;
+    cfg.kv_slots = 4u;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--static-gguf") == 0 && i + 1 < argc) cfg.worker.static_gguf_path = argv[++i];
@@ -1509,6 +1724,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--compact-kv") == 0) cfg.worker.compact_kv = true;
         else if (strcmp(argv[i], "--no-tail-skip") == 0) cfg.worker.enable_yoco_tail_skip = false;
         else if (strcmp(argv[i], "--no-prefix-reuse") == 0) cfg.prefix_reuse = false;
+        else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc) cfg.kv_slots = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--no-engram") == 0) cfg.worker.disable_engram = true;
         else if (strcmp(argv[i], "--force-raw") == 0) cfg.worker.force_raw_gguf = true;
         else if (strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) cfg.reasoning_effort = argv[++i];
@@ -1563,6 +1779,10 @@ int main(int argc, char **argv)
                 cfg.draft_p_min);
         return 2;
     }
+    if (cfg.kv_slots == 0u || cfg.kv_slots > 16u) {
+        fprintf(stderr, "[ERROR] invalid --kv-slots %u (must be in [1..16])\n", cfg.kv_slots);
+        return 2;
+    }
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
@@ -1577,6 +1797,8 @@ int main(int argc, char **argv)
     st.dspark = NULL;
     st.vision = NULL;
     st.system_fingerprint[0] = '\0';
+    st.kv_slots.resize(cfg.kv_slots);
+    st.active_slot = -1;
     st.cached_seq_valid = false;
     st.ready = false;
     st.quarantined = false;
@@ -1585,6 +1807,10 @@ int main(int argc, char **argv)
     st.total_prompt_tokens = 0u;
     st.total_cached_tokens = 0u;
     st.prefix_reuse_hits = 0u;
+    st.kv_slot_switches = 0u;
+    st.kv_slot_evictions = 0u;
+    st.kv_parked_bytes = 0u;
+    st.kv_slots_used = 0u;
     st.total_completion_tokens = 0u;
     st.vision_images_encoded = 0u;
     st.pending_fd = -1;
@@ -1690,14 +1916,14 @@ int main(int argc, char **argv)
     fprintf(stderr,
             "[READY] moonshine ds41_server on http://%s:%u (model=%s, %.2fs load, "
             "slots=%u/L, ctx=%u, chunk=%u, kv=%s, dspark=%s(K=%u,p=%.2f), "
-            "rlens=%s(K=%u,L%u+), vision=%s, prefix_reuse=%s, MemAvail=%.2f GiB, VmSwap=%llu KiB)\n",
+            "rlens=%s(K=%u,L%u+), vision=%s, prefix_reuse=%s(kv_slots=%u), MemAvail=%.2f GiB, VmSwap=%llu KiB)\n",
             cfg.host, (unsigned)cfg.port, cfg.model_id, elapsed_s(t_all0, t1),
             cfg.worker.slots_per_layer, cfg.worker.max_context, cfg.worker.prefill_chunk_size,
             cfg.worker.compact_kv ? "NVFP4+MXFP4" : "FP16",
             st.dspark ? "ON" : "OFF", cfg.draft_max, cfg.draft_p_min,
             rlens_mode_name(cfg.worker.rlens_mode), cfg.worker.rlens_top_k, cfg.worker.rlens_min_layer,
             st.vision ? (ds41_vision_is_streamed(st.vision) ? "STREAM" : "ON") : "OFF",
-            cfg.prefix_reuse ? "ON" : "OFF",
+            cfg.prefix_reuse ? "ON" : "OFF", cfg.kv_slots,
             (double)ms.mem_available_bytes / (1024.0 * 1024.0 * 1024.0),
             (unsigned long long)(ms.vm_swap_bytes / 1024ull));
 
@@ -1811,6 +2037,10 @@ int main(int argc, char **argv)
 
     pthread_join(worker_tid, NULL);
     close(lfd);
+    for (auto &sl : st.kv_slots) {
+        ds41_session_snapshot_destroy(sl.snapshot);
+        sl.snapshot = NULL;
+    }
     ds41_vision_destroy(st.vision);
     ds41_dspark_destroy(st.dspark);
     ds41_worker_destroy(st.worker);

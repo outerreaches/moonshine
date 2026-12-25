@@ -177,6 +177,29 @@ bool ds41_worker_prefill_spans(ds41_worker             *w,
 bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_pos);
 bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char *error, size_t error_size);
 
+/* Host-RAM session parking snapshots (0 bytes GPU/GTT allocated; dynamically sized to seq_pos).
+ * Captures exact compressed KV, indexer keys, trailing raw SWA ring rows, ratio-2 carry state,
+ * committed DSpark L37/38/39 feature history, and token history so side requests never evict
+ * a long coding session's warm prefix. */
+typedef struct ds41_session_snapshot ds41_session_snapshot;
+
+bool     ds41_worker_save_snapshot(const ds41_worker      *w,
+                                   uint32_t                max_raw_rows,
+                                   ds41_session_snapshot **out,
+                                   char                   *error,
+                                   size_t                  error_size);
+bool     ds41_worker_restore_snapshot(ds41_worker                 *w,
+                                      const ds41_session_snapshot *snap,
+                                      char                        *error,
+                                      size_t                       error_size);
+void     ds41_session_snapshot_destroy(ds41_session_snapshot *snap);
+size_t   ds41_session_snapshot_bytes(const ds41_session_snapshot *snap);
+bool     ds41_session_snapshot_can_truncate(const ds41_session_snapshot *snap, uint32_t new_seq_pos);
+bool     ds41_session_snapshot_has_dspark_history(const ds41_session_snapshot *snap,
+                                                  uint32_t                     pos0,
+                                                  uint32_t                     count);
+uint32_t ds41_session_snapshot_wmma_prefix_len(const ds41_session_snapshot *snap);
+
 /* Optional diagnostic hook: capture the last token's post-layer inpL [4, 5120] F32 after layer `layer`
  * (pass layer < 0 to disable). `out_buf_20480` must stay valid during step/prefill. */
 void ds41_worker_set_layer_dump(ds41_worker *w, int32_t layer, float *out_buf_20480);

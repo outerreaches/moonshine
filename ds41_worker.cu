@@ -3670,6 +3670,327 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
     return true;
 }
 
+struct ds41_session_snapshot {
+    bool                  compact_kv = true;
+    uint32_t              seq_pos = 0u;
+    uint32_t              wmma_prefix_valid_to = 0u;
+    uint32_t              raw_from = 0u;
+    uint32_t              raw_count = 0u;
+    uint32_t              raw_valid_from[DS41_LAYER_COUNT]{};
+    uint32_t              dspark_hist_valid_from = 0u;
+    uint32_t              dspark_hist_valid_to = 0u;
+    std::vector<uint32_t> token_history;
+    std::vector<uint8_t>  comp_kv[DS41_KV_SOURCE_COUNT];
+    std::vector<uint8_t>  idx_k[DS41_KV_SOURCE_COUNT];
+    std::vector<uint16_t> raw_kv_layers; /* [DS41_LAYER_COUNT, raw_count, 512] FP16 */
+    float                 carry_kv[3][DS41_ATTN_HEAD_DIM]{};
+    float                 carry_score[3][DS41_ATTN_HEAD_DIM]{};
+    std::vector<float>    dspark_hist;   /* [dh_count, 15360] F32 */
+    size_t                total_bytes = 0u;
+};
+
+extern "C" void ds41_session_snapshot_destroy(ds41_session_snapshot *snap)
+{
+    delete snap;
+}
+
+extern "C" size_t ds41_session_snapshot_bytes(const ds41_session_snapshot *snap)
+{
+    return snap ? snap->total_bytes : 0u;
+}
+
+extern "C" uint32_t ds41_session_snapshot_wmma_prefix_len(const ds41_session_snapshot *snap)
+{
+    return snap ? snap->wmma_prefix_valid_to : 0u;
+}
+
+extern "C" bool ds41_session_snapshot_can_truncate(const ds41_session_snapshot *snap, uint32_t new_seq_pos)
+{
+    if (!snap) return false;
+    if (new_seq_pos == 0u || new_seq_pos > snap->seq_pos) return false;
+    if ((new_seq_pos & 1u) != 0u) return false;
+    const uint32_t swa_first_needed =
+        (new_seq_pos > DS41_ATTN_SWA_WINDOW) ? (new_seq_pos - DS41_ATTN_SWA_WINDOW) : 0u;
+    const uint32_t ring_floor = snap->raw_from;
+    if (ring_floor > 0u && swa_first_needed < ring_floor) return false;
+    for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+        const uint32_t layer_floor = (snap->raw_valid_from[l] > ring_floor) ? snap->raw_valid_from[l] : ring_floor;
+        if (layer_floor > 0u && swa_first_needed < layer_floor) return false;
+    }
+    return true;
+}
+
+extern "C" bool ds41_session_snapshot_has_dspark_history(const ds41_session_snapshot *snap,
+                                                         uint32_t                     pos0,
+                                                         uint32_t                     count)
+{
+    if (!snap) return false;
+    if (count == 0u) return true;
+    if (snap->dspark_hist.empty()) return false;
+    return (pos0 >= snap->dspark_hist_valid_from) && (pos0 + count <= snap->dspark_hist_valid_to);
+}
+
+extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
+                                          uint32_t                max_raw_rows,
+                                          ds41_session_snapshot **out,
+                                          char                   *error,
+                                          size_t                  error_size)
+{
+    if (!w || !out) {
+        set_err(error, error_size, "invalid save_snapshot arguments");
+        return false;
+    }
+    *out = nullptr;
+    if (w->seq_pos == 0u || w->token_history.size() != w->seq_pos) {
+        set_err(error, error_size, "cannot snapshot empty or inconsistent worker state (seq_pos=%u)", w->seq_pos);
+        return false;
+    }
+
+    ds41_session_snapshot *s = new (std::nothrow) ds41_session_snapshot();
+    if (!s) {
+        set_err(error, error_size, "OOM allocating ds41_session_snapshot");
+        return false;
+    }
+
+    const uint32_t save_cap = (max_raw_rows == 0u)
+        ? 512u
+        : ((max_raw_rows < 256u) ? 256u : ((max_raw_rows > kRawRingCap) ? kRawRingCap : max_raw_rows));
+    const uint32_t oldest_valid = ds41_oldest_valid_raw_row(w);
+    uint32_t raw_from = (w->seq_pos > save_cap) ? (w->seq_pos - save_cap) : 0u;
+    if (raw_from < oldest_valid) raw_from = oldest_valid;
+    const uint32_t raw_count = w->seq_pos - raw_from;
+
+    s->compact_kv = w->compact_kv;
+    s->seq_pos = w->seq_pos;
+    s->wmma_prefix_valid_to = w->wmma_prefix_valid_to;
+    s->raw_from = raw_from;
+    s->raw_count = raw_count;
+    for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+        s->raw_valid_from[l] = (w->raw_valid_from[l] > raw_from) ? w->raw_valid_from[l] : raw_from;
+    }
+    s->token_history = w->token_history;
+
+    const size_t kv_row_b = w->compact_kv ? DS41_NVFP4_ROW_BYTES : DS41_FP16_ROW_BYTES;
+    const size_t ik_row_b = w->compact_kv ? DS41_MXFP4_IK_BYTES : DS41_FP16_IK_BYTES;
+    size_t tot = sizeof(*s) + s->token_history.size() * sizeof(uint32_t);
+
+    /* 1. Copy compressed KV & indexer keys [0..n_rows) for all 4 YOCO KV sources. */
+    for (uint32_t k = 0u; k < DS41_KV_SOURCE_COUNT; ++k) {
+        const uint32_t n_rows = (k < 3u) ? (w->seq_pos >> 1) : w->seq_pos;
+        const size_t kv_b = (size_t)n_rows * kv_row_b;
+        const size_t ik_b = (size_t)n_rows * ik_row_b;
+        s->comp_kv[k].resize(kv_b);
+        s->idx_k[k].resize(ik_b);
+        tot += kv_b + ik_b;
+        if (kv_b > 0u && hipMemcpyAsync(s->comp_kv[k].data(), w->comp_kv[k], kv_b,
+                                        hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            delete s;
+            set_err(error, error_size, "save_snapshot comp_kv[%u] D2H failed", k);
+            return false;
+        }
+        if (ik_b > 0u && hipMemcpyAsync(s->idx_k[k].data(), w->idx_k[k], ik_b,
+                                        hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            delete s;
+            set_err(error, error_size, "save_snapshot idx_k[%u] D2H failed", k);
+            return false;
+        }
+    }
+
+    /* 2. Copy trailing raw SWA ring rows [raw_from .. seq_pos) across all 40 layers. */
+    if (raw_count > 0u) {
+        const size_t layer_elems = (size_t)raw_count * DS41_ATTN_HEAD_DIM;
+        s->raw_kv_layers.resize((size_t)DS41_LAYER_COUNT * layer_elems);
+        tot += s->raw_kv_layers.size() * sizeof(uint16_t);
+        const uint32_t start_slot = raw_from % kRawRingCap;
+        const uint32_t first = (raw_count <= (kRawRingCap - start_slot)) ? raw_count : (kRawRingCap - start_slot);
+        const uint32_t second = raw_count - first;
+        const size_t row_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
+        for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+            uint16_t *dst = s->raw_kv_layers.data() + (size_t)l * layer_elems;
+            if (hipMemcpyAsync(dst, w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM,
+                               (size_t)first * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                delete s;
+                set_err(error, error_size, "save_snapshot raw_kv[%u] part1 D2H failed", l);
+                return false;
+            }
+            if (second > 0u && hipMemcpyAsync(dst + (size_t)first * DS41_ATTN_HEAD_DIM, w->raw_kv_ring[l],
+                                              (size_t)second * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                delete s;
+                set_err(error, error_size, "save_snapshot raw_kv[%u] part2 D2H failed", l);
+                return false;
+            }
+        }
+    }
+
+    /* 3. Copy ratio-2 compressor carry vectors (12 KiB). */
+    const size_t carry_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(float);
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        if (hipMemcpyAsync(s->carry_kv[c], w->carry_kv[c], carry_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess ||
+            hipMemcpyAsync(s->carry_score[c], w->carry_score[c], carry_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            delete s;
+            set_err(error, error_size, "save_snapshot carry[%u] D2H failed", c);
+            return false;
+        }
+    }
+
+    /* 4. Copy committed DSpark L37/38/39 feature history [dh_from .. dh_to) if captured. */
+    if (w->capture_dspark_features && w->dspark_hist_d != nullptr &&
+        w->dspark_hist_valid_to > w->dspark_hist_valid_from) {
+        const uint32_t dh_to = w->dspark_hist_valid_to;
+        uint32_t dh_from = (dh_to > save_cap) ? (dh_to - save_cap) : 0u;
+        if (dh_from < w->dspark_hist_valid_from) dh_from = w->dspark_hist_valid_from;
+        const uint32_t dh_cnt = dh_to - dh_from;
+        if (dh_cnt > 0u) {
+            s->dspark_hist_valid_from = dh_from;
+            s->dspark_hist_valid_to = dh_to;
+            s->dspark_hist.resize((size_t)dh_cnt * DS41_DSPARK_FEAT_DIM);
+            tot += s->dspark_hist.size() * sizeof(float);
+            const uint32_t start_slot = dh_from % ds41_worker::kDsparkHistCap;
+            const uint32_t first = (dh_cnt <= (ds41_worker::kDsparkHistCap - start_slot))
+                ? dh_cnt : (ds41_worker::kDsparkHistCap - start_slot);
+            const uint32_t second = dh_cnt - first;
+            const size_t feat_row_b = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
+            if (hipMemcpyAsync(s->dspark_hist.data(),
+                               w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
+                               (size_t)first * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                delete s;
+                set_err(error, error_size, "save_snapshot dspark_hist part1 D2H failed");
+                return false;
+            }
+            if (second > 0u && hipMemcpyAsync(s->dspark_hist.data() + (size_t)first * DS41_DSPARK_FEAT_DIM,
+                                              w->dspark_hist_d,
+                                              (size_t)second * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                delete s;
+                set_err(error, error_size, "save_snapshot dspark_hist part2 D2H failed");
+                return false;
+            }
+        }
+    }
+
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        delete s;
+        set_err(error, error_size, "save_snapshot stream sync failed");
+        return false;
+    }
+    s->total_bytes = tot;
+    *out = s;
+    return true;
+}
+
+extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
+                                             const ds41_session_snapshot *snap,
+                                             char                        *error,
+                                             size_t                       error_size)
+{
+    if (!w || !snap) {
+        set_err(error, error_size, "invalid restore_snapshot arguments");
+        return false;
+    }
+    if (snap->compact_kv != w->compact_kv || snap->seq_pos > w->max_context) {
+        set_err(error, error_size, "snapshot incompatible with worker (compact=%d/%d, seq=%u/%u)",
+                (int)snap->compact_kv, (int)w->compact_kv, snap->seq_pos, w->max_context);
+        return false;
+    }
+
+    join_and_invalidate_all_engram(w);
+    if (!drain_all_pf_io(w, error, error_size)) return false;
+
+    /* 1. Restore compressed KV & indexer keys [0..n_rows). */
+    for (uint32_t k = 0u; k < DS41_KV_SOURCE_COUNT; ++k) {
+        if (!snap->comp_kv[k].empty() &&
+            hipMemcpyAsync(w->comp_kv[k], snap->comp_kv[k].data(), snap->comp_kv[k].size(),
+                           hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "restore_snapshot comp_kv[%u] H2D failed", k);
+            return false;
+        }
+        if (!snap->idx_k[k].empty() &&
+            hipMemcpyAsync(w->idx_k[k], snap->idx_k[k].data(), snap->idx_k[k].size(),
+                           hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "restore_snapshot idx_k[%u] H2D failed", k);
+            return false;
+        }
+    }
+
+    /* 2. Restore trailing raw SWA ring rows back into exact modulo-2048 slots across all 40 layers. */
+    if (snap->raw_count > 0u) {
+        const size_t layer_elems = (size_t)snap->raw_count * DS41_ATTN_HEAD_DIM;
+        const uint32_t start_slot = snap->raw_from % kRawRingCap;
+        const uint32_t first = (snap->raw_count <= (kRawRingCap - start_slot))
+            ? snap->raw_count : (kRawRingCap - start_slot);
+        const uint32_t second = snap->raw_count - first;
+        const size_t row_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
+        for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+            const uint16_t *src = snap->raw_kv_layers.data() + (size_t)l * layer_elems;
+            if (hipMemcpyAsync(w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM, src,
+                               (size_t)first * row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                set_err(error, error_size, "restore_snapshot raw_kv[%u] part1 H2D failed", l);
+                return false;
+            }
+            if (second > 0u && hipMemcpyAsync(w->raw_kv_ring[l], src + (size_t)first * DS41_ATTN_HEAD_DIM,
+                                              (size_t)second * row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                set_err(error, error_size, "restore_snapshot raw_kv[%u] part2 H2D failed", l);
+                return false;
+            }
+        }
+    }
+
+    /* 3. Restore ratio-2 carry vectors. */
+    const size_t carry_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(float);
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        if (hipMemcpyAsync(w->carry_kv[c], snap->carry_kv[c], carry_b, hipMemcpyHostToDevice, w->stream) != hipSuccess ||
+            hipMemcpyAsync(w->carry_score[c], snap->carry_score[c], carry_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "restore_snapshot carry[%u] H2D failed", c);
+            return false;
+        }
+    }
+
+    /* 4. Restore committed DSpark feature history ring if both worker & snapshot carry it. */
+    w->dspark_hist_valid_from = 0u;
+    w->dspark_hist_valid_to = 0u;
+    if (w->capture_dspark_features && w->dspark_hist_d != nullptr && !snap->dspark_hist.empty() &&
+        snap->dspark_hist_valid_to > snap->dspark_hist_valid_from) {
+        const uint32_t dh_from = snap->dspark_hist_valid_from;
+        const uint32_t dh_cnt = snap->dspark_hist_valid_to - dh_from;
+        const uint32_t start_slot = dh_from % ds41_worker::kDsparkHistCap;
+        const uint32_t first = (dh_cnt <= (ds41_worker::kDsparkHistCap - start_slot))
+            ? dh_cnt : (ds41_worker::kDsparkHistCap - start_slot);
+        const uint32_t second = dh_cnt - first;
+        const size_t feat_row_b = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
+        if (hipMemcpyAsync(w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
+                           snap->dspark_hist.data(),
+                           (size_t)first * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "restore_snapshot dspark_hist part1 H2D failed");
+            return false;
+        }
+        if (second > 0u && hipMemcpyAsync(w->dspark_hist_d,
+                                          snap->dspark_hist.data() + (size_t)first * DS41_DSPARK_FEAT_DIM,
+                                          (size_t)second * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+            set_err(error, error_size, "restore_snapshot dspark_hist part2 H2D failed");
+            return false;
+        }
+        w->dspark_hist_valid_from = dh_from;
+        w->dspark_hist_valid_to = snap->dspark_hist_valid_to;
+    }
+
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "restore_snapshot stream sync failed");
+        return false;
+    }
+
+    w->seq_pos = snap->seq_pos;
+    w->wmma_prefix_valid_to = snap->wmma_prefix_valid_to;
+    w->raw_ring_valid_from = snap->raw_from;
+    memcpy(w->raw_valid_from, snap->raw_valid_from, sizeof(w->raw_valid_from));
+    w->token_history = snap->token_history;
+    w->verify_pos0 = 0u;
+    w->verify_B = 0u;
+    w->verify_rollback_valid = false;
+    w->verify_hist_committed = false;
+    w->dspark_feat_pos0 = 0u;
+    w->dspark_feat_count = 0u;
+    return true;
+}
+
 extern "C" void ds41_worker_set_layer_dump(ds41_worker *w, int32_t layer, float *out_buf_20480)
 {
     if (!w) return;
