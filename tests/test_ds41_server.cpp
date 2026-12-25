@@ -77,6 +77,7 @@ struct MockDs41Worker {
     uint32_t              ckpt_clones = 0u;
     bool                  fail_next_ckpt_clone = false;
     uint64_t              mock_mem_avail_bytes = 16ull * 1024ull * 1024ull * 1024ull;
+    std::atomic<uint32_t> mem_stats_calls{0u};
 
     /* Device-fault & preflight-validation fault injection knobs */
     bool                  device_faulted = false;
@@ -137,6 +138,7 @@ struct MockDs41Worker {
         ckpt_clones = 0u;
         fail_next_ckpt_clone = false;
         mock_mem_avail_bytes = 16ull * 1024ull * 1024ull * 1024ull;
+        mem_stats_calls = 0u;
         device_faulted = false;
         dspark_device_faulted = false;
         inject_restore_fault = 0u;
@@ -431,6 +433,7 @@ bool ds41_worker_yoco_tail_staircase_enabled(const ds41_worker *) { return false
 bool ds41_worker_is_compact_kv(const ds41_worker *) { return g_w.compact_kv; }
 bool ds41_worker_get_memory_stats(ds41_memory_stats *out)
 {
+    g_w.mem_stats_calls.fetch_add(1u, std::memory_order_relaxed);
     if (out) {
         out->mem_available_bytes = g_w.mock_mem_avail_bytes;
         out->vm_rss_bytes = 1024ull * 1024ull * 1024ull;
@@ -3350,6 +3353,348 @@ int run_eighth_interruption_multi_writer_test()
     return 0;
 }
 
+/* Concurrent-Lookups Review Finding 1 (2026-12-25): Deferring has_decode_peer_competitor()
+ * eliminates extra queue prefix estimates and /proc memory-stat reads during normal decode
+ * (waiting_interruptions < 7) and eliminates all decode-loop queue scans when --no-preempt. */
+int run_deferred_peer_scan_test()
+{
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    auto measure_mem_calls = [&](bool preempt_on, uint32_t queued_max_gen) -> uint32_t {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(NULL, 1024u, 4u, 16u);
+        cfg.draft_max = 4u;
+        cfg.preempt_enabled = preempt_on;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen) -> int {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+            HttpRequest h = make_chat_req(tag, len, false, gen, 0.0f, 1234u);
+            if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+            http_request_free(&h);
+            service_queued_requests(&st);
+            return sv[0];
+        };
+
+        /* Active 128-tok writer + 8 queued non-interrupting cold 2048-tok requests. */
+        int fa = admit(180u, 256u, 128u);
+        Ds41PendingReq *ra = pick_next_request(&st);
+        std::vector<int> qfds;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            qfds.push_back(admit(181u + i, 2048u, queued_max_gen));
+        }
+
+        /* Reset counter right before active decode runs (exclude the single end-of-req log stat). */
+        g_w.mem_stats_calls.store(0u);
+        Ds41RunResult res = run_or_resume_request(&st, ra);
+        const uint32_t calls = g_w.mem_stats_calls.load();
+        if (res == DS41_RUN_FINISHED) {
+            pending_req_destroy(ra);
+            finish_in_flight_decrement(&st);
+            update_slot_telemetry(&st, 0u, 0u);
+        }
+        (void)read_all_and_close(fa);
+        for (int fd : qfds) close(fd);
+        server_state_cleanup_slots_and_queues(&st);
+        /* Subtract the 1 end-of-request [REQ ...] log memory stat call. */
+        return (calls > 0u) ? (calls - 1u) : 0u;
+    };
+
+    const uint32_t off_256 = measure_mem_calls(false, 256u);
+    const uint32_t on_128  = measure_mem_calls(true, 128u);
+    const uint32_t on_256  = measure_mem_calls(true, 256u);
+    CHECK(off_256 == 0u, "--no-preempt does ZERO decode-loop peer/memory-stat scans");
+    CHECK(on_256 == on_128, "queued max_gen > 128 triggers ZERO extra decode-loop scans while wait_int < 7");
+    return 0;
+}
+
+/* Concurrent-Lookups Review Finding 2 (2026-12-25): When 8 simultaneous short lookups arrive
+ * while both paused writers A and B are waiting and push both to bypass_count >= 8, Priority 1
+ * MUST break ties among bypassed paused decodes by least-recently-run (last_run_seq), picking B
+ * instead of giving A two back-to-back turns (<= 76 A tokens between B turns, exact parity). */
+int run_concurrent_lookup_burst_tiebreak_test()
+{
+    char park_dir[256];
+    snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_simburst_%ld", (long)getpid());
+    (void)mkdir(park_dir, 0700);
+
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    auto extract_content = [](const std::string &http) -> std::string {
+        size_t pos = http.find("\"content\":\"");
+        if (pos == std::string::npos) return "";
+        pos += 11u;
+        size_t end = http.find('"', pos);
+        return (end == std::string::npos) ? "" : http.substr(pos, end - pos);
+    };
+    auto run_solo = [&](uint32_t tag, uint32_t len, uint32_t gen, float temp) -> std::string {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+        g_w.record_all_tokens = true;
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 24u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return "";
+        HttpRequest h = make_chat_req(tag, len, false, gen, temp, 1234u);
+        admit_chat_completion(&st, sv[1], &h);
+        http_request_free(&h);
+        service_queued_requests(&st);
+        Ds41PendingReq *r = pick_next_request(&st);
+        run_or_resume_request(&st, r);
+        pending_req_destroy(r);
+        finish_in_flight_decrement(&st);
+        std::string resp = read_all_and_close(sv[0]);
+        server_state_cleanup_slots_and_queues(&st);
+        return resp;
+    };
+
+    const std::string solo_a = extract_content(run_solo(191u, 256u, 672u, 0.7f));
+    const std::string solo_b = extract_content(run_solo(192u, 256u, 640u, 0.0f));
+    CHECK(!solo_a.empty() && !solo_b.empty(), "simburst solo controls non-empty");
+
+    g_w.reset_all();
+    g_w.mock_dspark_draft_n = 3u;
+    g_w.mock_stop_by_max_tokens = true;
+    g_w.record_all_tokens = true;
+
+    ServerState st;
+    ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 24u);
+    cfg.draft_max = 4u;
+    server_state_init(&st, cfg);
+    st.dspark = fake_dspark;
+    snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+    st.ready = true;
+
+    auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen, float temp) -> int {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+        HttpRequest h = make_chat_req(tag, len, false, gen, temp, 1234u);
+        if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+        http_request_free(&h);
+        service_queued_requests(&st);
+        return sv[0];
+    };
+
+    int fa = admit(191u, 256u, 672u, 0.7f);
+    Ds41PendingReq *ra = pick_next_request(&st);
+    int fb = admit(192u, 256u, 640u, 0.0f);
+    std::vector<int> lookup_fds;
+    uint32_t singles_injected = 0u;
+    bool batch8_injected = false;
+    bool a_done = false, b_done = false;
+    uint32_t a_since_b = 0u, max_a_between_b = 0u;
+    uint32_t lookups_done_before_ab = 0u;
+
+    Ds41PendingReq *cur = ra;
+    while (cur != NULL) {
+        if (cur == ra && ra->decode_preempt_count >= 1u) {
+            if (singles_injected < 6u) {
+                int fl = admit(200u + singles_injected, 32u, 2u, 0.0f);
+                CHECK(fl >= 0, "admit single lookup");
+                lookup_fds.push_back(fl);
+                singles_injected++;
+            } else if (!batch8_injected) {
+                /* Release 8 simultaneous lookups together right as A begins its 8th-interruption turn! */
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    int fl = admit(210u + j, 32u, 2u, 0.0f);
+                    CHECK(fl >= 0, "admit simultaneous lookup");
+                    lookup_fds.push_back(fl);
+                }
+                batch8_injected = true;
+            }
+        }
+        const size_t before_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_count : 0u;
+        Ds41RunResult res = run_or_resume_request(&st, cur);
+        CHECK(res != DS41_RUN_QUARANTINED, "simburst did not quarantine");
+        const size_t after_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_count : 0u;
+        const uint32_t run_toks = (uint32_t)(after_gen - before_gen);
+
+        if (cur == ra && !b_done) {
+            a_since_b += run_toks;
+            if (a_since_b > max_a_between_b) max_a_between_b = a_since_b;
+        } else if (cur->max_gen == 640u) {
+            a_since_b = 0u;
+        }
+        if (res == DS41_RUN_FINISHED) {
+            if (cur == ra) a_done = true;
+            else if (cur->max_gen == 640u) b_done = true;
+            else if (cur->max_gen == 2u && !a_done && !b_done) lookups_done_before_ab++;
+            pending_req_destroy(cur);
+            finish_in_flight_decrement(&st);
+            update_slot_telemetry(&st, 0u, 0u);
+        }
+        cur = pick_next_request(&st);
+    }
+
+    CHECK(batch8_injected && lookup_fds.size() == 14u, "all 6 single + 8 simultaneous lookups admitted");
+    CHECK(lookups_done_before_ab == 14u, "all 14 lookups finished before A and B");
+    CHECK(max_a_between_b <= kDecodeRrSliceShortCtx + 12u,
+          "LRU bypass tie-break prevented A back-to-back turns (max A tokens between B turns <= 76!)");
+    CHECK(extract_content(read_all_and_close(fa)) == solo_a, "simburst A bit-exact parity");
+    CHECK(extract_content(read_all_and_close(fb)) == solo_b, "simburst B bit-exact parity");
+    for (int fd : lookup_fds) {
+        CHECK(read_all_and_close(fd).find("200 OK") != std::string::npos, "simburst lookup 200 OK");
+    }
+
+    server_state_cleanup_slots_and_queues(&st);
+    CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after simburst test");
+    (void)rmdir(park_dir);
+    return 0;
+}
+
+/* Concurrent-Lookups Review §2 Handoff (2026-12-25): Verify Priority-1 LRU tie-break with 3 writers,
+ * a waiting long prompt, and an interruption-capped decode together — ensuring every job still gets
+ * its promised turn without starvation! */
+int run_three_writers_long_wait_and_capped_decode_test()
+{
+    /* Part A: Direct Priority-1 selection order checks across 3 permutations. */
+    {
+        g_w.reset_all();
+        ServerState st;
+        server_state_init(&st, make_test_cfg(NULL, 1024u, 4u, 16u));
+
+        auto make_dummy = [](uint64_t seq, Ds41ReqState state, uint64_t last_run,
+                             uint32_t bypass, uint32_t wait_int, size_t prompt_len) {
+            Ds41PendingReq *r = new Ds41PendingReq();
+            r->req_seq = seq;
+            r->state = state;
+            r->last_run_seq = last_run;
+            r->bypass_count = bypass;
+            r->waiting_interruptions = wait_int;
+            r->max_gen = (state == DS41_REQ_WAITING && prompt_len <= 64u) ? 8u : 512u;
+            r->prompt_rendered = true;
+            r->prompt.ids = (uint32_t *)calloc(prompt_len, sizeof(uint32_t));
+            r->prompt.count = prompt_len;
+            r->prompt.capacity = prompt_len;
+            return r;
+        };
+
+        /* Perm 1: Oldest due job is waiting long prompt W_long (req_seq=1, bypass=8) -> W_long MUST win! */
+        Ds41PendingReq *w_long = make_dummy(1u, DS41_REQ_WAITING, 0u, 8u, 0u, 2048u);
+        Ds41PendingReq *d_cap  = make_dummy(2u, DS41_REQ_DECODE_PREEMPTED, 50u, 8u, 8u, 256u);
+        Ds41PendingReq *d_a    = make_dummy(3u, DS41_REQ_DECODE_PREEMPTED, 30u, 8u, 1u, 256u);
+        Ds41PendingReq *d_b    = make_dummy(4u, DS41_REQ_DECODE_PREEMPTED, 10u, 8u, 1u, 256u);
+        Ds41PendingReq *d_c    = make_dummy(5u, DS41_REQ_DECODE_PREEMPTED, 20u, 8u, 1u, 256u);
+        st.ready_queue = { w_long, d_cap, d_a, d_b, d_c };
+        CHECK(pick_next_request(&st) == w_long, "Perm 1: oldest bypassed waiting long prompt beats bypassed decodes");
+        CHECK(pick_next_request(&st) == d_cap,  "Perm 1: oldest interruption-capped decode beats bypassed decodes");
+        CHECK(pick_next_request(&st) == d_b,    "Perm 1: among 3 bypassed decodes, least-recently-run D_b wins 1st");
+        CHECK(pick_next_request(&st) == d_c,    "Perm 1: D_c wins 2nd");
+        CHECK(pick_next_request(&st) == d_a,    "Perm 1: D_a wins 3rd");
+        for (Ds41PendingReq *p : { w_long, d_cap, d_a, d_b, d_c }) pending_req_destroy(p);
+
+        /* Perm 2: Oldest due job is bypassed decode D_a (req_seq=1, last_run=30), followed by
+         * W_long (req_seq=2, bypass=8), D_cap (req_seq=3, wait_int=8), D_b (last_run=10),
+         * D_c (last_run=20), and short waiting lookup S (req_seq=6):
+         * Exact drain order MUST be D_b -> D_c -> D_a -> W_long -> D_cap -> S! */
+        Ds41PendingReq *da2 = make_dummy(1u, DS41_REQ_DECODE_PREEMPTED, 30u, 8u, 1u, 256u);
+        Ds41PendingReq *wl2 = make_dummy(2u, DS41_REQ_WAITING, 0u, 8u, 0u, 2048u);
+        Ds41PendingReq *dc2 = make_dummy(3u, DS41_REQ_DECODE_PREEMPTED, 40u, 0u, 8u, 256u);
+        Ds41PendingReq *db2 = make_dummy(4u, DS41_REQ_DECODE_PREEMPTED, 10u, 8u, 1u, 256u);
+        Ds41PendingReq *dx2 = make_dummy(5u, DS41_REQ_DECODE_PREEMPTED, 20u, 8u, 1u, 256u);
+        Ds41PendingReq *sh2 = make_dummy(6u, DS41_REQ_WAITING, 0u, 0u, 0u, 32u);
+        st.ready_queue = { da2, wl2, dc2, db2, dx2, sh2 };
+        CHECK(pick_next_request(&st) == db2, "Perm 2: D_b (LRU bypassed decode) 1st");
+        CHECK(pick_next_request(&st) == dx2, "Perm 2: D_c (2nd LRU bypassed decode) 2nd");
+        CHECK(pick_next_request(&st) == da2, "Perm 2: D_a (3rd bypassed decode) 3rd");
+        CHECK(pick_next_request(&st) == wl2, "Perm 2: W_long gets its promised turn ahead of short S!");
+        CHECK(pick_next_request(&st) == dc2, "Perm 2: D_cap gets its promised turn ahead of short S!");
+        CHECK(pick_next_request(&st) == sh2, "Perm 2: short S runs after all 5 due jobs");
+        for (Ds41PendingReq *p : { da2, wl2, dc2, db2, dx2, sh2 }) pending_req_destroy(p);
+
+        server_state_cleanup_slots_and_queues(&st);
+    }
+
+    /* Part B: Full end-to-end execution of 3 writers + 1 waiting long cold prompt + 8 simultaneous lookups. */
+    {
+        char park_dir[256];
+        snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_3w_%ld", (long)getpid());
+        (void)mkdir(park_dir, 0700);
+        static int dummy_dspark_marker = 1;
+        ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 24u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen) -> int {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+            HttpRequest h = make_chat_req(tag, len, false, gen, 0.0f, 1234u);
+            if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+            http_request_free(&h);
+            service_queued_requests(&st);
+            return sv[0];
+        };
+
+        int fw1 = admit(231u, 256u, 260u);
+        Ds41PendingReq *rw1 = pick_next_request(&st);
+        int fw2 = admit(232u, 256u, 260u);
+        int fw3 = admit(233u, 256u, 260u);
+        int fwl = admit(234u, 2048u, 16u); /* waiting long cold prompt */
+        std::vector<int> qfds;
+        bool burst_sent = false;
+        uint32_t w_turns[3] = { 0u, 0u, 0u };
+        bool wl_ran = false;
+
+        Ds41PendingReq *cur = rw1;
+        while (cur != NULL) {
+            if (!burst_sent && w_turns[0] >= 1u && w_turns[1] >= 1u && w_turns[2] >= 1u) {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    qfds.push_back(admit(240u + j, 32u, 2u));
+                }
+                burst_sent = true;
+            }
+            const uint32_t tag0 = (cur->prompt.count > 0u) ? (cur->prompt.ids[0] / 100000u) : 0u;
+            Ds41RunResult res = run_or_resume_request(&st, cur);
+            CHECK(res != DS41_RUN_QUARANTINED, "3-writer run did not quarantine");
+            if (tag0 >= 231u && tag0 <= 233u) w_turns[tag0 - 231u]++;
+            if (tag0 == 234u) wl_ran = true;
+            if (res == DS41_RUN_FINISHED) {
+                pending_req_destroy(cur);
+                finish_in_flight_decrement(&st);
+                update_slot_telemetry(&st, 0u, 0u);
+            }
+            cur = pick_next_request(&st);
+        }
+
+        CHECK(burst_sent && wl_ran, "all 3 writers, waiting long prompt, and 8-lookup burst ran");
+        CHECK(read_all_and_close(fw1).find("200 OK") != std::string::npos, "W1 200 OK");
+        CHECK(read_all_and_close(fw2).find("200 OK") != std::string::npos, "W2 200 OK");
+        CHECK(read_all_and_close(fw3).find("200 OK") != std::string::npos, "W3 200 OK");
+        CHECK(read_all_and_close(fwl).find("200 OK") != std::string::npos, "W_long 200 OK");
+        for (int fd : qfds) CHECK(read_all_and_close(fd).find("200 OK") != std::string::npos, "burst lookup 200 OK");
+        server_state_cleanup_slots_and_queues(&st);
+        CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after 3-writer test");
+        (void)rmdir(park_dir);
+    }
+    return 0;
+}
+
 } /* namespace */
 
 int main(void)
@@ -3374,6 +3719,9 @@ int main(void)
     if (run_sample_logits_oom_test() != 0) return 1;
     if (run_emitter_gen_count_oom_test() != 0) return 1;
     if (run_eighth_interruption_multi_writer_test() != 0) return 1;
-    printf("test_ds41_server: ALL PASS (20 suites: queue+429, prefill+decode preemption+RR>8+burst8-orders+disk, restore & cancel reset fault isolation, alloc+sample_logits+emitter OOM fallback, duplicate+resumed live-yield ckpt clone, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap ckpt, target reservation, disk-fail RAM cap)\n");
+    if (run_deferred_peer_scan_test() != 0) return 1;
+    if (run_concurrent_lookup_burst_tiebreak_test() != 0) return 1;
+    if (run_three_writers_long_wait_and_capped_decode_test() != 0) return 1;
+    printf("test_ds41_server: ALL PASS (23 suites: queue+429, prefill+decode preemption+RR>8+burst8-orders+simburst+3writer+deferred-scan+disk, restore & cancel reset fault isolation, alloc+sample_logits+emitter OOM fallback, duplicate+resumed live-yield ckpt clone, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap ckpt, target reservation, disk-fail RAM cap)\n");
     return 0;
 }

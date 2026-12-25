@@ -1994,7 +1994,10 @@ Ds41PendingReq *pick_next_request(ServerState *st)
 
     /* 1. Strict anti-starvation for waiting, prefill-paused, and decode-paused requests: once a
      *    request hits its preemption cap OR has been bypassed by younger short jobs
-     *    kMaxBypassesPerReq times, schedule the oldest such job unconditionally. */
+     *    kMaxBypassesPerReq times, schedule the oldest such job unconditionally. When the oldest
+     *    due job is a bypassed (not interruption-capped) paused decode, break ties among bypassed
+     *    paused decodes by least-recently-run (last_run_seq, then req_seq) so concurrent lookup
+     *    bursts share turns evenly across paused writers instead of repeating the oldest writer. */
     auto starved_it = st->ready_queue.end();
     for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
         Ds41PendingReq *cand = *it;
@@ -2009,6 +2012,21 @@ Ds41PendingReq *pick_next_request(ServerState *st)
         }
     }
     if (starved_it != st->ready_queue.end()) {
+        auto is_bypassed_decode = [](const Ds41PendingReq *w) {
+            return w->state == DS41_REQ_DECODE_PREEMPTED &&
+                   w->bypass_count >= kMaxBypassesPerReq &&
+                   w->waiting_interruptions < kMaxDecodePreemptionsPerReq;
+        };
+        if (is_bypassed_decode(*starved_it)) {
+            for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
+                if (is_bypassed_decode(*it) &&
+                    ((*it)->last_run_seq < (*starved_it)->last_run_seq ||
+                     ((*it)->last_run_seq == (*starved_it)->last_run_seq &&
+                      (*it)->req_seq < (*starved_it)->req_seq))) {
+                    starved_it = it;
+                }
+            }
+        }
         Ds41PendingReq *r = *starved_it;
         r->bypass_count = 0u;
         st->ready_queue.erase(starved_it);
@@ -2819,11 +2837,13 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
         const uint32_t rem_gen_now = (em.gen_count < r->max_gen)
             ? (r->max_gen - (uint32_t)em.gen_count) : 0u;
         const uint32_t rr_slice = decode_rr_slice_tokens_for_pos(ds41_worker_seq_pos(st->worker));
-        const bool has_peer = has_decode_peer_competitor(st);
         /* If a writer already hit the 8-interruption cap (e.g. during an earlier solo burst)
-         * and a peer competitor is queued, reopen interruptions after one full RR turn. */
-        if (r->waiting_interruptions >= kMaxDecodePreemptionsPerReq &&
-            slice_toks >= rr_slice && has_peer) {
+         * and a peer competitor is queued, reopen interruptions after one full RR turn.
+         * Evaluated lazily so steady-state decode and --no-preempt pay zero extra queue scans. */
+        if (st->cfg.preempt_enabled && !st->kv_disk_degraded && !st->kv_park_over_budget &&
+            r->waiting_interruptions >= kMaxDecodePreemptionsPerReq &&
+            slice_toks >= rr_slice &&
+            has_decode_peer_competitor(st)) {
             r->waiting_interruptions = 0u;
         }
         const bool can_yield_now = !em.stopped && rem_gen_now >= kDecodePreemptMinRemaining &&
@@ -2837,7 +2857,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
          * turn and admitting a waiting 8th-position writer, while keeping the solo cap intact). */
         const bool protect_turn = yield_for_waiting &&
             (r->waiting_interruptions + 1u == kMaxDecodePreemptionsPerReq) &&
-            has_peer;
+            has_decode_peer_competitor(st);
         if (protect_turn && slice_toks < rr_slice) {
             yield_for_waiting = false;
         }
