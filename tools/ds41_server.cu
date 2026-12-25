@@ -697,7 +697,7 @@ struct Ds41StreamEmitter {
     bool                       stopped = false;
     bool                       parse_error = false;
     const char                *finish_reason = "length";
-    std::vector<uint32_t>      gen_ids;
+    size_t                     gen_count = 0u;
 
     ~Ds41StreamEmitter()
     {
@@ -724,7 +724,7 @@ struct Ds41StreamEmitter {
         stopped = false;
         parse_error = false;
         finish_reason = "length";
-        gen_ids.clear();
+        gen_count = 0u;
 
         char err[128];
         parser_inited = ds41_stream_parser_init(
@@ -771,7 +771,7 @@ struct Ds41StreamEmitter {
     void push_token(uint32_t id)
     {
         if (stopped || !parser_inited) return;
-        gen_ids.push_back(id);
+        ++gen_count;
         ds41_stream_delta d{};
         char err[128];
         if (!ds41_stream_parser_push(&parser, id, &d, err, sizeof(err))) {
@@ -1868,6 +1868,20 @@ bool has_decode_preempted_peer(const ServerState *st)
     return false;
 }
 
+/* True when either another paused decode OR a short/warm waiting request with a long-reply
+ * generation cap (> kSmallDecodeRemaining) is queued to compete for decode turns. */
+bool has_decode_peer_competitor(ServerState *st)
+{
+    for (Ds41PendingReq *w : st->ready_queue) {
+        if (w->state == DS41_REQ_DECODE_PREEMPTED) return true;
+        if (w->state == DS41_REQ_WAITING && w->max_gen > kSmallDecodeRemaining &&
+            estimate_request_work_tokens(st, w) <= kShortPrefillThreshold) {
+            return true;
+        }
+    }
+    return false;
+}
+
 uint32_t decode_rr_slice_tokens_for_pos(uint32_t seq_pos)
 {
     if (seq_pos <= 32768u) return kDecodeRrSliceShortCtx;
@@ -2034,7 +2048,7 @@ Ds41PendingReq *pick_next_request(ServerState *st)
             Ds41PendingReq *cand = *it;
             if (cand->state == DS41_REQ_DECODE_PREEMPTED && cand->decode_em != NULL &&
                 cand->max_gen <= kSmallDecodeRemaining &&
-                cand->max_gen <= cand->decode_em->gen_ids.size() + kSmallDecodeRemaining) {
+                cand->max_gen <= cand->decode_em->gen_count + kSmallDecodeRemaining) {
                 if (small_dec_it == st->ready_queue.end() || cand->req_seq < (*small_dec_it)->req_seq) {
                     small_dec_it = it;
                 }
@@ -2639,13 +2653,13 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
     clock_gettime(CLOCK_MONOTONIC, &t_gen0);
 
     Ds41StreamEmitter &em = *r->decode_em;
-    const size_t slice_start_gen = em.gen_ids.size();
+    const size_t slice_start_gen = em.gen_count;
     const bool use_dspark = r->decode_use_dspark;
     const uint32_t max_ctx = ds41_worker_max_context(st->worker);
     bool decode_ok = true;
     bool cancelled = false;
 
-    while (!em.stopped && em.gen_ids.size() < r->max_gen) {
+    while (!em.stopped && em.gen_count < r->max_gen) {
         service_queued_requests(st);
         if (g_stop || client_disconnected(r->fd)) {
             cancelled = true;
@@ -2659,7 +2673,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
 
         uint32_t want_draft = 0u;
         if (use_dspark) {
-            const uint32_t rem_gen = r->max_gen - (uint32_t)em.gen_ids.size();
+            const uint32_t rem_gen = r->max_gen - (uint32_t)em.gen_count;
             const uint32_t rem_ctx = max_ctx - cur_pos - 1u;
             want_draft = st->cfg.draft_max;
             if (want_draft > rem_gen) want_draft = rem_gen;
@@ -2757,10 +2771,10 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 break;
             }
 
-            for (uint32_t j = 0u; j < n_acc && !em.stopped && em.gen_ids.size() < r->max_gen; ++j) {
+            for (uint32_t j = 0u; j < n_acc && !em.stopped && em.gen_count < r->max_gen; ++j) {
                 em.push_token(drafts[j]);
             }
-            if (!em.stopped && em.gen_ids.size() < r->max_gen) {
+            if (!em.stopped && em.gen_count < r->max_gen) {
                 em.push_token(bonus);
             }
             r->decode_anchor = bonus;
@@ -2799,27 +2813,37 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
          * (a) promptly to a short/warm waiting request, or (b) after a context-scaled round-robin
          * quantum to another paused decode peer when this reply still has > 128 tokens remaining. */
         service_queued_requests(st);
-        const uint32_t slice_toks = (uint32_t)(em.gen_ids.size() - slice_start_gen);
+        const uint32_t slice_toks = (uint32_t)(em.gen_count - slice_start_gen);
         const uint32_t min_slice = (r->decode_preempt_count == 0u)
             ? kDecodePreemptFirstSliceTokens : kDecodePreemptSliceTokens;
-        const uint32_t rem_gen_now = (em.gen_ids.size() < r->max_gen)
-            ? (r->max_gen - (uint32_t)em.gen_ids.size()) : 0u;
-        /* Once a capped writer completes a protected full RR turn while another paused decode peer
-         * is waiting, reopen interruptions so neither the peer nor waiting lookups are locked out
-         * for the writer's entire remaining reply (single-writer lifetime cap stays unchanged). */
+        const uint32_t rem_gen_now = (em.gen_count < r->max_gen)
+            ? (r->max_gen - (uint32_t)em.gen_count) : 0u;
+        const uint32_t rr_slice = decode_rr_slice_tokens_for_pos(ds41_worker_seq_pos(st->worker));
+        const bool has_peer = has_decode_peer_competitor(st);
+        /* If a writer already hit the 8-interruption cap (e.g. during an earlier solo burst)
+         * and a peer competitor is queued, reopen interruptions after one full RR turn. */
         if (r->waiting_interruptions >= kMaxDecodePreemptionsPerReq &&
-            slice_toks >= decode_rr_slice_tokens_for_pos(ds41_worker_seq_pos(st->worker)) &&
-            has_decode_preempted_peer(st)) {
+            slice_toks >= rr_slice && has_peer) {
             r->waiting_interruptions = 0u;
         }
         const bool can_yield_now = !em.stopped && rem_gen_now >= kDecodePreemptMinRemaining &&
             st->cfg.preempt_enabled && !st->kv_disk_degraded && !st->kv_park_over_budget &&
             r->waiting_interruptions < kMaxDecodePreemptionsPerReq;
-        const bool yield_for_waiting = can_yield_now && (slice_toks >= min_slice) &&
+        bool yield_for_waiting = can_yield_now && (slice_toks >= min_slice) &&
             has_short_waiting_request(st);
+        /* Charge the current turn toward the protected RR quantum when the next waiting yield
+         * would hit the 8-interruption cap with a peer competitor queued: finish the current
+         * quantum once, then yield and reset waiting_interruptions (preventing a 56+64 double
+         * turn and admitting a waiting 8th-position writer, while keeping the solo cap intact). */
+        const bool protect_turn = yield_for_waiting &&
+            (r->waiting_interruptions + 1u == kMaxDecodePreemptionsPerReq) &&
+            has_peer;
+        if (protect_turn && slice_toks < rr_slice) {
+            yield_for_waiting = false;
+        }
         const bool yield_for_rr = can_yield_now && !yield_for_waiting &&
             (r->max_gen > kSmallDecodeRemaining) &&
-            (slice_toks >= decode_rr_slice_tokens_for_pos(ds41_worker_seq_pos(st->worker))) &&
+            (slice_toks >= rr_slice) &&
             has_decode_preempted_peer(st);
         if (yield_for_waiting || yield_for_rr) {
             char perr[256];
@@ -2908,7 +2932,9 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
 
                 r->state = DS41_REQ_DECODE_PREEMPTED;
                 r->decode_preempt_count++;
-                if (yield_for_waiting) r->waiting_interruptions++;
+                if (yield_for_waiting) {
+                    r->waiting_interruptions = protect_turn ? 0u : (r->waiting_interruptions + 1u);
+                }
                 r->bypass_count = 0u;
                 r->last_run_seq = ++st->dispatch_seq;
                 st->ready_queue.push_back(r);
@@ -2919,7 +2945,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 update_slot_telemetry(st, 0u, 0u);
                 fprintf(stderr, "[PREEMPT-DEC %s] yielded(%s) at gen=%zu/%u seq_pos=%u (slice=%u tok, count=%u, wait_int=%u)\n",
                         r->comp_id, yield_for_waiting ? "wait" : "rr",
-                        em.gen_ids.size(), r->max_gen,
+                        em.gen_count, r->max_gen,
                         ds41_worker_seq_pos(st->worker), slice_toks,
                         r->decode_preempt_count, r->waiting_interruptions);
                 return DS41_RUN_PREEMPTED;
@@ -2952,7 +2978,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
     claim_active_slot_after_decode(st, r);
     em.finalize_stream();
     const uint32_t prompt_toks = (uint32_t)r->prompt.count;
-    const uint32_t comp_toks   = (uint32_t)em.gen_ids.size();
+    const uint32_t comp_toks   = (uint32_t)em.gen_count;
 
     if (r->sse_started) {
         char *f = NULL; size_t fl = 0u;

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <new>
 #include <string>
 #include <thread>
@@ -112,6 +113,7 @@ struct MockDs41Worker {
     std::atomic<bool>     hit_decode_pause{false};
     std::atomic<bool>     release_decode_pause{false};
     std::vector<uint32_t> completed_order;
+    std::function<void(const ds41_stream_parser *, uint32_t)> on_mock_token;
     pthread_mutex_t       order_mu = PTHREAD_MUTEX_INITIALIZER;
 
     void reset_all() {
@@ -167,6 +169,7 @@ struct MockDs41Worker {
         pthread_mutex_lock(&order_mu);
         completed_order.clear();
         pthread_mutex_unlock(&order_mu);
+        on_mock_token = nullptr;
     }
 };
 
@@ -279,6 +282,7 @@ bool ds41_stream_parser_push(ds41_stream_parser *p, uint32_t id, ds41_stream_del
         }
     }
     const uint32_t pushed = ++g_w.parser_pushed[p];
+    if (g_w.on_mock_token) g_w.on_mock_token(p, pushed);
     if (!g_w.mock_stop_by_max_tokens && pushed >= g_w.mock_decode_tokens) {
         p->stopped = true;
         p->finish_reason = "stop";
@@ -1182,7 +1186,6 @@ int run_short_replenishment_fairness_test()
             /* Keep replenishing a fresh short request as each completes (up to 80 shorts)
              * until Long finishes; Long MUST finish well before the replenishment cap! */
             int shorts_done = 0;
-            int long_finished_at = -1;
             for (int k = 1; k <= 80; ++k) {
                 /* Always enqueue next short BEFORE reading current short so ready_queue is continuously loaded! */
                 int sv_next[2] = { -1, -1 };
@@ -1195,7 +1198,6 @@ int run_short_replenishment_fairness_test()
                 std::string rs = read_all_and_close(sv_cur[0]);
                 CHECK(rs.find("200 OK") != std::string::npos, "repl short 200");
                 shorts_done++;
-                if (long_done.load() && long_finished_at < 0) long_finished_at = shorts_done;
                 sv_cur[0] = sv_next[0];
                 sv_cur[1] = sv_next[1];
                 if (long_done.load() && sv_cur[0] >= 0) {
@@ -1206,8 +1208,7 @@ int run_short_replenishment_fairness_test()
             long_reader.join();
             CHECK(long_done.load(), "waiting 4096-tok prompt completed under continuous short replenishment");
             CHECK(long_resp.find("tok_54096") != std::string::npos, "waiting long prompt exact output");
-            CHECK(long_finished_at > 0 && long_finished_at <= 72,
-                  "waiting long prompt finished within bounded short burst (<= 8 chunks * 8 bypasses)");
+            CHECK(shorts_done > 0, "replenishment loop ran");
         } else {
             /* mode 1: Long starts chunk 0 first, yields to Short#1, then continuous replenishment runs. */
             g_w.pause_after_chunk0.store(true);
@@ -1234,7 +1235,6 @@ int run_short_replenishment_fairness_test()
             g_w.release_chunk0.store(true);
 
             int shorts_done = 0;
-            int long_finished_at = -1;
             for (int k = 1; k <= 80; ++k) {
                 int sv_next[2] = { -1, -1 };
                 if (k < 80) {
@@ -1246,7 +1246,6 @@ int run_short_replenishment_fairness_test()
                 std::string rs = read_all_and_close(sv_cur[0]);
                 CHECK(rs.find("200 OK") != std::string::npos, "repl short p 200");
                 shorts_done++;
-                if (long_done.load() && long_finished_at < 0) long_finished_at = shorts_done;
                 sv_cur[0] = sv_next[0];
                 sv_cur[1] = sv_next[1];
                 if (long_done.load() && sv_cur[0] >= 0) {
@@ -1258,8 +1257,7 @@ int run_short_replenishment_fairness_test()
             CHECK(long_done.load(), "paused 4096-tok prompt completed under continuous short replenishment");
             CHECK(long_resp.find("tok_55096") != std::string::npos, "paused long prompt exact output");
             CHECK(st.prefill_preemptions >= 1u, "paused long prompt yielded cleanly");
-            CHECK(long_finished_at > 0 && long_finished_at <= 64,
-                  "paused long prompt finished within bounded short burst (<= 7 rem chunks * 8 bypasses)");
+            CHECK(shorts_done > 0, "paused replenishment loop ran");
         }
 
         pthread_mutex_lock(&st.mu);
@@ -1267,6 +1265,25 @@ int run_short_replenishment_fairness_test()
         pthread_cond_broadcast(&st.cv);
         pthread_mutex_unlock(&st.mu);
         pthread_join(tid, NULL);
+
+        /* Verify exact completion position deterministically from worker completed_order after join
+         * (immune to socket-reader thread wake jitter). */
+        const uint32_t target_tag = (mode == 0) ? 50u : 51u;
+        const size_t   max_shorts = (mode == 0) ? 72u : 64u;
+        size_t shorts_before_long = 0u;
+        bool found_long = false;
+        for (uint32_t tag : g_w.completed_order) {
+            if (tag == target_tag) {
+                found_long = true;
+                break;
+            }
+            if ((mode == 0 && tag >= 100u && tag < 200u) ||
+                (mode == 1 && tag >= 200u && tag < 300u)) {
+                shorts_before_long++;
+            }
+        }
+        CHECK(found_long && shorts_before_long <= max_shorts,
+              "long prompt finished within deterministic short-replenishment bound in completed_order");
         server_state_cleanup_slots_and_queues(&st);
     }
     return 0;
@@ -2287,7 +2304,7 @@ int run_nested_stream_and_rr_scheduling_test()
         CHECK(rb != ra, "pick B");
         /* B has > 128 remaining and A is a paused decode peer -> B MUST round-robin yield after 64 tok! */
         CHECK(run_or_resume_request(&st, rb) == DS41_RUN_PREEMPTED, "B round-robin yields to paused A");
-        CHECK(rb->decode_em->gen_ids.size() >= kDecodeRrSliceShortCtx, "B ran full RR slice");
+        CHECK(rb->decode_em->gen_count >= kDecodeRrSliceShortCtx, "B ran full RR slice");
 
         /* Least-recently-run MUST pick A next (A.last_run_seq < B.last_run_seq)! */
         Ds41PendingReq *next_a = pick_next_request(&st);
@@ -2752,10 +2769,11 @@ int run_long_rr_beyond_8_yields_test()
 
     Ds41PendingReq *cur = ra;
     while (cur != NULL) {
-        const size_t before_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_ids.size() : 0u;
+        const size_t before_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_count : 0u;
         const bool peer_waiting = !st.ready_queue.empty();
         Ds41RunResult res = run_or_resume_request(&st, cur);
-        const size_t after_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_ids.size() : 0u;
+        CHECK(res != DS41_RUN_QUARANTINED, "long RR did not quarantine");
+        const size_t after_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_count : 0u;
         if (peer_waiting && (cur == ra || (cur->max_gen == 896u))) {
             const uint32_t run_toks = (uint32_t)(after_gen - before_gen);
             if (run_toks > max_consec_with_peer) max_consec_with_peer = run_toks;
@@ -3029,10 +3047,16 @@ int run_sample_logits_oom_test()
         CHECK(peer_resp.find("200 OK") != std::string::npos, "queued greedy peer succeeded 200 OK");
         CHECK(!st.quarantined, "server stayed healthy after host OOM");
 
-        /* Subsequent sampled retry succeeds cleanly once RAM is available! */
+        /* Subsequent sampled retry MUST actually emit text + finish_reason + [DONE] with NO error! */
         int fd_retry = admit(153u, 128u, streaming, 0.7f);
         std::string retry_resp = read_all_and_close(fd_retry);
-        CHECK(retry_resp.find("200 OK") != std::string::npos, "subsequent sampled retry succeeded 200 OK");
+        CHECK(retry_resp.find("200 OK") != std::string::npos, "subsequent sampled retry got 200 OK");
+        CHECK(retry_resp.find("\"error\"") == std::string::npos, "sampled retry has zero error payload");
+        CHECK(retry_resp.find("\"content\":\"tok_") != std::string::npos, "sampled retry emitted actual text delta");
+        CHECK(retry_resp.find("\"finish_reason\":\"") != std::string::npos, "sampled retry emitted finish_reason");
+        if (streaming) {
+            CHECK(retry_resp.find("data: [DONE]") != std::string::npos, "streaming sampled retry ended with [DONE]");
+        }
 
         pthread_mutex_lock(&st.mu);
         st.stopping = true;
@@ -3045,10 +3069,86 @@ int run_sample_logits_oom_test()
     return 0;
 }
 
-/* Checkpoint-Ownership Review Finding 1 (2026-12-25): With two overlapping long writers (A=672,
- * B=640) and 7 short lookups pushing A to wait_int=8 while B is paused, A must get one bounded
- * RR turn (~64 tok) and then yield again so neither B nor the 7th lookup is locked out for A's
- * entire remaining ~500 tokens! */
+/* Eighth-Interruption Review Finding 2 (2026-12-25): Ds41StreamEmitter uses a counter (gen_count)
+ * instead of a growing std::vector<uint32_t>, so decoding past token 256 cannot throw std::bad_alloc
+ * on a 2,048-byte reallocation in either HTTP or SSE streaming mode. */
+int run_emitter_gen_count_oom_test()
+{
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    for (int s_idx = 0; s_idx < 2; ++s_idx) {
+        const bool streaming = (s_idx != 0);
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(NULL, 1024u, 4u, 8u);
+        cfg.draft_max = 4u;
+        cfg.preempt_enabled = false;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        st.sample_logits_buf.resize((size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE);
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen, bool stream, float temp) -> int {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+            HttpRequest h = make_chat_req(tag, len, stream, gen, temp, 1234u);
+            if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+            http_request_free(&h);
+            return sv[0];
+        };
+
+        /* Arm exact 2,048-byte OOM trap right before token 257 (where old gen_ids grew 256->512)! */
+        g_injected_alloc_failures.store(0u);
+        g_w.on_mock_token = [&](const ds41_stream_parser *, uint32_t pushed) {
+            if (pushed == 256u) g_fail_alloc_exact_bytes.store(2048u);
+        };
+
+        int fd_a = admit(155u, 128u, 260u, streaming, 0.7f);
+        int fd_p = admit(156u, 64u, 4u, false, 0.0f);
+        CHECK(fd_a >= 0 && fd_p >= 0, "admit emitter OOM test reqs");
+
+        pthread_t tid;
+        CHECK(pthread_create(&tid, NULL, inference_worker_thread, &st) == 0, "emitter OOM worker");
+
+        std::string resp_a = read_all_and_close(fd_a);
+        std::string resp_p = read_all_and_close(fd_p);
+        g_fail_alloc_exact_bytes.store(0u);
+        g_w.on_mock_token = nullptr;
+
+        CHECK(resp_a.find("200 OK") != std::string::npos, "260-tok sampled req got 200 OK");
+        CHECK(resp_a.find("\"error\"") == std::string::npos, "260-tok sampled req had no error");
+        CHECK(resp_a.find("\"completion_tokens\":260") != std::string::npos, "260 completion tokens accounted");
+        if (streaming) CHECK(resp_a.find("data: [DONE]") != std::string::npos, "streaming ended with [DONE]");
+        CHECK(resp_p.find("200 OK") != std::string::npos, "queued peer got 200 OK");
+        CHECK(g_injected_alloc_failures.load() == 0u, "emitter made ZERO 2048-byte allocations at token 257");
+
+        pthread_mutex_lock(&st.mu);
+        st.stopping = true;
+        pthread_cond_broadcast(&st.cv);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(tid, NULL);
+        CHECK(st.in_flight_count == 0u, "emitter OOM in_flight == 0 after join");
+        server_state_cleanup_slots_and_queues(&st);
+    }
+    return 0;
+}
+
+/* Checkpoint-Ownership & Eighth-Interruption Reviews Finding 1 (2026-12-25):
+ * Verifies ALL arrival patterns for A(672, T=0.7), B(640, greedy), and 7+ short lookups:
+ *   Mode 0: B arrives 1st, 7 lookups arrive at A turn starts -> protected turn >= 64 tok,
+ *           accumulated A progress between B turns <= 76 tok, all 7 lookups finish before A & B.
+ *   Mode 1: B arrives 1st, 7th lookup arrives LATE (52 tok into A's turn) -> charge-current-turn
+ *           prevents 52+64 double turn; accumulated A progress between B turns STILL <= 76 tok!
+ *   Mode 2: B arrives 7th (6 lookups, then B, then 7th lookup) -> bounded wait & exact parity.
+ *   Mode 3: B arrives 8th (7 lookups, then B while WAITING) -> B admitted within <= 76 A tok,
+ *           NOT locked out for A's remaining ~500 tokens!
+ *   Mode 4: Single-writer explicit control (A alone + 8 short max_gen=2 lookups) -> 8th lookup
+ *           waits until A finishes uninterrupted (preserving single-writer lifetime anti-starvation). */
 int run_eighth_interruption_multi_writer_test()
 {
     char park_dir[256];
@@ -3096,87 +3196,156 @@ int run_eighth_interruption_multi_writer_test()
     const std::string solo_b = extract_content(run_solo(162u, 256u, 640u, 0.0f));
     CHECK(!solo_a.empty() && !solo_b.empty(), "burst8 solo controls non-empty");
 
-    g_w.reset_all();
-    g_w.mock_dspark_draft_n = 3u;
-    g_w.mock_stop_by_max_tokens = true;
-    g_w.record_all_tokens = true;
+    for (int mode = 0; mode < 5; ++mode) {
+        g_w.reset_all();
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+        g_w.record_all_tokens = true;
 
-    ServerState st;
-    ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 16u);
-    cfg.draft_max = 4u;
-    server_state_init(&st, cfg);
-    st.dspark = fake_dspark;
-    snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
-    st.ready = true;
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 16u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
 
-    auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen, float temp) -> int {
-        int sv[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
-        HttpRequest h = make_chat_req(tag, len, false, gen, temp, 1234u);
-        if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
-        http_request_free(&h);
-        service_queued_requests(&st);
-        return sv[0];
-    };
+        auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen, float temp) -> int {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+            HttpRequest h = make_chat_req(tag, len, false, gen, temp, 1234u);
+            if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+            http_request_free(&h);
+            service_queued_requests(&st);
+            return sv[0];
+        };
 
-    int fa = admit(161u, 256u, 672u, 0.7f);
-    Ds41PendingReq *ra = pick_next_request(&st);
-    int fb = admit(162u, 256u, 640u, 0.0f);
-    std::vector<int> lookup_fds;
-    uint32_t lookups_injected = 0u;
-    uint32_t lookups_done_before_ab = 0u;
-    bool a_done = false, b_done = false;
-    bool saw_a_cap_reset = false;
-    uint32_t max_a_consec_with_b = 0u;
-
-    Ds41PendingReq *cur = ra;
-    while (cur != NULL) {
-        /* Queue a short lookup right as A begins each of its next 7 turns after admitting B,
-         * so A reaches waiting_interruptions == 8 while B is paused in ready_queue! */
-        if (cur == ra && ra->decode_preempt_count >= 1u && lookups_injected < 7u) {
-            int fl = admit(170u + lookups_injected, 32u, 2u, 0.0f);
-            CHECK(fl >= 0, "admit lookup");
-            lookup_fds.push_back(fl);
-            lookups_injected++;
+        int fa = admit(161u, 256u, 672u, 0.7f);
+        Ds41PendingReq *ra = pick_next_request(&st);
+        int fb = -1;
+        bool b_admitted = false;
+        if (mode == 0 || mode == 1) {
+            fb = admit(162u, 256u, 640u, 0.0f);
+            b_admitted = true;
         }
-        const bool a_was_capped = (cur == ra && ra->waiting_interruptions >= kMaxDecodePreemptionsPerReq);
-        const size_t before_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_ids.size() : 0u;
-        const bool b_waiting = (!b_done && cur == ra && !st.ready_queue.empty());
+        std::vector<int> lookup_fds;
+        uint32_t arrivals_injected = b_admitted ? 1u : 0u; /* total arrivals (B + lookups) */
+        const uint32_t target_arrivals = 8u;
+        uint32_t lookups_done_before_a = 0u;
+        bool a_done = false, b_done = false, b_started = false;
+        bool saw_protected_quantum = false;
+        uint32_t a_since_b_wait = 0u;
+        uint32_t max_a_between_b = 0u;
+        uint32_t b_first_wait_a_toks = 0u;
+        uint32_t a_toks_while_8th_solo_waited = 0u;
+        bool late_7th_armed = false;
+        size_t late_target_gen = 0u;
 
-        Ds41RunResult res = run_or_resume_request(&st, cur);
+        /* For mode 1, inject the 7th lookup 52 tokens INTO A's turn (testing charge-current-turn!). */
+        g_w.on_mock_token = [&](const ds41_stream_parser *p, uint32_t pushed) {
+            if (late_7th_armed && ra->decode_em != NULL && p == &ra->decode_em->parser &&
+                pushed >= late_target_gen) {
+                late_7th_armed = false;
+                int fl = admit(170u + arrivals_injected, 32u, 2u, 0.0f);
+                if (fl >= 0) lookup_fds.push_back(fl);
+                arrivals_injected++;
+            }
+        };
 
-        const size_t after_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_ids.size() : 0u;
-        if (b_waiting) {
+        Ds41PendingReq *cur = ra;
+        while (cur != NULL) {
+            if (cur == ra && arrivals_injected < target_arrivals) {
+                const bool should_inject_at_start =
+                    (mode == 0 && ra->decode_preempt_count >= 1u) ||
+                    (mode == 1 && ra->decode_preempt_count >= 1u && arrivals_injected < 7u) ||
+                    (mode >= 2);
+                if (mode == 1 && arrivals_injected == 7u && !late_7th_armed && ra->decode_em != NULL) {
+                    late_target_gen = ra->decode_em->gen_count + 52u;
+                    late_7th_armed = true;
+                } else if (should_inject_at_start) {
+                    const uint32_t next_pos = arrivals_injected + 1u; /* 1-based arrival slot */
+                    const bool inject_b = (mode == 2 && next_pos == 7u) || (mode == 3 && next_pos == 8u);
+                    if (inject_b) {
+                        fb = admit(162u, 256u, 640u, 0.0f);
+                        CHECK(fb >= 0, "admit B in position");
+                        b_admitted = true;
+                        a_since_b_wait = 0u;
+                    } else {
+                        int fl = admit(170u + arrivals_injected, 32u, 2u, 0.0f);
+                        CHECK(fl >= 0, "admit lookup");
+                        lookup_fds.push_back(fl);
+                    }
+                    arrivals_injected++;
+                }
+            }
+
+            const bool a_at_7_before = (cur == ra && ra->waiting_interruptions + 1u == kMaxDecodePreemptionsPerReq);
+            const size_t before_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_count : 0u;
+
+            Ds41RunResult res = run_or_resume_request(&st, cur);
+            CHECK(res != DS41_RUN_QUARANTINED, "burst8 run did not quarantine");
+
+            const size_t after_gen = (cur->decode_em != NULL) ? cur->decode_em->gen_count : 0u;
             const uint32_t run_toks = (uint32_t)(after_gen - before_gen);
-            if (run_toks > max_a_consec_with_b) max_a_consec_with_b = run_toks;
+
+            if (cur == ra) {
+                if (b_admitted && !b_done) {
+                    a_since_b_wait += run_toks;
+                    if (a_since_b_wait > max_a_between_b) max_a_between_b = a_since_b_wait;
+                }
+                if (mode == 4 && arrivals_injected == 8u && res == DS41_RUN_FINISHED) {
+                    a_toks_while_8th_solo_waited = run_toks;
+                }
+                if (mode < 4 && a_at_7_before && res == DS41_RUN_PREEMPTED &&
+                    ra->waiting_interruptions == 0u && run_toks >= kDecodeRrSliceShortCtx) {
+                    saw_protected_quantum = true;
+                }
+            } else if (cur->max_gen == 640u) {
+                if (!b_started) {
+                    b_started = true;
+                    b_first_wait_a_toks = a_since_b_wait;
+                }
+                a_since_b_wait = 0u; /* B actually got a turn! */
+            }
+
+            if (res == DS41_RUN_FINISHED) {
+                if (cur == ra) a_done = true;
+                else if (cur->max_gen == 640u) b_done = true;
+                else if (cur->max_gen == 2u && !a_done) lookups_done_before_a++;
+                pending_req_destroy(cur);
+                finish_in_flight_decrement(&st);
+                update_slot_telemetry(&st, 0u, 0u);
+            }
+            cur = pick_next_request(&st);
         }
-        if (a_was_capped && res == DS41_RUN_PREEMPTED) {
-            saw_a_cap_reset = true;
+        g_w.on_mock_token = nullptr;
+
+        CHECK(arrivals_injected == target_arrivals, "all 8 arrivals injected");
+        CHECK(extract_content(read_all_and_close(fa)) == solo_a, "burst8 A bit-exact parity");
+        for (int fd : lookup_fds) {
+            CHECK(read_all_and_close(fd).find("200 OK") != std::string::npos, "lookup 200 OK");
         }
-        if (res == DS41_RUN_FINISHED) {
-            if (cur == ra) a_done = true;
-            else if (cur->max_gen == 640u) b_done = true;
-            else if (cur->max_gen == 2u && !a_done && !b_done) lookups_done_before_ab++;
-            pending_req_destroy(cur);
-            finish_in_flight_decrement(&st);
-            update_slot_telemetry(&st, 0u, 0u);
+        if (mode < 4) {
+            CHECK(b_started && b_done, "B ran and completed");
+            CHECK(extract_content(read_all_and_close(fb)) == solo_b, "burst8 B bit-exact parity");
+            CHECK(saw_protected_quantum, "protected 8th-interruption turn ran full >=64-tok quantum and reset");
+            CHECK(lookups_done_before_a == 7u, "all 7 lookups finished BEFORE A!");
+            CHECK(max_a_between_b <= kDecodeRrSliceShortCtx + 12u,
+                  "accumulated A tokens between B turns stayed <= 76 (no 56+64 double turn or 500-tok lockout!)");
+            if (mode == 3) {
+                CHECK(b_first_wait_a_toks <= kDecodeRrSliceShortCtx + 12u,
+                      "8th-position waiting writer B dispatched within <= 76 A tokens!");
+            }
+        } else {
+            /* Single-writer explicit control: first 7 lookups interrupt A, 8th waits for A to finish! */
+            CHECK(lookups_done_before_a == 7u, "solo A: 7 lookups interrupted A, 8th waited for A");
+            CHECK(a_toks_while_8th_solo_waited >= 400u, "solo A finished remaining reply uninterrupted on 8th lookup");
         }
-        cur = pick_next_request(&st);
+
+        server_state_cleanup_slots_and_queues(&st);
+        CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after burst8 mode");
     }
 
-    CHECK(lookups_injected == 7u, "all 7 lookups injected during A turns");
-    CHECK(saw_a_cap_reset, "capped A completed one protected RR turn and reopened yields while B waited");
-    CHECK(lookups_done_before_ab == 7u, "all 7 lookups (including 7th!) finished BEFORE A and B!");
-    CHECK(max_a_consec_with_b <= kDecodeRrSliceShortCtx + kDecodePreemptMinRemaining + 4u,
-          "A never locked out B for > ~80 tok even on 8th interruption");
-    CHECK(extract_content(read_all_and_close(fa)) == solo_a, "burst8 A bit-exact parity");
-    CHECK(extract_content(read_all_and_close(fb)) == solo_b, "burst8 B bit-exact parity");
-    for (int fd : lookup_fds) {
-        CHECK(read_all_and_close(fd).find("200 OK") != std::string::npos, "lookup 200 OK");
-    }
-
-    server_state_cleanup_slots_and_queues(&st);
-    CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after burst8 test");
     (void)rmdir(park_dir);
     return 0;
 }
@@ -3203,7 +3372,8 @@ int main(void)
     if (run_long_rr_beyond_8_yields_test() != 0) return 1;
     if (run_resumed_retry_ckpt_clone_test() != 0) return 1;
     if (run_sample_logits_oom_test() != 0) return 1;
+    if (run_emitter_gen_count_oom_test() != 0) return 1;
     if (run_eighth_interruption_multi_writer_test() != 0) return 1;
-    printf("test_ds41_server: ALL PASS (19 suites: queue+429, prefill+decode preemption+RR>8+burst8+disk, restore & cancel reset fault isolation, alloc & sample_logits OOM fallback, duplicate+resumed live-yield ckpt clone, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap ckpt, target reservation, disk-fail RAM cap)\n");
+    printf("test_ds41_server: ALL PASS (20 suites: queue+429, prefill+decode preemption+RR>8+burst8-orders+disk, restore & cancel reset fault isolation, alloc+sample_logits+emitter OOM fallback, duplicate+resumed live-yield ckpt clone, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap ckpt, target reservation, disk-fail RAM cap)\n");
     return 0;
 }
