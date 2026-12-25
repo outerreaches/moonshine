@@ -907,6 +907,19 @@ static void drain_outstanding_ring_io(ds41_worker *w)
     }
 }
 
+static inline void record_io_bytes(ds41_worker     *w,
+                                   ds41_step_stats *stats,
+                                   uint32_t         layer,
+                                   uint64_t         bytes,
+                                   bool             is_rlens_pf)
+{
+    if (stats) stats->io_bytes_read += bytes;
+    if (w && layer < DS41_LAYER_COUNT) {
+        w->layer_stats.io_bytes[layer] += bytes;
+        if (is_rlens_pf) w->layer_stats.rlens_io_bytes[layer] += bytes;
+    }
+}
+
 static bool poll_pf_ring(ds41_worker *w, char *error, size_t error_size, ds41_step_stats *stats = nullptr)
 {
     if (!w->ring || w->n_staging_alloc <= kStagingSlots) return true;
@@ -921,8 +934,8 @@ static bool poll_pf_ring(ds41_worker *w, char *error, size_t error_size, ds41_st
                 const uint32_t exp = mzg2_part_expected_bytes(w->pf[p].span, part);
                 if (cqe[ci].result < 0 || static_cast<uint32_t>(cqe[ci].result) != exp) {
                     w->pf[p].io_failed = true;
-                } else if (stats) {
-                    stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
+                } else {
+                    record_io_bytes(w, stats, w->pf[p].layer, static_cast<uint64_t>(cqe[ci].result), true);
                 }
                 if (--w->pf[p].rem_parts == 0u) {
                     w->pf[p].in_flight = false;
@@ -1326,8 +1339,8 @@ static bool run_moe_decode_layer(ds41_worker     *w,
                             const uint32_t exp = mzg2_part_expected_bytes(w->pf[p].span, part);
                             if (cqe[ci].result < 0 || static_cast<uint32_t>(cqe[ci].result) != exp) {
                                 w->pf[p].io_failed = true;
-                            } else if (stats) {
-                                stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
+                            } else {
+                                record_io_bytes(w, stats, w->pf[p].layer, static_cast<uint64_t>(cqe[ci].result), true);
                             }
                             if (--w->pf[p].rem_parts == 0u) {
                                 w->pf[p].in_flight = false;
@@ -1380,7 +1393,7 @@ static bool run_moe_decode_layer(ds41_worker     *w,
                                     layer, mj.expert_id, part, cqe[ci].result, exp);
                             return false;
                         }
-                        if (stats) stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
+                        record_io_bytes(w, stats, layer, static_cast<uint64_t>(cqe[ci].result), false);
                         if (--rem_parts[m] == 0u) {
                             if (!launch_decode_miss_compute(m, st_for_m[m])) {
                                 drain_outstanding_ring_io(w);
@@ -1661,7 +1674,7 @@ static bool run_moe_prefill_layer(ds41_worker     *w,
                                 layer, mj.expert_id, part, cqe[ci].result, exp);
                         return false;
                     }
-                    if (stats) stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
+                    record_io_bytes(w, stats, layer, static_cast<uint64_t>(cqe[ci].result), false);
                     if (--inflight[st].rem_parts == 0u) {
                         ready_slots.push_back(st);
                     }
@@ -2058,8 +2071,8 @@ static bool run_moe_verify_layer(ds41_worker     *w,
                             const uint32_t exp = mzg2_part_expected_bytes(w->pf[p].span, part);
                             if (cqe[ci].result < 0 || static_cast<uint32_t>(cqe[ci].result) != exp) {
                                 w->pf[p].io_failed = true;
-                            } else if (stats) {
-                                stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
+                            } else {
+                                record_io_bytes(w, stats, w->pf[p].layer, static_cast<uint64_t>(cqe[ci].result), true);
                             }
                             if (--w->pf[p].rem_parts == 0u) {
                                 w->pf[p].in_flight = false;
@@ -2099,7 +2112,7 @@ static bool run_moe_verify_layer(ds41_worker     *w,
                                     layer, mj.expert_id, part, cqe[ci].result, exp);
                             return false;
                         }
-                        if (stats) stats->io_bytes_read += static_cast<uint64_t>(cqe[ci].result);
+                        record_io_bytes(w, stats, layer, static_cast<uint64_t>(cqe[ci].result), false);
                         if (--inflight[st].rem_parts == 0u) {
                             ready_batch.push_back({ st, inflight[st].miss_i });
                             inflight[st].active = false;
@@ -2681,7 +2694,6 @@ static bool step_chunk_internal(ds41_worker               *w,
         const uint32_t lh_before = st_use->cache_hits;
         const uint32_t lm_before = st_use->cache_misses;
         const uint32_t lu_before = st_use->unique_experts;
-        const uint64_t lb_before = st_use->io_bytes_read;
         const bool moe_ok = (T == 1u)
             ? run_moe_decode_layer(w, l, st_use, error, error_size)
             : (exact_verify
@@ -2694,7 +2706,6 @@ static bool step_chunk_internal(ds41_worker               *w,
         w->layer_stats.hits[l] += (st_use->cache_hits - lh_before);
         w->layer_stats.misses[l] += (st_use->cache_misses - lm_before);
         w->layer_stats.unique_experts[l] += (st_use->unique_experts - lu_before);
-        w->layer_stats.io_bytes[l] += (st_use->io_bytes_read - lb_before);
         w->layer_stats.layer_visits[l]++;
 
         /* After layer l's demand misses are done, submit cross-layer (L+1) R-Lens prefetches so NVMe
@@ -3510,7 +3521,8 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
             break;
         }
     }
-    const uint32_t eff_tail_cap = (w->tail_chunk_cap > 0u) ? w->tail_chunk_cap : w->chunk_cap;
+    /* Keep original chunk_cap on mixed image prompts until vision tiling parity is separately qualified. */
+    const uint32_t eff_tail_cap = (!any_image_span && w->tail_chunk_cap > 0u) ? w->tail_chunk_cap : w->chunk_cap;
     const bool allow_yoco = w->enable_yoco_tail_skip &&
         ((start_pos == 0u) || (w->enable_yoco_append_skip && !any_image_span));
     const size_t skip_end = allow_yoco

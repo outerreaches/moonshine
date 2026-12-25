@@ -799,12 +799,7 @@ extern "C" void nc5f_vision_output_free(nc5f_vision_output *out)
 }
 
 /* Exact OpenCV bicubic resize + CLIP normalization matching mtmd-image.cpp. */
-static void pixtral_preprocess_rgb(const uint8_t     *rgb,
-                                   int                src_w,
-                                   int                src_h,
-                                   int               *out_w,
-                                   int               *out_h,
-                                   std::vector<float> &out_patches)
+static void pixtral_compute_dims(int src_w, int src_h, int *out_w, int *out_h)
 {
     const int longest = std::min<int>(static_cast<int>(kVisLongEdge), std::max(src_w, src_h));
     const float scale = std::min(static_cast<float>(longest) / static_cast<float>(src_w),
@@ -813,8 +808,19 @@ static void pixtral_preprocess_rgb(const uint8_t     *rgb,
         return std::max<int>(static_cast<int>(kVisAlign),
                              static_cast<int>(std::ceil(x / static_cast<float>(kVisAlign))) * static_cast<int>(kVisAlign));
     };
-    const int dst_w = ceil_align(static_cast<float>(src_w) * scale);
-    const int dst_h = ceil_align(static_cast<float>(src_h) * scale);
+    *out_w = ceil_align(static_cast<float>(src_w) * scale);
+    *out_h = ceil_align(static_cast<float>(src_h) * scale);
+}
+
+static void pixtral_preprocess_rgb(const uint8_t     *rgb,
+                                   int                src_w,
+                                   int                src_h,
+                                   int               *out_w,
+                                   int               *out_h,
+                                   std::vector<float> &out_patches)
+{
+    int dst_w = 0, dst_h = 0;
+    pixtral_compute_dims(src_w, src_h, &dst_w, &dst_h);
     *out_w = dst_w;
     *out_h = dst_h;
 
@@ -1215,6 +1221,31 @@ extern "C" bool nc5f_vision_encode_rgb(nc5f_vision        *v,
     out->preproc_ms = elapsed_ms(t0, t1);
     out->encode_ms  = elapsed_ms(t1, t2);
     return true;
+}
+
+extern "C" bool nc5f_vision_measure_memory(const nc5f_vision *v,
+                                           const uint8_t     *img_bytes,
+                                           size_t             img_len,
+                                           uint32_t          *out_n_tokens,
+                                           char              *error,
+                                           size_t             error_size)
+{
+    (void)v;
+    if (!img_bytes || img_len == 0u || !out_n_tokens) {
+        set_err(error, error_size, "invalid nc5f_vision_measure_memory args");
+        return false;
+    }
+    int w = 0, h = 0;
+    if (!wuffs_image_info_from_memory(img_bytes, img_len, &w, &h) || w <= 0 || h <= 0) {
+        set_err(error, error_size, "failed reading image header (supported: JPEG/PNG/GIF/BMP/TGA)");
+        return false;
+    }
+    int dst_w = 0, dst_h = 0;
+    pixtral_compute_dims(w, h, &dst_w, &dst_h);
+    const uint32_t p_x = static_cast<uint32_t>(dst_w) / (kVisPatch * kVisMerge);
+    const uint32_t p_y = static_cast<uint32_t>(dst_h) / (kVisPatch * kVisMerge);
+    *out_n_tokens = p_x * p_y + (p_y > 0u ? (p_y - 1u) : 0u);
+    return (*out_n_tokens > 0u);
 }
 
 extern "C" bool nc5f_vision_encode_memory(nc5f_vision        *v,

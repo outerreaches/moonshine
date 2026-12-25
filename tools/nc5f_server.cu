@@ -1288,21 +1288,63 @@ bool prepare_request_on_intake(ServerState *st, int fd, const HttpRequest *hreq,
 
     const uint32_t max_ctx = nc5f_worker_max_context(st->worker);
 
-    /* 2. For text-only requests, render prompt on intake so exact length is known for preemption. */
-    uint32_t est_prompt_len = 2048u;
-    if (r->raw_images.empty()) {
+    /* 2. Render exact prompt tokens on intake (using header-only CPU dimension measurement for
+     * multimodal requests: zero GPU/ViT work at intake or while deferred!) so exact prompt_len,
+     * vision_spans, max_context validation, and incremental CoW admission estimates work on both
+     * tiny pools (< 8 pages) and busy pools with active image prefixes. */
+    uint32_t est_prompt_len = (max_ctx > 1u && max_ctx < 2048u) ? (max_ctx - 1u) : 2048u;
+    {
         nc5f_chat_options copts;
         memset(&copts, 0, sizeof copts);
         copts.tools_json = (r->req.tool_choice == ERGO_TOOL_CHOICE_NONE) ? NULL : r->req.tools_json;
         copts.reasoning_effort = r->effort.c_str();
         copts.json_schema = r->json_schema.empty() ? NULL : r->json_schema.c_str();
 
+        std::vector<const uint16_t *> vis_ptrs;
+        std::vector<uint32_t> vis_tok_counts;
+        std::vector<uint32_t> img_starts;
+        if (!r->raw_images.empty()) {
+            const size_t n_img = r->raw_images.size();
+            vis_ptrs.assign(n_img, NULL);
+            vis_tok_counts.assign(n_img, 0u);
+            img_starts.assign(n_img, UINT32_MAX);
+            for (size_t i = 0u; i < n_img; ++i) {
+                if (!nc5f_vision_measure_memory(st->vision, r->raw_images[i].data(), r->raw_images[i].size(),
+                                                &vis_tok_counts[i], err, sizeof err)) {
+                    r->fd = -1;
+                    delete r;
+                    send_http_error(fd, 400, "Bad Request", "invalid_request_error", "vision_decode_error", err);
+                    return false;
+                }
+            }
+            r->vis_outs.resize(n_img);
+            r->img_encoded.assign(n_img, 0u);
+            copts.image_marker_prefix = r->img_marker_prefix.c_str();
+            copts.image_embds = vis_ptrs.data();
+            copts.image_token_counts = vis_tok_counts.data();
+            copts.image_count = n_img;
+            copts.out_image_start_positions = img_starts.data();
+        }
+
         if (!nc5f_chat_render_mm(st->tok, r->req.messages, r->req.message_count, &copts,
-                                 &r->prompt, NULL, err, sizeof err)) {
+                                 &r->prompt, r->raw_images.empty() ? NULL : &r->embd_overrides,
+                                 err, sizeof err)) {
             r->fd = -1;
             delete r;
             send_http_error(fd, 400, "Bad Request", "invalid_request_error", "template_error", err);
             return false;
+        }
+        for (size_t i = 0u; i < r->raw_images.size(); ++i) {
+            if (img_starts[i] == UINT32_MAX ||
+                (size_t)img_starts[i] + (size_t)vis_tok_counts[i] > r->prompt.count) {
+                r->fd = -1;
+                delete r;
+                send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                                "template_error", "image marker position unresolved");
+                return false;
+            }
+            r->vision_spans[i].start_pos = img_starts[i];
+            r->vision_spans[i].n_tokens = vis_tok_counts[i];
         }
         if (r->prompt.count == 0u || r->prompt.count >= max_ctx) {
             r->fd = -1;
@@ -1352,8 +1394,8 @@ bool prepare_request_on_intake(ServerState *st, int fd, const HttpRequest *hreq,
         return false;
     }
 
-    /* For text-only SSE requests, send SSE headers while holding only the capacity reservation. */
-    if (r->raw_images.empty() && r->req.stream) {
+    /* For rendered SSE requests, send SSE headers while holding only the capacity reservation. */
+    if (r->prompt_rendered && r->req.stream) {
         if (!start_sse_stream_if_needed(st, r)) {
             pthread_mutex_lock(&st->mu);
             nc5f_scheduler_unreserve(&st->sched);
@@ -1803,6 +1845,7 @@ void *inference_worker_thread(void *arg)
                             r->vis_outs[i].embd_bf16 + (size_t)j * (size_t)NC5F_HIDDEN_SIZE;
                     }
                 }
+                vision_meta_record(st, sp.sha256, r->vis_outs[i].n_tokens);
                 r->img_encoded[i] = 1u;
                 r->imgs_encoded_count++;
                 r->vis_ms += r->vis_outs[i].preproc_ms + r->vis_outs[i].encode_ms;
@@ -1957,7 +2000,7 @@ void *inference_worker_thread(void *arg)
             const bool step_ok = nc5f_worker_step_multislot(
                 st->worker, slot_ids, token_ids, B, next_ids, next_logits, NULL, &mst, err, sizeof err);
             if (!step_ok) {
-                if (strstr(err, "KV page pool exhausted") != NULL) {
+                if (nc5f_worker_last_error_kv_exhausted(st->worker)) {
                     /* End the newest batch member cleanly to free pages so the rest continue. */
                     ActiveRequest *vic = breqs[B - 1u];
                     vic->em.finish_reason = "length";
@@ -2022,57 +2065,38 @@ void *inference_worker_thread(void *arg)
             }
 
             bool step_ok = true;
+            uint32_t k = 0u;
             if (r->use_mtp) {
-                uint32_t k = st->cfg.mtp_k;
+                k = st->cfg.mtp_k;
                 const uint32_t rem_gen = r->max_gen - (uint32_t)r->em.gen_ids.size();
                 const uint32_t rem_ctx = max_ctx - cur_pos - 1u;
                 if (rem_ctx > 0u && k > rem_ctx - 1u) k = rem_ctx - 1u;
                 if (rem_gen > 0u && k > rem_gen - 1u) k = rem_gen - 1u;
 
-                /* Step down draft length K -> K-1 -> 0 ONLY on explicit pre-execution KV
-                 * capacity exhaustion (before seq_pos advances), preserving sampler state.
-                 * Never retry GPU failures or any step that has already advanced state. */
-                const nc5f_sample_params saved_sparams = r->sparams;
-                for (;;) {
-                    err[0] = '\0';
-                    if (k > 0u) {
-                        nc5f_spec_stats sp{};
-                        step_ok = nc5f_worker_speculate_sample_step(st->worker, r->last_tok, k,
-                                                                    &r->sparams, &sp, err, sizeof err);
-                        if (step_ok) {
-                            r->mtp_drafted += sp.k_drafted;
-                            r->mtp_accepted += sp.accepted_drafts;
-                            r->dec_hits += sp.cache_hits;
-                            r->dec_misses += sp.cache_misses;
-                            for (uint32_t j = 0u; j < sp.emitted_tokens && !r->em.stopped && r->em.gen_ids.size() < r->max_gen; ++j) {
-                                r->em.push_token(sp.emitted_ids[j]);
-                                r->last_tok = sp.emitted_ids[j];
-                            }
-                            break;
-                        }
-                        if (strstr(err, "KV page pool exhausted") != NULL &&
-                            nc5f_worker_seq_pos(st->worker) == cur_pos) {
-                            r->sparams = saved_sparams;
-                            k--;
-                            continue;
-                        }
-                        break;
-                    } else {
-                        nc5f_step_stats ss{};
-                        step_ok = nc5f_worker_step_token(st->worker, r->last_tok, true, NULL, &ss, err, sizeof err);
-                        if (step_ok) {
-                            r->dec_hits += ss.cache_hits;
-                            r->dec_misses += ss.cache_misses;
-                            uint32_t next_id = ss.next_token_id;
-                            if (!r->greedy) {
-                                step_ok = nc5f_worker_sample_last_logits(st->worker, &r->sparams, &next_id, err, sizeof err);
-                            }
-                            if (step_ok) {
-                                r->em.push_token(next_id);
-                                r->last_tok = next_id;
-                            }
-                        }
-                        break;
+                /* Pre-execution typed capacity step-down (K -> K-1 -> 0) via read-only refsim
+                 * preflight: never touches sampler rng_state or retries GPU/IO faults. */
+                while (k > 0u && !nc5f_worker_slot_can_grow_tokens(st->worker, r->slot_id, k + 1u)) {
+                    k--;
+                }
+            }
+            if (k == 0u && !nc5f_worker_slot_can_grow_tokens(st->worker, r->slot_id, 1u)) {
+                r->em.finish_reason = "length";
+                finish_and_delete_request(st, live_reqs, r, false, false, NULL, NULL);
+                continue;
+            }
+
+            if (k > 0u) {
+                nc5f_spec_stats sp{};
+                step_ok = nc5f_worker_speculate_sample_step(st->worker, r->last_tok, k,
+                                                            &r->sparams, &sp, err, sizeof err);
+                if (step_ok) {
+                    r->mtp_drafted += sp.k_drafted;
+                    r->mtp_accepted += sp.accepted_drafts;
+                    r->dec_hits += sp.cache_hits;
+                    r->dec_misses += sp.cache_misses;
+                    for (uint32_t j = 0u; j < sp.emitted_tokens && !r->em.stopped && r->em.gen_ids.size() < r->max_gen; ++j) {
+                        r->em.push_token(sp.emitted_ids[j]);
+                        r->last_tok = sp.emitted_ids[j];
                     }
                 }
             } else {
@@ -2094,7 +2118,7 @@ void *inference_worker_thread(void *arg)
 
             if (!step_ok) {
                 /* If KV page pool was exhausted by active slots, end cleanly with finish_reason="length". */
-                if (strstr(err, "KV page pool exhausted") != NULL) {
+                if (nc5f_worker_last_error_kv_exhausted(st->worker)) {
                     r->em.finish_reason = "length";
                     finish_and_delete_request(st, live_reqs, r, false, false, NULL, NULL);
                     continue;

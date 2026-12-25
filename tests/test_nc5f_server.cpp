@@ -35,6 +35,8 @@ struct MockWorkerState {
     size_t   scripted_pos = 0u;
     /* Multimodal vision prefix reuse mock state */
     bool     vision_mock_enabled = false;
+    uint32_t vision_measure_calls = 0u;
+    uint32_t vision_measure_tokens = 0u; /* 0 -> default 4 */
     uint32_t vision_encode_calls = 0u;
     uint32_t register_spans_calls = 0u;
     std::vector<uint32_t> parked_tokens;
@@ -46,6 +48,8 @@ struct MockWorkerState {
     bool     pool_mock_enabled = false;
     bool     mtp_mock_enabled = false;
     bool     fail_gpu_on_speculate = false;
+    bool     last_err_kv_exhausted = false;
+    uint32_t preflight_rejects = 0u;
     nc5f_kv_pool pool{};
     int32_t  bt[8][64]{};
     uint32_t held[8]{};
@@ -55,14 +59,16 @@ struct MockWorkerState {
     uint32_t spec_calls_by_k[5]{};
     uint32_t step_token_calls = 0u;
     uint64_t last_sample_rng_in = 0u;
-    uint64_t rng_at_first_exhaustion = 0u;
-    bool     saw_exhaustion = false;
+    uint64_t last_spec_rng_out = 0u;
     bool     check_rng_preserved = false;
     bool     rng_preserved_ok = true;
     /* Active-prefix CoW fork mock state */
     bool     fork_mock_enabled = false;
     uint32_t fork_prefix_len = 0u;
     uint32_t fork_admitted_count = 0u;
+    bool     active_slot0_has_img = false;
+    uint8_t  active_slot0_img_sha256[32]{};
+    bool     changed_img_saw_defer = false;
 };
 
 static MockWorkerState g_mock;
@@ -138,11 +144,13 @@ bool nc5f_chat_render_mm(const nc5f_tokenizer *, const ergo_chat_message *msgs, 
                          const uint16_t ***out_ovrs, char *, size_t)
 {
     const size_t n_imgs = (opts && opts->image_count > 0u) ? opts->image_count : 0u;
-    const size_t text_tail = (g_mock.pool_mock_enabled && g_mock.render_idx < 8u && g_mock.render_lens[g_mock.render_idx] > 2u)
-        ? (size_t)(g_mock.render_lens[g_mock.render_idx++] - 2u)
-        : (4u + msg_cnt * 2u);
-    size_t total = 2u + text_tail;
-    for (size_t i = 0u; i < n_imgs; ++i) total += opts->image_token_counts[i] + 1u;
+    size_t img_total = 0u;
+    for (size_t i = 0u; i < n_imgs; ++i) img_total += opts->image_token_counts[i] + 1u;
+    size_t text_tail = 4u + msg_cnt * 2u;
+    if (g_mock.pool_mock_enabled && g_mock.render_idx < 8u && g_mock.render_lens[g_mock.render_idx] > 2u + img_total) {
+        text_tail = (size_t)g_mock.render_lens[g_mock.render_idx++] - 2u - img_total;
+    }
+    const size_t total = 2u + img_total + text_tail;
     out->ids = (uint32_t *)malloc(total * sizeof(uint32_t));
     if (!out->ids) return false;
     const uint16_t **ovrs = out_ovrs ? (const uint16_t **)calloc(total, sizeof(const uint16_t *)) : NULL;
@@ -185,13 +193,21 @@ bool nc5f_response_parse(const nc5f_tokenizer *, const uint32_t *, size_t,
 bool nc5f_vision_create_ex(nc5f_vision **, const char *, bool, char *, size_t) { return false; }
 void nc5f_vision_destroy(nc5f_vision *) {}
 bool nc5f_vision_is_streamed(const nc5f_vision *) { return false; }
+bool nc5f_vision_measure_memory(const nc5f_vision *, const uint8_t *data, size_t size,
+                                uint32_t *out_n_tokens, char *, size_t)
+{
+    if (!g_mock.vision_mock_enabled || !out_n_tokens || !data || size == 0u) return false;
+    g_mock.vision_measure_calls++;
+    *out_n_tokens = (g_mock.vision_measure_tokens > 0u) ? g_mock.vision_measure_tokens : 4u;
+    return true;
+}
 bool nc5f_vision_encode_memory(nc5f_vision *, const uint8_t *data, size_t size,
                                nc5f_vision_output *out, char *, size_t)
 {
     if (!g_mock.vision_mock_enabled || !out || !data || size == 0u) return false;
     memset(out, 0, sizeof *out);
     g_mock.vision_encode_calls++;
-    out->n_tokens = 4u;
+    out->n_tokens = (g_mock.vision_measure_tokens > 0u) ? g_mock.vision_measure_tokens : 4u;
     out->embd_bf16 = (uint16_t *)calloc((size_t)out->n_tokens * (size_t)NC5F_HIDDEN_SIZE, sizeof(uint16_t));
     if (!out->embd_bf16) return false;
     out->embd_bf16[0] = (uint16_t)data[0];
@@ -241,9 +257,23 @@ void nc5f_worker_get_reclaimable(const nc5f_worker *, uint32_t *out_slots, uint3
     if (out_pages) *out_pages = 64u;
 }
 
+static bool mock_fork_matches(const uint32_t *prompt_ids, size_t n_prompt,
+                              const nc5f_vision_span *spans, size_t n_spans)
+{
+    if (!g_mock.fork_mock_enabled || !g_mock.slot_active[0] ||
+        g_mock.fork_prefix_len == 0u || n_prompt <= g_mock.fork_prefix_len || !prompt_ids) {
+        return false;
+    }
+    if (g_mock.active_slot0_has_img) {
+        return (n_spans > 0u && spans != NULL &&
+                memcmp(spans[0].sha256, g_mock.active_slot0_img_sha256, 32u) == 0);
+    }
+    return prompt_ids[2] == 2010u;
+}
+
 nc5f_select_status nc5f_worker_estimate_admission_mm(const nc5f_worker *,
                                                      const uint32_t *prompt_ids, size_t n_prompt,
-                                                     const nc5f_vision_span *, size_t,
+                                                     const nc5f_vision_span *spans, size_t n_spans,
                                                      bool allow_prefix_reuse,
                                                      uint32_t *out_est_pages,
                                                      uint32_t *out_est_reused_len)
@@ -252,9 +282,7 @@ nc5f_select_status nc5f_worker_estimate_admission_mm(const nc5f_worker *,
     if (out_est_pages) *out_est_pages = full_p;
     if (out_est_reused_len) *out_est_reused_len = 0u;
     if (!g_mock.pool_mock_enabled) return NC5F_SELECT_OK;
-    if (g_mock.fork_mock_enabled && allow_prefix_reuse && g_mock.slot_active[0] &&
-        g_mock.fork_prefix_len > 0u && n_prompt > g_mock.fork_prefix_len &&
-        prompt_ids && prompt_ids[2] == 2010u) {
+    if (allow_prefix_reuse && mock_fork_matches(prompt_ids, n_prompt, spans, n_spans)) {
         const uint32_t shared_full = g_mock.fork_prefix_len >> NC5F_KV_PAGE_SHIFT;
         const uint32_t net = (full_p > shared_full) ? (full_p - shared_full) : 0u;
         if (net <= g_mock.pool.free_count) {
@@ -264,7 +292,33 @@ nc5f_select_status nc5f_worker_estimate_admission_mm(const nc5f_worker *,
         }
         return NC5F_SELECT_DEFER_PAGES;
     }
-    return (full_p <= g_mock.pool.free_count) ? NC5F_SELECT_OK : NC5F_SELECT_DEFER_PAGES;
+    if (full_p <= g_mock.pool.free_count) return NC5F_SELECT_OK;
+    if (g_mock.active_slot0_has_img && n_spans > 0u && spans != NULL &&
+        memcmp(spans[0].sha256, g_mock.active_slot0_img_sha256, 32u) != 0) {
+        g_mock.changed_img_saw_defer = true;
+    }
+    return NC5F_SELECT_DEFER_PAGES;
+}
+
+bool nc5f_worker_slot_can_grow_tokens(const nc5f_worker *, uint32_t sid, uint32_t extra_tokens)
+{
+    if (!g_mock.pool_mock_enabled) return true;
+    if (sid >= 8u || extra_tokens == 0u) return false;
+    const uint32_t pos = g_mock.slot_seq_pos[sid];
+    if (pos + extra_tokens > g_mock.max_context) {
+        g_mock.preflight_rejects++;
+        return false;
+    }
+    const uint32_t need = nc5f_kv_pages_for_tokens(pos + extra_tokens);
+    const uint32_t delta = (need > g_mock.held[sid]) ? (need - g_mock.held[sid]) : 0u;
+    if (delta <= g_mock.pool.free_count) return true;
+    g_mock.preflight_rejects++;
+    return false;
+}
+
+bool nc5f_worker_last_error_kv_exhausted(const nc5f_worker *)
+{
+    return g_mock.last_err_kv_exhausted;
 }
 
 bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker *, const uint32_t *prompt_ids, size_t n_prompt,
@@ -304,9 +358,7 @@ bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker *, const uint32_t *promp
         const uint32_t full_p = nc5f_kv_pages_for_tokens((uint32_t)n_prompt);
         uint32_t sid = g_mock.next_slot++ % 8u;
         uint32_t reused = 0u;
-        if (g_mock.fork_mock_enabled && allow_prefix_reuse && g_mock.slot_active[0] &&
-            g_mock.fork_prefix_len > 0u && n_prompt > g_mock.fork_prefix_len &&
-            prompt_ids && prompt_ids[2] == 2010u) {
+        if (allow_prefix_reuse && mock_fork_matches(prompt_ids, n_prompt, spans, n_spans)) {
             const uint32_t shared_full = g_mock.fork_prefix_len >> NC5F_KV_PAGE_SHIFT;
             if (!nc5f_kv_pool_fork_cow(&g_mock.pool, g_mock.bt[sid], 64u, &g_mock.held[sid],
                                        g_mock.bt[0], shared_full) ||
@@ -321,6 +373,10 @@ bool nc5f_worker_acquire_slot_for_prompt_mm(nc5f_worker *, const uint32_t *promp
             if (!nc5f_kv_pool_ensure_pages(&g_mock.pool, g_mock.bt[sid], 64u, &g_mock.held[sid], full_p)) {
                 *out_status = NC5F_SELECT_DEFER_PAGES;
                 return true;
+            }
+            if (sid == 0u && n_spans > 0u && spans != NULL) {
+                memcpy(g_mock.active_slot0_img_sha256, spans[0].sha256, 32u);
+                g_mock.active_slot0_has_img = true;
             }
         }
         g_mock.slot_active[sid] = true;
@@ -370,6 +426,7 @@ bool nc5f_worker_release_slot(nc5f_worker *, uint32_t sid, bool keep_parked, cha
     else g_mock.release_keep_parked_false++;
     if (g_mock.pool_mock_enabled && sid < 8u) {
         g_mock.slot_active[sid] = false;
+        if (sid == 0u) g_mock.active_slot0_has_img = false;
         nc5f_kv_pool_release_all(&g_mock.pool, g_mock.bt[sid], &g_mock.held[sid]);
         g_mock.slot_seq_pos[sid] = 0u;
         return true;
@@ -412,8 +469,8 @@ bool nc5f_worker_sample_last_logits(nc5f_worker *, nc5f_sample_params *p, uint32
     if (g_mock.pool_mock_enabled) {
         if (p) {
             g_mock.last_sample_rng_in = p->rng_state;
-            if (g_mock.check_rng_preserved && g_mock.saw_exhaustion &&
-                g_mock.step_token_calls == 1u && p->rng_state != g_mock.rng_at_first_exhaustion) {
+            if (g_mock.check_rng_preserved && g_mock.step_token_calls == 1u &&
+                g_mock.last_spec_rng_out != 0u && p->rng_state != g_mock.last_spec_rng_out) {
                 g_mock.rng_preserved_ok = false;
             }
             p->rng_state ^= 0x9e3779b97f4a7c15ULL;
@@ -433,12 +490,14 @@ bool nc5f_worker_sample_logits_row(nc5f_worker *, uint32_t, nc5f_sample_params *
 bool nc5f_worker_step_token(nc5f_worker *, uint32_t, bool, float *, nc5f_step_stats *st,
                             char *error, size_t error_size)
 {
+    g_mock.last_err_kv_exhausted = false;
     g_mock.step_token_calls++;
     if (g_mock.pool_mock_enabled) {
         const uint32_t sid = g_mock.active_slot % 8u;
         const uint32_t next_pos = g_mock.slot_seq_pos[sid] + 1u;
         if (!nc5f_kv_pool_ensure_pages(&g_mock.pool, g_mock.bt[sid], 64u, &g_mock.held[sid],
                                        nc5f_kv_pages_for_tokens(next_pos))) {
+            g_mock.last_err_kv_exhausted = true;
             snprintf(error, error_size, "KV page pool exhausted (need 1 new + 0 cow, free=%u/64)",
                      g_mock.pool.free_count);
             return false;
@@ -462,6 +521,7 @@ bool nc5f_worker_step_multislot(nc5f_worker *, const uint32_t *sids, const uint3
                                 uint32_t *out_next_ids, float *out_next_logits, float *,
                                 nc5f_step_stats *st, char *error, size_t error_size)
 {
+    g_mock.last_err_kv_exhausted = false;
     if (st) memset(st, 0, sizeof *st);
     if (g_mock.pool_mock_enabled) {
         for (uint32_t b = 0u; b < B; ++b) {
@@ -469,6 +529,7 @@ bool nc5f_worker_step_multislot(nc5f_worker *, const uint32_t *sids, const uint3
             const uint32_t next_pos = g_mock.slot_seq_pos[sid] + 1u;
             if (!nc5f_kv_pool_ensure_pages(&g_mock.pool, g_mock.bt[sid], 64u, &g_mock.held[sid],
                                            nc5f_kv_pages_for_tokens(next_pos))) {
+                g_mock.last_err_kv_exhausted = true;
                 snprintf(error, error_size, "KV page pool exhausted (multislot, free=%u/64)",
                          g_mock.pool.free_count);
                 return false;
@@ -486,6 +547,7 @@ bool nc5f_worker_step_multislot(nc5f_worker *, const uint32_t *sids, const uint3
 bool nc5f_worker_speculate_sample_step(nc5f_worker *, uint32_t, uint32_t K, nc5f_sample_params *p,
                                        nc5f_spec_stats *sp, char *error, size_t error_size)
 {
+    g_mock.last_err_kv_exhausted = false;
     if (K < 5u) g_mock.spec_calls_by_k[K]++;
     if (g_mock.fail_gpu_on_speculate) {
         snprintf(error, error_size, "HIP kernel launch failed during MTP verify");
@@ -496,15 +558,15 @@ bool nc5f_worker_speculate_sample_step(nc5f_worker *, uint32_t, uint32_t K, nc5f
         const uint32_t pos = g_mock.slot_seq_pos[sid];
         if (!nc5f_kv_pool_ensure_pages(&g_mock.pool, g_mock.bt[sid], 64u, &g_mock.held[sid],
                                        nc5f_kv_pages_for_tokens(pos + K + 1u))) {
-            if (!g_mock.saw_exhaustion && p) {
-                g_mock.saw_exhaustion = true;
-                g_mock.rng_at_first_exhaustion = p->rng_state;
-            }
+            g_mock.last_err_kv_exhausted = true;
             snprintf(error, error_size, "KV page pool exhausted (need 1 new + 0 cow, free=%u/64)",
                      g_mock.pool.free_count);
             return false;
         }
-        if (p && p->temperature > 1e-6f) p->rng_state ^= 0x517cc1b727220a95ULL;
+        if (p && p->temperature > 1e-6f) {
+            p->rng_state ^= 0x517cc1b727220a95ULL;
+            g_mock.last_spec_rng_out = p->rng_state;
+        }
         if (sp) {
             memset(sp, 0, sizeof *sp);
             sp->k_drafted = K;
@@ -1175,8 +1237,8 @@ static int run_mtp_pressure_case(uint32_t first_prompt, uint32_t peer_prompt,
         CHECK(resp0.find("\"finish_reason\":\"length\"") != std::string::npos, "finish_reason=length");
     }
     if (check_rng_at_single_step) {
-        CHECK(g_mock.saw_exhaustion && g_mock.step_token_calls >= 1u && g_mock.rng_preserved_ok,
-              "rng_state strictly preserved across K=2->1->0 capacity step-down");
+        CHECK(g_mock.preflight_rejects >= 2u && g_mock.step_token_calls >= 1u && g_mock.rng_preserved_ok,
+              "typed preflight stepped K=2->1->0 and strictly preserved sampler rng_state");
     }
     return 0;
 }
@@ -1268,6 +1330,175 @@ static int test_active_prefix_fork_admission_under_load()
     return 0;
 }
 
+static int test_vision_small_and_busy_pool_admission()
+{
+    const std::string b64_A = "SU1BR0VfQUFB";
+    const std::string b64_B = "SU1BR0VfQkJC";
+
+    /* 1. Idle small pools (4-page ctx=1024, 7-page ctx=1792, 8-page ctx=2048):
+     *    a 13-token image request MUST resolve exact length via header measurement and return HTTP 200
+     *    without hanging behind a hardcoded 8-page placeholder! */
+    const uint32_t small_ctxs[3] = { 1024u, 1792u, 2048u };
+    for (size_t ci = 0u; ci < 3u; ++ci) {
+        const uint32_t ctx = small_ctxs[ci];
+        const uint32_t pages = nc5f_kv_pages_for_tokens(ctx);
+        g_mock = MockWorkerState{};
+        g_mock.max_context = ctx;
+        g_mock.vision_mock_enabled = true;
+        g_mock.pool_mock_enabled = true;
+        CHECK(nc5f_kv_pool_init(&g_mock.pool, pages), "init small pool");
+        memset(g_mock.bt, 0xff, sizeof g_mock.bt);
+
+        ServerState st;
+        init_test_server_state(st, 8u, 1u);
+        st.vision = (nc5f_vision *)0x1;
+        st.cfg.worker.max_context = ctx;
+        st.cfg.worker.prefill_chunk_size = 256u;
+
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair small vision");
+        const std::string body =
+            "{\"model\":\"test\",\"stream\":false,\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + b64_A + "\"}},"
+            "{\"type\":\"text\",\"text\":\"hi\"}]}]}";
+        HttpRequest req{};
+        req.body = strdup(body.c_str());
+        req.body_size = body.size();
+        ActiveRequest *r = NULL;
+        CHECK(prepare_request_on_intake(&st, sv[0], &req, &r) && r, "small pool intake rendered image");
+        http_request_free(&req);
+        CHECK(r->prompt_rendered && r->prompt.count == 13u, "exact 13-token rendered image prompt");
+        CHECK(g_mock.vision_encode_calls == 0u, "zero GPU ViT encodes at intake");
+
+        pthread_t wt;
+        CHECK(pthread_create(&wt, NULL, inference_worker_thread, &st) == 0, "spawn small vision worker");
+        bool eof = false;
+        std::string resp = read_all_with_timeout(sv[1], 3000, &eof);
+        close(sv[1]);
+        g_stop = 1;
+        pthread_mutex_lock(&st.mu);
+        pthread_cond_broadcast(&st.cv);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(wt, NULL);
+        pthread_mutex_destroy(&st.mu);
+        pthread_cond_destroy(&st.cv);
+        nc5f_kv_pool_free(&g_mock.pool);
+
+        CHECK(eof && resp.find("HTTP/1.1 200") == 0u, "small pool image request returned HTTP 200");
+        CHECK(g_mock.vision_encode_calls == 1u, "small pool image encoded once upon admission");
+    }
+
+    /* 2. Oversized image prompt (>= max_ctx): rejected cleanly at intake with HTTP 400 and 0 ViT encodes! */
+    {
+        g_mock = MockWorkerState{};
+        g_mock.max_context = 1024u;
+        g_mock.vision_mock_enabled = true;
+        g_mock.vision_measure_tokens = 1100u;
+
+        ServerState st;
+        init_test_server_state(st, 8u, 1u);
+        st.vision = (nc5f_vision *)0x1;
+        st.cfg.worker.max_context = 1024u;
+
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair oversized vision");
+        const std::string body =
+            "{\"model\":\"test\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + b64_A + "\"}},"
+            "{\"type\":\"text\",\"text\":\"hi\"}]}]}";
+        HttpRequest req{};
+        req.body = strdup(body.c_str());
+        req.body_size = body.size();
+        ActiveRequest *r = NULL;
+        const bool ok = prepare_request_on_intake(&st, sv[0], &req, &r);
+        http_request_free(&req);
+        CHECK(!ok && r == NULL, "oversized image prompt rejected at intake");
+        close(sv[0]);
+        bool eof = false;
+        std::string resp = read_all_with_timeout(sv[1], 1000, &eof);
+        close(sv[1]);
+        pthread_mutex_destroy(&st.mu);
+        pthread_cond_destroy(&st.cv);
+        CHECK(resp.find("HTTP/1.1 400") == 0u && resp.find("context_length_exceeded") != std::string::npos,
+              "oversized image prompt returned HTTP 400 context_length_exceeded");
+        CHECK(g_mock.vision_encode_calls == 0u, "oversized image prompt triggered 0 ViT encodes");
+    }
+
+    /* 3. Busy 16K (64-page) pool: active 15,360-tok (60-page) image checkpoint with 4 free pages.
+     *    - Matching 15,424-tok continuation (imgA) needs 1 net page -> admitted via active CoW fork
+     *      with 0 extra ViT encodes!
+     *    - Changed-image 15,424-tok control (imgB) stays deferred while slot 0 runs (0 repeated measures,
+     *      0 ViT encodes while waiting), then runs cleanly once slot 0 finishes! */
+    {
+        g_mock = MockWorkerState{};
+        g_mock.max_context = 16384u;
+        g_mock.vision_mock_enabled = true;
+        g_mock.vision_measure_tokens = 600u;
+        g_mock.pool_mock_enabled = true;
+        g_mock.fork_mock_enabled = true;
+        g_mock.fork_prefix_len = 15360u; /* 60 pages held by active slot 0 -> 4 free pages */
+        g_mock.render_lens[0] = 15360u;
+        g_mock.render_lens[1] = 15424u;
+        g_mock.render_lens[2] = 15424u;
+        CHECK(nc5f_kv_pool_init(&g_mock.pool, 64u), "init 64-page busy vision pool");
+        memset(g_mock.bt, 0xff, sizeof g_mock.bt);
+
+        ServerState st;
+        init_test_server_state(st, 8u, 2u);
+        st.vision = (nc5f_vision *)0x1;
+        st.cfg.worker.max_context = 16384u;
+        st.cfg.worker.prefill_chunk_size = 15360u;
+
+        int clients[3];
+        const std::string imgs[3] = { b64_A, b64_A, b64_B };
+        const uint32_t max_toks[3] = { 10u, 2u, 2u };
+        for (int i = 0; i < 3; ++i) {
+            int sv[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair busy vision");
+            char tail[128];
+            snprintf(tail, sizeof tail, "\"max_tokens\":%u,", max_toks[i]);
+            const std::string body =
+                "{\"model\":\"test\",\"stream\":false," + std::string(tail) +
+                "\"messages\":[{\"role\":\"user\",\"content\":["
+                "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + imgs[i] + "\"}},"
+                "{\"type\":\"text\",\"text\":\"inspect\"}]}]}";
+            HttpRequest req{};
+            req.body = strdup(body.c_str());
+            req.body_size = body.size();
+            ActiveRequest *r = NULL;
+            CHECK(prepare_request_on_intake(&st, sv[0], &req, &r) && r, "prepare busy vision req");
+            http_request_free(&req);
+            clients[i] = sv[1];
+        }
+        CHECK(g_mock.vision_measure_calls == 3u && g_mock.vision_encode_calls == 0u,
+              "each queued image measured once at intake with 0 ViT encodes");
+
+        pthread_t wt;
+        CHECK(pthread_create(&wt, NULL, inference_worker_thread, &st) == 0, "spawn busy vision worker");
+        for (int i = 0; i < 3; ++i) {
+            bool eof = false;
+            std::string s = read_all_with_timeout(clients[i], 3000, &eof);
+            close(clients[i]);
+            CHECK(eof && s.find("HTTP/1.1 200") == 0u, "busy vision request completed HTTP 200");
+        }
+        g_stop = 1;
+        pthread_mutex_lock(&st.mu);
+        pthread_cond_broadcast(&st.cv);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(wt, NULL);
+        pthread_mutex_destroy(&st.mu);
+        pthread_cond_destroy(&st.cv);
+        nc5f_kv_pool_free(&g_mock.pool);
+
+        CHECK(g_mock.fork_admitted_count == 1u, "matching 15424-tok image continuation admitted via active CoW fork");
+        CHECK(g_mock.changed_img_saw_defer, "changed-image 15424-tok control remained deferred under pressure");
+        CHECK(g_mock.vision_encode_calls == 2u, "encoded imgA once + imgB once (0 encodes for forked continuation!)");
+        CHECK(g_mock.vision_measure_calls == 3u, "deferred image never re-measured or re-rendered while waiting");
+    }
+
+    return 0;
+}
+
 int main()
 {
     signal(SIGPIPE, SIG_IGN);
@@ -1278,6 +1509,7 @@ int main()
     if (test_vision_prefix_reuse_and_collision_safety() != 0) return 1;
     if (test_mtp_draft_cap_and_capacity_stepdown() != 0) return 1;
     if (test_active_prefix_fork_admission_under_load() != 0) return 1;
+    if (test_vision_small_and_busy_pool_admission() != 0) return 1;
     printf("test_nc5f_server: OK\n");
     return 0;
 }

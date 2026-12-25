@@ -759,6 +759,7 @@ struct nc5f_worker {
     uint32_t                 protect_min_tokens = 2048u;
     uint64_t                 slot_use_seq = 0u;
     uint64_t                 slot_evictions = 0u;
+    bool                     last_err_kv_exhausted = false;
     nc5f_kv_pool             kv_pool{};
     std::vector<SessionSlot> slots;
     GdpLane                  gdp_lanes[kMaxBatch]{};
@@ -1238,6 +1239,7 @@ static bool ensure_multislot_pages_and_writable_atomic(nc5f_worker    *w,
                                                        char           *error,
                                                        size_t          error_size)
 {
+    w->last_err_kv_exhausted = false;
     if (B == 0u || B > kMaxBatch) {
         set_err(error, error_size, "invalid atomic page reservation B=%u", B);
         return false;
@@ -1313,6 +1315,7 @@ static bool ensure_multislot_pages_and_writable_atomic(nc5f_worker    *w,
                                                           w->protect_min_tokens, excl);
                 if (vic < 0) {
                     nc5f_kv_refsim_free(&sim);
+                    w->last_err_kv_exhausted = true;
                     set_err(error, error_size,
                             "KV page pool exhausted (need %u new + %u cow, free=%u/%u)",
                             total_delta, need_cow, nc5f_kv_pool_free_pages(&w->kv_pool), w->kv_pool_pages);
@@ -1386,6 +1389,7 @@ static bool ensure_multislot_pages_and_writable_atomic(nc5f_worker    *w,
                 int32_t src_p = -1, dst_p = -1;
                 if (!nc5f_kv_pool_cow_detach_page(&w->kv_pool, sl.block_table_h.data(), sl.pages_held,
                                                   lp, &src_p, &dst_p)) {
+                    w->last_err_kv_exhausted = true;
                     set_err(error, error_size, "KV page pool exhausted during CoW detach lp=%u", lp);
                     return false;
                 }
@@ -1418,6 +1422,79 @@ static bool ensure_active_slot_writable(nc5f_worker *w,
     const uint32_t sid = w->active_slot_id;
     return ensure_multislot_pages_and_writable_atomic(w, &sid, &start_pos, &end_pos, 1u, 0u,
                                                       error, error_size);
+}
+
+extern "C" bool nc5f_worker_slot_can_grow_tokens(const nc5f_worker *w,
+                                                 uint32_t           slot_id,
+                                                 uint32_t           extra_tokens)
+{
+    if (!w || slot_id >= w->num_kv_slots || extra_tokens == 0u) return false;
+    const SessionSlot &sl = w->slots[slot_id];
+    if (sl.state == NC5F_SLOT_EMPTY) return false;
+    const uint32_t start_pos = (slot_id == w->active_slot_id) ? w->seq_pos : sl.seq_pos;
+    if (extra_tokens > w->max_context || start_pos > w->max_context - extra_tokens) return false;
+    const uint32_t end_pos = start_pos + extra_tokens;
+    const uint32_t need_pages = nc5f_kv_pages_for_tokens(end_pos);
+    const uint32_t old_pages = sl.pages_held;
+    const uint32_t delta = (need_pages > old_pages) ? (need_pages - old_pages) : 0u;
+
+    const int32_t *cow_bts[1]{};
+    uint32_t       cow_cur[1]{};
+    uint32_t       cow_lp0[1]{};
+    uint32_t       cow_lp1[1]{};
+    uint32_t       n_cow_ranges = 0u;
+    bool           any_shared_write = false;
+    if (old_pages > 0u) {
+        const uint32_t lp0 = start_pos >> NC5F_KV_PAGE_SHIFT;
+        const uint32_t lp1 = (end_pos - 1u) >> NC5F_KV_PAGE_SHIFT;
+        if (lp0 < old_pages) {
+            cow_bts[0] = sl.block_table_h.data();
+            cow_cur[0] = old_pages;
+            cow_lp0[0] = lp0;
+            cow_lp1[0] = (lp1 < old_pages) ? lp1 : (old_pages - 1u);
+            n_cow_ranges = 1u;
+            for (uint32_t lp = cow_lp0[0]; lp <= cow_lp1[0]; ++lp) {
+                const int32_t phys = cow_bts[0][lp];
+                if (phys >= 0 && static_cast<uint32_t>(phys) < w->kv_pool.total_pages &&
+                    w->kv_pool.refcount[phys] > 1u) {
+                    any_shared_write = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (delta == 0u && !any_shared_write) return true;
+
+    nc5f_kv_refsim sim{};
+    if (!nc5f_kv_refsim_init(&sim, &w->kv_pool)) return false;
+    uint32_t need_cow = nc5f_kv_refsim_count_cow_needed(&sim, cow_bts, cow_cur, cow_lp0, cow_lp1, n_cow_ranges);
+    if (sim.sim_free < delta + need_cow) {
+        uint64_t excl = (UINT64_C(1) << slot_id);
+        nc5f_slot_info infos[NC5F_SCHED_MAX_SLOTS];
+        build_slot_infos(w, nullptr, 0u, false, infos, nullptr);
+        while (sim.sim_free < delta + need_cow) {
+            const int32_t vic = nc5f_slot_pick_victim(infos, w->num_kv_slots, w->slot_use_seq + 1u,
+                                                      w->protect_min_tokens, excl);
+            if (vic < 0) {
+                nc5f_kv_refsim_free(&sim);
+                return false;
+            }
+            const uint32_t uvid = static_cast<uint32_t>(vic);
+            excl |= (UINT64_C(1) << uvid);
+            infos[uvid].state = NC5F_SLOT_EMPTY;
+            infos[uvid].pages_held = 0u;
+            nc5f_kv_refsim_release_tail(&sim, w->slots[uvid].block_table_h.data(),
+                                        w->slots[uvid].pages_held, 0u);
+            need_cow = nc5f_kv_refsim_count_cow_needed(&sim, cow_bts, cow_cur, cow_lp0, cow_lp1, n_cow_ranges);
+        }
+    }
+    nc5f_kv_refsim_free(&sim);
+    return true;
+}
+
+extern "C" bool nc5f_worker_last_error_kv_exhausted(const nc5f_worker *w)
+{
+    return w ? w->last_err_kv_exhausted : false;
 }
 
 static void truncate_active_slot_pages(nc5f_worker *w, uint32_t keep_tokens)
@@ -3553,6 +3630,7 @@ extern "C" bool nc5f_worker_step_multislot(nc5f_worker     *w,
                                            char            *error,
                                            size_t           error_size)
 {
+    if (w) w->last_err_kv_exhausted = false;
     if (!w || !slot_ids || !token_ids || B == 0u || B > w->max_batch || B > kMaxBatch) {
         set_err(error, error_size, "invalid nc5f_worker_step_multislot args (B=%u max_batch=%u)",
                 B, w ? w->max_batch : 0u);
@@ -3674,6 +3752,7 @@ extern "C" bool nc5f_worker_step_token(nc5f_worker     *w,
                                        char            *error,
                                        size_t           error_size)
 {
+    if (w) w->last_err_kv_exhausted = false;
     const uint32_t pre_pos = w ? w->seq_pos : 0u;
     uint32_t nid = 0u;
     float nlog = 0.0f;
@@ -5109,6 +5188,7 @@ extern "C" bool nc5f_worker_prefill_chunk_step(nc5f_worker           *w,
                                                char                  *error,
                                                size_t                 error_size)
 {
+    if (w) w->last_err_kv_exhausted = false;
     if (!w || !chunk_ids || chunk_len == 0u || chunk_len > w->chunk_cap) {
         set_err(error, error_size, "invalid nc5f_worker_prefill_chunk_step args (len=%u cap=%u)",
                 chunk_len, w ? w->chunk_cap : 0u);
@@ -5316,6 +5396,7 @@ extern "C" bool nc5f_worker_speculate_step(nc5f_worker     *w,
                                            char            *error,
                                            size_t           error_size)
 {
+    if (w) w->last_err_kv_exhausted = false;
     if (!w || !w->mtp.loaded || K == 0u || K >= kMaxBatch) {
         set_err(error, error_size, "invalid nc5f_worker_speculate_step args (mtp=%d K=%u)",
                 w ? (int)w->mtp.loaded : 0, K);
@@ -5531,6 +5612,7 @@ extern "C" bool nc5f_worker_speculate_sample_step(nc5f_worker        *w,
                                                   char               *error,
                                                   size_t              error_size)
 {
+    if (w) w->last_err_kv_exhausted = false;
     if (!params || params->temperature <= 1e-6f) {
         return nc5f_worker_speculate_step(w, last_token, K, stats_out, error, error_size);
     }

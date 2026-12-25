@@ -239,6 +239,36 @@ static void test_prefix_and_yoco_policy(void)
             }
         }
     }
+
+    /* Split 1024/1408 preserves exact 1024/1024 short-tile regime across EVERY length 1..131072
+     * (including 1025, 1041, 1042, 1409, 2049 where global 1408 changes final short-tile layout). */
+    {
+        for (size_t n = 1u; n <= 131072u; ++n) {
+            const size_t sk_base = ds41_yoco_compute_skip_end_ex(n, 1024u, 1024u, true);
+            const size_t sk_split = ds41_yoco_compute_skip_end_ex(n, 1024u, 1408u, true);
+            const uint32_t cap_base = (sk_base > 0u) ? 1024u : 1024u;
+            const uint32_t cap_split = (sk_split > 0u) ? 1408u : 1024u;
+            const uint32_t last_base = (uint32_t)((((n - sk_base) - 1u) % cap_base) + 1u);
+            const uint32_t last_split = (uint32_t)((((n - sk_split) - 1u) % cap_split) + 1u);
+            if (n <= DS41_YOCO_TAIL_CONE) {
+                /* Below YOCO skip threshold: split 1024/1408 MUST match 1024/1024 identically! */
+                assert(sk_base == 0u && sk_split == 0u);
+                assert(last_split == last_base);
+            } else {
+                /* Above YOCO skip threshold: neither base nor split may drop into < 18-row tail! */
+                assert(last_base >= DS41_MIN_FULL_WMMA_CHUNK);
+                assert(last_split >= DS41_MIN_FULL_WMMA_CHUNK);
+            }
+        }
+        /* Explicit spot checks from 2026-12-25 review (1025, 1041, 1042, 1409, 2049): */
+        const size_t spot[5] = { 1025u, 1041u, 1042u, 1409u, 2049u };
+        for (size_t i = 0u; i < 5u; ++i) {
+            const size_t n = spot[i];
+            assert(ds41_yoco_compute_skip_end_ex(n, 1024u, 1408u, true) == 0u);
+            assert(ds41_align_prefix_keep_ex(n, (uint32_t)(n - 1u), 1024u, 1408u, true) ==
+                   ds41_align_prefix_keep_ex(n, (uint32_t)(n - 1u), 1024u, 1024u, true));
+        }
+    }
 }
 
 int main(int argc, char **argv)

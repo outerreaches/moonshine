@@ -51,7 +51,8 @@ typedef struct {
     uint64_t hits[DS41_LAYER_COUNT];
     uint64_t misses[DS41_LAYER_COUNT];
     uint64_t unique_experts[DS41_LAYER_COUNT];
-    uint64_t io_bytes[DS41_LAYER_COUNT];
+    uint64_t io_bytes[DS41_LAYER_COUNT];       /* Total MZG2 bytes read (demand + R-Lens prefetch) attributed to target layer */
+    uint64_t rlens_io_bytes[DS41_LAYER_COUNT]; /* Subset of io_bytes from async R-Lens prefetch completions */
     uint64_t layer_visits[DS41_LAYER_COUNT];
 } ds41_layer_stats;
 

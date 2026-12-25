@@ -355,6 +355,21 @@ nc5f_select_status nc5f_worker_estimate_admission_mm(const nc5f_worker      *w,
                                                      uint32_t               *out_est_reused_len);
 
 /*
+ * Pure read-only capacity preflight: returns true iff `slot_id` can grow by `extra_tokens`
+ * (including any required CoW detaches and reclaimable PARKED evictions via nc5f_kv_refsim)
+ * within max_context and the KV page pool, with zero mutation to worker or pool state.
+ */
+bool nc5f_worker_slot_can_grow_tokens(const nc5f_worker *w,
+                                      uint32_t           slot_id,
+                                      uint32_t           extra_tokens);
+
+/*
+ * Typed status accessor: returns true iff the immediately preceding failed worker step/prefill
+ * call failed strictly due to KV page pool exhaustion (not a GPU/IO/argument fault).
+ */
+bool nc5f_worker_last_error_kv_exhausted(const nc5f_worker *w);
+
+/*
  * Register the cryptographic image_sha256 spans for the currently active slot before
  * multimodal prefill chunks so vision turns can save prefix checkpoints, park cleanly,
  * and participate in content-addressed Radix CoW KV page deduplication.

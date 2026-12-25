@@ -61,6 +61,15 @@ void nc5f_vision_destroy(nc5f_vision *v);
 
 void nc5f_vision_output_free(nc5f_vision_output *out);
 
+/* Inspect encoded image header (JPEG/PNG/GIF/BMP/TGA) via Wuffs on CPU only (zero GPU/ViT work)
+ * and return the exact Pixtral merged token count matching nc5f_vision_encode_memory(). */
+bool nc5f_vision_measure_memory(const nc5f_vision *v,
+                                const uint8_t     *img_bytes,
+                                size_t             img_len,
+                                uint32_t          *out_n_tokens,
+                                char              *error,
+                                size_t             error_size);
+
 /* Decode encoded image bytes (JPEG/PNG/GIF/BMP/TGA) via Wuffs and run the
  * Pixtral ViT + projector on GPU. Returns host BF16 [n_tokens, NC5F_HIDDEN_SIZE] rows. */
 bool nc5f_vision_encode_memory(nc5f_vision        *v,
