@@ -1988,6 +1988,281 @@ void topk_rows_radix_kernel(int32_t     *out_idx,
     }
 }
 
+/* Stage 1 of bit-exact 2-stage block-parallel radix top-K:
+ * Grid = (P, T), Block = (256). Each block processes contiguous slice [c0, c1) of row `row`
+ * (guaranteed clen >= k_out), emitting local top-`k_out` (score, orig_col) in strictly ascending
+ * orig_col order so concatenated chunks [0..P-1] preserve exact global tie-break order! */
+__global__ __launch_bounds__(256)
+void topk_chunk_radix_kernel(float       *stage_scores,
+                             int32_t     *stage_cols,
+                             const float *scores,
+                             uint32_t     T,
+                             uint32_t     ncols,
+                             uint32_t     k_out,
+                             uint32_t     P)
+{
+    const uint32_t p = blockIdx.x;
+    const uint32_t row = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (p >= P || row >= T) return;
+
+    const uint32_t c0 = static_cast<uint32_t>((static_cast<uint64_t>(p) * ncols) / P);
+    const uint32_t c1 = static_cast<uint32_t>((static_cast<uint64_t>(p + 1u) * ncols) / P);
+    const uint32_t clen = c1 - c0;
+    const float *sr = scores + (size_t)row * ncols + c0;
+    const size_t dst_off = ((size_t)row * P + p) * k_out;
+    float   *dst_sc  = stage_scores + dst_off;
+    int32_t *dst_col = stage_cols + dst_off;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix_val;
+    __shared__ uint32_t s_prefix_mask;
+    __shared__ uint32_t s_rem;
+
+    if (tid == 0u) {
+        s_prefix_val = 0u;
+        s_prefix_mask = 0u;
+        s_rem = k_out;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
+        const uint32_t pval = s_prefix_val;
+        const uint32_t pmask = s_prefix_mask;
+        hist[tid] = 0u;
+        __syncthreads();
+
+        for (uint32_t j = tid; j < clen; j += 256u) {
+            const uint32_t key = float_to_order_u32(sr[j]);
+            if ((key & pmask) == pval) {
+                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            uint32_t rem = s_rem;
+            uint32_t tb = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t cnt = hist[b];
+                if (cnt >= rem) {
+                    tb = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= cnt;
+            }
+            s_prefix_val = pval | (tb << shift);
+            s_prefix_mask = pmask | (0xFFu << shift);
+            s_rem = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix_val;
+    const uint32_t eq_needed = s_rem;
+
+    __shared__ uint32_t warp_eq[8];
+    __shared__ uint32_t warp_out[8];
+    __shared__ uint32_t base_eq;
+    __shared__ uint32_t base_out;
+
+    if (tid == 0u) { base_eq = 0u; base_out = 0u; }
+    __syncthreads();
+
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    for (uint32_t j0 = 0u; j0 < clen; j0 += 256u) {
+        const uint32_t j = j0 + tid;
+        uint32_t is_gt = 0u;
+        uint32_t is_eq = 0u;
+        float val = -INFINITY;
+        if (j < clen) {
+            val = sr[j];
+            const uint32_t key = float_to_order_u32(val);
+            is_gt = (key > thresh) ? 1u : 0u;
+            is_eq = (key == thresh) ? 1u : 0u;
+        }
+
+        uint32_t eq_incl = is_eq;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t v = __shfl_up(eq_incl, off, 32);
+            if (lane >= static_cast<uint32_t>(off)) eq_incl += v;
+        }
+        if (lane == 31u) warp_eq[warp] = eq_incl;
+        __syncthreads();
+
+        uint32_t eq_warp_off = 0u, eq_chunk_tot = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < warp) eq_warp_off += warp_eq[w];
+            eq_chunk_tot += warp_eq[w];
+        }
+        const uint32_t eq_rank = base_eq + eq_warp_off + eq_incl - is_eq;
+        const uint32_t is_sel = (is_gt || (is_eq && eq_rank < eq_needed)) ? 1u : 0u;
+
+        uint32_t out_incl = is_sel;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t v = __shfl_up(out_incl, off, 32);
+            if (lane >= static_cast<uint32_t>(off)) out_incl += v;
+        }
+        if (lane == 31u) warp_out[warp] = out_incl;
+        __syncthreads();
+
+        uint32_t out_warp_off = 0u, out_chunk_tot = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < warp) out_warp_off += warp_out[w];
+            out_chunk_tot += warp_out[w];
+        }
+        const uint32_t out_pos = base_out + out_warp_off + out_incl - is_sel;
+        if (is_sel && out_pos < k_out) {
+            dst_sc[out_pos] = val;
+            dst_col[out_pos] = static_cast<int32_t>(c0 + j);
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            base_eq += eq_chunk_tot;
+            base_out += out_chunk_tot;
+        }
+        __syncthreads();
+    }
+}
+
+/* Stage 2 of bit-exact 2-stage radix top-K:
+ * Grid = (T), Block = (256). Merges M = P * k_out pre-ordered candidates into exact global top-`k_out`. */
+__global__ __launch_bounds__(256)
+void topk_merge_radix_kernel(int32_t       *out_idx,
+                             const float   *stage_scores,
+                             const int32_t *stage_cols,
+                             uint32_t       T,
+                             uint32_t       M,
+                             uint32_t       k_out)
+{
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (row >= T) return;
+
+    int32_t *dst = out_idx + (size_t)row * k_out;
+    const float   *sr   = stage_scores + (size_t)row * M;
+    const int32_t *cols = stage_cols   + (size_t)row * M;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix_val;
+    __shared__ uint32_t s_prefix_mask;
+    __shared__ uint32_t s_rem;
+
+    if (tid == 0u) {
+        s_prefix_val = 0u;
+        s_prefix_mask = 0u;
+        s_rem = k_out;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
+        const uint32_t pval = s_prefix_val;
+        const uint32_t pmask = s_prefix_mask;
+        hist[tid] = 0u;
+        __syncthreads();
+
+        for (uint32_t j = tid; j < M; j += 256u) {
+            const uint32_t key = float_to_order_u32(sr[j]);
+            if ((key & pmask) == pval) {
+                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            uint32_t rem = s_rem;
+            uint32_t tb = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t cnt = hist[b];
+                if (cnt >= rem) {
+                    tb = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= cnt;
+            }
+            s_prefix_val = pval | (tb << shift);
+            s_prefix_mask = pmask | (0xFFu << shift);
+            s_rem = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix_val;
+    const uint32_t eq_needed = s_rem;
+
+    __shared__ uint32_t warp_eq[8];
+    __shared__ uint32_t warp_out[8];
+    __shared__ uint32_t base_eq;
+    __shared__ uint32_t base_out;
+
+    if (tid == 0u) { base_eq = 0u; base_out = 0u; }
+    __syncthreads();
+
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    for (uint32_t j0 = 0u; j0 < M; j0 += 256u) {
+        const uint32_t j = j0 + tid;
+        uint32_t is_gt = 0u;
+        uint32_t is_eq = 0u;
+        if (j < M) {
+            const uint32_t key = float_to_order_u32(sr[j]);
+            is_gt = (key > thresh) ? 1u : 0u;
+            is_eq = (key == thresh) ? 1u : 0u;
+        }
+
+        uint32_t eq_incl = is_eq;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t v = __shfl_up(eq_incl, off, 32);
+            if (lane >= static_cast<uint32_t>(off)) eq_incl += v;
+        }
+        if (lane == 31u) warp_eq[warp] = eq_incl;
+        __syncthreads();
+
+        uint32_t eq_warp_off = 0u, eq_chunk_tot = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < warp) eq_warp_off += warp_eq[w];
+            eq_chunk_tot += warp_eq[w];
+        }
+        const uint32_t eq_rank = base_eq + eq_warp_off + eq_incl - is_eq;
+        const uint32_t is_sel = (is_gt || (is_eq && eq_rank < eq_needed)) ? 1u : 0u;
+
+        uint32_t out_incl = is_sel;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t v = __shfl_up(out_incl, off, 32);
+            if (lane >= static_cast<uint32_t>(off)) out_incl += v;
+        }
+        if (lane == 31u) warp_out[warp] = out_incl;
+        __syncthreads();
+
+        uint32_t out_warp_off = 0u, out_chunk_tot = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < warp) out_warp_off += warp_out[w];
+            out_chunk_tot += warp_out[w];
+        }
+        const uint32_t out_pos = base_out + out_warp_off + out_incl - is_sel;
+        if (is_sel && out_pos < k_out) {
+            dst[out_pos] = cols[j];
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            base_eq += eq_chunk_tot;
+            base_out += out_chunk_tot;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void cand_pool_and_pin_kernel(float       *blk_scores,
                                          const float *scores,
                                          uint32_t     pos0,
@@ -3820,6 +4095,49 @@ extern "C" bool ds41_rocm_indexer_score_dense(float       *scores_TxNcomp,
     return hipGetLastError() == hipSuccess;
 }
 
+static inline uint32_t choose_topk_chunks(uint32_t T, uint32_t ncols, uint32_t k_out, size_t scratch_cap_elems)
+{
+    if (T == 0u || k_out == 0u || ncols < 32768u || scratch_cap_elems == 0u || T >= 32u) return 1u;
+    const size_t per_chunk = (size_t)T * k_out;
+    if (per_chunk == 0u || scratch_cap_elems < 2u * per_chunk) return 1u;
+    const uint32_t max_p_mem = static_cast<uint32_t>(scratch_cap_elems / per_chunk);
+    const uint32_t max_p_len = ncols / (2u * k_out);
+    uint32_t target_p = (ncols >= 262144u) ? 32u : ((ncols >= 65536u) ? 16u : 8u);
+    if (T >= 16u && target_p > 4u) target_p = 4u;
+    else if (T >= 8u && target_p > 8u) target_p = 8u;
+    uint32_t P = target_p;
+    if (P > max_p_mem) P = max_p_mem;
+    if (P > max_p_len) P = max_p_len;
+    return (P >= 2u) ? P : 1u;
+}
+
+extern "C" bool ds41_rocm_topk_rows_f32_ex(int32_t     *out_idx_TxK,
+                                           const float *scores_TxN,
+                                           float       *stage_scores_opt,
+                                           int32_t     *stage_cols_opt,
+                                           size_t       stage_cap_elems,
+                                           uint32_t     T,
+                                           uint32_t     ncols,
+                                           uint32_t     k_out,
+                                           void        *stream)
+{
+    if (T == 0u || k_out == 0u) return true;
+    hipStream_t st = static_cast<hipStream_t>(stream);
+    const uint32_t P = (stage_scores_opt && stage_cols_opt)
+        ? choose_topk_chunks(T, ncols, k_out, stage_cap_elems)
+        : 1u;
+    if (P >= 2u) {
+        hipLaunchKernelGGL(topk_chunk_radix_kernel, dim3(P, T), dim3(256u), 0, st,
+                           stage_scores_opt, stage_cols_opt, scores_TxN, T, ncols, k_out, P);
+        hipLaunchKernelGGL(topk_merge_radix_kernel, dim3(T), dim3(256u), 0, st,
+                           out_idx_TxK, stage_scores_opt, stage_cols_opt, T, P * k_out, k_out);
+        return hipGetLastError() == hipSuccess;
+    }
+    hipLaunchKernelGGL(topk_rows_radix_kernel, dim3(T), dim3(256u), 0, st,
+                       out_idx_TxK, scores_TxN, T, ncols, k_out);
+    return hipGetLastError() == hipSuccess;
+}
+
 extern "C" bool ds41_rocm_topk_rows_f32(int32_t     *out_idx_TxK,
                                         const float *scores_TxN,
                                         uint32_t     T,
@@ -3827,10 +4145,29 @@ extern "C" bool ds41_rocm_topk_rows_f32(int32_t     *out_idx_TxK,
                                         uint32_t     k_out,
                                         void        *stream)
 {
-    if (T == 0u || k_out == 0u) return true;
-    hipLaunchKernelGGL(topk_rows_radix_kernel, dim3(T), dim3(256u), 0,
-                       static_cast<hipStream_t>(stream), out_idx_TxK, scores_TxN, T, ncols, k_out);
-    return hipGetLastError() == hipSuccess;
+    return ds41_rocm_topk_rows_f32_ex(out_idx_TxK, scores_TxN, nullptr, nullptr, 0u, T, ncols, k_out, stream);
+}
+
+extern "C" bool ds41_rocm_select_cand_blocks_ex(int32_t     *cand_blocks_TxNkeep,
+                                                float       *scratch_blk_scores_TxNblk,
+                                                float       *stage_scores_opt,
+                                                int32_t     *stage_cols_opt,
+                                                size_t       stage_cap_elems,
+                                                const float *scores_TxNcomp,
+                                                uint32_t     pos0,
+                                                uint32_t     T,
+                                                uint32_t     n_comp,
+                                                uint32_t     n_keep,
+                                                void        *stream)
+{
+    if (T == 0u || n_comp == 0u || n_keep == 0u) return true;
+    const uint32_t n_blk = (n_comp + DS41_CANDIDATE_BLOCK_SIZE - 1u) / DS41_CANDIDATE_BLOCK_SIZE;
+    hipStream_t st = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(cand_pool_and_pin_kernel, dim3((n_blk + 255u) / 256u, T), dim3(256u), 0, st,
+                       scratch_blk_scores_TxNblk, scores_TxNcomp, pos0, T, n_comp, n_blk);
+    return ds41_rocm_topk_rows_f32_ex(cand_blocks_TxNkeep, scratch_blk_scores_TxNblk,
+                                      stage_scores_opt, stage_cols_opt, stage_cap_elems,
+                                      T, n_blk, n_keep, stream);
 }
 
 extern "C" bool ds41_rocm_select_cand_blocks(int32_t     *cand_blocks_TxNkeep,
@@ -3842,14 +4179,8 @@ extern "C" bool ds41_rocm_select_cand_blocks(int32_t     *cand_blocks_TxNkeep,
                                              uint32_t     n_keep,
                                              void        *stream)
 {
-    if (T == 0u || n_comp == 0u || n_keep == 0u) return true;
-    const uint32_t n_blk = (n_comp + DS41_CANDIDATE_BLOCK_SIZE - 1u) / DS41_CANDIDATE_BLOCK_SIZE;
-    hipStream_t st = static_cast<hipStream_t>(stream);
-    hipLaunchKernelGGL(cand_pool_and_pin_kernel, dim3((n_blk + 255u) / 256u, T), dim3(256u), 0, st,
-                       scratch_blk_scores_TxNblk, scores_TxNcomp, pos0, T, n_comp, n_blk);
-    hipLaunchKernelGGL(topk_rows_radix_kernel, dim3(T), dim3(256u), 0, st,
-                       cand_blocks_TxNkeep, scratch_blk_scores_TxNblk, T, n_blk, n_keep);
-    return hipGetLastError() == hipSuccess;
+    return ds41_rocm_select_cand_blocks_ex(cand_blocks_TxNkeep, scratch_blk_scores_TxNblk,
+                                           nullptr, nullptr, 0u, scores_TxNcomp, pos0, T, n_comp, n_keep, stream);
 }
 
 extern "C" bool ds41_rocm_indexer_cand_topk(int32_t       *out_idx_TxK,

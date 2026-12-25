@@ -67,6 +67,12 @@ extern "C" {
 #define DS41_YOCO_TAIL_FIRST            20u
 #define DS41_YOCO_TAIL_CONE           2560u /* (40 - 20) * 128 */
 
+/* Compressed KV cache row sizes (FP16 vs compact NVFP4 latent + MXFP4 indexer keys). */
+#define DS41_NVFP4_ROW_BYTES           288u /* 512 / 64 * 36 B */
+#define DS41_MXFP4_IK_BYTES             68u /* 128 / 32 * 17 B */
+#define DS41_FP16_ROW_BYTES           1024u /* 512 * 2 B */
+#define DS41_FP16_IK_BYTES             256u /* 128 * 2 B */
+
 /* Clamped SwiGLU MoE (all 40 layers). */
 #define DS41_ROUTED_EXPERTS_PER_LAYER  384u
 #define DS41_EXPERTS_PER_TOKEN           6u

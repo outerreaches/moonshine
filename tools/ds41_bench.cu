@@ -243,7 +243,7 @@ int main(int argc, char **argv)
         print_usage(argv[0]);
         return 1;
     }
-    if (cfg.slots_per_layer == 0u || cfg.max_context == 0u ||
+    if (cfg.slots_per_layer == 0u || cfg.max_context == 0u || cfg.max_context > DS41_MAX_CONTEXT ||
         cfg.prefill_chunk_size == 0u || cfg.prefill_chunk_size > DS41_MAX_PREFILL_CHUNK ||
         (cfg.yoco_tail_chunk_size != 0u &&
          (cfg.yoco_tail_chunk_size < DS41_MIN_FULL_WMMA_CHUNK ||

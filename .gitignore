@@ -125,5 +125,6 @@ tests/test_nc5n_*
 !/tools/transcode_ds41_*.py
 tests/test_ds41_*
 !tests/test_ds41_*.c
+!tests/test_ds41_*.cpp
 !tests/test_ds41_*.cu
 !tests/test_ds41_*.py

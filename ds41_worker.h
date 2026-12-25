@@ -22,6 +22,9 @@ typedef enum {
 } ds41_rlens_mode;
 
 #define DS41_MAX_PREFILL_CHUNK 1920u /* leaves 128-row SWA window inside 2048-row raw ring */
+#ifndef DS41_MAX_VERIFY_TOKENS
+#define DS41_MAX_VERIFY_TOKENS 8u
+#endif
 
 typedef struct {
     const char       *static_gguf_path;    /* Static-only GGUF (9.56 GiB) or Shard 1 GGUF (279 GiB) */
@@ -184,6 +187,36 @@ bool ds41_worker_prefill_spans(ds41_worker             *w,
                                char                    *error,
                                size_t                   error_size);
 
+/* Chunk-interruptible prefill API for cooperative chunk-boundary preemption.
+ * Builds the exact same ChunkPlan (YOCO skip, split tail cap, staircase, DSpark feature capture)
+ * as ds41_worker_prefill_spans(). Caller keeps span token_ids / embd_f32 buffers alive until
+ * ds41_prefill_cursor_destroy(). */
+typedef struct ds41_prefill_cursor ds41_prefill_cursor;
+
+bool     ds41_worker_prefill_begin(ds41_worker             *w,
+                                   const ds41_prefill_span *spans,
+                                   size_t                   n_spans,
+                                   bool                     want_last_logits,
+                                   ds41_prefill_cursor    **out_cursor,
+                                   char                    *error,
+                                   size_t                   error_size);
+bool     ds41_worker_prefill_step_chunk(ds41_worker         *w,
+                                        ds41_prefill_cursor *cur,
+                                        bool                 allow_engram_lookahead,
+                                        uint32_t            *out_first_token,
+                                        float               *out_first_logit,
+                                        float               *out_last_logits_f32_opt,
+                                        bool                *out_done,
+                                        bool                *out_safe_to_preempt,
+                                        ds41_step_stats     *stats,
+                                        char                *error,
+                                        size_t               error_size);
+void     ds41_worker_prefill_yield(ds41_worker *w);
+uint32_t ds41_prefill_cursor_total_chunks(const ds41_prefill_cursor *cur);
+uint32_t ds41_prefill_cursor_done_chunks(const ds41_prefill_cursor *cur);
+size_t   ds41_prefill_cursor_remaining_tokens(const ds41_prefill_cursor *cur);
+void     ds41_prefill_cursor_destroy(ds41_prefill_cursor *cur);
+
 /* Exact multi-turn prefix reuse: checks whether KV/SWA/ratio-2 carry state can be
  * truncated bit-identically to `new_seq_pos` (must be even, within raw SWA ring window,
  * and past any YOCO-skipped prefix). Returns true if truncated; false if caller should
@@ -191,11 +224,52 @@ bool ds41_worker_prefill_spans(ds41_worker             *w,
 bool ds41_worker_can_truncate(const ds41_worker *w, uint32_t new_seq_pos);
 bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char *error, size_t error_size);
 
-/* Host-RAM session parking snapshots (0 bytes GPU/GTT allocated; dynamically sized to seq_pos).
- * Captures exact compressed KV, indexer keys, trailing raw SWA ring rows, ratio-2 carry state,
- * committed DSpark L37/38/39 feature history, and token history so side requests never evict
- * a long coding session's warm prefix. */
+/* Host-RAM / NVMe-tiered session parking snapshots (0 bytes GPU/GTT allocated; dynamically sized
+ * to seq_pos). Captures exact compressed KV, indexer keys, trailing raw SWA ring rows, ratio-2
+ * carry state, committed DSpark L37/38/39 feature history, and token history so side requests
+ * never evict a long coding session's warm prefix. */
 typedef struct ds41_session_snapshot ds41_session_snapshot;
+
+/* Lightweight (~200 B) metadata mirror allowing prefix scoring of disk-parked slots with 0 disk I/O. */
+typedef struct {
+    bool     compact_kv;
+    uint32_t seq_pos;
+    uint32_t wmma_prefix_valid_to;
+    uint32_t yoco_valid_from;
+    uint32_t raw_from;
+    uint32_t raw_count;
+    uint32_t raw_valid_from[DS41_LAYER_COUNT];
+    uint32_t dspark_hist_valid_from;
+    uint32_t dspark_hist_valid_to;
+    bool     has_dspark_hist;
+    size_t   total_bytes;
+} ds41_snapshot_meta;
+
+static inline bool ds41_snapshot_meta_can_truncate(const ds41_snapshot_meta *m, uint32_t new_seq_pos)
+{
+    if (!m) return false;
+    if (new_seq_pos == 0u || new_seq_pos > m->seq_pos) return false;
+    if ((new_seq_pos & 1u) != 0u) return false;
+    const uint32_t swa_first_needed =
+        (new_seq_pos > DS41_ATTN_SWA_WINDOW) ? (new_seq_pos - DS41_ATTN_SWA_WINDOW) : 0u;
+    const uint32_t ring_floor = m->raw_from;
+    if (ring_floor > 0u && swa_first_needed < ring_floor) return false;
+    for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+        const uint32_t layer_floor = (m->raw_valid_from[l] > ring_floor) ? m->raw_valid_from[l] : ring_floor;
+        if (layer_floor > 0u && swa_first_needed < layer_floor) return false;
+    }
+    return true;
+}
+
+static inline bool ds41_snapshot_meta_has_dspark_history(const ds41_snapshot_meta *m,
+                                                         uint32_t                  pos0,
+                                                         uint32_t                  count)
+{
+    if (!m) return false;
+    if (count == 0u) return true;
+    if (!m->has_dspark_hist) return false;
+    return (pos0 >= m->dspark_hist_valid_from) && (pos0 + count <= m->dspark_hist_valid_to);
+}
 
 bool     ds41_worker_save_snapshot(const ds41_worker      *w,
                                    uint32_t                max_raw_rows,
@@ -208,12 +282,23 @@ bool     ds41_worker_restore_snapshot(ds41_worker                 *w,
                                       size_t                       error_size);
 void     ds41_session_snapshot_destroy(ds41_session_snapshot *snap);
 size_t   ds41_session_snapshot_bytes(const ds41_session_snapshot *snap);
+uint32_t ds41_session_snapshot_seq_pos(const ds41_session_snapshot *snap);
+bool     ds41_session_snapshot_is_compact_kv(const ds41_session_snapshot *snap);
+void     ds41_session_snapshot_get_meta(const ds41_session_snapshot *snap, ds41_snapshot_meta *out);
 bool     ds41_session_snapshot_can_truncate(const ds41_session_snapshot *snap, uint32_t new_seq_pos);
 bool     ds41_session_snapshot_has_dspark_history(const ds41_session_snapshot *snap,
                                                   uint32_t                     pos0,
                                                   uint32_t                     count);
 uint32_t ds41_session_snapshot_wmma_prefix_len(const ds41_session_snapshot *snap);
 uint32_t ds41_session_snapshot_yoco_valid_from(const ds41_session_snapshot *snap);
+bool     ds41_session_snapshot_save_file(const ds41_session_snapshot *snap,
+                                         const char                  *path,
+                                         char                        *error,
+                                         size_t                       error_size);
+bool     ds41_session_snapshot_load_file(const char                  *path,
+                                         ds41_session_snapshot      **out,
+                                         char                        *error,
+                                         size_t                       error_size);
 
 /* Optional diagnostic hook: capture the last token's post-layer inpL [4, 5120] F32 after layer `layer`
  * (pass layer < 0 to disable). `out_buf_20480` must stay valid during step/prefill. */
@@ -240,6 +325,15 @@ bool     ds41_worker_set_prefill_caps(ds41_worker *w, uint32_t prefix_cap, uint3
 void     ds41_worker_set_yoco_modes(ds41_worker *w, bool tail_skip, bool append_skip, bool tail_staircase);
 void     ds41_worker_reset_layer_stats(ds41_worker *w);
 void     ds41_worker_get_layer_stats(const ds41_worker *w, ds41_layer_stats *out);
+
+/* Diagnostic depth benchmark helper: cyclically tile an even populated prefix [0..seq_pos)
+ * up to even target_pos <= max_context in O(log(target/src)) D2D copies so 128K..1M filled
+ * depth decode/indexer latency and memory headroom can be measured cleanly without hour-long
+ * cold prefills. */
+bool     ds41_worker_tile_kv_to_pos(ds41_worker *w,
+                                    uint32_t     target_pos,
+                                    char        *error,
+                                    size_t       error_size);
 
 /* Minimum chunk size that runs full prefill WMMA across ALL 40 layers, including
  * sparse attention (T > 16), dense/shared GEMMs (T > 8), and ratio-2 indexer_attn_k

@@ -1,12 +1,10 @@
 #include "ds41_dspark.h"
-#include "ds41_rocm_ops.h"
 #include "ds41_tokenizer.h"
 #include "ds41_vision.h"
 #include "ds41_worker.h"
 #include "ergo_openai.h"
 extern "C" {
 #include "k3_json.h"
-#include "k3_server_slot.h"
 #include "nc5f_spec_sample.h"
 }
 
@@ -26,23 +24,32 @@ extern "C" {
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <deque>
 #include <string>
 #include <vector>
 
 namespace {
 
-constexpr uint16_t kDefaultPort      = 8080u;
-constexpr uint32_t kDefaultMaxOutput = 8192u;
-constexpr uint32_t kMaxOutputCap     = 65536u;
-constexpr size_t   kMaxHeaders       = 64u * 1024u;
-constexpr size_t   kMaxBody          = 48u * 1024u * 1024u;
-constexpr int      kSocketTimeoutSec = 30;
-constexpr char     kDefaultModelId[] = "DeepSeek-V4.1-Flash-1214";
+constexpr uint16_t kDefaultPort           = 8080u;
+constexpr uint32_t kDefaultMaxOutput      = 8192u;
+constexpr uint32_t kMaxOutputCap          = 65536u;
+constexpr uint32_t kDefaultMaxQueue       = 16u;
+constexpr uint32_t kMaxQueueCap           = 64u;
+constexpr uint32_t kDefaultParkRamMiB     = 1024u;
+constexpr uint32_t kShortPrefillThreshold = 1024u;
+constexpr uint32_t kMaxPreemptionsPerReq  = 8u;
+constexpr double   kSseKeepaliveSec       = 5.0;
+constexpr size_t   kMaxHeaders            = 64u * 1024u;
+constexpr size_t   kMaxBody               = 48u * 1024u * 1024u;
+constexpr int      kSocketTimeoutSec      = 30;
+constexpr int      kSseWriteTimeoutSec    = 5;
+constexpr char     kDefaultModelId[]      = "DeepSeek-V4.1-Flash-1214";
 
 volatile sig_atomic_t g_stop      = 0;
 volatile int          g_listen_fd = -1;
@@ -89,6 +96,10 @@ struct ServerConfig {
     uint32_t           max_output_tokens;
     uint32_t           kv_slots;
     bool               prefix_reuse;
+    uint32_t           max_queue;
+    bool               preempt_enabled;
+    const char        *kv_park_dir;
+    uint32_t           kv_park_ram_mib;
 };
 
 struct Ds41SessionSlot {
@@ -96,7 +107,10 @@ struct Ds41SessionSlot {
     std::vector<uint32_t>  token_ids;
     uint32_t               wmma_len = 0u;
     uint64_t               last_used_seq = 0u;
-    ds41_session_snapshot *snapshot = NULL; /* NULL while resident in worker; non-NULL when parked in host RAM */
+    ds41_session_snapshot *snapshot = NULL; /* non-NULL when parked in host RAM */
+    std::string            disk_path;       /* non-empty when spilled to NVMe park dir */
+    size_t                 disk_bytes = 0u;
+    ds41_snapshot_meta     meta{};          /* mirrors snapshot metadata for 0-I/O prefix scoring */
 };
 
 struct HttpRequest {
@@ -115,6 +129,82 @@ void http_request_free(HttpRequest *r)
     memset(r, 0, sizeof(*r));
 }
 
+enum Ds41ReqState {
+    DS41_REQ_WAITING   = 0,
+    DS41_REQ_PREEMPTED = 1,
+    DS41_REQ_ACTIVE    = 2
+};
+
+struct Ds41PendingReq {
+    uint64_t                           req_seq = 0u;
+    int                                fd = -1;
+    Ds41ReqState                       state = DS41_REQ_WAITING;
+    time_t                             created = 0;
+    char                               comp_id[64]{};
+    std::string                        model_name;
+    ergo_openai_request                req{};
+    bool                               req_parsed = false;
+    std::string                        effort;
+    std::string                        json_schema;
+    bool                               thinking_explicit = false;
+    bool                               drop_thinking = true;
+    bool                               thinking_open = true;
+    int                                think_budget = 60;
+    std::string                        img_marker_prefix;
+    std::vector<std::vector<uint8_t>>  raw_images;
+    std::vector<ds41_vision_output>    vis_outs;
+    double                             vis_ms = 0.0;
+    ergo_token_buffer                  prompt{ NULL, 0u, 0u };
+    const float                      **embd_overrides = NULL;
+    std::vector<ds41_prefill_span>     spans;
+    bool                               prompt_rendered = false;
+    bool                               sse_started = false;
+    uint32_t                           max_gen = 0u;
+    uint32_t                           reused_len = 0u;
+    size_t                             pf_len = 0u;
+    bool                               greedy = true;
+
+    /* Cooperative chunk-boundary preemption state */
+    ds41_prefill_cursor               *pf_cursor = NULL;
+    ds41_session_snapshot             *preempt_snap = NULL;
+    std::string                        preempt_disk_path;
+    size_t                             preempt_disk_bytes = 0u;
+    uint32_t                           preempt_count = 0u;
+    double                             pf_accum_s = 0.0;
+    ds41_step_stats                    pf_stats{};
+
+    struct timespec                    t_admit{};
+    struct timespec                    t_last_ka{};
+};
+
+void pending_req_destroy(Ds41PendingReq *r)
+{
+    if (!r) return;
+    ds41_prefill_cursor_destroy(r->pf_cursor);
+    r->pf_cursor = NULL;
+    ds41_session_snapshot_destroy(r->preempt_snap);
+    r->preempt_snap = NULL;
+    if (!r->preempt_disk_path.empty()) {
+        (void)unlink(r->preempt_disk_path.c_str());
+        r->preempt_disk_path.clear();
+        r->preempt_disk_bytes = 0u;
+    }
+    free(r->embd_overrides);
+    r->embd_overrides = NULL;
+    for (auto &vo : r->vis_outs) ds41_vision_output_free(&vo);
+    r->vis_outs.clear();
+    ergo_token_buffer_free(&r->prompt);
+    if (r->req_parsed) {
+        ergo_openai_request_free(&r->req);
+        r->req_parsed = false;
+    }
+    if (r->fd >= 0) {
+        close(r->fd);
+        r->fd = -1;
+    }
+    delete r;
+}
+
 struct ServerState {
     ServerConfig          cfg;
     ds41_tokenizer       *tok;
@@ -123,35 +213,44 @@ struct ServerState {
     ds41_vision          *vision;
     char                  system_fingerprint[128];
 
-    /* Multi-slot host-RAM parked session table (0 B extra GTT; active_slot is resident in worker). */
+    /* Multi-slot RAM/NVMe-tiered session table (0 B extra GTT; active_slot is resident in worker). */
     std::vector<Ds41SessionSlot> kv_slots;
     int                          active_slot;
     std::vector<uint32_t>        cached_seq_ids;
     bool                         cached_seq_valid;
+    uint64_t                     park_file_seq;
 
     /* Reusable host logits buffer for T > 0 sampling ([DS41_MAX_VERIFY_TOKENS, 129280] F32). */
-    std::vector<float>    sample_logits_buf;
+    std::vector<float>           sample_logits_buf;
 
-    pthread_mutex_t       mu;
-    pthread_cond_t        cv;
-    k3_server_slot_state  slot;
-    bool                  ready;
-    bool                  quarantined;
-    uint64_t              completion_seq;
-    uint64_t              requests_served;
-    uint64_t              total_prompt_tokens;
-    uint64_t              total_cached_tokens;
-    uint64_t              prefix_reuse_hits;
-    uint64_t              kv_slot_switches;
-    uint64_t              kv_slot_evictions;
-    uint64_t              kv_parked_bytes;
-    uint32_t              kv_slots_used;
-    uint64_t              total_completion_tokens;
-    uint64_t              vision_images_encoded;
+    /* Multi-request queues: incoming is locked by mu; ready_queue is worker-thread private. */
+    pthread_mutex_t              tok_mu;
+    pthread_mutex_t              mu;
+    pthread_cond_t               cv;
+    std::deque<Ds41PendingReq *> incoming;
+    std::deque<Ds41PendingReq *> ready_queue;
+    uint32_t                     in_flight_count;
+    const char                  *phase;
+    bool                         stopping;
+    bool                         ready;
+    bool                         quarantined;
 
-    int                   pending_fd;
-    HttpRequest           pending_req;
-    bool                  has_pending;
+    uint64_t                     completion_seq;
+    uint64_t                     requests_served;
+    uint64_t                     total_prompt_tokens;
+    uint64_t                     total_cached_tokens;
+    uint64_t                     prefix_reuse_hits;
+    uint64_t                     kv_slot_switches;
+    uint64_t                     kv_slot_evictions;
+    uint64_t                     kv_parked_bytes;
+    uint64_t                     kv_parked_disk_bytes;
+    uint64_t                     kv_disk_spills;
+    uint64_t                     kv_disk_reloads;
+    uint32_t                     kv_disk_slots;
+    uint32_t                     kv_slots_used;
+    uint64_t                     prefill_preemptions;
+    uint64_t                     total_completion_tokens;
+    uint64_t                     vision_images_encoded;
 };
 
 /* ---------------- Socket & HTTP I/O helpers ---------------- */
@@ -174,6 +273,7 @@ bool write_all_fd(int fd, const void *buf, size_t n)
 
 bool client_disconnected(int fd)
 {
+    if (fd < 0) return true;
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = POLLIN | POLLERR | POLLHUP;
@@ -731,7 +831,348 @@ bool sample_dense_logits(const float *logits_f32, nc5f_sample_params *sp, uint32
     return true;
 }
 
-/* ---------------- HTTP Route Handlers ---------------- */
+/* ---------------- Tiered RAM -> Disk Session Slot Management ---------------- */
+
+void clear_session_slot(Ds41SessionSlot &sl)
+{
+    ds41_session_snapshot_destroy(sl.snapshot);
+    sl.snapshot = NULL;
+    if (!sl.disk_path.empty()) {
+        (void)unlink(sl.disk_path.c_str());
+        sl.disk_path.clear();
+        sl.disk_bytes = 0u;
+    }
+    sl.valid = false;
+    sl.token_ids.clear();
+    sl.wmma_len = 0u;
+    memset(&sl.meta, 0, sizeof(sl.meta));
+}
+
+void update_slot_telemetry(ServerState *st, uint64_t add_sw, uint64_t add_ev)
+{
+    uint64_t ram_bytes = 0u;
+    uint64_t disk_bytes = 0u;
+    uint32_t disk_slots = 0u;
+    uint32_t used = 0u;
+    for (const auto &sl : st->kv_slots) {
+        if (sl.valid) used++;
+        if (sl.snapshot) ram_bytes += ds41_session_snapshot_bytes(sl.snapshot);
+        if (!sl.disk_path.empty()) {
+            disk_bytes += sl.disk_bytes;
+            disk_slots++;
+        }
+    }
+    for (const Ds41PendingReq *r : st->ready_queue) {
+        if (r->preempt_snap) ram_bytes += ds41_session_snapshot_bytes(r->preempt_snap);
+        if (!r->preempt_disk_path.empty()) disk_bytes += r->preempt_disk_bytes;
+    }
+    pthread_mutex_lock(&st->mu);
+    st->kv_slot_switches += add_sw;
+    st->kv_slot_evictions += add_ev;
+    st->kv_parked_bytes = ram_bytes;
+    st->kv_parked_disk_bytes = disk_bytes;
+    st->kv_disk_slots = disk_slots;
+    st->kv_slots_used = used;
+    pthread_mutex_unlock(&st->mu);
+}
+
+bool make_park_file_path(ServerState *st, std::string &out_path)
+{
+    if (!st->cfg.kv_park_dir || !st->cfg.kv_park_dir[0]) return false;
+    char buf[1024];
+    const unsigned long long seq = ++st->park_file_seq;
+    const int n = snprintf(buf, sizeof(buf), "%s/ds41_park_%ld_%llu.m41s",
+                           st->cfg.kv_park_dir, (long)getpid(), seq);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
+    out_path.assign(buf, (size_t)n);
+    return true;
+}
+
+void enforce_park_ram_budget(ServerState *st)
+{
+    if (!st->cfg.kv_park_dir || !st->cfg.kv_park_dir[0]) return;
+    const uint64_t budget = (uint64_t)st->cfg.kv_park_ram_mib * 1024ull * 1024ull;
+
+    for (;;) {
+        uint64_t ram_bytes = 0u;
+        int best_slot = -1;
+        size_t best_slot_b = 0u;
+        for (int i = 0; i < (int)st->kv_slots.size(); ++i) {
+            const Ds41SessionSlot &sl = st->kv_slots[(size_t)i];
+            if (!sl.snapshot) continue;
+            const size_t b = ds41_session_snapshot_bytes(sl.snapshot);
+            ram_bytes += b;
+            if (best_slot < 0 || b > best_slot_b ||
+                (b == best_slot_b && sl.last_used_seq < st->kv_slots[(size_t)best_slot].last_used_seq)) {
+                best_slot = i;
+                best_slot_b = b;
+            }
+        }
+        Ds41PendingReq *best_preempt = NULL;
+        size_t best_preempt_b = 0u;
+        for (Ds41PendingReq *r : st->ready_queue) {
+            if (!r->preempt_snap) continue;
+            const size_t b = ds41_session_snapshot_bytes(r->preempt_snap);
+            ram_bytes += b;
+            if (!best_preempt || b > best_preempt_b ||
+                (b == best_preempt_b && r->req_seq < best_preempt->req_seq)) {
+                best_preempt = r;
+                best_preempt_b = b;
+            }
+        }
+        if (ram_bytes <= budget) break;
+
+        std::string path;
+        char perr[256];
+        if (!make_park_file_path(st, path)) break;
+
+        if (best_slot >= 0) {
+            Ds41SessionSlot &sl = st->kv_slots[(size_t)best_slot];
+            if (!ds41_session_snapshot_save_file(sl.snapshot, path.c_str(), perr, sizeof(perr))) {
+                fprintf(stderr, "[WARN] disk spill slot %d failed: %s\n", best_slot, perr);
+                break;
+            }
+            sl.disk_path = path;
+            sl.disk_bytes = ds41_session_snapshot_bytes(sl.snapshot);
+            ds41_session_snapshot_destroy(sl.snapshot);
+            sl.snapshot = NULL;
+            pthread_mutex_lock(&st->mu);
+            st->kv_disk_spills++;
+            pthread_mutex_unlock(&st->mu);
+            continue;
+        }
+        if (best_preempt != NULL) {
+            if (!ds41_session_snapshot_save_file(best_preempt->preempt_snap, path.c_str(), perr, sizeof(perr))) {
+                fprintf(stderr, "[WARN] disk spill preempted req %s failed: %s\n", best_preempt->comp_id, perr);
+                break;
+            }
+            best_preempt->preempt_disk_path = path;
+            best_preempt->preempt_disk_bytes = ds41_session_snapshot_bytes(best_preempt->preempt_snap);
+            ds41_session_snapshot_destroy(best_preempt->preempt_snap);
+            best_preempt->preempt_snap = NULL;
+            pthread_mutex_lock(&st->mu);
+            st->kv_disk_spills++;
+            pthread_mutex_unlock(&st->mu);
+            continue;
+        }
+        break;
+    }
+    update_slot_telemetry(st, 0u, 0u);
+}
+
+void sync_active_slot_metadata(ServerState *st)
+{
+    if (st->active_slot >= 0 && (size_t)st->active_slot < st->kv_slots.size()) {
+        Ds41SessionSlot &asl = st->kv_slots[(size_t)st->active_slot];
+        asl.valid = st->cached_seq_valid && !st->cached_seq_ids.empty();
+        if (asl.valid) {
+            asl.token_ids = st->cached_seq_ids;
+            asl.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
+        }
+    }
+}
+
+void park_active_slot(ServerState *st)
+{
+    if (st->active_slot < 0 || (size_t)st->active_slot >= st->kv_slots.size()) {
+        st->active_slot = -1;
+        st->cached_seq_valid = false;
+        st->cached_seq_ids.clear();
+        return;
+    }
+    Ds41SessionSlot &cur = st->kv_slots[(size_t)st->active_slot];
+    ds41_session_snapshot_destroy(cur.snapshot);
+    cur.snapshot = NULL;
+    if (!cur.disk_path.empty()) {
+        (void)unlink(cur.disk_path.c_str());
+        cur.disk_path.clear();
+        cur.disk_bytes = 0u;
+    }
+    if (!st->cached_seq_valid || st->cached_seq_ids.empty()) {
+        clear_session_slot(cur);
+        st->active_slot = -1;
+        return;
+    }
+    /* Truncate active worker to its reusable even full-WMMA prefix before snapshotting so long
+     * assistant replies never waste trailing raw/DSpark snapshot rows on non-reusable decode rows. */
+    const uint32_t wmma_even = ds41_worker_wmma_prefix_len(st->worker) & ~1u;
+    const uint32_t cur_pos = ds41_worker_seq_pos(st->worker);
+    char perr[256];
+    if (wmma_even >= 64u && wmma_even < cur_pos) {
+        if (!ds41_worker_truncate(st->worker, wmma_even, perr, sizeof(perr))) {
+            clear_session_slot(cur);
+            st->active_slot = -1;
+            st->cached_seq_valid = false;
+            st->cached_seq_ids.clear();
+            return;
+        }
+        if (st->cached_seq_ids.size() > wmma_even) st->cached_seq_ids.resize(wmma_even);
+    }
+    if (wmma_even < 64u || !ds41_worker_can_truncate(st->worker, wmma_even)) {
+        clear_session_slot(cur);
+        st->active_slot = -1;
+        st->cached_seq_valid = false;
+        st->cached_seq_ids.clear();
+        return;
+    }
+    ds41_session_snapshot *snap = NULL;
+    if (!ds41_worker_save_snapshot(st->worker, 512u, &snap, perr, sizeof(perr))) {
+        fprintf(stderr, "[WARN] park slot %d failed: %s\n", st->active_slot, perr);
+        clear_session_slot(cur);
+        st->active_slot = -1;
+        st->cached_seq_valid = false;
+        st->cached_seq_ids.clear();
+        return;
+    }
+    cur.valid = true;
+    cur.token_ids = st->cached_seq_ids;
+    cur.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
+    cur.snapshot = snap;
+    ds41_session_snapshot_get_meta(snap, &cur.meta);
+
+    st->active_slot = -1;
+    st->cached_seq_valid = false;
+    st->cached_seq_ids.clear();
+    enforce_park_ram_budget(st);
+}
+
+int pick_victim_slot(const ServerState *st)
+{
+    const int n = (int)st->kv_slots.size();
+    if (n <= 0) return -1;
+    for (int i = 0; i < n; ++i) {
+        if (!st->kv_slots[(size_t)i].valid) return i;
+    }
+    /* Two-tier size-aware LRU: evict small (< 2048 tok) sessions before large coding chats! */
+    constexpr uint32_t kProtectMinTokens = 2048u;
+    int best_small = -1;
+    int best_any = 0;
+    for (int i = 0; i < n; ++i) {
+        const Ds41SessionSlot &sl = st->kv_slots[(size_t)i];
+        if (sl.last_used_seq < st->kv_slots[(size_t)best_any].last_used_seq) best_any = i;
+        if (sl.wmma_len < kProtectMinTokens) {
+            if (best_small < 0 || sl.last_used_seq < st->kv_slots[(size_t)best_small].last_used_seq) {
+                best_small = i;
+            }
+        }
+    }
+    return (best_small >= 0) ? best_small : best_any;
+}
+
+uint32_t score_single_slot(const ServerState *st, int si, const uint32_t *prompt_ids, size_t prompt_count)
+{
+    const Ds41SessionSlot &sl = st->kv_slots[(size_t)si];
+    if (!sl.valid || sl.token_ids.empty()) return 0u;
+    const bool is_live = (si == st->active_slot);
+    if (!is_live && sl.snapshot == NULL && sl.disk_path.empty()) return 0u;
+
+    const uint32_t chunk_cap = ds41_worker_prefill_chunk_cap(st->worker);
+    const uint32_t tail_cap = ds41_worker_yoco_tail_chunk_cap(st->worker);
+    const bool yoco_on = ds41_worker_yoco_enabled(st->worker);
+    const bool append_skip_on = ds41_worker_yoco_append_skip_enabled(st->worker);
+
+    size_t lcp = 0u;
+    const size_t lim = std::min(sl.token_ids.size(), prompt_count);
+    while (lcp < lim && sl.token_ids[lcp] == prompt_ids[lcp]) lcp++;
+    const uint32_t wmma_cap = is_live ? ds41_worker_wmma_prefix_len(st->worker) : sl.meta.wmma_prefix_valid_to;
+    const uint32_t yoco_floor = is_live ? ds41_worker_yoco_valid_from(st->worker) : sl.meta.yoco_valid_from;
+    if (!ds41_yoco_rewind_safe_ex(yoco_floor, prompt_count, chunk_cap, tail_cap, yoco_on, st->dspark != NULL)) {
+        return 0u;
+    }
+    const size_t wmma_lcp = std::min(lcp, (size_t)wmma_cap);
+    if (wmma_lcp < 64u) return 0u;
+
+    auto can_trunc = [&](uint32_t k) -> bool {
+        return is_live ? ds41_worker_can_truncate(st->worker, k)
+                       : ds41_snapshot_meta_can_truncate(&sl.meta, k);
+    };
+    auto has_hist = [&](uint32_t p0, uint32_t cnt) -> bool {
+        return is_live ? ds41_worker_has_dspark_history(st->worker, p0, cnt)
+                       : ds41_snapshot_meta_has_dspark_history(&sl.meta, p0, cnt);
+    };
+
+    uint32_t keep = 0u;
+    if (st->dspark != NULL) {
+        const uint32_t k_fast = ds41_align_prefix_keep_ex(prompt_count, (uint32_t)wmma_lcp, chunk_cap, tail_cap, yoco_on);
+        if (k_fast >= 64u && can_trunc(k_fast)) {
+            const uint32_t need_from = (prompt_count > DS41_DSPARK_INJECT_KEEP)
+                ? (uint32_t)(prompt_count - DS41_DSPARK_INJECT_KEEP) : 0u;
+            const bool hist_ok = (k_fast <= need_from) || has_hist(need_from, k_fast - need_from);
+            if (hist_ok) keep = k_fast;
+        }
+        if (keep == 0u && wmma_lcp > DS41_DSPARK_INJECT_KEEP) {
+            const uint32_t k_ord = ds41_align_prefix_keep_ex(
+                prompt_count, (uint32_t)(wmma_lcp - DS41_DSPARK_INJECT_KEEP), chunk_cap, tail_cap, yoco_on);
+            if (k_ord >= 64u && can_trunc(k_ord)) keep = k_ord;
+        }
+    } else {
+        const uint32_t k_plain = ds41_align_prefix_keep_ex(prompt_count, (uint32_t)wmma_lcp, chunk_cap, tail_cap, yoco_on);
+        if (k_plain >= 64u && can_trunc(k_plain)) keep = k_plain;
+    }
+    if (keep >= 64u) {
+        const bool will_append_skip = append_skip_on && yoco_on &&
+            (ds41_yoco_compute_append_skip_len(keep, prompt_count - keep, chunk_cap, tail_cap, true) > 0u);
+        if (!will_append_skip && ds41_should_yoco_restart(prompt_count, keep, yoco_on)) {
+            keep = 0u;
+        }
+    }
+    return (keep >= 64u) ? keep : 0u;
+}
+
+void find_best_prefix_slot(const ServerState *st,
+                           const uint32_t    *prompt_ids,
+                           size_t             prompt_count,
+                           int               *out_slot,
+                           uint32_t          *out_keep)
+{
+    int best_slot = -1;
+    uint32_t best_keep = 0u;
+    if (st->cfg.prefix_reuse && !st->kv_slots.empty() && prompt_ids && prompt_count > 0u) {
+        for (int si = 0; si < (int)st->kv_slots.size(); ++si) {
+            const uint32_t k = score_single_slot(st, si, prompt_ids, prompt_count);
+            if (k > best_keep ||
+                (k > 0u && k == best_keep &&
+                 (si == st->active_slot ||
+                  (best_slot != st->active_slot &&
+                   st->kv_slots[(size_t)si].last_used_seq > st->kv_slots[(size_t)best_slot].last_used_seq)))) {
+                best_keep = k;
+                best_slot = si;
+            }
+        }
+    }
+    if (out_slot) *out_slot = best_slot;
+    if (out_keep) *out_keep = best_keep;
+}
+
+bool restore_parked_snapshot_to_worker(ServerState            *st,
+                                       ds41_session_snapshot *&snap_ref,
+                                       std::string            &disk_path_ref,
+                                       size_t                 &disk_bytes_ref,
+                                       char                   *err,
+                                       size_t                  err_size)
+{
+    ds41_session_snapshot *snap = snap_ref;
+    snap_ref = NULL;
+    if (!snap && !disk_path_ref.empty()) {
+        const bool loaded = ds41_session_snapshot_load_file(disk_path_ref.c_str(), &snap, err, err_size);
+        (void)unlink(disk_path_ref.c_str());
+        disk_path_ref.clear();
+        disk_bytes_ref = 0u;
+        if (!loaded) return false;
+        pthread_mutex_lock(&st->mu);
+        st->kv_disk_reloads++;
+        pthread_mutex_unlock(&st->mu);
+    }
+    if (!snap) {
+        snprintf(err, err_size, "parked snapshot missing");
+        return false;
+    }
+    const bool ok = ds41_worker_restore_snapshot(st->worker, snap, err, err_size);
+    ds41_session_snapshot_destroy(snap);
+    return ok;
+}
+
+/* ---------------- HTTP Route Handlers & Intake ---------------- */
 
 void handle_health(int fd, ServerState *st)
 {
@@ -742,9 +1183,10 @@ void handle_health(int fd, ServerState *st)
     const uint64_t swap_kib = ms.vm_swap_bytes / 1024ull;
 
     pthread_mutex_lock(&st->mu);
-    const bool ready = st->ready && !st->quarantined;
-    const char *phase = st->quarantined ? "quarantined" : k3_server_slot_phase_name(st->slot.phase);
-    const bool inflight = k3_server_slot_busy(&st->slot);
+    const bool ready = st->ready && !st->quarantined && !st->stopping;
+    const char *phase = st->quarantined ? "quarantined" : (st->stopping ? "stopping" : st->phase);
+    const uint32_t qdepth = st->in_flight_count;
+    const bool inflight = (qdepth > 0u);
     const uint64_t reqs = st->requests_served;
     const uint64_t ptoks = st->total_prompt_tokens;
     const uint64_t cached_toks = st->total_cached_tokens;
@@ -752,18 +1194,27 @@ void handle_health(int fd, ServerState *st)
     const uint64_t kv_sw = st->kv_slot_switches;
     const uint64_t kv_ev = st->kv_slot_evictions;
     const double   kv_parked_mib = (double)st->kv_parked_bytes / (1024.0 * 1024.0);
+    const double   kv_parked_disk_mib = (double)st->kv_parked_disk_bytes / (1024.0 * 1024.0);
+    const uint64_t kv_spills = st->kv_disk_spills;
+    const uint64_t kv_reloads = st->kv_disk_reloads;
+    const uint32_t kv_disk_slots = st->kv_disk_slots;
     const uint32_t kv_used = st->kv_slots_used;
+    const uint64_t pree = st->prefill_preemptions;
     const uint64_t ctoks = st->total_completion_tokens;
     const uint64_t vimgs = st->vision_images_encoded;
     pthread_mutex_unlock(&st->mu);
 
-    char body[3072];
+    char body[4096];
     const int n = snprintf(
         body, sizeof(body),
         "{"
         "\"ready\":%s,"
         "\"phase\":\"%s\","
         "\"inflight\":%s,"
+        "\"queue_depth\":%u,"
+        "\"max_queue\":%u,"
+        "\"preempt_enabled\":%s,"
+        "\"prefill_preemptions\":%llu,"
         "\"model\":\"%s\","
         "\"max_context\":%u,"
         "\"seq_pos\":%u,"
@@ -780,6 +1231,11 @@ void handle_health(int fd, ServerState *st)
         "\"kv_slots_total\":%u,"
         "\"kv_slots_used\":%u,"
         "\"kv_parked_mib\":%.2f,"
+        "\"kv_parked_disk_mib\":%.2f,"
+        "\"kv_park_ram_mib\":%u,"
+        "\"kv_disk_slots\":%u,"
+        "\"kv_disk_spills\":%llu,"
+        "\"kv_disk_reloads\":%llu,"
         "\"kv_slot_switches\":%llu,"
         "\"kv_slot_evictions\":%llu,"
         "\"requests_served\":%llu,"
@@ -795,6 +1251,10 @@ void handle_health(int fd, ServerState *st)
         ready ? "true" : "false",
         phase,
         inflight ? "true" : "false",
+        qdepth,
+        st->cfg.max_queue,
+        st->cfg.preempt_enabled ? "true" : "false",
+        (unsigned long long)pree,
         st->cfg.model_id,
         ds41_worker_max_context(st->worker),
         ds41_worker_seq_pos(st->worker),
@@ -811,6 +1271,11 @@ void handle_health(int fd, ServerState *st)
         st->cfg.kv_slots,
         kv_used,
         kv_parked_mib,
+        kv_parked_disk_mib,
+        st->cfg.kv_park_ram_mib,
+        kv_disk_slots,
+        (unsigned long long)kv_spills,
+        (unsigned long long)kv_reloads,
         (unsigned long long)kv_sw,
         (unsigned long long)kv_ev,
         (unsigned long long)reqs,
@@ -836,472 +1301,596 @@ void handle_models(int fd, const ServerState *st)
     send_http_json(fd, 200, "OK", body, (size_t)n);
 }
 
-void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
+/* Parse, validate, render text-only prompts, send SSE admission headers, and enqueue into st->incoming.
+ * Takes ownership of `cfd` on success (returns true); on failure sends an HTTP error response and
+ * leaves `cfd` for caller to close (returns false). */
+bool admit_chat_completion(ServerState *st, int cfd, const HttpRequest *hreq)
 {
+    pthread_mutex_lock(&st->mu);
+    if (st->quarantined) {
+        pthread_mutex_unlock(&st->mu);
+        send_http_error(cfd, 503, "Service Unavailable", "server_error",
+                        "quarantined", "worker quarantined after internal error");
+        return false;
+    }
+    if (st->stopping || g_stop) {
+        pthread_mutex_unlock(&st->mu);
+        send_http_error(cfd, 503, "Service Unavailable", "server_error",
+                        "server_stopping", "server is shutting down");
+        return false;
+    }
+    if (st->in_flight_count >= st->cfg.max_queue) {
+        pthread_mutex_unlock(&st->mu);
+        send_http_error(cfd, 429, "Too Many Requests", "rate_limit_error",
+                        "server_busy", "request queue full");
+        return false;
+    }
+    st->in_flight_count++;
+    const uint64_t req_seq = ++st->completion_seq;
+    pthread_mutex_unlock(&st->mu);
+
+    auto release_reservation = [&]() {
+        pthread_mutex_lock(&st->mu);
+        if (st->in_flight_count > 0u) st->in_flight_count--;
+        pthread_cond_broadcast(&st->cv);
+        pthread_mutex_unlock(&st->mu);
+    };
+
+    Ds41PendingReq *r = new (std::nothrow) Ds41PendingReq();
+    if (!r) {
+        release_reservation();
+        send_http_error(cfd, 500, "Internal Server Error", "server_error", "oom", "out of memory");
+        return false;
+    }
+    r->req_seq = req_seq;
+    r->fd = cfd;
+    r->created = time(NULL);
+    snprintf(r->comp_id, sizeof(r->comp_id), "chatcmpl-ds41-%llu", (unsigned long long)req_seq);
+    clock_gettime(CLOCK_MONOTONIC, &r->t_admit);
+    r->t_last_ka = r->t_admit;
+
     char err[512];
     err[0] = '\0';
-    const uint64_t req_seq = ++st->completion_seq;
 
-    /* 0. Extract multimodal data:image/...;base64,... content parts (fail-closed). */
     std::string rewritten_body;
-    std::string img_marker_prefix;
-    std::vector<std::vector<uint8_t>> raw_images;
     if (!extract_multimodal_images(hreq->body ? hreq->body : "", hreq->body_size,
-                                   st->vision != NULL, req_seq ^ (uint64_t)time(NULL),
-                                   rewritten_body, img_marker_prefix, raw_images,
+                                   st->vision != NULL, req_seq ^ (uint64_t)r->created,
+                                   rewritten_body, r->img_marker_prefix, r->raw_images,
                                    err, sizeof(err))) {
-        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "vision_error", err);
-        return;
+        r->fd = -1;
+        pending_req_destroy(r);
+        release_reservation();
+        send_http_error(cfd, 400, "Bad Request", "invalid_request_error", "vision_error", err);
+        return false;
     }
     const char  *parse_body = rewritten_body.empty() ? (hreq->body ? hreq->body : "") : rewritten_body.c_str();
     const size_t parse_len  = rewritten_body.empty() ? hreq->body_size : rewritten_body.size();
 
-    ergo_openai_request req;
-    memset(&req, 0, sizeof(req));
     if (!ergo_openai_parse_request(parse_body, parse_len,
                                    st->cfg.max_output_tokens, kMaxOutputCap,
-                                   &req, err, sizeof(err))) {
-        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "invalid_request", err);
-        return;
+                                   &r->req, err, sizeof(err))) {
+        r->fd = -1;
+        pending_req_destroy(r);
+        release_reservation();
+        send_http_error(cfd, 400, "Bad Request", "invalid_request_error", "invalid_request", err);
+        return false;
+    }
+    r->req_parsed = true;
+
+    extract_ds41_extras(parse_body, parse_len, st->cfg.reasoning_effort, r->req.enable_thinking,
+                        r->effort, r->thinking_explicit, r->drop_thinking, r->json_schema);
+
+    ds41_chat_options copts;
+    ds41_chat_options_init(&copts);
+    copts.tools_json = (r->req.tool_choice == ERGO_TOOL_CHOICE_NONE) ? NULL : r->req.tools_json;
+    copts.reasoning_effort = r->effort.c_str();
+    copts.response_format_json = r->json_schema.empty() ? NULL : r->json_schema.c_str();
+    copts.enable_thinking = r->req.enable_thinking;
+    copts.thinking_explicit = r->thinking_explicit;
+    copts.drop_thinking = r->drop_thinking;
+
+    if (!ds41_chat_resolve_thinking(&copts, &r->thinking_open, &r->think_budget, err, sizeof(err))) {
+        r->fd = -1;
+        pending_req_destroy(r);
+        release_reservation();
+        send_http_error(cfd, 400, "Bad Request", "invalid_request_error", "template_error", err);
+        return false;
     }
 
-    std::string effort, json_schema;
-    bool thinking_explicit = false;
-    bool drop_thinking = true;
-    extract_ds41_extras(parse_body, parse_len, st->cfg.reasoning_effort, req.enable_thinking,
-                        effort, thinking_explicit, drop_thinking, json_schema);
+    r->model_name = (r->req.model && strcmp(r->req.model, ERGO_OPENAI_MODEL_ID) != 0)
+                        ? r->req.model
+                        : st->cfg.model_id;
+    r->greedy = (r->req.temperature <= 1e-6f);
 
-    /* Encode any images through DS4.1 ViT + 3x3 aligner (0 B idle VRAM when streamed!). */
-    std::vector<ds41_vision_output> vis_outs(raw_images.size());
-    std::vector<const float *>      vis_ptrs(raw_images.size(), NULL);
-    std::vector<uint32_t>           vis_tok_counts(raw_images.size(), 0u);
-    double vis_ms = 0.0;
-    auto free_vis_outs = [&]() {
-        for (auto &vo : vis_outs) ds41_vision_output_free(&vo);
-    };
-    for (size_t i = 0u; i < raw_images.size(); ++i) {
-        if (!ds41_vision_encode_memory(st->vision, raw_images[i].data(), raw_images[i].size(),
-                                       &vis_outs[i], err, sizeof(err))) {
-            free_vis_outs();
-            ergo_openai_request_free(&req);
-            send_http_error(fd, 400, "Bad Request", "invalid_request_error", "vision_decode_error", err);
-            return;
+    /* Render text-only prompts immediately on CPU (guarded by tok_mu for ICU regex safety) so
+     * the scheduler knows exact prompt length & prefix reuse hit before preemption decisions. */
+    if (r->raw_images.empty()) {
+        pthread_mutex_lock(&st->tok_mu);
+        const bool render_ok = ds41_chat_render_mm(
+            st->tok, r->req.messages, r->req.message_count, &copts, &r->prompt, NULL, err, sizeof(err));
+        pthread_mutex_unlock(&st->tok_mu);
+        if (!render_ok) {
+            r->fd = -1;
+            pending_req_destroy(r);
+            release_reservation();
+            send_http_error(cfd, 400, "Bad Request", "invalid_request_error", "template_error", err);
+            return false;
         }
-        vis_ptrs[i] = vis_outs[i].embd_f32;
-        vis_tok_counts[i] = vis_outs[i].n_tokens;
-        vis_ms += vis_outs[i].preproc_ms + vis_outs[i].encode_ms;
+        const uint32_t max_ctx = ds41_worker_max_context(st->worker);
+        if (r->prompt.count == 0u || r->prompt.count >= max_ctx) {
+            r->fd = -1;
+            pending_req_destroy(r);
+            release_reservation();
+            send_http_error(cfd, 400, "Bad Request", "invalid_request_error",
+                            "context_length_exceeded",
+                            "prompt length exceeds configured context window");
+            return false;
+        }
+        r->max_gen = r->req.max_tokens;
+        if (r->prompt.count + r->max_gen > max_ctx) {
+            r->max_gen = (uint32_t)(max_ctx - r->prompt.count);
+        }
+        r->prompt_rendered = true;
+    }
+
+    /* Tighten socket write timeout so SSE keepalives/chunks never stall the worker thread. */
+    struct timeval stv;
+    stv.tv_sec = kSseWriteTimeoutSec;
+    stv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+
+    /* For validated text-only streaming requests, open SSE immediately so keepalives work while queued. */
+    if (r->req.stream && r->prompt_rendered) {
+        if (!send_sse_headers(cfd)) {
+            r->fd = -1;
+            pending_req_destroy(r);
+            release_reservation();
+            return false;
+        }
+        r->sse_started = true;
+        char *f = NULL; size_t fl = 0u;
+        if (ergo_openai_build_sse_chunk(r->comp_id, r->created, r->model_name.c_str(),
+                                        st->system_fingerprint, true,
+                                        NULL, 0u, NULL, 0u, NULL, false,
+                                        0u, 0u, 0u, &f, &fl, err, sizeof(err))) {
+            const bool wok = write_all_fd(cfd, f, fl);
+            free(f);
+            if (!wok) {
+                r->fd = -1;
+                pending_req_destroy(r);
+                release_reservation();
+                return false;
+            }
+        }
+    }
+
+    pthread_mutex_lock(&st->mu);
+    if (st->stopping || g_stop || st->quarantined) {
+        if (st->in_flight_count > 0u) st->in_flight_count--;
+        pthread_cond_broadcast(&st->cv);
+        pthread_mutex_unlock(&st->mu);
+        if (!r->sse_started) {
+            send_http_error(cfd, 503, "Service Unavailable", "server_error",
+                            "server_stopping", "server is shutting down");
+        }
+        r->fd = -1;
+        pending_req_destroy(r);
+        return false;
+    }
+    st->incoming.push_back(r);
+    pthread_cond_broadcast(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+    return true;
+}
+
+/* ---------------- Worker Queue Servicing, Preemption & Execution ---------------- */
+
+void finish_in_flight_decrement(ServerState *st)
+{
+    pthread_mutex_lock(&st->mu);
+    if (st->in_flight_count > 0u) st->in_flight_count--;
+    pthread_cond_broadcast(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+void drain_incoming_locked(ServerState *st)
+{
+    while (!st->incoming.empty()) {
+        st->ready_queue.push_back(st->incoming.front());
+        st->incoming.pop_front();
+    }
+}
+
+void service_queued_requests(ServerState *st)
+{
+    pthread_mutex_lock(&st->mu);
+    drain_incoming_locked(st);
+    pthread_mutex_unlock(&st->mu);
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    bool removed_any = false;
+
+    for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ) {
+        Ds41PendingReq *r = *it;
+        bool drop = (g_stop != 0) || client_disconnected(r->fd);
+        if (!drop && r->sse_started && elapsed_s(r->t_last_ka, now) >= kSseKeepaliveSec) {
+            if (!write_all_fd(r->fd, ": keepalive\n\n", 13u)) {
+                drop = true;
+            } else {
+                r->t_last_ka = now;
+            }
+        }
+        if (drop) {
+            it = st->ready_queue.erase(it);
+            pending_req_destroy(r);
+            finish_in_flight_decrement(st);
+            removed_any = true;
+        } else {
+            ++it;
+        }
+    }
+    if (removed_any) update_slot_telemetry(st, 0u, 0u);
+}
+
+size_t estimate_request_work_tokens(const ServerState *st, const Ds41PendingReq *r)
+{
+    if (r->state == DS41_REQ_PREEMPTED && r->pf_cursor != NULL) {
+        return ds41_prefill_cursor_remaining_tokens(r->pf_cursor);
+    }
+    if (!r->raw_images.empty() || !r->prompt_rendered) {
+        return (size_t)kShortPrefillThreshold + 1u; /* treat unencoded multimodal as non-short */
+    }
+    int best_slot = -1;
+    uint32_t best_keep = 0u;
+    find_best_prefix_slot(st, r->prompt.ids, r->prompt.count, &best_slot, &best_keep);
+    return (r->prompt.count > best_keep) ? (r->prompt.count - best_keep) : 0u;
+}
+
+bool has_short_waiting_request(ServerState *st)
+{
+    for (const Ds41PendingReq *r : st->ready_queue) {
+        if (r->state != DS41_REQ_WAITING) continue;
+        if (estimate_request_work_tokens(st, r) <= kShortPrefillThreshold) return true;
+    }
+    return false;
+}
+
+Ds41PendingReq *pick_next_request(ServerState *st)
+{
+    if (st->ready_queue.empty()) return NULL;
+
+    sync_active_slot_metadata(st);
+
+    /* 1. Strict anti-starvation: resume oldest preempted request that hit kMaxPreemptionsPerReq. */
+    for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
+        if ((*it)->state == DS41_REQ_PREEMPTED && (*it)->preempt_count >= kMaxPreemptionsPerReq) {
+            Ds41PendingReq *r = *it;
+            st->ready_queue.erase(it);
+            return r;
+        }
+    }
+
+    /* 2. Short cold prompt OR warm prefix hit (<= 1024 new tokens): lowest latency first. */
+    if (st->cfg.preempt_enabled) {
+        for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
+            if ((*it)->state == DS41_REQ_WAITING &&
+                estimate_request_work_tokens(st, *it) <= kShortPrefillThreshold) {
+                Ds41PendingReq *r = *it;
+                st->ready_queue.erase(it);
+                return r;
+            }
+        }
+    }
+
+    /* 3. Resume oldest in-progress preempted request before starting a brand-new long cold prefill. */
+    for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
+        if ((*it)->state == DS41_REQ_PREEMPTED) {
+            Ds41PendingReq *r = *it;
+            st->ready_queue.erase(it);
+            return r;
+        }
+    }
+
+    /* 4. FIFO fallback. */
+    Ds41PendingReq *r = st->ready_queue.front();
+    st->ready_queue.pop_front();
+    return r;
+}
+
+/* Prepare multimodal encoding + prompt rendering on the worker thread (for image requests only). */
+bool prepare_multimodal_on_worker(ServerState *st, Ds41PendingReq *r, char *err, size_t err_size)
+{
+    if (r->prompt_rendered) return true;
+    r->vis_outs.resize(r->raw_images.size());
+    std::vector<const float *> vis_ptrs(r->raw_images.size(), NULL);
+    std::vector<uint32_t>      vis_tok_counts(r->raw_images.size(), 0u);
+    r->vis_ms = 0.0;
+    for (size_t i = 0u; i < r->raw_images.size(); ++i) {
+        if (!ds41_vision_encode_memory(st->vision, r->raw_images[i].data(), r->raw_images[i].size(),
+                                       &r->vis_outs[i], err, err_size)) {
+            if (!r->sse_started) send_http_error(r->fd, 400, "Bad Request", "invalid_request_error", "vision_decode_error", err);
+            return false;
+        }
+        vis_ptrs[i] = r->vis_outs[i].embd_f32;
+        vis_tok_counts[i] = r->vis_outs[i].n_tokens;
+        r->vis_ms += r->vis_outs[i].preproc_ms + r->vis_outs[i].encode_ms;
     }
 
     ds41_chat_options copts;
     ds41_chat_options_init(&copts);
-    copts.tools_json = (req.tool_choice == ERGO_TOOL_CHOICE_NONE) ? NULL : req.tools_json;
-    copts.reasoning_effort = effort.c_str();
-    copts.response_format_json = json_schema.empty() ? NULL : json_schema.c_str();
-    copts.enable_thinking = req.enable_thinking;
-    copts.thinking_explicit = thinking_explicit;
-    copts.drop_thinking = drop_thinking;
-    if (!raw_images.empty()) {
-        copts.image_marker_prefix = img_marker_prefix.c_str();
-        copts.image_embds_f32 = vis_ptrs.data();
-        copts.image_token_counts = vis_tok_counts.data();
-        copts.image_count = raw_images.size();
-    }
+    copts.tools_json = (r->req.tool_choice == ERGO_TOOL_CHOICE_NONE) ? NULL : r->req.tools_json;
+    copts.reasoning_effort = r->effort.c_str();
+    copts.response_format_json = r->json_schema.empty() ? NULL : r->json_schema.c_str();
+    copts.enable_thinking = r->req.enable_thinking;
+    copts.thinking_explicit = r->thinking_explicit;
+    copts.drop_thinking = r->drop_thinking;
+    copts.image_marker_prefix = r->img_marker_prefix.c_str();
+    copts.image_embds_f32 = vis_ptrs.data();
+    copts.image_token_counts = vis_tok_counts.data();
+    copts.image_count = r->raw_images.size();
 
-    bool thinking_open = true;
-    int think_budget = 60;
-    if (!ds41_chat_resolve_thinking(&copts, &thinking_open, &think_budget, err, sizeof(err))) {
-        free_vis_outs();
-        ergo_openai_request_free(&req);
-        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "template_error", err);
-        return;
-    }
-
-    ergo_token_buffer prompt = { NULL, 0u, 0u };
-    const float **embd_overrides = NULL;
+    pthread_mutex_lock(&st->tok_mu);
     const bool render_ok = ds41_chat_render_mm(
-        st->tok, req.messages, req.message_count, &copts, &prompt,
-        raw_images.empty() ? NULL : &embd_overrides, err, sizeof(err));
+        st->tok, r->req.messages, r->req.message_count, &copts, &r->prompt,
+        &r->embd_overrides, err, err_size);
+    pthread_mutex_unlock(&st->tok_mu);
     if (!render_ok) {
-        free(embd_overrides);
-        free_vis_outs();
-        ergo_openai_request_free(&req);
-        send_http_error(fd, 400, "Bad Request", "invalid_request_error", "template_error", err);
-        return;
+        if (!r->sse_started) send_http_error(r->fd, 400, "Bad Request", "invalid_request_error", "template_error", err);
+        return false;
     }
 
     const uint32_t max_ctx = ds41_worker_max_context(st->worker);
-    if (prompt.count == 0u || prompt.count >= max_ctx) {
-        free(embd_overrides);
-        free_vis_outs();
-        ergo_token_buffer_free(&prompt);
-        ergo_openai_request_free(&req);
-        send_http_error(fd, 400, "Bad Request", "invalid_request_error",
-                        "context_length_exceeded",
-                        "prompt length exceeds configured context window");
-        return;
-    }
-
-    uint32_t max_gen = req.max_tokens;
-    if (prompt.count + max_gen > max_ctx) {
-        max_gen = (uint32_t)(max_ctx - prompt.count);
-    }
-
-    const time_t created = time(NULL);
-    char comp_id[64];
-    snprintf(comp_id, sizeof(comp_id), "chatcmpl-ds41-%llu", (unsigned long long)req_seq);
-    const char *model_name = (req.model && strcmp(req.model, ERGO_OPENAI_MODEL_ID) != 0)
-                                 ? req.model
-                                 : st->cfg.model_id;
-
-    bool sse_started = false;
-    if (req.stream) {
-        if (!send_sse_headers(fd)) {
-            free(embd_overrides);
-            free_vis_outs();
-            ergo_token_buffer_free(&prompt);
-            ergo_openai_request_free(&req);
-            return;
+    if (r->prompt.count == 0u || r->prompt.count >= max_ctx) {
+        if (!r->sse_started) {
+            send_http_error(r->fd, 400, "Bad Request", "invalid_request_error",
+                            "context_length_exceeded",
+                            "prompt length exceeds configured context window");
         }
-        sse_started = true;
+        return false;
+    }
+    r->max_gen = r->req.max_tokens;
+    if (r->prompt.count + r->max_gen > max_ctx) {
+        r->max_gen = (uint32_t)(max_ctx - r->prompt.count);
+    }
+    r->prompt_rendered = true;
+
+    if (r->req.stream && !r->sse_started) {
+        if (!send_sse_headers(r->fd)) return false;
+        r->sse_started = true;
         char *f = NULL; size_t fl = 0u;
-        if (ergo_openai_build_sse_chunk(comp_id, created, model_name,
+        if (ergo_openai_build_sse_chunk(r->comp_id, r->created, r->model_name.c_str(),
                                         st->system_fingerprint, true,
                                         NULL, 0u, NULL, 0u, NULL, false,
-                                        0u, 0u, 0u, &f, &fl, err, sizeof(err))) {
-            (void)write_all_fd(fd, f, fl);
+                                        0u, 0u, 0u, &f, &fl, err, err_size)) {
+            (void)write_all_fd(r->fd, f, fl);
             free(f);
         }
     }
+    return true;
+}
 
-    /* 1. Smart multi-slot host-RAM prefix reuse (committed DSpark feature ring + fresh-aligned chunk/WMMA
-     * parity across all 40 layers + strict >20% YOCO weak-prefix restart + size-aware LRU session parking)
-     * OR clean state reset (always preserves warm expert cache). */
-    auto update_slot_telemetry = [&](uint64_t add_sw, uint64_t add_ev) {
-        uint64_t pbytes = 0u;
-        uint32_t used = 0u;
-        for (const auto &sl : st->kv_slots) {
-            if (sl.valid) used++;
-            if (sl.snapshot) pbytes += ds41_session_snapshot_bytes(sl.snapshot);
-        }
-        pthread_mutex_lock(&st->mu);
-        st->kv_slot_switches += add_sw;
-        st->kv_slot_evictions += add_ev;
-        st->kv_parked_bytes = pbytes;
-        st->kv_slots_used = used;
-        pthread_mutex_unlock(&st->mu);
-    };
+/* Execute one turn (or resume a preempted prefill). Returns true if `r` is completely finished
+ * (caller destroys `r` and decrements in_flight_count); returns false if `r` was cooperatively
+ * preempted and re-queued onto `st->ready_queue`. */
+bool run_or_resume_request(ServerState *st, Ds41PendingReq *r)
+{
+    char err[512];
+    err[0] = '\0';
 
-    auto park_active_slot = [&]() {
-        if (st->active_slot < 0 || (size_t)st->active_slot >= st->kv_slots.size()) return;
-        Ds41SessionSlot &cur = st->kv_slots[(size_t)st->active_slot];
-        ds41_session_snapshot_destroy(cur.snapshot);
-        cur.snapshot = NULL;
-        if (!st->cached_seq_valid || st->cached_seq_ids.empty()) {
-            cur.valid = false;
-            cur.token_ids.clear();
-            cur.wmma_len = 0u;
-            return;
-        }
-        /* Truncate active worker to its reusable even full-WMMA prefix before snapshotting so long
-         * assistant replies never waste trailing raw/DSpark snapshot rows on non-reusable decode rows. */
-        const uint32_t wmma_even = ds41_worker_wmma_prefix_len(st->worker) & ~1u;
-        const uint32_t cur_pos = ds41_worker_seq_pos(st->worker);
-        char perr[256];
-        if (wmma_even >= 64u && wmma_even < cur_pos) {
-            if (!ds41_worker_truncate(st->worker, wmma_even, perr, sizeof(perr))) {
-                cur.valid = false;
-                cur.token_ids.clear();
-                cur.wmma_len = 0u;
-                return;
-            }
-            if (st->cached_seq_ids.size() > wmma_even) st->cached_seq_ids.resize(wmma_even);
-        }
-        if (wmma_even < 64u || !ds41_worker_can_truncate(st->worker, wmma_even)) {
-            cur.valid = false;
-            cur.token_ids.clear();
-            cur.wmma_len = 0u;
-            return;
-        }
-        ds41_session_snapshot *snap = NULL;
-        if (!ds41_worker_save_snapshot(st->worker, 512u, &snap, perr, sizeof(perr))) {
-            fprintf(stderr, "[WARN] park slot %d failed: %s\n", st->active_slot, perr);
-            cur.valid = false;
-            cur.token_ids.clear();
-            cur.wmma_len = 0u;
-            return;
-        }
-        cur.valid = true;
-        cur.token_ids = st->cached_seq_ids;
-        cur.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
-        cur.snapshot = snap;
-    };
+    if (g_stop || client_disconnected(r->fd)) return true;
 
-    auto pick_victim_slot = [&]() -> int {
-        const int n = (int)st->kv_slots.size();
-        if (n <= 0) return -1;
-        for (int i = 0; i < n; ++i) {
-            if (!st->kv_slots[(size_t)i].valid) return i;
-        }
-        /* Two-tier size-aware LRU: evict small (< 2048 tok) sessions before large coding chats! */
-        constexpr uint32_t kProtectMinTokens = 2048u;
-        int best_small = -1;
-        int best_any = 0;
-        for (int i = 0; i < n; ++i) {
-            const Ds41SessionSlot &sl = st->kv_slots[(size_t)i];
-            if (sl.last_used_seq < st->kv_slots[(size_t)best_any].last_used_seq) best_any = i;
-            if (sl.wmma_len < kProtectMinTokens) {
-                if (best_small < 0 || sl.last_used_seq < st->kv_slots[(size_t)best_small].last_used_seq) {
-                    best_small = i;
-                }
-            }
-        }
-        return (best_small >= 0) ? best_small : best_any;
-    };
-
-    uint32_t reused_len = 0u;
-    bool prep_ok = false;
-    uint64_t slot_sw_inc = 0u;
-    uint64_t slot_ev_inc = 0u;
-    int chosen_slot = st->active_slot;
-
-    /* Sync live active slot metadata from worker before scoring all slots. */
-    if (st->active_slot >= 0 && (size_t)st->active_slot < st->kv_slots.size()) {
-        Ds41SessionSlot &asl = st->kv_slots[(size_t)st->active_slot];
-        asl.valid = st->cached_seq_valid && !st->cached_seq_ids.empty();
-        if (asl.valid) {
-            asl.token_ids = st->cached_seq_ids;
-            asl.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
-        }
+    if (!r->prompt_rendered) {
+        if (!prepare_multimodal_on_worker(st, r, err, sizeof(err))) return true;
     }
 
-    if (raw_images.empty() && st->cfg.prefix_reuse && !st->kv_slots.empty()) {
-        const uint32_t chunk_cap = ds41_worker_prefill_chunk_cap(st->worker);
-        const uint32_t tail_cap = ds41_worker_yoco_tail_chunk_cap(st->worker);
-        const bool yoco_on = ds41_worker_yoco_enabled(st->worker);
-        const bool append_skip_on = ds41_worker_yoco_append_skip_enabled(st->worker);
-
-        auto score_slot = [&](int si) -> uint32_t {
-            const Ds41SessionSlot &sl = st->kv_slots[(size_t)si];
-            if (!sl.valid || sl.token_ids.empty()) return 0u;
-            const bool is_live = (si == st->active_slot);
-            if (!is_live && sl.snapshot == NULL) return 0u;
-
-            size_t lcp = 0u;
-            const size_t lim = std::min(sl.token_ids.size(), prompt.count);
-            while (lcp < lim && sl.token_ids[lcp] == prompt.ids[lcp]) lcp++;
-            const uint32_t wmma_cap = is_live ? ds41_worker_wmma_prefix_len(st->worker)
-                                              : ds41_session_snapshot_wmma_prefix_len(sl.snapshot);
-            const uint32_t yoco_floor = is_live ? ds41_worker_yoco_valid_from(st->worker)
-                                                : ds41_session_snapshot_yoco_valid_from(sl.snapshot);
-            if (!ds41_yoco_rewind_safe_ex(yoco_floor, prompt.count, chunk_cap, tail_cap, yoco_on, st->dspark != NULL)) {
-                return 0u;
-            }
-            const size_t wmma_lcp = std::min(lcp, (size_t)wmma_cap);
-            if (wmma_lcp < 64u) return 0u;
-
-            auto can_trunc = [&](uint32_t k) -> bool {
-                return is_live ? ds41_worker_can_truncate(st->worker, k)
-                               : ds41_session_snapshot_can_truncate(sl.snapshot, k);
-            };
-            auto has_hist = [&](uint32_t p0, uint32_t cnt) -> bool {
-                return is_live ? ds41_worker_has_dspark_history(st->worker, p0, cnt)
-                               : ds41_session_snapshot_has_dspark_history(sl.snapshot, p0, cnt);
-            };
-
-            uint32_t keep = 0u;
-            if (st->dspark != NULL) {
-                const uint32_t k_fast = ds41_align_prefix_keep_ex(prompt.count, (uint32_t)wmma_lcp, chunk_cap, tail_cap, yoco_on);
-                if (k_fast >= 64u && can_trunc(k_fast)) {
-                    const uint32_t need_from = (prompt.count > DS41_DSPARK_INJECT_KEEP)
-                        ? (uint32_t)(prompt.count - DS41_DSPARK_INJECT_KEEP) : 0u;
-                    const bool hist_ok = (k_fast <= need_from) || has_hist(need_from, k_fast - need_from);
-                    if (hist_ok) keep = k_fast;
-                }
-                if (keep == 0u && wmma_lcp > DS41_DSPARK_INJECT_KEEP) {
-                    const uint32_t k_ord = ds41_align_prefix_keep_ex(
-                        prompt.count, (uint32_t)(wmma_lcp - DS41_DSPARK_INJECT_KEEP), chunk_cap, tail_cap, yoco_on);
-                    if (k_ord >= 64u && can_trunc(k_ord)) keep = k_ord;
-                }
-            } else {
-                const uint32_t k_plain = ds41_align_prefix_keep_ex(prompt.count, (uint32_t)wmma_lcp, chunk_cap, tail_cap, yoco_on);
-                if (k_plain >= 64u && can_trunc(k_plain)) keep = k_plain;
-            }
-            if (keep >= 64u) {
-                const bool will_append_skip = append_skip_on && yoco_on &&
-                    (ds41_yoco_compute_append_skip_len(keep, prompt.count - keep, chunk_cap, tail_cap, true) > 0u);
-                if (!will_append_skip && ds41_should_yoco_restart(prompt.count, keep, yoco_on)) {
-                    keep = 0u;
-                }
-            }
-            return (keep >= 64u) ? keep : 0u;
-        };
-
-        int best_slot = -1;
-        uint32_t best_keep = 0u;
-        for (int si = 0; si < (int)st->kv_slots.size(); ++si) {
-            const uint32_t k = score_slot(si);
-            if (k > best_keep ||
-                (k > 0u && k == best_keep &&
-                 (si == st->active_slot ||
-                  (best_slot != st->active_slot &&
-                   st->kv_slots[(size_t)si].last_used_seq > st->kv_slots[(size_t)best_slot].last_used_seq)))) {
-                best_keep = k;
-                best_slot = si;
-            }
-        }
-
-        if (best_slot >= 0 && best_keep >= 64u) {
-            if (best_slot != st->active_slot) {
-                park_active_slot();
-                Ds41SessionSlot &target = st->kv_slots[(size_t)best_slot];
-                if (ds41_worker_restore_snapshot(st->worker, target.snapshot, err, sizeof(err))) {
-                    ds41_session_snapshot_destroy(target.snapshot);
-                    target.snapshot = NULL;
-                    st->active_slot = best_slot;
-                    st->cached_seq_ids = target.token_ids;
-                    st->cached_seq_valid = true;
-                    slot_sw_inc++;
-                } else {
-                    fprintf(stderr, "[WARN] restore slot %d failed: %s\n", best_slot, err);
-                    ds41_session_snapshot_destroy(target.snapshot);
-                    target.snapshot = NULL;
-                    target.valid = false;
-                    best_keep = 0u;
-                }
-            }
-            if (best_keep >= 64u) {
-                prep_ok = ds41_worker_truncate(st->worker, best_keep, err, sizeof(err));
-                if (prep_ok) {
-                    reused_len = best_keep;
-                    chosen_slot = st->active_slot;
-                    if (st->dspark) ds41_dspark_reset(st->dspark);
-                }
-            }
-        }
-    }
-
-    if (!prep_ok) {
-        reused_len = 0u;
-        if (st->cfg.prefix_reuse && st->kv_slots.size() > 1u) {
-            if (raw_images.empty()) {
-                const int victim = pick_victim_slot();
-                if (victim != st->active_slot) {
-                    park_active_slot();
-                    if (victim >= 0 && st->kv_slots[(size_t)victim].valid) slot_ev_inc++;
-                    if (victim >= 0) {
-                        ds41_session_snapshot_destroy(st->kv_slots[(size_t)victim].snapshot);
-                        st->kv_slots[(size_t)victim].snapshot = NULL;
-                        st->kv_slots[(size_t)victim].valid = false;
-                        st->kv_slots[(size_t)victim].token_ids.clear();
-                        st->kv_slots[(size_t)victim].wmma_len = 0u;
-                    }
-                    st->active_slot = victim;
-                } else if (victim >= 0 && st->kv_slots[(size_t)victim].valid) {
-                    slot_ev_inc++;
-                    st->kv_slots[(size_t)victim].valid = false;
-                }
-                chosen_slot = st->active_slot;
-            } else {
-                /* Vision request: park active text session first so multimodal turns don't destroy a warm chat! */
-                park_active_slot();
-                st->active_slot = -1;
-                chosen_slot = -1;
-            }
-        } else {
-            chosen_slot = (!st->kv_slots.empty() && raw_images.empty()) ? 0 : -1;
-            st->active_slot = chosen_slot;
-        }
-        st->cached_seq_valid = false;
-        st->cached_seq_ids.clear();
-        prep_ok = ds41_worker_reset_state(st->worker, false, err, sizeof(err));
-        if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
-    }
-    if (chosen_slot >= 0 && (size_t)chosen_slot < st->kv_slots.size()) {
-        st->kv_slots[(size_t)chosen_slot].last_used_seq = req_seq;
-    }
-    update_slot_telemetry(slot_sw_inc, slot_ev_inc);
-    if (!prep_ok) {
-        if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "reset_failed", err);
-        free(embd_overrides);
-        free_vis_outs();
-        ergo_token_buffer_free(&prompt);
-        ergo_openai_request_free(&req);
-        return;
-    }
-
-    /* 2. Prefill (text-only suffix OR mixed text/image spans) */
-    const bool greedy = (req.temperature <= 1e-6f);
-    if (!greedy && st->sample_logits_buf.size() < (size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE) {
+    if (!r->greedy && st->sample_logits_buf.size() < (size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE) {
         st->sample_logits_buf.resize((size_t)DS41_MAX_VERIFY_TOKENS * DS41_VOCAB_SIZE);
     }
 
-    struct timespec t_req0, t_pf1, t_gen1;
-    clock_gettime(CLOCK_MONOTONIC, &t_req0);
-    uint32_t first_tok = 0u;
-    float first_logit = 0.0f;
-    ds41_step_stats pf_stats{};
-    bool pf_ok = false;
-    const size_t pf_len = prompt.count - reused_len;
+    pthread_mutex_lock(&st->mu);
+    st->phase = "prefill";
+    pthread_mutex_unlock(&st->mu);
 
-    if (raw_images.empty()) {
-        pf_ok = ds41_worker_prefill(st->worker, prompt.ids + reused_len, pf_len,
-                                    &first_tok, &first_logit,
-                                    greedy ? NULL : st->sample_logits_buf.data(),
-                                    &pf_stats, err, sizeof(err));
+    uint64_t slot_sw_inc = 0u;
+    uint64_t slot_ev_inc = 0u;
+    bool prep_ok = false;
+
+    if (r->state == DS41_REQ_PREEMPTED) {
+        /* Park any resident completed session, then restore this request's exact mid-prefill snapshot. */
+        park_active_slot(st);
+        prep_ok = restore_parked_snapshot_to_worker(st, r->preempt_snap, r->preempt_disk_path,
+                                                    r->preempt_disk_bytes, err, sizeof(err));
+        if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
+        r->state = DS41_REQ_ACTIVE;
+        update_slot_telemetry(st, 0u, 0u);
     } else {
-        /* Partition prompt into contiguous text vs image spans. */
-        std::vector<ds41_prefill_span> spans;
-        size_t i = 0u;
-        while (i < prompt.count) {
-            if (embd_overrides[i] == NULL) {
-                size_t j = i;
-                while (j < prompt.count && embd_overrides[j] == NULL) j++;
-                spans.push_back({ prompt.ids + i, NULL, j - i });
-                i = j;
-            } else {
-                const float *base = embd_overrides[i];
-                size_t j = i + 1u;
-                while (j < prompt.count && embd_overrides[j] != NULL &&
-                       embd_overrides[j] == base + (j - i) * DS41_HIDDEN_SIZE) {
-                    j++;
+        /* Fresh request: score warm RAM/disk/resident slots, restore & truncate on hit, or reset. */
+        sync_active_slot_metadata(st);
+        r->reused_len = 0u;
+
+        if (r->raw_images.empty() && st->cfg.prefix_reuse && !st->kv_slots.empty()) {
+            int best_slot = -1;
+            uint32_t best_keep = 0u;
+            find_best_prefix_slot(st, r->prompt.ids, r->prompt.count, &best_slot, &best_keep);
+
+            if (best_slot >= 0 && best_keep >= 64u) {
+                if (best_slot != st->active_slot) {
+                    park_active_slot(st);
+                    Ds41SessionSlot &target = st->kv_slots[(size_t)best_slot];
+                    if (restore_parked_snapshot_to_worker(st, target.snapshot, target.disk_path,
+                                                          target.disk_bytes, err, sizeof(err))) {
+                        slot_sw_inc++;
+                        clear_session_slot(target); /* slot transitions into in-progress worker state */
+                    } else {
+                        fprintf(stderr, "[WARN] restore slot %d failed: %s\n", best_slot, err);
+                        clear_session_slot(target);
+                        best_keep = 0u;
+                    }
+                } else {
+                    /* Detach active slot while mid-prefill so preemption can never alias stale metadata. */
+                    clear_session_slot(st->kv_slots[(size_t)best_slot]);
+                    st->active_slot = -1;
+                    st->cached_seq_valid = false;
+                    st->cached_seq_ids.clear();
                 }
-                spans.push_back({ NULL, base, j - i });
-                i = j;
+                if (best_keep >= 64u) {
+                    prep_ok = ds41_worker_truncate(st->worker, best_keep, err, sizeof(err));
+                    if (prep_ok) {
+                        r->reused_len = best_keep;
+                        if (st->dspark) ds41_dspark_reset(st->dspark);
+                    }
+                }
             }
         }
-        pf_ok = ds41_worker_prefill_spans(st->worker, spans.data(), spans.size(),
-                                          &first_tok, &first_logit,
-                                          greedy ? NULL : st->sample_logits_buf.data(),
-                                          &pf_stats, err, sizeof(err));
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t_pf1);
 
-    free(embd_overrides);
-    embd_overrides = NULL;
-    free_vis_outs();
+        if (!prep_ok) {
+            r->reused_len = 0u;
+            park_active_slot(st);
+            prep_ok = ds41_worker_reset_state(st->worker, false, err, sizeof(err));
+            if (prep_ok && st->dspark) ds41_dspark_reset(st->dspark);
+        }
+        update_slot_telemetry(st, slot_sw_inc, slot_ev_inc);
+
+        if (prep_ok) {
+            r->pf_len = r->prompt.count - r->reused_len;
+            r->spans.clear();
+            if (r->raw_images.empty()) {
+                r->spans.push_back({ r->prompt.ids + r->reused_len, NULL, r->pf_len });
+            } else {
+                size_t i = 0u;
+                while (i < r->prompt.count) {
+                    if (r->embd_overrides[i] == NULL) {
+                        size_t j = i;
+                        while (j < r->prompt.count && r->embd_overrides[j] == NULL) j++;
+                        r->spans.push_back({ r->prompt.ids + i, NULL, j - i });
+                        i = j;
+                    } else {
+                        const float *base = r->embd_overrides[i];
+                        size_t j = i + 1u;
+                        while (j < r->prompt.count && r->embd_overrides[j] != NULL &&
+                               r->embd_overrides[j] == base + (j - i) * DS41_HIDDEN_SIZE) {
+                            j++;
+                        }
+                        r->spans.push_back({ NULL, base, j - i });
+                        i = j;
+                    }
+                }
+            }
+            memset(&r->pf_stats, 0, sizeof(r->pf_stats));
+            prep_ok = ds41_worker_prefill_begin(st->worker, r->spans.data(), r->spans.size(),
+                                                true, &r->pf_cursor, err, sizeof(err));
+        }
+        r->state = DS41_REQ_ACTIVE;
+    }
+
+    if (!prep_ok) {
+        if (!r->sse_started) send_http_error(r->fd, 500, "Internal Server Error", "server_error", "reset_failed", err);
+        return true;
+    }
+
+    /* 2. Chunk-stepped prefill with cooperative chunk-boundary preemption & disconnect polling. */
+    uint32_t first_tok = 0u;
+    float first_logit = 0.0f;
+    bool pf_done = false;
+    bool pf_ok = true;
+
+    while (!pf_done) {
+        if (g_stop || client_disconnected(r->fd)) {
+            ds41_worker_prefill_yield(st->worker);
+            (void)ds41_worker_reset_state(st->worker, false, err, sizeof(err));
+            return true;
+        }
+        struct timespec tc0, tc1;
+        clock_gettime(CLOCK_MONOTONIC, &tc0);
+        bool safe_to_preempt = false;
+        pf_ok = ds41_worker_prefill_step_chunk(st->worker, r->pf_cursor, true,
+                                               &first_tok, &first_logit,
+                                               r->greedy ? NULL : st->sample_logits_buf.data(),
+                                               &pf_done, &safe_to_preempt, &r->pf_stats,
+                                               err, sizeof(err));
+        clock_gettime(CLOCK_MONOTONIC, &tc1);
+        r->pf_accum_s += elapsed_s(tc0, tc1);
+
+        if (!pf_ok) break;
+
+        /* Keep queued SSE clients alive and drop disconnected waiters between every chunk! */
+        service_queued_requests(st);
+        if (r->sse_started) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (elapsed_s(r->t_last_ka, now) >= kSseKeepaliveSec) {
+                if (!write_all_fd(r->fd, ": keepalive\n\n", 13u)) {
+                    ds41_worker_prefill_yield(st->worker);
+                    (void)ds41_worker_reset_state(st->worker, false, err, sizeof(err));
+                    return true;
+                }
+                r->t_last_ka = now;
+            }
+        }
+
+        if (!pf_done && safe_to_preempt && st->cfg.preempt_enabled &&
+            r->pf_len > kShortPrefillThreshold &&
+            ds41_prefill_cursor_remaining_tokens(r->pf_cursor) > 256u &&
+            r->preempt_count < kMaxPreemptionsPerReq &&
+            has_short_waiting_request(st)) {
+            ds41_worker_prefill_yield(st->worker);
+            char perr[256];
+            if (ds41_worker_save_snapshot(st->worker, 512u, &r->preempt_snap, perr, sizeof(perr))) {
+                r->state = DS41_REQ_PREEMPTED;
+                r->preempt_count++;
+                st->ready_queue.push_back(r);
+                pthread_mutex_lock(&st->mu);
+                st->prefill_preemptions++;
+                pthread_mutex_unlock(&st->mu);
+                enforce_park_ram_budget(st);
+                fprintf(stderr, "[PREEMPT %s] yielded at chunk %u/%u (rem=%zu tok, count=%u)\n",
+                        r->comp_id,
+                        ds41_prefill_cursor_done_chunks(r->pf_cursor),
+                        ds41_prefill_cursor_total_chunks(r->pf_cursor),
+                        ds41_prefill_cursor_remaining_tokens(r->pf_cursor),
+                        r->preempt_count);
+                return false; /* re-queued cleanly; caller must NOT destroy r */
+            }
+            fprintf(stderr, "[WARN] preempt snapshot for %s failed: %s (continuing)\n", r->comp_id, perr);
+        }
+    }
+
+    ds41_prefill_cursor_destroy(r->pf_cursor);
+    r->pf_cursor = NULL;
+    free(r->embd_overrides);
+    r->embd_overrides = NULL;
+    for (auto &vo : r->vis_outs) ds41_vision_output_free(&vo);
+    r->vis_outs.clear();
 
     if (!pf_ok) {
         st->cached_seq_valid = false;
+        st->active_slot = -1;
         pthread_mutex_lock(&st->mu);
         st->quarantined = true;
         pthread_mutex_unlock(&st->mu);
-        if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "prefill_failed", err);
-        ergo_token_buffer_free(&prompt);
-        ergo_openai_request_free(&req);
-        return;
+        if (!r->sse_started) send_http_error(r->fd, 500, "Internal Server Error", "server_error", "prefill_failed", err);
+        return true;
     }
 
-    /* Update prefix history cache (text-only prompts). */
-    if (raw_images.empty() && st->active_slot >= 0 && (size_t)st->active_slot < st->kv_slots.size()) {
-        st->cached_seq_ids.assign(prompt.ids, prompt.ids + prompt.count);
-        st->cached_seq_valid = true;
-        Ds41SessionSlot &asl = st->kv_slots[(size_t)st->active_slot];
-        asl.valid = true;
-        asl.token_ids = st->cached_seq_ids;
-        asl.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
-        asl.last_used_seq = req_seq;
-        update_slot_telemetry(0u, 0u);
+    /* Claim a warm kv_slot now that prefill completed cleanly (text-only prompts). */
+    if (r->raw_images.empty() && st->cfg.prefix_reuse && !st->kv_slots.empty()) {
+        const int victim = pick_victim_slot(st);
+        if (victim >= 0) {
+            if (st->kv_slots[(size_t)victim].valid) slot_ev_inc++;
+            clear_session_slot(st->kv_slots[(size_t)victim]);
+            st->active_slot = victim;
+            st->cached_seq_ids.assign(r->prompt.ids, r->prompt.ids + r->prompt.count);
+            st->cached_seq_valid = true;
+            Ds41SessionSlot &asl = st->kv_slots[(size_t)victim];
+            asl.valid = true;
+            asl.token_ids = st->cached_seq_ids;
+            asl.wmma_len = ds41_worker_wmma_prefix_len(st->worker);
+            asl.last_used_seq = r->req_seq;
+            update_slot_telemetry(st, 0u, slot_ev_inc);
+        }
     } else {
+        st->active_slot = -1;
         st->cached_seq_ids.clear();
         st->cached_seq_valid = false;
     }
@@ -1315,44 +1904,50 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
             pthread_mutex_lock(&st->mu);
             st->quarantined = true;
             pthread_mutex_unlock(&st->mu);
-            if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "dspark_failed", err);
-            ergo_token_buffer_free(&prompt);
-            ergo_openai_request_free(&req);
-            return;
+            if (!r->sse_started) send_http_error(r->fd, 500, "Internal Server Error", "server_error", "dspark_failed", err);
+            return true;
         }
     }
 
     /* 3. Autoregressive Decode: Greedy DSpark OR Lossless T > 0 Rejection Sampling! */
-    const uint64_t rng = req.has_seed
-                             ? req.seed
-                             : ((uint64_t)created ^ (req_seq * UINT64_C(0x9e3779b97f4a7c15)));
+    pthread_mutex_lock(&st->mu);
+    st->phase = "decode";
+    pthread_mutex_unlock(&st->mu);
+
+    const uint64_t rng = r->req.has_seed
+                             ? r->req.seed
+                             : ((uint64_t)r->created ^ (r->req_seq * UINT64_C(0x9e3779b97f4a7c15)));
     nc5f_sample_params sparams;
-    sparams.temperature = req.temperature;
-    sparams.top_p = req.top_p;
-    sparams.top_k = req.top_k;
+    sparams.temperature = r->req.temperature;
+    sparams.top_p = r->req.top_p;
+    sparams.top_k = r->req.top_k;
     sparams.rng_state = rng ? rng : UINT64_C(0x123456789abcdef1);
 
-    if (!greedy) {
+    if (!r->greedy) {
         if (!sample_dense_logits(st->sample_logits_buf.data(), &sparams, &first_tok)) {
-            if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "sample_failed", "sampling failed");
-            ergo_token_buffer_free(&prompt);
-            ergo_openai_request_free(&req);
-            return;
+            if (!r->sse_started) send_http_error(r->fd, 500, "Internal Server Error", "server_error", "sample_failed", "sampling failed");
+            return true;
         }
     }
 
+    struct timespec t_gen0, t_gen1;
+    clock_gettime(CLOCK_MONOTONIC, &t_gen0);
+
     Ds41StreamEmitter em;
-    em.init(st->tok, &req, fd, sse_started, thinking_open, comp_id, created, model_name, st->system_fingerprint);
+    em.init(st->tok, &r->req, r->fd, r->sse_started, r->thinking_open, r->comp_id, r->created,
+            r->model_name.c_str(), st->system_fingerprint);
     em.push_token(first_tok);
     uint32_t anchor = first_tok;
 
+    const uint32_t max_ctx = ds41_worker_max_context(st->worker);
     bool decode_ok = true;
     bool cancelled = false;
     uint64_t sp_drafted = 0u, sp_accepted = 0u;
     uint64_t dec_hits = 0u, dec_misses = 0u;
 
-    while (!em.stopped && em.gen_ids.size() < max_gen) {
-        if (g_stop || (sse_started && client_disconnected(fd))) {
+    while (!em.stopped && em.gen_ids.size() < r->max_gen) {
+        service_queued_requests(st);
+        if (g_stop || client_disconnected(r->fd)) {
             cancelled = true;
             break;
         }
@@ -1363,7 +1958,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         }
 
         if (use_dspark) {
-            const uint32_t rem_gen = max_gen - (uint32_t)em.gen_ids.size();
+            const uint32_t rem_gen = r->max_gen - (uint32_t)em.gen_ids.size();
             const uint32_t rem_ctx = max_ctx - cur_pos - 1u;
             uint32_t want_draft = st->cfg.draft_max;
             if (want_draft > rem_gen) want_draft = rem_gen;
@@ -1387,7 +1982,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
                 uint32_t out_ids[DS41_DSPARK_BLOCK_SIZE + 1u]{};
                 ds41_step_stats vst{};
                 if (!ds41_worker_verify_tokens(st->worker, batch, B, out_ids, NULL,
-                                               greedy ? NULL : st->sample_logits_buf.data(),
+                                               r->greedy ? NULL : st->sample_logits_buf.data(),
                                                &vst, err, sizeof(err))) {
                     decode_ok = false;
                     break;
@@ -1397,7 +1992,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
 
                 uint32_t n_acc = 0u;
                 uint32_t bonus = 0u;
-                if (greedy) {
+                if (r->greedy) {
                     while (n_acc < n_emit && out_ids[n_acc] == drafts[n_acc]) {
                         n_acc++;
                     }
@@ -1454,10 +2049,10 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
                     break;
                 }
 
-                for (uint32_t j = 0u; j < n_acc && !em.stopped && em.gen_ids.size() < max_gen; ++j) {
+                for (uint32_t j = 0u; j < n_acc && !em.stopped && em.gen_ids.size() < r->max_gen; ++j) {
                     em.push_token(drafts[j]);
                 }
-                if (!em.stopped && em.gen_ids.size() < max_gen) {
+                if (!em.stopped && em.gen_ids.size() < r->max_gen) {
                     em.push_token(bonus);
                 }
                 anchor = bonus;
@@ -1468,7 +2063,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         /* Single-token path (no DSpark, or final token before limit). */
         ds41_step_stats ss{};
         if (!ds41_worker_step_token(st->worker, anchor, true,
-                                    greedy ? NULL : st->sample_logits_buf.data(),
+                                    r->greedy ? NULL : st->sample_logits_buf.data(),
                                     &ss, err, sizeof(err))) {
             decode_ok = false;
             break;
@@ -1478,7 +2073,7 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
         dec_misses += ss.cache_misses;
 
         uint32_t next_id = ss.next_token_id;
-        if (!greedy) {
+        if (!r->greedy) {
             if (!sample_dense_logits(st->sample_logits_buf.data(), &sparams, &next_id)) {
                 decode_ok = false;
                 break;
@@ -1491,49 +2086,47 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
     clock_gettime(CLOCK_MONOTONIC, &t_gen1);
 
     if (cancelled) {
-        st->cached_seq_valid = false;
-        ergo_token_buffer_free(&prompt);
-        ergo_openai_request_free(&req);
-        return;
+        /* Preserve the valid prompt prefix already cached in worker! */
+        sync_active_slot_metadata(st);
+        return true;
     }
     if (!decode_ok) {
         st->cached_seq_valid = false;
+        st->active_slot = -1;
         pthread_mutex_lock(&st->mu);
         st->quarantined = true;
         pthread_mutex_unlock(&st->mu);
-        if (!sse_started) send_http_error(fd, 500, "Internal Server Error", "server_error", "decode_failed", err);
-        ergo_token_buffer_free(&prompt);
-        ergo_openai_request_free(&req);
-        return;
+        if (!r->sse_started) send_http_error(r->fd, 500, "Internal Server Error", "server_error", "decode_failed", err);
+        return true;
     }
 
+    sync_active_slot_metadata(st);
     em.finalize_stream();
-    const uint32_t prompt_toks = (uint32_t)prompt.count;
+    const uint32_t prompt_toks = (uint32_t)r->prompt.count;
     const uint32_t comp_toks   = (uint32_t)em.gen_ids.size();
 
-    if (sse_started) {
+    if (r->sse_started) {
         char *f = NULL; size_t fl = 0u;
-        if (ergo_openai_build_sse_chunk(comp_id, created, model_name,
+        if (ergo_openai_build_sse_chunk(r->comp_id, r->created, r->model_name.c_str(),
                                         st->system_fingerprint, false,
                                         NULL, 0u, NULL, 0u, em.finish_reason,
-                                        true, prompt_toks, reused_len, comp_toks,
+                                        true, prompt_toks, r->reused_len, comp_toks,
                                         &f, &fl, err, sizeof(err))) {
-            (void)write_all_fd(fd, f, fl);
+            (void)write_all_fd(r->fd, f, fl);
             free(f);
         }
         static const char kDone[] = "data: [DONE]\n\n";
-        (void)write_all_fd(fd, kDone, sizeof(kDone) - 1u);
+        (void)write_all_fd(r->fd, kDone, sizeof(kDone) - 1u);
     } else {
         if (em.parse_error || !em.parser_inited) {
-            send_http_error(fd, 500, "Internal Server Error", "server_error",
+            send_http_error(r->fd, 500, "Internal Server Error", "server_error",
                             "parse_failed", "response stream parser failed");
         } else {
-            /* Read directly from the EXACT same incremental parser that drives SSE! */
             ergo_openai_completion comp;
             memset(&comp, 0, sizeof(comp));
-            comp.completion_id = comp_id;
-            comp.created = created;
-            comp.model = model_name;
+            comp.completion_id = r->comp_id;
+            comp.created = r->created;
+            comp.model = r->model_name.c_str();
             comp.system_fingerprint = st->system_fingerprint;
             comp.finish_reason = em.finish_reason;
             comp.reasoning = (em.parser.reasoning_size > 0u) ? em.parser.reasoning : NULL;
@@ -1543,16 +2136,16 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
             comp.tool_call_jsons = (const char *const *)em.parser.tool_call_jsons;
             comp.tool_call_count = em.parser.tool_call_count;
             comp.prompt_tokens = prompt_toks;
-            comp.cached_tokens = reused_len;
+            comp.cached_tokens = r->reused_len;
             comp.completion_tokens = comp_toks;
 
             char *resp_json = NULL;
             size_t resp_len = 0u;
             if (ergo_openai_build_completion_json(&comp, &resp_json, &resp_len, err, sizeof(err))) {
-                send_http_json(fd, 200, "OK", resp_json, resp_len);
+                send_http_json(r->fd, 200, "OK", resp_json, resp_len);
                 free(resp_json);
             } else {
-                send_http_error(fd, 500, "Internal Server Error", "server_error", "encode_failed", err);
+                send_http_error(r->fd, 500, "Internal Server Error", "server_error", "encode_failed", err);
             }
         }
     }
@@ -1560,65 +2153,89 @@ void execute_chat_completion(ServerState *st, int fd, const HttpRequest *hreq)
     pthread_mutex_lock(&st->mu);
     st->requests_served++;
     st->total_prompt_tokens += prompt_toks;
-    st->total_cached_tokens += reused_len;
-    if (reused_len > 0u) st->prefix_reuse_hits++;
+    st->total_cached_tokens += r->reused_len;
+    if (r->reused_len > 0u) st->prefix_reuse_hits++;
     st->total_completion_tokens += comp_toks;
-    st->vision_images_encoded += raw_images.size();
+    st->vision_images_encoded += r->raw_images.size();
     pthread_mutex_unlock(&st->mu);
 
     ds41_memory_stats ms{};
     (void)ds41_worker_get_memory_stats(&ms);
-    const double pf_s  = elapsed_s(t_req0, t_pf1);
-    const double gen_s = elapsed_s(t_pf1, t_gen1);
-    const double pf_tps  = (pf_s > 0.0) ? ((double)pf_len / pf_s) : 0.0;
+    const double pf_s  = r->pf_accum_s;
+    const double gen_s = elapsed_s(t_gen0, t_gen1);
+    const double pf_tps  = (pf_s > 0.0) ? ((double)r->pf_len / pf_s) : 0.0;
     const double gen_tps = (gen_s > 0.0 && comp_toks > 1u) ? ((double)(comp_toks - 1u) / gen_s) : 0.0;
     const double hit_pct = (dec_hits + dec_misses)
                                ? (100.0 * (double)dec_hits / (double)(dec_hits + dec_misses))
                                : 100.0;
     const double acc_pct = sp_drafted ? (100.0 * (double)sp_accepted / (double)sp_drafted) : 0.0;
     fprintf(stderr,
-            "[REQ %s] stream=%d temp=%.2f think=%d(%d) imgs=%zu(%.0fms) prompt=%u(cached=%u,new=%zu %.2fs %.1f t/s) "
+            "[REQ %s] stream=%d temp=%.2f think=%d(%d) imgs=%zu(%.0fms) prompt=%u(cached=%u,new=%zu %.2fs %.1f t/s,preempt=%u) "
             "gen=%u (%.2fs, %.2f t/s) dspark=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s MemAvail=%.2fGiB VmSwap=%lluKiB\n",
-            comp_id, req.stream ? 1 : 0, req.temperature, thinking_open ? 1 : 0, think_budget,
-            raw_images.size(), vis_ms, prompt_toks, reused_len, pf_len, pf_s, pf_tps,
+            r->comp_id, r->req.stream ? 1 : 0, r->req.temperature, r->thinking_open ? 1 : 0, r->think_budget,
+            r->raw_images.size(), r->vis_ms, prompt_toks, r->reused_len, r->pf_len, pf_s, pf_tps, r->preempt_count,
             comp_toks, gen_s, gen_tps,
             (unsigned long long)sp_accepted, (unsigned long long)sp_drafted, acc_pct,
             hit_pct, em.finish_reason,
             (double)ms.mem_available_bytes / (1024.0 * 1024.0 * 1024.0),
             (unsigned long long)(ms.vm_swap_bytes / 1024ull));
-
-    ergo_token_buffer_free(&prompt);
-    ergo_openai_request_free(&req);
+    return true;
 }
 
 void *inference_worker_thread(void *arg)
 {
     ServerState *st = (ServerState *)arg;
     for (;;) {
-        pthread_mutex_lock(&st->mu);
-        while (!st->has_pending && !g_stop) {
-            pthread_cond_wait(&st->cv, &st->mu);
-        }
-        if (g_stop && !st->has_pending) {
+        service_queued_requests(st);
+
+        if (st->ready_queue.empty()) {
+            pthread_mutex_lock(&st->mu);
+            st->phase = "idle";
+            while (st->incoming.empty() && !st->stopping && !g_stop) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 100000000L; /* 100 ms wake */
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec += 1;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                (void)pthread_cond_timedwait(&st->cv, &st->mu, &ts);
+            }
+            const bool done = st->incoming.empty() && (st->stopping || g_stop);
+            drain_incoming_locked(st);
             pthread_mutex_unlock(&st->mu);
+            if (done) break;
+            continue;
+        }
+
+        if (st->stopping || g_stop) {
+            while (!st->ready_queue.empty()) {
+                Ds41PendingReq *r = st->ready_queue.front();
+                st->ready_queue.pop_front();
+                if (!r->sse_started) {
+                    send_http_error(r->fd, 503, "Service Unavailable", "server_error",
+                                    "server_stopping", "server is shutting down");
+                }
+                pending_req_destroy(r);
+                finish_in_flight_decrement(st);
+            }
             break;
         }
-        int fd = st->pending_fd;
-        HttpRequest req = st->pending_req;
-        memset(&st->pending_req, 0, sizeof(st->pending_req));
-        st->pending_fd = -1;
-        st->has_pending = false;
-        pthread_mutex_unlock(&st->mu);
 
-        execute_chat_completion(st, fd, &req);
-        http_request_free(&req);
-        close(fd);
+        Ds41PendingReq *r = pick_next_request(st);
+        if (!r) continue;
 
-        pthread_mutex_lock(&st->mu);
-        (void)k3_server_slot_finish_current(&st->slot, g_stop != 0);
-        pthread_cond_broadcast(&st->cv);
-        pthread_mutex_unlock(&st->mu);
+        const bool finished = run_or_resume_request(st, r);
+        if (finished) {
+            pending_req_destroy(r);
+            finish_in_flight_decrement(st);
+            update_slot_telemetry(st, 0u, 0u);
+        }
     }
+
+    pthread_mutex_lock(&st->mu);
+    st->phase = "stopping";
+    pthread_mutex_unlock(&st->mu);
     return NULL;
 }
 
@@ -1649,6 +2266,31 @@ int create_listen_socket(const char *host, uint16_t port)
     return lfd;
 }
 
+bool ensure_park_dir_writable(const char *dir, char *err, size_t err_size)
+{
+    if (!dir || !dir[0]) return true;
+    struct stat st;
+    if (stat(dir, &st) != 0) {
+        if (errno != ENOENT || mkdir(dir, 0700) != 0) {
+            snprintf(err, err_size, "cannot create --kv-park-dir '%s': %s", dir, strerror(errno));
+            return false;
+        }
+        if (stat(dir, &st) != 0) {
+            snprintf(err, err_size, "stat --kv-park-dir '%s' failed: %s", dir, strerror(errno));
+            return false;
+        }
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        snprintf(err, err_size, "--kv-park-dir '%s' is not a directory", dir);
+        return false;
+    }
+    if (access(dir, R_OK | W_OK | X_OK) != 0) {
+        snprintf(err, err_size, "--kv-park-dir '%s' is not writable: %s", dir, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
 void print_usage(const char *prog)
 {
     fprintf(stderr,
@@ -1669,7 +2311,7 @@ void print_usage(const char *prog)
             "  --rlens-min-layer <L>      First layer for R-Lens prefetch (default 10)\n"
             "  --no-rlens-adaptive        Disable automatic R-Lens hot-cache pause/resume\n"
             "  --slots <N>                Expert cache slots/layer (default 216 with DSpark, 224 without)\n"
-            "  --ctx <N>                  Max context length (default 131072)\n"
+            "  --ctx <N>                  Max context length (default 131072, max 1048576)\n"
             "  --prefill-chunk <1..1920>  Prefill chunk size (default 512; <=1920)\n"
             "  --yoco-tail-chunk <N>      Opt-in YOCO tail chunk cap (18..1920; 0=match prefill-chunk)\n"
             "  --no-yoco-append-skip      Disable prefix-preserving YOCO skip on long text appends (default ON)\n"
@@ -1677,7 +2319,11 @@ void print_usage(const char *prog)
             "  --fp16-kv                  Use FP16 compressed KV (default: compact NVFP4+MXFP4)\n"
             "  --no-tail-skip             Disable all YOCO tail-skip optimizations during prefill\n"
             "  --no-prefix-reuse          Disable multi-turn KV prefix reuse\n"
-            "  --kv-slots <1..16>         Host-RAM parked session slots (default 4; 0 B extra GTT)\n"
+            "  --kv-slots <1..16>         Parked session slots (default 4; 0 B extra GTT)\n"
+            "  --kv-park-dir <dir>        Optional NVMe directory for disk-backed session parking\n"
+            "  --kv-park-ram-mib <N>      Host-RAM budget for parked sessions before NVMe spill (default 1024)\n"
+            "  --max-queue <1..64>        Max queued HTTP requests before HTTP 429 (default 16)\n"
+            "  --no-preempt               Disable chunk-boundary preemption of long prefills by short requests\n"
             "  --no-engram                Disable Engram lookup (diagnostic)\n"
             "  --force-raw                Read routed experts raw from Shard 1 GGUF\n"
             "  --reasoning-effort <lvl>   Default reasoning_effort: none|low|high|max|1..100 (default high)\n"
@@ -1687,6 +2333,67 @@ void print_usage(const char *prog)
             "  --api-key <secret>         Optional Bearer token\n"
             "  --max-output-tokens <N>    Default max_tokens (default 8192)\n",
             prog, kDefaultModelId);
+}
+
+void server_state_init(ServerState *st, const ServerConfig &cfg)
+{
+    st->cfg = cfg;
+    st->tok = NULL;
+    st->worker = NULL;
+    st->dspark = NULL;
+    st->vision = NULL;
+    st->system_fingerprint[0] = '\0';
+    st->kv_slots.clear();
+    st->kv_slots.resize(cfg.kv_slots);
+    st->active_slot = -1;
+    st->cached_seq_ids.clear();
+    st->cached_seq_valid = false;
+    st->park_file_seq = 0u;
+    st->sample_logits_buf.clear();
+    st->incoming.clear();
+    st->ready_queue.clear();
+    st->in_flight_count = 0u;
+    st->phase = "idle";
+    st->stopping = false;
+    st->ready = false;
+    st->quarantined = false;
+    st->completion_seq = 0u;
+    st->requests_served = 0u;
+    st->total_prompt_tokens = 0u;
+    st->total_cached_tokens = 0u;
+    st->prefix_reuse_hits = 0u;
+    st->kv_slot_switches = 0u;
+    st->kv_slot_evictions = 0u;
+    st->kv_parked_bytes = 0u;
+    st->kv_parked_disk_bytes = 0u;
+    st->kv_disk_spills = 0u;
+    st->kv_disk_reloads = 0u;
+    st->kv_disk_slots = 0u;
+    st->kv_slots_used = 0u;
+    st->prefill_preemptions = 0u;
+    st->total_completion_tokens = 0u;
+    st->vision_images_encoded = 0u;
+    pthread_mutex_init(&st->tok_mu, NULL);
+    pthread_mutex_init(&st->mu, NULL);
+    pthread_cond_init(&st->cv, NULL);
+}
+
+void server_state_cleanup_slots_and_queues(ServerState *st)
+{
+    while (!st->incoming.empty()) {
+        pending_req_destroy(st->incoming.front());
+        st->incoming.pop_front();
+    }
+    while (!st->ready_queue.empty()) {
+        pending_req_destroy(st->ready_queue.front());
+        st->ready_queue.pop_front();
+    }
+    for (auto &sl : st->kv_slots) {
+        clear_session_slot(sl);
+    }
+    pthread_mutex_destroy(&st->tok_mu);
+    pthread_mutex_destroy(&st->mu);
+    pthread_cond_destroy(&st->cv);
 }
 
 } /* namespace */
@@ -1708,6 +2415,10 @@ int main(int argc, char **argv)
     cfg.reasoning_effort = "high";
     cfg.max_output_tokens = kDefaultMaxOutput;
     cfg.kv_slots = 4u;
+    cfg.max_queue = kDefaultMaxQueue;
+    cfg.preempt_enabled = true;
+    cfg.kv_park_dir = NULL;
+    cfg.kv_park_ram_mib = kDefaultParkRamMiB;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--static-gguf") == 0 && i + 1 < argc) cfg.worker.static_gguf_path = argv[++i];
@@ -1744,6 +2455,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-tail-skip") == 0) cfg.worker.enable_yoco_tail_skip = false;
         else if (strcmp(argv[i], "--no-prefix-reuse") == 0) cfg.prefix_reuse = false;
         else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc) cfg.kv_slots = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--kv-park-dir") == 0 && i + 1 < argc) cfg.kv_park_dir = argv[++i];
+        else if (strcmp(argv[i], "--kv-park-ram-mib") == 0 && i + 1 < argc) cfg.kv_park_ram_mib = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--max-queue") == 0 && i + 1 < argc) cfg.max_queue = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--no-preempt") == 0) cfg.preempt_enabled = false;
         else if (strcmp(argv[i], "--no-engram") == 0) cfg.worker.disable_engram = true;
         else if (strcmp(argv[i], "--force-raw") == 0) cfg.worker.force_raw_gguf = true;
         else if (strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) cfg.reasoning_effort = argv[++i];
@@ -1779,8 +2494,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "[ERROR] invalid --slots 0 (must be >= 1)\n");
         return 2;
     }
-    if (cfg.worker.max_context == 0u) {
-        fprintf(stderr, "[ERROR] invalid --ctx 0 (must be >= 1)\n");
+    if (cfg.worker.max_context == 0u || cfg.worker.max_context > DS41_MAX_CONTEXT) {
+        fprintf(stderr, "[ERROR] invalid --ctx %u (must be in [1..%u])\n",
+                cfg.worker.max_context, DS41_MAX_CONTEXT);
         return 2;
     }
     if (cfg.worker.prefill_chunk_size == 0u || cfg.worker.prefill_chunk_size > DS41_MAX_PREFILL_CHUNK) {
@@ -1809,42 +2525,24 @@ int main(int argc, char **argv)
         fprintf(stderr, "[ERROR] invalid --kv-slots %u (must be in [1..16])\n", cfg.kv_slots);
         return 2;
     }
+    if (cfg.max_queue == 0u || cfg.max_queue > kMaxQueueCap) {
+        fprintf(stderr, "[ERROR] invalid --max-queue %u (must be in [1..%u])\n",
+                cfg.max_queue, kMaxQueueCap);
+        return 2;
+    }
+    char err[512];
+    err[0] = '\0';
+    if (!ensure_park_dir_writable(cfg.kv_park_dir, err, sizeof(err))) {
+        fprintf(stderr, "[ERROR] %s\n", err);
+        return 2;
+    }
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    char err[512];
-    err[0] = '\0';
     ServerState st;
-    st.cfg = cfg;
-    st.tok = NULL;
-    st.worker = NULL;
-    st.dspark = NULL;
-    st.vision = NULL;
-    st.system_fingerprint[0] = '\0';
-    st.kv_slots.resize(cfg.kv_slots);
-    st.active_slot = -1;
-    st.cached_seq_valid = false;
-    st.ready = false;
-    st.quarantined = false;
-    st.completion_seq = 0u;
-    st.requests_served = 0u;
-    st.total_prompt_tokens = 0u;
-    st.total_cached_tokens = 0u;
-    st.prefix_reuse_hits = 0u;
-    st.kv_slot_switches = 0u;
-    st.kv_slot_evictions = 0u;
-    st.kv_parked_bytes = 0u;
-    st.kv_slots_used = 0u;
-    st.total_completion_tokens = 0u;
-    st.vision_images_encoded = 0u;
-    st.pending_fd = -1;
-    memset(&st.pending_req, 0, sizeof(st.pending_req));
-    st.has_pending = false;
-    pthread_mutex_init(&st.mu, NULL);
-    pthread_cond_init(&st.cv, NULL);
-    k3_server_slot_init(&st.slot);
+    server_state_init(&st, cfg);
 
     struct timespec t0, t1, t_all0;
     clock_gettime(CLOCK_MONOTONIC, &t_all0);
@@ -1852,6 +2550,7 @@ int main(int argc, char **argv)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     if (!ds41_tokenizer_create(&st.tok, cfg.worker.static_gguf_path, err, sizeof(err))) {
         fprintf(stderr, "[ERROR] tokenizer load failed: %s\n", err);
+        server_state_cleanup_slots_and_queues(&st);
         return 1;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -1862,6 +2561,7 @@ int main(int argc, char **argv)
     if (!ds41_worker_create(&st.worker, &cfg.worker, err, sizeof(err))) {
         fprintf(stderr, "[ERROR] ds41_worker_create failed: %s\n", err);
         ds41_tokenizer_destroy(st.tok);
+        server_state_cleanup_slots_and_queues(&st);
         return 1;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -1879,6 +2579,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "[ERROR] ds41_dspark_create failed: %s\n", err);
             ds41_worker_destroy(st.worker);
             ds41_tokenizer_destroy(st.tok);
+            server_state_cleanup_slots_and_queues(&st);
             return 1;
         }
         clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -1893,6 +2594,7 @@ int main(int argc, char **argv)
             ds41_dspark_destroy(st.dspark);
             ds41_worker_destroy(st.worker);
             ds41_tokenizer_destroy(st.tok);
+            server_state_cleanup_slots_and_queues(&st);
             return 1;
         }
         clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -1917,6 +2619,7 @@ int main(int argc, char **argv)
         ds41_dspark_destroy(st.dspark);
         ds41_worker_destroy(st.worker);
         ds41_tokenizer_destroy(st.tok);
+        server_state_cleanup_slots_and_queues(&st);
         return 1;
     }
     g_listen_fd = lfd;
@@ -1933,6 +2636,7 @@ int main(int argc, char **argv)
         ds41_dspark_destroy(st.dspark);
         ds41_worker_destroy(st.worker);
         ds41_tokenizer_destroy(st.tok);
+        server_state_cleanup_slots_and_queues(&st);
         return 1;
     }
 
@@ -1942,7 +2646,8 @@ int main(int argc, char **argv)
     fprintf(stderr,
             "[READY] moonshine ds41_server on http://%s:%u (model=%s, %.2fs load, "
             "slots=%u/L, ctx=%u, chunk=%u(tail=%u,yoco=%d,append_skip=%d,staircase=%d), kv=%s, dspark=%s(K=%u,p=%.2f), "
-            "rlens=%s(K=%u,L%u+), vision=%s, prefix_reuse=%s(kv_slots=%u), MemAvail=%.2f GiB, VmSwap=%llu KiB)\n",
+            "rlens=%s(K=%u,L%u+), vision=%s, prefix_reuse=%s(kv_slots=%u,park_dir=%s,park_ram=%uMiB), "
+            "max_queue=%u, preempt=%s, MemAvail=%.2f GiB, VmSwap=%llu KiB)\n",
             cfg.host, (unsigned)cfg.port, cfg.model_id, elapsed_s(t_all0, t1),
             cfg.worker.slots_per_layer, cfg.worker.max_context,
             ds41_worker_prefill_chunk_cap(st.worker), ds41_worker_yoco_tail_chunk_cap(st.worker),
@@ -1954,6 +2659,8 @@ int main(int argc, char **argv)
             rlens_mode_name(cfg.worker.rlens_mode), cfg.worker.rlens_top_k, cfg.worker.rlens_min_layer,
             st.vision ? (ds41_vision_is_streamed(st.vision) ? "STREAM" : "ON") : "OFF",
             cfg.prefix_reuse ? "ON" : "OFF", cfg.kv_slots,
+            cfg.kv_park_dir ? cfg.kv_park_dir : "OFF", cfg.kv_park_ram_mib,
+            cfg.max_queue, cfg.preempt_enabled ? "ON" : "OFF",
             (double)ms.mem_available_bytes / (1024.0 * 1024.0 * 1024.0),
             (unsigned long long)(ms.vm_swap_bytes / 1024ull));
 
@@ -2008,48 +2715,9 @@ int main(int argc, char **argv)
             continue;
         }
         if (strcmp(hreq.method, "POST") == 0 && strcmp(hreq.path, "/v1/chat/completions") == 0) {
-            pthread_mutex_lock(&st.mu);
-            if (st.quarantined) {
-                pthread_mutex_unlock(&st.mu);
-                send_http_error(cfd, 503, "Service Unavailable", "server_error",
-                                "quarantined", "worker quarantined after internal error");
-                http_request_free(&hreq);
-                close(cfd);
-                continue;
-            }
-            const k3_server_slot_admission adm = k3_server_slot_admit(&st.slot);
-            if (adm == K3_SERVER_SLOT_REJECT_BUSY) {
-                pthread_mutex_unlock(&st.mu);
-                send_http_error(cfd, 429, "Too Many Requests", "rate_limit_error",
-                                "server_busy", "single-slot server busy (1 request active + 1 queued)");
-                http_request_free(&hreq);
-                close(cfd);
-                continue;
-            }
-            if (adm == K3_SERVER_SLOT_REJECT_STOPPING) {
-                pthread_mutex_unlock(&st.mu);
-                send_http_error(cfd, 503, "Service Unavailable", "server_error",
-                                "server_stopping", "server is shutting down");
-                http_request_free(&hreq);
-                close(cfd);
-                continue;
-            }
-            while (st.has_pending && !g_stop) {
-                pthread_cond_wait(&st.cv, &st.mu);
-            }
-            if (g_stop) {
-                pthread_mutex_unlock(&st.mu);
-                send_http_error(cfd, 503, "Service Unavailable", "server_error",
-                                "server_stopping", "server is shutting down");
-                http_request_free(&hreq);
-                close(cfd);
-                continue;
-            }
-            st.pending_fd = cfd;
-            st.pending_req = hreq;
-            st.has_pending = true;
-            pthread_cond_broadcast(&st.cv);
-            pthread_mutex_unlock(&st.mu);
+            const bool admitted = admit_chat_completion(&st, cfd, &hreq);
+            http_request_free(&hreq);
+            if (!admitted) close(cfd);
             continue;
         }
 
@@ -2061,22 +2729,17 @@ int main(int argc, char **argv)
 
     fprintf(stderr, "[SHUTDOWN] stopping moonshine ds41_server...\n");
     pthread_mutex_lock(&st.mu);
-    k3_server_slot_stop(&st.slot);
+    st.stopping = true;
     pthread_cond_broadcast(&st.cv);
     pthread_mutex_unlock(&st.mu);
 
     pthread_join(worker_tid, NULL);
     close(lfd);
-    for (auto &sl : st.kv_slots) {
-        ds41_session_snapshot_destroy(sl.snapshot);
-        sl.snapshot = NULL;
-    }
     ds41_vision_destroy(st.vision);
     ds41_dspark_destroy(st.dspark);
     ds41_worker_destroy(st.worker);
     ds41_tokenizer_destroy(st.tok);
-    pthread_mutex_destroy(&st.mu);
-    pthread_cond_destroy(&st.cv);
+    server_state_cleanup_slots_and_queues(&st);
     fprintf(stderr, "[SHUTDOWN] clean exit.\n");
     return 0;
 }

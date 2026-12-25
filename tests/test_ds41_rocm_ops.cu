@@ -165,6 +165,56 @@ static bool check_topk_radix()
         }
     }
     printf("  topk_rows_radix: PASS (4x20000 -> top-512 exact w/ ties & -0.0)\n");
+
+    /* 2-stage block-parallel bit-exactness check at 65,537..1,048,576 (T=5, k=512 & k=2048) */
+    {
+        const size_t cap_elems = 16u * 16384u;
+        float *d_st_sc = nullptr;
+        int32_t *d_st_col = nullptr;
+        if (hipMalloc(&d_st_sc, cap_elems * sizeof(float)) != hipSuccess ||
+            hipMalloc(&d_st_col, cap_elems * sizeof(int32_t)) != hipSuccess) return false;
+        const struct { uint32_t n; uint32_t k; } cases[4] = {
+            { 65537u, 512u }, { 131072u, 2048u }, { 524288u, 512u }, { 1048576u, 512u }
+        };
+        const uint32_t TB = 5u;
+        for (size_t ci = 0u; ci < 4u; ++ci) {
+            const uint32_t nc = cases[ci].n;
+            const uint32_t kk = cases[ci].k;
+            std::vector<float> hs((size_t)TB * nc);
+            for (uint32_t t = 0u; t < TB; ++t) {
+                for (uint32_t j = 0u; j < nc; ++j) {
+                    if (t == 1u && j > nc - 5000u) hs[(size_t)t * nc + j] = -INFINITY;
+                    else if (t == 2u) {
+                        uint32_t r = next_u32() % 5u;
+                        hs[(size_t)t * nc + j] = (r == 0u) ? -0.0f : (r == 1u ? 0.0f : static_cast<float>(r));
+                    } else {
+                        hs[(size_t)t * nc + j] = static_cast<float>(static_cast<int32_t>(next_u32() % 50000u) - 25000) * 0.005f;
+                    }
+                }
+            }
+            float *ds = nullptr; int32_t *di_ref = nullptr, *di_par = nullptr;
+            if (hipMalloc(&ds, hs.size() * sizeof(float)) != hipSuccess ||
+                hipMalloc(&di_ref, (size_t)TB * kk * sizeof(int32_t)) != hipSuccess ||
+                hipMalloc(&di_par, (size_t)TB * kk * sizeof(int32_t)) != hipSuccess ||
+                hipMemcpy(ds, hs.data(), hs.size() * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
+            if (!ds41_rocm_topk_rows_f32(di_ref, ds, TB, nc, kk, nullptr) ||
+                !ds41_rocm_topk_rows_f32_ex(di_par, ds, d_st_sc, d_st_col, cap_elems, TB, nc, kk, nullptr) ||
+                hipDeviceSynchronize() != hipSuccess) return false;
+            std::vector<int32_t> hr((size_t)TB * kk), hp((size_t)TB * kk);
+            (void)hipMemcpy(hr.data(), di_ref, hr.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(hp.data(), di_par, hp.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
+            (void)hipFree(ds); (void)hipFree(di_ref); (void)hipFree(di_par);
+            for (size_t i = 0u; i < hr.size(); ++i) {
+                if (hr[i] != hp[i]) {
+                    fprintf(stderr, "topk_2stage mismatch n=%u k=%u idx=%zu got=%d ref=%d\n", nc, kk, i, hp[i], hr[i]);
+                    (void)hipFree(d_st_sc); (void)hipFree(d_st_col);
+                    return false;
+                }
+            }
+        }
+        (void)hipFree(d_st_sc); (void)hipFree(d_st_col);
+        printf("  topk_rows_radix_2stage: PASS (5x{65537,131072(k2048),524288,1048576} bit-exact vs 1-stage w/ ties & -0.0)\n");
+    }
     return true;
 }
 

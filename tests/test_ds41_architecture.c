@@ -1,10 +1,13 @@
 #include "ds41_architecture.h"
+#include "ds41_snapshot.h"
 #include "ds41_worker.h"
 
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void test_layer_topology(void)
 {
@@ -271,12 +274,131 @@ static void test_prefix_and_yoco_policy(void)
     }
 }
 
+static void test_snapshot_disk_roundtrip_and_integrity(void)
+{
+    char err[256];
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/test_ds41_snap_%ld.m41s", (long)getpid());
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool compact = (mode == 0);
+        const uint32_t seq_pos = compact ? 1024u : 514u;
+        const uint32_t raw_count = 192u;
+        const uint32_t raw_from = seq_pos - raw_count;
+        const uint32_t dh_from = compact ? (seq_pos - 140u) : 0u;
+        const uint32_t dh_to = compact ? seq_pos : 0u;
+
+        ds41_session_snapshot *s = ds41_session_snapshot_alloc(
+            compact, seq_pos, raw_from, raw_count, dh_from, dh_to, err, sizeof(err));
+        assert(s != NULL);
+        s->wmma_prefix_valid_to = seq_pos;
+        s->yoco_valid_from = compact ? 512u : 0u;
+        for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+            s->raw_valid_from[l] = (l >= 21u && compact) ? 512u : raw_from;
+        }
+        for (uint32_t i = 0u; i < seq_pos; ++i) s->token_history[i] = 100u + (i * 13u);
+        for (uint32_t k = 0u; k < DS41_KV_SOURCE_COUNT; ++k) {
+            for (size_t b = 0u; b < s->comp_kv_bytes[k]; ++b) s->comp_kv[k][b] = (uint8_t)((b * 31u + k * 7u) & 0xFFu);
+            for (size_t b = 0u; b < s->idx_k_bytes[k]; ++b) s->idx_k[k][b] = (uint8_t)((b * 17u + k * 19u + 3u) & 0xFFu);
+        }
+        for (size_t i = 0u; i < s->raw_kv_elems; ++i) s->raw_kv_layers[i] = (uint16_t)((i * 257u + mode) & 0xFFFFu);
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            for (uint32_t d = 0u; d < DS41_ATTN_HEAD_DIM; ++d) {
+                s->carry_kv[c][d] = (float)(c + 1u) * 0.25f + (float)d * 0.001f;
+                s->carry_score[c][d] = -0.5f * (float)(c + 1u) + (float)d * 0.002f;
+            }
+        }
+        for (size_t i = 0u; i < s->dspark_hist_elems; ++i) {
+            s->dspark_hist[i] = (float)((int)(i % 97u) - 48) * 0.03125f;
+        }
+
+        assert(ds41_session_snapshot_save_file(s, path, err, sizeof(err)));
+
+        ds41_session_snapshot *loaded = NULL;
+        assert(ds41_session_snapshot_load_file(path, &loaded, err, sizeof(err)));
+        assert(loaded != NULL);
+        assert(loaded->compact_kv == s->compact_kv);
+        assert(loaded->seq_pos == s->seq_pos);
+        assert(loaded->wmma_prefix_valid_to == s->wmma_prefix_valid_to);
+        assert(loaded->yoco_valid_from == s->yoco_valid_from);
+        assert(loaded->raw_from == s->raw_from);
+        assert(loaded->raw_count == s->raw_count);
+        assert(memcmp(loaded->raw_valid_from, s->raw_valid_from, sizeof(s->raw_valid_from)) == 0);
+        assert(loaded->dspark_hist_valid_from == s->dspark_hist_valid_from);
+        assert(loaded->dspark_hist_valid_to == s->dspark_hist_valid_to);
+        assert(ds41_session_snapshot_bytes(loaded) == ds41_session_snapshot_bytes(s));
+        assert(memcmp(loaded->token_history, s->token_history, (size_t)seq_pos * sizeof(uint32_t)) == 0);
+        for (uint32_t k = 0u; k < DS41_KV_SOURCE_COUNT; ++k) {
+            assert(loaded->comp_kv_bytes[k] == s->comp_kv_bytes[k]);
+            assert(loaded->idx_k_bytes[k] == s->idx_k_bytes[k]);
+            if (s->comp_kv_bytes[k] > 0u) assert(memcmp(loaded->comp_kv[k], s->comp_kv[k], s->comp_kv_bytes[k]) == 0);
+            if (s->idx_k_bytes[k] > 0u) assert(memcmp(loaded->idx_k[k], s->idx_k[k], s->idx_k_bytes[k]) == 0);
+        }
+        assert(memcmp(loaded->raw_kv_layers, s->raw_kv_layers, s->raw_kv_elems * sizeof(uint16_t)) == 0);
+        assert(memcmp(loaded->carry_kv, s->carry_kv, sizeof(s->carry_kv)) == 0);
+        assert(memcmp(loaded->carry_score, s->carry_score, sizeof(s->carry_score)) == 0);
+        assert(loaded->dspark_hist_elems == s->dspark_hist_elems);
+        if (s->dspark_hist_elems > 0u) {
+            assert(memcmp(loaded->dspark_hist, s->dspark_hist, s->dspark_hist_elems * sizeof(float)) == 0);
+        }
+
+        /* Metadata helpers must match full snapshot helpers identically (0-I/O scoring contract). */
+        ds41_snapshot_meta meta;
+        ds41_session_snapshot_get_meta(loaded, &meta);
+        assert(ds41_snapshot_meta_can_truncate(&meta, seq_pos) == ds41_session_snapshot_can_truncate(loaded, seq_pos));
+        assert(ds41_snapshot_meta_can_truncate(&meta, seq_pos - 2u) == ds41_session_snapshot_can_truncate(loaded, seq_pos - 2u));
+        assert(!ds41_snapshot_meta_can_truncate(&meta, seq_pos - 1u)); /* odd rejected */
+        assert(!ds41_snapshot_meta_can_truncate(&meta, raw_from));      /* needs SWA rows before raw_from */
+        if (compact) {
+            assert(ds41_snapshot_meta_has_dspark_history(&meta, seq_pos - 133u, 133u));
+            assert(!ds41_snapshot_meta_has_dspark_history(&meta, seq_pos - 141u, 141u));
+        } else {
+            assert(!ds41_snapshot_meta_has_dspark_history(&meta, 0u, 10u));
+        }
+
+        /* Single-bit payload corruption MUST be rejected by 128-bit xxHash64 integrity check. */
+        if (mode == 0) {
+            int fd = open(path, O_RDWR);
+            assert(fd >= 0);
+            uint8_t b = 0u;
+            assert(pread(fd, &b, 1u, 400) == 1);
+            b ^= 0x01u;
+            assert(pwrite(fd, &b, 1u, 400) == 1);
+            close(fd);
+
+            ds41_session_snapshot *bad = NULL;
+            assert(!ds41_session_snapshot_load_file(path, &bad, err, sizeof(err)));
+            assert(bad == NULL);
+            assert(strstr(err, "checksum") != NULL);
+
+            /* Truncation MUST be rejected. */
+            assert(truncate(path, 256) == 0);
+            assert(!ds41_session_snapshot_load_file(path, &bad, err, sizeof(err)));
+            assert(bad == NULL);
+
+            /* Bad magic MUST be rejected. */
+            fd = open(path, O_RDWR);
+            assert(fd >= 0);
+            assert(pwrite(fd, "BAD!", 4u, 0) == 4);
+            close(fd);
+            assert(!ds41_session_snapshot_load_file(path, &bad, err, sizeof(err)));
+            assert(bad == NULL);
+            assert(strstr(err, "magic") != NULL);
+        }
+
+        ds41_session_snapshot_destroy(loaded);
+        ds41_session_snapshot_destroy(s);
+    }
+    (void)unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     test_layer_topology();
     test_mxfp4_repack_and_zero_gauge();
     test_byte_contract();
     test_prefix_and_yoco_policy();
+    test_snapshot_disk_roundtrip_and_integrity();
 
     if (argc >= 2) {
         char err[512];

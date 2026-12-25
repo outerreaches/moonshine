@@ -24,10 +24,12 @@ extern "C" {
  *                         exact reference grid (ggml-dsv4-round.h) with v_perm_b32 decode.
  */
 
+#ifndef DS41_NVFP4_ROW_BYTES
 #define DS41_NVFP4_ROW_BYTES  288u /* 512 / 64 * 36 B */
 #define DS41_MXFP4_IK_BYTES    68u /* 128 / 32 * 17 B */
 #define DS41_FP16_ROW_BYTES  1024u /* 512 * 2 B */
 #define DS41_FP16_IK_BYTES    256u /* 128 * 2 B */
+#endif
 
 #define DS41_WMMA_MOE_MAX_BATCH   32u
 #define DS41_MAX_VERIFY_TOKENS     8u
@@ -323,13 +325,25 @@ bool ds41_rocm_indexer_score_dense(float       *scores_TxNcomp,
                                    void        *stream);
 
 /* Deterministic wave32 radix top-K over [T, ncols] F32 scores (value desc, col asc).
- * Writes top `k_out` column indices into `out_idx_TxK` (sorted by rank). */
+ * Writes top `k_out` column indices into `out_idx_TxK` (in strictly ascending column order).
+ * The `_ex` variant uses caller-supplied staging scratch for 100% bit-exact 2-stage
+ * block-parallel execution when T is small and ncols is large (128K..1M contexts). */
 bool ds41_rocm_topk_rows_f32(int32_t     *out_idx_TxK,
                              const float *scores_TxN,
                              uint32_t     T,
                              uint32_t     ncols,
                              uint32_t     k_out,
                              void        *stream);
+
+bool ds41_rocm_topk_rows_f32_ex(int32_t     *out_idx_TxK,
+                                const float *scores_TxN,
+                                float       *stage_scores_opt,
+                                int32_t     *stage_cols_opt,
+                                size_t       stage_cap_elems,
+                                uint32_t     T,
+                                uint32_t     ncols,
+                                uint32_t     k_out,
+                                void        *stream);
 
 /* Layer 20 candidate block selection:
  * Max-pools scores[T, n_comp] in blocks of B=8 (tail padded -inf), pins the newest
@@ -343,6 +357,18 @@ bool ds41_rocm_select_cand_blocks(int32_t     *cand_blocks_TxNkeep,
                                   uint32_t     n_comp,
                                   uint32_t     n_keep,
                                   void        *stream);
+
+bool ds41_rocm_select_cand_blocks_ex(int32_t     *cand_blocks_TxNkeep,
+                                     float       *scratch_blk_scores_TxNblk,
+                                     float       *stage_scores_opt,
+                                     int32_t     *stage_cols_opt,
+                                     size_t       stage_cap_elems,
+                                     const float *scores_TxNcomp,
+                                     uint32_t     pos0,
+                                     uint32_t     T,
+                                     uint32_t     n_comp,
+                                     uint32_t     n_keep,
+                                     void        *stream);
 
 /* Candidate-filtered Lightning Indexer for layers 24, 28, 32, 36 when n_blk > 2048:
  * Scores ONLY the `n_keep * 8` candidate positions in `cand_blocks_TxNkeep`, runs radix top-K,

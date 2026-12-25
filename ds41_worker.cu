@@ -1,6 +1,7 @@
 #include "ds41_worker.h"
 #include "ds41_mzg2.h"
 #include "ds41_rocm_ops.h"
+#include "ds41_snapshot.h"
 #include "k3_io_uring.h"
 #include "nc5f_gguf.h"
 
@@ -32,6 +33,7 @@ static constexpr uint32_t kScratchExpertSlots = 32u;
 static constexpr uint32_t kRawRingCap         = 2048u; /* handles chunks up to 1920 cleanly */
 static constexpr uint32_t kMaxChunkCap        = DS41_MAX_PREFILL_CHUNK;
 static constexpr size_t   kIdxScoreCapFloats  = 16u * 1024u * 1024u; /* 64 MiB bounded indexer score buf */
+static constexpr size_t   kTopkStageCapElems  = 16u * 16384u;        /* 2 MiB (1M scores + 1M cols) for 2-stage parallel top-K */
 
 static void set_err(char *error, size_t error_size, const char *fmt, ...)
 {
@@ -345,6 +347,8 @@ struct ds41_worker {
     int32_t           *topk_idx = nullptr;         /* [chunk_cap, 512] */
     int32_t           *cand_blocks = nullptr;      /* [chunk_cap, 2048] */
     int32_t           *cand_local_idx = nullptr;   /* [chunk_cap, 512] */
+    float             *topk_stage_scores = nullptr;/* [kTopkStageCapElems] */
+    int32_t           *topk_stage_cols = nullptr;  /* [kTopkStageCapElems] */
     float             *splitk_scratch = nullptr;   /* [16, 64, 16, 514] */
 
     float             *engram_emb_f32 = nullptr;   /* [chunk_cap, 6144] */
@@ -2530,17 +2534,23 @@ static bool step_chunk_internal(ds41_worker               *w,
                                                            w->idx_w + (size_t)t0 * DS41_INDEX_HEADS,
                                                            pos0 + t0, tn, n_comp, ratio,
                                                            w->compact_kv, w->stream) ||
-                            !ds41_rocm_topk_rows_f32(w->topk_idx + (size_t)t0 * k_sel_now,
-                                                     w->idx_scores, tn, n_comp, k_sel_now, w->stream)) {
+                            !ds41_rocm_topk_rows_f32_ex(w->topk_idx + (size_t)t0 * k_sel_now,
+                                                        w->idx_scores,
+                                                        w->topk_stage_scores, w->topk_stage_cols,
+                                                        kTopkStageCapElems,
+                                                        tn, n_comp, k_sel_now, w->stream)) {
                             join_and_invalidate_all_engram(w);
                             set_err(error, error_size, "indexer_score_dense/topk failed at L%u", l);
                             return false;
                         }
                         if (l == DS41_CANDIDATE_LAYER && n_keep > 0u) {
                             float *blk_sc = w->idx_scores + (size_t)tn * n_comp;
-                            if (!ds41_rocm_select_cand_blocks(w->cand_blocks + (size_t)t0 * n_keep,
-                                                              blk_sc, w->idx_scores,
-                                                              pos0 + t0, tn, n_comp, n_keep, w->stream)) {
+                            if (!ds41_rocm_select_cand_blocks_ex(w->cand_blocks + (size_t)t0 * n_keep,
+                                                                 blk_sc,
+                                                                 w->topk_stage_scores, w->topk_stage_cols,
+                                                                 kTopkStageCapElems,
+                                                                 w->idx_scores,
+                                                                 pos0 + t0, tn, n_comp, n_keep, w->stream)) {
                                 join_and_invalidate_all_engram(w);
                                 set_err(error, error_size, "select_cand_blocks failed at L20");
                                 return false;
@@ -2902,6 +2912,12 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     }
 
     w->max_context = cfg->max_context ? cfg->max_context : 131072u;
+    if (w->max_context > DS41_MAX_CONTEXT) {
+        set_err(error, error_size, "max_context=%u exceeds DS41_MAX_CONTEXT=%u",
+                w->max_context, DS41_MAX_CONTEXT);
+        ds41_worker_destroy(w);
+        return false;
+    }
     w->slots_per_layer = cfg->slots_per_layer ? cfg->slots_per_layer : DS41_DEFAULT_SLOTS;
     w->total_cache_slots = w->slots_per_layer * DS41_LAYER_COUNT;
     w->chunk_cap = cfg->prefill_chunk_size ? cfg->prefill_chunk_size : 512u;
@@ -3135,6 +3151,8 @@ extern "C" bool ds41_worker_create(ds41_worker             **out,
     ok = ok && alloc_d(&w->topk_idx,       cc * DS41_INDEX_TOP_K * sizeof(int32_t));
     ok = ok && alloc_d(&w->cand_blocks,    cc * DS41_CANDIDATE_TOP_K_BLOCKS * sizeof(int32_t));
     ok = ok && alloc_d(&w->cand_local_idx, cc * DS41_INDEX_TOP_K * sizeof(int32_t));
+    ok = ok && alloc_d(&w->topk_stage_scores, kTopkStageCapElems * sizeof(float));
+    ok = ok && alloc_d(&w->topk_stage_cols,   kTopkStageCapElems * sizeof(int32_t));
     ok = ok && alloc_d(&w->splitk_scratch, 16u * DS41_ATTN_Q_HEADS * 16u * (DS41_ATTN_HEAD_DIM + 2u) * sizeof(float));
 
     ok = ok && alloc_d(&w->engram_emb_f32, cc * DS41_ENGRAM_FLAT_DIM * sizeof(float));
@@ -3242,6 +3260,7 @@ extern "C" void ds41_worker_destroy(ds41_worker *w)
     free_d(w->state_kv); free_d(w->state_score); free_d(w->latent_pre); free_d(w->emit_pos_d);
     free_d(w->idx_k_raw); free_d(w->idx_q); free_d(w->idx_w);
     free_d(w->idx_scores); free_d(w->topk_idx); free_d(w->cand_blocks); free_d(w->cand_local_idx);
+    free_d(w->topk_stage_scores); free_d(w->topk_stage_cols);
     free_d(w->splitk_scratch);
     free_d(w->engram_emb_f32); free_d(w->engram_kv_f32);
     free_d(w->router_logits); free_d(w->sh_gate); free_d(w->sh_up); free_d(w->sh_out);
@@ -3478,72 +3497,110 @@ extern "C" void *ds41_worker_get_stream(const ds41_worker *w)
     return w ? static_cast<void *>(w->stream) : nullptr;
 }
 
-extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
+struct ds41_prefill_chunk_plan {
+    const uint32_t *tids_ptr;
+    const float    *embd_ptr;
+    uint32_t        pos0;
+    uint32_t        T;
+    uint32_t        stop_after_raw_layer;
+    bool            is_last;
+    uint32_t        f_src;
+    uint32_t        f_dst;
+    uint32_t        f_cnt;
+};
+
+struct ds41_prefill_cursor {
+    std::vector<ds41_prefill_span>       spans;
+    std::vector<ds41_prefill_chunk_plan> plan;
+    uint32_t                             start_pos = 0u;
+    size_t                               n_prompt = 0u;
+    size_t                               keep_n = 0u;
+    size_t                               keep_start = 0u;
+    bool                                 any_image_span = false;
+    bool                                 want_last_logits = false;
+    bool                                 touched_dspark_feat = false;
+    size_t                               next_ci = 0u;
+    size_t                               tokens_done = 0u;
+};
+
+static uint32_t cursor_token_at_global(const ds41_worker         *w,
+                                       const ds41_prefill_cursor *cur,
+                                       uint32_t                   abs_pos)
+{
+    if (abs_pos < cur->start_pos) {
+        return (abs_pos < w->token_history.size()) ? w->token_history[abs_pos] : UINT32_MAX;
+    }
+    size_t rel = abs_pos - cur->start_pos;
+    for (size_t si = 0u; si < cur->spans.size(); ++si) {
+        if (rel < cur->spans[si].n_tokens) {
+            return cur->spans[si].token_ids ? cur->spans[si].token_ids[rel] : UINT32_MAX;
+        }
+        rel -= cur->spans[si].n_tokens;
+    }
+    return UINT32_MAX;
+}
+
+extern "C" bool ds41_worker_prefill_begin(ds41_worker             *w,
                                           const ds41_prefill_span *spans,
                                           size_t                   n_spans,
-                                          uint32_t                *out_first_token,
-                                          float                   *out_first_logit,
-                                          float                   *out_last_logits_f32_opt,
-                                          ds41_step_stats         *stats,
+                                          bool                     want_last_logits,
+                                          ds41_prefill_cursor    **out_cursor,
                                           char                    *error,
                                           size_t                   error_size)
 {
-    if (!w || !spans || n_spans == 0u) {
-        set_err(error, error_size, "invalid prefill_spans arguments");
+    if (!w || !spans || n_spans == 0u || !out_cursor) {
+        set_err(error, error_size, "invalid prefill_begin arguments");
         return false;
     }
-    if (stats) memset(stats, 0, sizeof(*stats));
+    *out_cursor = nullptr;
 
     size_t n_prompt = 0u;
+    bool any_image_span = false;
     for (size_t si = 0u; si < n_spans; ++si) {
         if (spans[si].n_tokens == 0u) continue;
         if ((spans[si].token_ids == nullptr) == (spans[si].embd_f32 == nullptr)) {
             set_err(error, error_size, "prefill span %zu must set exactly one of token_ids or embd_f32", si);
             return false;
         }
+        if (spans[si].embd_f32 != nullptr) any_image_span = true;
         n_prompt += spans[si].n_tokens;
     }
     if (n_prompt == 0u) {
         set_err(error, error_size, "empty prefill_spans");
         return false;
     }
+    if ((size_t)w->seq_pos + n_prompt > (size_t)w->max_context) {
+        set_err(error, error_size, "prefill %u+%zu exceeds max_context %u",
+                w->seq_pos, n_prompt, w->max_context);
+        return false;
+    }
 
-    const uint32_t start_pos = w->seq_pos;
-    const size_t keep_n = (w->capture_dspark_features && w->dspark_feat_d != nullptr)
+    ds41_prefill_cursor *cur = new (std::nothrow) ds41_prefill_cursor();
+    if (!cur) {
+        set_err(error, error_size, "OOM allocating ds41_prefill_cursor");
+        return false;
+    }
+    cur->spans.assign(spans, spans + n_spans);
+    cur->start_pos = w->seq_pos;
+    cur->n_prompt = n_prompt;
+    cur->any_image_span = any_image_span;
+    cur->want_last_logits = want_last_logits;
+    cur->keep_n = (w->capture_dspark_features && w->dspark_feat_d != nullptr)
         ? ((n_prompt < DS41_DSPARK_INJECT_KEEP) ? n_prompt : DS41_DSPARK_INJECT_KEEP)
         : 0u;
-    const size_t keep_start = n_prompt - keep_n;
+    cur->keep_start = n_prompt - cur->keep_n;
 
-    bool any_image_span = false;
-    for (size_t si = 0u; si < n_spans; ++si) {
-        if (spans[si].embd_f32 != nullptr && spans[si].n_tokens > 0u) {
-            any_image_span = true;
-            break;
-        }
-    }
     /* Keep original chunk_cap on mixed image prompts until vision tiling parity is separately qualified. */
     const uint32_t eff_tail_cap = (!any_image_span && w->tail_chunk_cap > 0u) ? w->tail_chunk_cap : w->chunk_cap;
     const bool allow_yoco = w->enable_yoco_tail_skip &&
-        ((start_pos == 0u) || (w->enable_yoco_append_skip && !any_image_span));
+        ((cur->start_pos == 0u) || (w->enable_yoco_append_skip && !any_image_span));
     const size_t skip_end = allow_yoco
-        ? ds41_yoco_compute_append_skip_len(start_pos, n_prompt, w->chunk_cap, eff_tail_cap, true)
+        ? ds41_yoco_compute_append_skip_len(cur->start_pos, n_prompt, w->chunk_cap, eff_tail_cap, true)
         : 0u;
     const size_t total_tail = (skip_end > 0u) ? (n_prompt - skip_end) : 0u;
     const bool use_staircase = w->enable_yoco_tail_staircase && !any_image_span &&
                                (skip_end > 0u) && (total_tail >= DS41_YOCO_TAIL_CONE);
 
-    struct ChunkPlan {
-        const uint32_t *tids_ptr;
-        const float    *embd_ptr;
-        uint32_t        pos0;
-        uint32_t        T;
-        uint32_t        stop_after_raw_layer;
-        bool            is_last;
-        uint32_t        f_src;
-        uint32_t        f_dst;
-        uint32_t        f_cnt;
-    };
-    std::vector<ChunkPlan> plan;
     size_t global_off = 0u;
     for (size_t si = 0u; si < n_spans; ++si) {
         const ds41_prefill_span &sp = spans[si];
@@ -3565,80 +3622,162 @@ extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
                 stop_layer = ds41_yoco_staircase_stop_layer(rel_end, total_tail);
             }
             uint32_t f_src = 0u, f_dst = 0u, f_cnt = 0u;
-            if (stop_layer == DS41_LAYER_COUNT && keep_n > 0u && global_off + T > keep_start) {
-                const size_t ov0 = (global_off > keep_start) ? global_off : keep_start;
+            if (stop_layer == DS41_LAYER_COUNT && cur->keep_n > 0u && global_off + T > cur->keep_start) {
+                const size_t ov0 = (global_off > cur->keep_start) ? global_off : cur->keep_start;
                 f_src = static_cast<uint32_t>(ov0 - global_off);
-                f_dst = static_cast<uint32_t>(ov0 - keep_start);
+                f_dst = static_cast<uint32_t>(ov0 - cur->keep_start);
                 f_cnt = static_cast<uint32_t>((global_off + T) - ov0);
             }
             const uint32_t *tids_ptr = sp.token_ids ? (sp.token_ids + local_off) : nullptr;
             const float    *embd_ptr = sp.embd_f32  ? (sp.embd_f32 + local_off * DS41_HIDDEN_SIZE) : nullptr;
-            plan.push_back({ tids_ptr, embd_ptr, start_pos + static_cast<uint32_t>(global_off),
-                             T, stop_layer, is_last, f_src, f_dst, f_cnt });
+            cur->plan.push_back({ tids_ptr, embd_ptr, cur->start_pos + static_cast<uint32_t>(global_off),
+                                  T, stop_layer, is_last, f_src, f_dst, f_cnt });
             local_off += T;
             global_off += T;
         }
     }
 
-    auto token_at_global = [&](uint32_t abs_pos) -> uint32_t {
-        if (abs_pos < start_pos) {
-            return (abs_pos < w->token_history.size()) ? w->token_history[abs_pos] : UINT32_MAX;
-        }
-        size_t rel = abs_pos - start_pos;
-        for (size_t si = 0u; si < n_spans; ++si) {
-            if (rel < spans[si].n_tokens) {
-                return spans[si].token_ids ? spans[si].token_ids[rel] : UINT32_MAX;
-            }
-            rel -= spans[si].n_tokens;
-        }
-        return UINT32_MAX;
-    };
-
     join_and_invalidate_all_engram(w);
-    for (size_t ci = 0u; ci < plan.size(); ++ci) {
-        const ChunkPlan &cp = plan[ci];
-        const bool want_logits = cp.is_last && (out_first_token != nullptr || out_last_logits_f32_opt != nullptr);
-        EngramLookaheadDesc next_desc{};
-        const EngramLookaheadDesc *next_ptr = nullptr;
-        if (ci + 1u < plan.size() && plan[ci + 1u].tids_ptr != nullptr && plan[ci + 1u].T > 0u) {
-            const ChunkPlan &np = plan[ci + 1u];
-            next_desc.token_ids = np.tids_ptr;
-            next_desc.pos0 = np.pos0;
-            next_desc.T = np.T;
-            const uint32_t pn = (np.pos0 < 3u) ? np.pos0 : 3u;
-            for (uint32_t j = 0u; j < pn; ++j) {
-                next_desc.prev3[j] = token_at_global(np.pos0 - pn + j);
-            }
-            next_desc.prev3_len = pn;
-            next_ptr = &next_desc;
+    *out_cursor = cur;
+    return true;
+}
+
+extern "C" bool ds41_worker_prefill_step_chunk(ds41_worker         *w,
+                                               ds41_prefill_cursor *cur,
+                                               bool                 allow_engram_lookahead,
+                                               uint32_t            *out_first_token,
+                                               float               *out_first_logit,
+                                               float               *out_last_logits_f32_opt,
+                                               bool                *out_done,
+                                               bool                *out_safe_to_preempt,
+                                               ds41_step_stats     *stats,
+                                               char                *error,
+                                               size_t               error_size)
+{
+    if (!w || !cur || cur->next_ci >= cur->plan.size()) {
+        set_err(error, error_size, "invalid prefill_step_chunk state");
+        return false;
+    }
+    const size_t ci = cur->next_ci;
+    const ds41_prefill_chunk_plan &cp = cur->plan[ci];
+    if (w->seq_pos != cp.pos0) {
+        set_err(error, error_size, "prefill_step_chunk pos mismatch (worker=%u expected=%u)",
+                w->seq_pos, cp.pos0);
+        return false;
+    }
+
+    const bool want_logits = cp.is_last &&
+        (cur->want_last_logits || out_first_token != nullptr || out_last_logits_f32_opt != nullptr);
+    EngramLookaheadDesc next_desc{};
+    const EngramLookaheadDesc *next_ptr = nullptr;
+    if (allow_engram_lookahead && ci + 1u < cur->plan.size() &&
+        cur->plan[ci + 1u].tids_ptr != nullptr && cur->plan[ci + 1u].T > 0u) {
+        const ds41_prefill_chunk_plan &np = cur->plan[ci + 1u];
+        next_desc.token_ids = np.tids_ptr;
+        next_desc.pos0 = np.pos0;
+        next_desc.T = np.T;
+        const uint32_t pn = (np.pos0 < 3u) ? np.pos0 : 3u;
+        for (uint32_t j = 0u; j < pn; ++j) {
+            next_desc.prev3[j] = cursor_token_at_global(w, cur, np.pos0 - pn + j);
         }
-        if (!step_chunk_internal(w, cp.tids_ptr, cp.embd_ptr, cp.T, cp.stop_after_raw_layer, false, want_logits, false,
-                                 cp.is_last ? out_last_logits_f32_opt : nullptr,
-                                 cp.f_src, cp.f_dst, cp.f_cnt, stats, error, error_size,
-                                 static_cast<uint32_t>(ci & 1u), next_ptr)) {
-            join_and_invalidate_all_engram(w);
+        next_desc.prev3_len = pn;
+        next_ptr = &next_desc;
+    }
+
+    if (!step_chunk_internal(w, cp.tids_ptr, cp.embd_ptr, cp.T, cp.stop_after_raw_layer, false, want_logits, false,
+                             cp.is_last ? out_last_logits_f32_opt : nullptr,
+                             cp.f_src, cp.f_dst, cp.f_cnt, stats, error, error_size,
+                             static_cast<uint32_t>(ci & 1u), next_ptr)) {
+        join_and_invalidate_all_engram(w);
+        return false;
+    }
+
+    if (cp.f_cnt > 0u) cur->touched_dspark_feat = true;
+    cur->next_ci = ci + 1u;
+    cur->tokens_done += cp.T;
+    const bool done = (cur->next_ci >= cur->plan.size());
+
+    if (done) {
+        join_and_invalidate_all_engram(w);
+        if (w->capture_dspark_features && w->dspark_feat_d != nullptr) {
+            const uint32_t want_cnt = (w->seq_pos < DS41_DSPARK_INJECT_KEEP) ? w->seq_pos : DS41_DSPARK_INJECT_KEEP;
+            const uint32_t want_pos0 = w->seq_pos - want_cnt;
+            if (!cur->any_image_span && w->dspark_hist_d != nullptr && want_cnt > 0u &&
+                ds41_worker_has_dspark_history(w, want_pos0, want_cnt)) {
+                if (!copy_dspark_ring_to_linear(w, w->dspark_feat_d, want_pos0, want_cnt, error, error_size)) {
+                    return false;
+                }
+                w->dspark_feat_pos0 = want_pos0;
+                w->dspark_feat_count = want_cnt;
+            } else if (cur->keep_n > 0u) {
+                w->dspark_feat_pos0 = cur->start_pos + static_cast<uint32_t>(cur->keep_start);
+                w->dspark_feat_count = static_cast<uint32_t>(cur->keep_n);
+            }
+        }
+        if (out_first_token) *out_first_token = w->argmax_id_h[0];
+        if (out_first_logit) *out_first_logit = w->argmax_val_h[0];
+    }
+
+    if (out_done) *out_done = done;
+    if (out_safe_to_preempt) {
+        *out_safe_to_preempt = !done && (!cur->any_image_span || !cur->touched_dspark_feat);
+    }
+    return true;
+}
+
+extern "C" void ds41_worker_prefill_yield(ds41_worker *w)
+{
+    if (!w) return;
+    join_and_invalidate_all_engram(w);
+}
+
+extern "C" uint32_t ds41_prefill_cursor_total_chunks(const ds41_prefill_cursor *cur)
+{
+    return cur ? static_cast<uint32_t>(cur->plan.size()) : 0u;
+}
+
+extern "C" uint32_t ds41_prefill_cursor_done_chunks(const ds41_prefill_cursor *cur)
+{
+    return cur ? static_cast<uint32_t>(cur->next_ci) : 0u;
+}
+
+extern "C" size_t ds41_prefill_cursor_remaining_tokens(const ds41_prefill_cursor *cur)
+{
+    if (!cur || cur->tokens_done >= cur->n_prompt) return 0u;
+    return cur->n_prompt - cur->tokens_done;
+}
+
+extern "C" void ds41_prefill_cursor_destroy(ds41_prefill_cursor *cur)
+{
+    delete cur;
+}
+
+extern "C" bool ds41_worker_prefill_spans(ds41_worker             *w,
+                                          const ds41_prefill_span *spans,
+                                          size_t                   n_spans,
+                                          uint32_t                *out_first_token,
+                                          float                   *out_first_logit,
+                                          float                   *out_last_logits_f32_opt,
+                                          ds41_step_stats         *stats,
+                                          char                    *error,
+                                          size_t                   error_size)
+{
+    if (stats) memset(stats, 0, sizeof(*stats));
+    ds41_prefill_cursor *cur = nullptr;
+    const bool want_logits = (out_first_token != nullptr || out_last_logits_f32_opt != nullptr);
+    if (!ds41_worker_prefill_begin(w, spans, n_spans, want_logits, &cur, error, error_size)) {
+        return false;
+    }
+    bool done = false;
+    while (!done) {
+        if (!ds41_worker_prefill_step_chunk(w, cur, true, out_first_token, out_first_logit,
+                                            out_last_logits_f32_opt, &done, nullptr, stats,
+                                            error, error_size)) {
+            ds41_prefill_cursor_destroy(cur);
             return false;
         }
     }
-    join_and_invalidate_all_engram(w);
-
-    if (w->capture_dspark_features && w->dspark_feat_d != nullptr) {
-        const uint32_t want_cnt = (w->seq_pos < DS41_DSPARK_INJECT_KEEP) ? w->seq_pos : DS41_DSPARK_INJECT_KEEP;
-        const uint32_t want_pos0 = w->seq_pos - want_cnt;
-        if (!any_image_span && w->dspark_hist_d != nullptr && want_cnt > 0u &&
-            ds41_worker_has_dspark_history(w, want_pos0, want_cnt)) {
-            if (!copy_dspark_ring_to_linear(w, w->dspark_feat_d, want_pos0, want_cnt, error, error_size)) {
-                return false;
-            }
-            w->dspark_feat_pos0 = want_pos0;
-            w->dspark_feat_count = want_cnt;
-        } else if (keep_n > 0u) {
-            w->dspark_feat_pos0 = start_pos + static_cast<uint32_t>(keep_start);
-            w->dspark_feat_count = static_cast<uint32_t>(keep_n);
-        }
-    }
-    if (out_first_token) *out_first_token = w->argmax_id_h[0];
-    if (out_first_logit) *out_first_logit = w->argmax_val_h[0];
+    ds41_prefill_cursor_destroy(cur);
     return true;
 }
 
@@ -3730,72 +3869,6 @@ extern "C" bool ds41_worker_truncate(ds41_worker *w, uint32_t new_seq_pos, char 
     return true;
 }
 
-struct ds41_session_snapshot {
-    bool                  compact_kv = true;
-    uint32_t              seq_pos = 0u;
-    uint32_t              wmma_prefix_valid_to = 0u;
-    uint32_t              yoco_valid_from = 0u;
-    uint32_t              raw_from = 0u;
-    uint32_t              raw_count = 0u;
-    uint32_t              raw_valid_from[DS41_LAYER_COUNT]{};
-    uint32_t              dspark_hist_valid_from = 0u;
-    uint32_t              dspark_hist_valid_to = 0u;
-    std::vector<uint32_t> token_history;
-    std::vector<uint8_t>  comp_kv[DS41_KV_SOURCE_COUNT];
-    std::vector<uint8_t>  idx_k[DS41_KV_SOURCE_COUNT];
-    std::vector<uint16_t> raw_kv_layers; /* [DS41_LAYER_COUNT, raw_count, 512] FP16 */
-    float                 carry_kv[3][DS41_ATTN_HEAD_DIM]{};
-    float                 carry_score[3][DS41_ATTN_HEAD_DIM]{};
-    std::vector<float>    dspark_hist;   /* [dh_count, 15360] F32 */
-    size_t                total_bytes = 0u;
-};
-
-extern "C" void ds41_session_snapshot_destroy(ds41_session_snapshot *snap)
-{
-    delete snap;
-}
-
-extern "C" size_t ds41_session_snapshot_bytes(const ds41_session_snapshot *snap)
-{
-    return snap ? snap->total_bytes : 0u;
-}
-
-extern "C" uint32_t ds41_session_snapshot_wmma_prefix_len(const ds41_session_snapshot *snap)
-{
-    return snap ? snap->wmma_prefix_valid_to : 0u;
-}
-
-extern "C" uint32_t ds41_session_snapshot_yoco_valid_from(const ds41_session_snapshot *snap)
-{
-    return snap ? snap->yoco_valid_from : 0u;
-}
-
-extern "C" bool ds41_session_snapshot_can_truncate(const ds41_session_snapshot *snap, uint32_t new_seq_pos)
-{
-    if (!snap) return false;
-    if (new_seq_pos == 0u || new_seq_pos > snap->seq_pos) return false;
-    if ((new_seq_pos & 1u) != 0u) return false;
-    const uint32_t swa_first_needed =
-        (new_seq_pos > DS41_ATTN_SWA_WINDOW) ? (new_seq_pos - DS41_ATTN_SWA_WINDOW) : 0u;
-    const uint32_t ring_floor = snap->raw_from;
-    if (ring_floor > 0u && swa_first_needed < ring_floor) return false;
-    for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
-        const uint32_t layer_floor = (snap->raw_valid_from[l] > ring_floor) ? snap->raw_valid_from[l] : ring_floor;
-        if (layer_floor > 0u && swa_first_needed < layer_floor) return false;
-    }
-    return true;
-}
-
-extern "C" bool ds41_session_snapshot_has_dspark_history(const ds41_session_snapshot *snap,
-                                                         uint32_t                     pos0,
-                                                         uint32_t                     count)
-{
-    if (!snap) return false;
-    if (count == 0u) return true;
-    if (snap->dspark_hist.empty()) return false;
-    return (pos0 >= snap->dspark_hist_valid_from) && (pos0 + count <= snap->dspark_hist_valid_to);
-}
-
 extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
                                           uint32_t                max_raw_rows,
                                           ds41_session_snapshot **out,
@@ -3812,12 +3885,6 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
         return false;
     }
 
-    ds41_session_snapshot *s = new (std::nothrow) ds41_session_snapshot();
-    if (!s) {
-        set_err(error, error_size, "OOM allocating ds41_session_snapshot");
-        return false;
-    }
-
     const uint32_t save_cap = (max_raw_rows == 0u)
         ? 512u
         : ((max_raw_rows < 256u) ? 256u : ((max_raw_rows > kRawRingCap) ? kRawRingCap : max_raw_rows));
@@ -3826,38 +3893,38 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
     if (raw_from < oldest_valid) raw_from = oldest_valid;
     const uint32_t raw_count = w->seq_pos - raw_from;
 
-    s->compact_kv = w->compact_kv;
-    s->seq_pos = w->seq_pos;
+    uint32_t dh_from = 0u, dh_to = 0u;
+    if (w->capture_dspark_features && w->dspark_hist_d != nullptr &&
+        w->dspark_hist_valid_to > w->dspark_hist_valid_from) {
+        dh_to = w->dspark_hist_valid_to;
+        dh_from = (dh_to > save_cap) ? (dh_to - save_cap) : 0u;
+        if (dh_from < w->dspark_hist_valid_from) dh_from = w->dspark_hist_valid_from;
+    }
+
+    ds41_session_snapshot *s = ds41_session_snapshot_alloc(
+        w->compact_kv, w->seq_pos, raw_from, raw_count, dh_from, dh_to, error, error_size);
+    if (!s) return false;
+
     s->wmma_prefix_valid_to = w->wmma_prefix_valid_to;
     s->yoco_valid_from = w->yoco_valid_from;
-    s->raw_from = raw_from;
-    s->raw_count = raw_count;
     for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
         s->raw_valid_from[l] = (w->raw_valid_from[l] > raw_from) ? w->raw_valid_from[l] : raw_from;
     }
-    s->token_history = w->token_history;
-
-    const size_t kv_row_b = w->compact_kv ? DS41_NVFP4_ROW_BYTES : DS41_FP16_ROW_BYTES;
-    const size_t ik_row_b = w->compact_kv ? DS41_MXFP4_IK_BYTES : DS41_FP16_IK_BYTES;
-    size_t tot = sizeof(*s) + s->token_history.size() * sizeof(uint32_t);
+    memcpy(s->token_history, w->token_history.data(), (size_t)w->seq_pos * sizeof(uint32_t));
 
     /* 1. Copy compressed KV & indexer keys [0..n_rows) for all 4 YOCO KV sources. */
     for (uint32_t k = 0u; k < DS41_KV_SOURCE_COUNT; ++k) {
-        const uint32_t n_rows = (k < 3u) ? (w->seq_pos >> 1) : w->seq_pos;
-        const size_t kv_b = (size_t)n_rows * kv_row_b;
-        const size_t ik_b = (size_t)n_rows * ik_row_b;
-        s->comp_kv[k].resize(kv_b);
-        s->idx_k[k].resize(ik_b);
-        tot += kv_b + ik_b;
-        if (kv_b > 0u && hipMemcpyAsync(s->comp_kv[k].data(), w->comp_kv[k], kv_b,
+        const size_t kv_b = s->comp_kv_bytes[k];
+        const size_t ik_b = s->idx_k_bytes[k];
+        if (kv_b > 0u && hipMemcpyAsync(s->comp_kv[k], w->comp_kv[k], kv_b,
                                         hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
-            delete s;
+            ds41_session_snapshot_destroy(s);
             set_err(error, error_size, "save_snapshot comp_kv[%u] D2H failed", k);
             return false;
         }
-        if (ik_b > 0u && hipMemcpyAsync(s->idx_k[k].data(), w->idx_k[k], ik_b,
+        if (ik_b > 0u && hipMemcpyAsync(s->idx_k[k], w->idx_k[k], ik_b,
                                         hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
-            delete s;
+            ds41_session_snapshot_destroy(s);
             set_err(error, error_size, "save_snapshot idx_k[%u] D2H failed", k);
             return false;
         }
@@ -3866,23 +3933,21 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
     /* 2. Copy trailing raw SWA ring rows [raw_from .. seq_pos) across all 40 layers. */
     if (raw_count > 0u) {
         const size_t layer_elems = (size_t)raw_count * DS41_ATTN_HEAD_DIM;
-        s->raw_kv_layers.resize((size_t)DS41_LAYER_COUNT * layer_elems);
-        tot += s->raw_kv_layers.size() * sizeof(uint16_t);
         const uint32_t start_slot = raw_from % kRawRingCap;
         const uint32_t first = (raw_count <= (kRawRingCap - start_slot)) ? raw_count : (kRawRingCap - start_slot);
         const uint32_t second = raw_count - first;
         const size_t row_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
         for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
-            uint16_t *dst = s->raw_kv_layers.data() + (size_t)l * layer_elems;
+            uint16_t *dst = s->raw_kv_layers + (size_t)l * layer_elems;
             if (hipMemcpyAsync(dst, w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM,
                                (size_t)first * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
-                delete s;
+                ds41_session_snapshot_destroy(s);
                 set_err(error, error_size, "save_snapshot raw_kv[%u] part1 D2H failed", l);
                 return false;
             }
             if (second > 0u && hipMemcpyAsync(dst + (size_t)first * DS41_ATTN_HEAD_DIM, w->raw_kv_ring[l],
                                               (size_t)second * row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
-                delete s;
+                ds41_session_snapshot_destroy(s);
                 set_err(error, error_size, "save_snapshot raw_kv[%u] part2 D2H failed", l);
                 return false;
             }
@@ -3894,52 +3959,41 @@ extern "C" bool ds41_worker_save_snapshot(const ds41_worker      *w,
     for (uint32_t c = 0u; c < 3u; ++c) {
         if (hipMemcpyAsync(s->carry_kv[c], w->carry_kv[c], carry_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess ||
             hipMemcpyAsync(s->carry_score[c], w->carry_score[c], carry_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
-            delete s;
+            ds41_session_snapshot_destroy(s);
             set_err(error, error_size, "save_snapshot carry[%u] D2H failed", c);
             return false;
         }
     }
 
     /* 4. Copy committed DSpark L37/38/39 feature history [dh_from .. dh_to) if captured. */
-    if (w->capture_dspark_features && w->dspark_hist_d != nullptr &&
-        w->dspark_hist_valid_to > w->dspark_hist_valid_from) {
-        const uint32_t dh_to = w->dspark_hist_valid_to;
-        uint32_t dh_from = (dh_to > save_cap) ? (dh_to - save_cap) : 0u;
-        if (dh_from < w->dspark_hist_valid_from) dh_from = w->dspark_hist_valid_from;
+    if (dh_to > dh_from && s->dspark_hist != nullptr) {
         const uint32_t dh_cnt = dh_to - dh_from;
-        if (dh_cnt > 0u) {
-            s->dspark_hist_valid_from = dh_from;
-            s->dspark_hist_valid_to = dh_to;
-            s->dspark_hist.resize((size_t)dh_cnt * DS41_DSPARK_FEAT_DIM);
-            tot += s->dspark_hist.size() * sizeof(float);
-            const uint32_t start_slot = dh_from % ds41_worker::kDsparkHistCap;
-            const uint32_t first = (dh_cnt <= (ds41_worker::kDsparkHistCap - start_slot))
-                ? dh_cnt : (ds41_worker::kDsparkHistCap - start_slot);
-            const uint32_t second = dh_cnt - first;
-            const size_t feat_row_b = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
-            if (hipMemcpyAsync(s->dspark_hist.data(),
-                               w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
-                               (size_t)first * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
-                delete s;
-                set_err(error, error_size, "save_snapshot dspark_hist part1 D2H failed");
-                return false;
-            }
-            if (second > 0u && hipMemcpyAsync(s->dspark_hist.data() + (size_t)first * DS41_DSPARK_FEAT_DIM,
-                                              w->dspark_hist_d,
-                                              (size_t)second * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
-                delete s;
-                set_err(error, error_size, "save_snapshot dspark_hist part2 D2H failed");
-                return false;
-            }
+        const uint32_t start_slot = dh_from % ds41_worker::kDsparkHistCap;
+        const uint32_t first = (dh_cnt <= (ds41_worker::kDsparkHistCap - start_slot))
+            ? dh_cnt : (ds41_worker::kDsparkHistCap - start_slot);
+        const uint32_t second = dh_cnt - first;
+        const size_t feat_row_b = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
+        if (hipMemcpyAsync(s->dspark_hist,
+                           w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
+                           (size_t)first * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            ds41_session_snapshot_destroy(s);
+            set_err(error, error_size, "save_snapshot dspark_hist part1 D2H failed");
+            return false;
+        }
+        if (second > 0u && hipMemcpyAsync(s->dspark_hist + (size_t)first * DS41_DSPARK_FEAT_DIM,
+                                          w->dspark_hist_d,
+                                          (size_t)second * feat_row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            ds41_session_snapshot_destroy(s);
+            set_err(error, error_size, "save_snapshot dspark_hist part2 D2H failed");
+            return false;
         }
     }
 
     if (hipStreamSynchronize(w->stream) != hipSuccess) {
-        delete s;
+        ds41_session_snapshot_destroy(s);
         set_err(error, error_size, "save_snapshot stream sync failed");
         return false;
     }
-    s->total_bytes = tot;
     *out = s;
     return true;
 }
@@ -3964,14 +4018,14 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
 
     /* 1. Restore compressed KV & indexer keys [0..n_rows). */
     for (uint32_t k = 0u; k < DS41_KV_SOURCE_COUNT; ++k) {
-        if (!snap->comp_kv[k].empty() &&
-            hipMemcpyAsync(w->comp_kv[k], snap->comp_kv[k].data(), snap->comp_kv[k].size(),
+        if (snap->comp_kv_bytes[k] > 0u &&
+            hipMemcpyAsync(w->comp_kv[k], snap->comp_kv[k], snap->comp_kv_bytes[k],
                            hipMemcpyHostToDevice, w->stream) != hipSuccess) {
             set_err(error, error_size, "restore_snapshot comp_kv[%u] H2D failed", k);
             return false;
         }
-        if (!snap->idx_k[k].empty() &&
-            hipMemcpyAsync(w->idx_k[k], snap->idx_k[k].data(), snap->idx_k[k].size(),
+        if (snap->idx_k_bytes[k] > 0u &&
+            hipMemcpyAsync(w->idx_k[k], snap->idx_k[k], snap->idx_k_bytes[k],
                            hipMemcpyHostToDevice, w->stream) != hipSuccess) {
             set_err(error, error_size, "restore_snapshot idx_k[%u] H2D failed", k);
             return false;
@@ -3979,7 +4033,7 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
     }
 
     /* 2. Restore trailing raw SWA ring rows back into exact modulo-2048 slots across all 40 layers. */
-    if (snap->raw_count > 0u) {
+    if (snap->raw_count > 0u && snap->raw_kv_layers != nullptr) {
         const size_t layer_elems = (size_t)snap->raw_count * DS41_ATTN_HEAD_DIM;
         const uint32_t start_slot = snap->raw_from % kRawRingCap;
         const uint32_t first = (snap->raw_count <= (kRawRingCap - start_slot))
@@ -3987,7 +4041,7 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
         const uint32_t second = snap->raw_count - first;
         const size_t row_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
         for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
-            const uint16_t *src = snap->raw_kv_layers.data() + (size_t)l * layer_elems;
+            const uint16_t *src = snap->raw_kv_layers + (size_t)l * layer_elems;
             if (hipMemcpyAsync(w->raw_kv_ring[l] + (size_t)start_slot * DS41_ATTN_HEAD_DIM, src,
                                (size_t)first * row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
                 set_err(error, error_size, "restore_snapshot raw_kv[%u] part1 H2D failed", l);
@@ -4014,7 +4068,7 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
     /* 4. Restore committed DSpark feature history ring if both worker & snapshot carry it. */
     w->dspark_hist_valid_from = 0u;
     w->dspark_hist_valid_to = 0u;
-    if (w->capture_dspark_features && w->dspark_hist_d != nullptr && !snap->dspark_hist.empty() &&
+    if (w->capture_dspark_features && w->dspark_hist_d != nullptr && snap->dspark_hist != nullptr &&
         snap->dspark_hist_valid_to > snap->dspark_hist_valid_from) {
         const uint32_t dh_from = snap->dspark_hist_valid_from;
         const uint32_t dh_cnt = snap->dspark_hist_valid_to - dh_from;
@@ -4024,13 +4078,13 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
         const uint32_t second = dh_cnt - first;
         const size_t feat_row_b = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
         if (hipMemcpyAsync(w->dspark_hist_d + (size_t)start_slot * DS41_DSPARK_FEAT_DIM,
-                           snap->dspark_hist.data(),
+                           snap->dspark_hist,
                            (size_t)first * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
             set_err(error, error_size, "restore_snapshot dspark_hist part1 H2D failed");
             return false;
         }
         if (second > 0u && hipMemcpyAsync(w->dspark_hist_d,
-                                          snap->dspark_hist.data() + (size_t)first * DS41_DSPARK_FEAT_DIM,
+                                          snap->dspark_hist + (size_t)first * DS41_DSPARK_FEAT_DIM,
                                           (size_t)second * feat_row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
             set_err(error, error_size, "restore_snapshot dspark_hist part2 H2D failed");
             return false;
@@ -4049,7 +4103,7 @@ extern "C" bool ds41_worker_restore_snapshot(ds41_worker                 *w,
     w->yoco_valid_from = snap->yoco_valid_from;
     w->raw_ring_valid_from = snap->raw_from;
     memcpy(w->raw_valid_from, snap->raw_valid_from, sizeof(w->raw_valid_from));
-    w->token_history = snap->token_history;
+    w->token_history.assign(snap->token_history, snap->token_history + snap->seq_pos);
     w->verify_pos0 = 0u;
     w->verify_B = 0u;
     w->verify_rollback_valid = false;
@@ -4156,6 +4210,152 @@ extern "C" void ds41_worker_get_layer_stats(const ds41_worker *w, ds41_layer_sta
     if (!out) return;
     if (!w) { memset(out, 0, sizeof(*out)); return; }
     *out = w->layer_stats;
+}
+
+extern "C" bool ds41_worker_tile_kv_to_pos(ds41_worker *w,
+                                           uint32_t     target_pos,
+                                           char        *error,
+                                           size_t       error_size)
+{
+    if (!w || w->seq_pos == 0u || (w->seq_pos & 1u) != 0u ||
+        (target_pos & 1u) != 0u || target_pos <= w->seq_pos || target_pos > w->max_context) {
+        set_err(error, error_size,
+                "invalid ds41_worker_tile_kv_to_pos (seq_pos=%u target=%u max_ctx=%u; both must be even)",
+                w ? w->seq_pos : 0u, target_pos, w ? w->max_context : 0u);
+        return false;
+    }
+    join_and_invalidate_all_engram(w);
+    if (!drain_all_pf_io(w, error, error_size)) return false;
+
+    const uint32_t src_pos = w->seq_pos;
+    const size_t kv_row_b = w->compact_kv ? DS41_NVFP4_ROW_BYTES : DS41_FP16_ROW_BYTES;
+    const size_t ik_row_b = w->compact_kv ? DS41_MXFP4_IK_BYTES : DS41_FP16_IK_BYTES;
+
+    /* 1. Doubling D2D copy of all 4 YOCO compressed KV + idx_k caches to target_pos. */
+    auto tile_rows_d2d = [&](void *base, size_t row_bytes, uint32_t src_rows, uint32_t dst_rows) -> bool {
+        uint8_t *p = static_cast<uint8_t *>(base);
+        uint32_t cur = src_rows;
+        while (cur < dst_rows) {
+            const uint32_t chunk = (dst_rows - cur < cur) ? (dst_rows - cur) : cur;
+            if (hipMemcpyAsync(p + (size_t)cur * row_bytes, p,
+                               (size_t)chunk * row_bytes,
+                               hipMemcpyDeviceToDevice, w->stream) != hipSuccess) {
+                return false;
+            }
+            cur += chunk;
+        }
+        return true;
+    };
+
+    for (uint32_t s = 0u; s < DS41_KV_SOURCE_COUNT; ++s) {
+        const uint32_t src_r = (s < 3u) ? (src_pos >> 1) : src_pos;
+        const uint32_t dst_r = (s < 3u) ? (target_pos >> 1) : target_pos;
+        if (!tile_rows_d2d(w->comp_kv[s], kv_row_b, src_r, dst_r) ||
+            !tile_rows_d2d(w->idx_k[s],   ik_row_b, src_r, dst_r)) {
+            set_err(error, error_size, "tile_kv_to_pos D2D failed at KV source %u", s);
+            return false;
+        }
+    }
+
+    /* 2. Reposition trailing valid raw SWA rows into target_pos's ring slots (preserving exact tail). */
+    const uint32_t old_valid = ds41_oldest_valid_raw_row(w);
+    const uint32_t avail_raw = (src_pos > old_valid) ? (src_pos - old_valid) : 0u;
+    const uint32_t keep_raw = (avail_raw < DS41_ATTN_SWA_WINDOW) ? avail_raw : DS41_ATTN_SWA_WINDOW;
+    if (keep_raw > 0u) {
+        std::vector<uint16_t> tmp((size_t)keep_raw * DS41_ATTN_HEAD_DIM);
+        const size_t row_b = (size_t)DS41_ATTN_HEAD_DIM * sizeof(uint16_t);
+        for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+            for (uint32_t i = 0u; i < keep_raw; ++i) {
+                const uint32_t s_slot = (src_pos - keep_raw + i) % kRawRingCap;
+                if (hipMemcpyAsync(tmp.data() + (size_t)i * DS41_ATTN_HEAD_DIM,
+                                   w->raw_kv_ring[l] + (size_t)s_slot * DS41_ATTN_HEAD_DIM,
+                                   row_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                    set_err(error, error_size, "tile_kv_to_pos raw D2H failed L%u", l);
+                    return false;
+                }
+            }
+            if (hipStreamSynchronize(w->stream) != hipSuccess) {
+                set_err(error, error_size, "tile_kv_to_pos raw sync failed L%u", l);
+                return false;
+            }
+            for (uint32_t i = 0u; i < keep_raw; ++i) {
+                const uint32_t d_slot = (target_pos - keep_raw + i) % kRawRingCap;
+                if (hipMemcpyAsync(w->raw_kv_ring[l] + (size_t)d_slot * DS41_ATTN_HEAD_DIM,
+                                   tmp.data() + (size_t)i * DS41_ATTN_HEAD_DIM,
+                                   row_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                    set_err(error, error_size, "tile_kv_to_pos raw H2D failed L%u", l);
+                    return false;
+                }
+            }
+        }
+    }
+
+    /* 3. Reposition trailing DSpark feature history so DSpark inject works at target_pos. */
+    if (w->capture_dspark_features && w->dspark_hist_d != nullptr &&
+        w->dspark_hist_valid_to == src_pos && w->dspark_hist_valid_to > w->dspark_hist_valid_from) {
+        const uint32_t have = w->dspark_hist_valid_to - w->dspark_hist_valid_from;
+        const uint32_t copy_n = (have < DS41_DSPARK_INJECT_KEEP) ? have : DS41_DSPARK_INJECT_KEEP;
+        std::vector<float> ftmp((size_t)copy_n * DS41_DSPARK_FEAT_DIM);
+        const size_t frow_b = (size_t)DS41_DSPARK_FEAT_DIM * sizeof(float);
+        for (uint32_t i = 0u; i < copy_n; ++i) {
+            const uint32_t s_slot = (src_pos - copy_n + i) % ds41_worker::kDsparkHistCap;
+            if (hipMemcpyAsync(ftmp.data() + (size_t)i * DS41_DSPARK_FEAT_DIM,
+                               w->dspark_hist_d + (size_t)s_slot * DS41_DSPARK_FEAT_DIM,
+                               frow_b, hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+                set_err(error, error_size, "tile_kv_to_pos dspark D2H failed");
+                return false;
+            }
+        }
+        if (hipStreamSynchronize(w->stream) != hipSuccess) {
+            set_err(error, error_size, "tile_kv_to_pos dspark sync failed");
+            return false;
+        }
+        for (uint32_t i = 0u; i < copy_n; ++i) {
+            const uint32_t d_slot = (target_pos - copy_n + i) % ds41_worker::kDsparkHistCap;
+            if (hipMemcpyAsync(w->dspark_hist_d + (size_t)d_slot * DS41_DSPARK_FEAT_DIM,
+                               ftmp.data() + (size_t)i * DS41_DSPARK_FEAT_DIM,
+                               frow_b, hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                set_err(error, error_size, "tile_kv_to_pos dspark H2D failed");
+                return false;
+            }
+        }
+        if (w->dspark_feat_d != nullptr && copy_n == DS41_DSPARK_INJECT_KEEP) {
+            if (hipMemcpyAsync(w->dspark_feat_d, ftmp.data(),
+                               ftmp.size() * sizeof(float), hipMemcpyHostToDevice, w->stream) != hipSuccess) {
+                set_err(error, error_size, "tile_kv_to_pos dspark feat H2D failed");
+                return false;
+            }
+            w->dspark_feat_pos0 = target_pos - copy_n;
+            w->dspark_feat_count = copy_n;
+        }
+        w->dspark_hist_valid_from = target_pos - copy_n;
+        w->dspark_hist_valid_to = target_pos;
+    }
+
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        set_err(error, error_size, "tile_kv_to_pos final sync failed");
+        return false;
+    }
+
+    const uint32_t new_raw_floor = (target_pos > keep_raw) ? (target_pos - keep_raw) : 0u;
+    w->raw_ring_valid_from = new_raw_floor;
+    for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) w->raw_valid_from[l] = new_raw_floor;
+    w->yoco_valid_from = new_raw_floor;
+    w->wmma_prefix_valid_to = target_pos;
+    w->seq_pos = target_pos;
+    w->verify_pos0 = 0u;
+    w->verify_B = 0u;
+    w->verify_rollback_valid = false;
+    w->verify_hist_committed = false;
+
+    const std::vector<uint32_t> orig_hist = w->token_history;
+    w->token_history.resize(target_pos);
+    if (!orig_hist.empty()) {
+        for (uint32_t i = src_pos; i < target_pos; ++i) {
+            w->token_history[i] = orig_hist[i % orig_hist.size()];
+        }
+    }
+    return true;
 }
 
 extern "C" bool ds41_worker_get_memory_stats(ds41_memory_stats *out)
