@@ -90,13 +90,13 @@ struct hy41_layer_weights {
     const uint16_t *input_layernorm;
     const uint16_t *post_attention_layernorm;
 
-    /* iHC attn & mlp */
-    const uint16_t *hc_attn_fn;
-    const uint16_t *hc_attn_scale;
-    const uint16_t *hc_attn_base;
-    const uint16_t *hc_mlp_fn;
-    const uint16_t *hc_mlp_scale;
-    const uint16_t *hc_mlp_base;
+    /* iHC attn & mlp (native FP32) */
+    const float    *hc_attn_fn;
+    const float    *hc_attn_scale;
+    const float    *hc_attn_base;
+    const float    *hc_mlp_fn;
+    const float    *hc_mlp_scale;
+    const float    *hc_mlp_base;
 
     /* Gated MLA */
     const uint16_t *q_a_proj;
@@ -105,20 +105,20 @@ struct hy41_layer_weights {
     const uint16_t *kv_a_proj_with_mqa;
     const uint16_t *kv_a_layernorm;
     const uint16_t *kv_b_proj;
-    const uint16_t *learnable_sink_param;
+    const float    *learnable_sink_param;
     hy41_mat_ref    linear_gate;
     hy41_mat_ref    o_proj;
     const uint16_t *post_proj_norm;
 
-    /* IndexPool (DSA layers only) */
+    /* IndexPool (DSA layers only; pooling weights & key_norm are native FP32) */
     const uint16_t *idx_query_proj;
     const uint16_t *idx_head_weight_proj;
     const uint16_t *idx_token_key_proj;
     const uint16_t *idx_token_key_norm;
-    const uint16_t *idx_key_val_proj;
-    const uint16_t *idx_key_gate_proj;
-    const uint16_t *idx_intra_group_ape;
-    const uint16_t *idx_key_norm;
+    const float    *idx_key_val_proj;
+    const float    *idx_key_gate_proj;
+    const float    *idx_intra_group_ape;
+    const float    *idx_key_norm;
 
     /* Dense L0 */
     const uint16_t *dense_gate_proj;
@@ -282,9 +282,9 @@ struct hy41_worker {
 
     /* Global weights */
     const uint16_t    *embed_tokens;
-    const uint16_t    *hc_head_fn;
-    const uint16_t    *hc_head_scale;
-    const uint16_t    *hc_head_base;
+    const float       *hc_head_fn;
+    const float       *hc_head_scale;
+    const float       *hc_head_base;
     const uint16_t    *final_norm;
     const uint16_t    *lm_head;
 
@@ -703,9 +703,9 @@ bool hy41_worker_create(hy41_worker             **out,
     };
 
     w->embed_tokens  = static_cast<const uint16_t *>(resolve_s("model.embed_tokens.weight"));
-    w->hc_head_fn    = static_cast<const uint16_t *>(resolve_s("model.hc_head.hc_head_fn"));
-    w->hc_head_scale = static_cast<const uint16_t *>(resolve_s("model.hc_head.hc_head_scale"));
-    w->hc_head_base  = static_cast<const uint16_t *>(resolve_s("model.hc_head.hc_head_base"));
+    w->hc_head_fn    = static_cast<const float    *>(resolve_s("model.hc_head.hc_head_fn"));
+    w->hc_head_scale = static_cast<const float    *>(resolve_s("model.hc_head.hc_head_scale"));
+    w->hc_head_base  = static_cast<const float    *>(resolve_s("model.hc_head.hc_head_base"));
     w->final_norm    = static_cast<const uint16_t *>(resolve_s("model.norm.weight"));
     w->lm_head       = static_cast<const uint16_t *>(resolve_s("lm_head.weight"));
 
@@ -714,12 +714,12 @@ bool hy41_worker_create(hy41_worker             **out,
         const bool fp8_l = w->fp8_attn && (l > 0u);
         lw.input_layernorm          = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.input_layernorm.weight", l));
         lw.post_attention_layernorm = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.post_attention_layernorm.weight", l));
-        lw.hc_attn_fn               = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.hc_attn_layer.hc_pre.hc_fn", l));
-        lw.hc_attn_scale            = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.hc_attn_layer.hc_pre.hc_scale", l));
-        lw.hc_attn_base             = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.hc_attn_layer.hc_pre.hc_base", l));
-        lw.hc_mlp_fn                = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.hc_mlp_layer.hc_pre.hc_fn", l));
-        lw.hc_mlp_scale             = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.hc_mlp_layer.hc_pre.hc_scale", l));
-        lw.hc_mlp_base              = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.hc_mlp_layer.hc_pre.hc_base", l));
+        lw.hc_attn_fn               = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.hc_attn_layer.hc_pre.hc_fn", l));
+        lw.hc_attn_scale            = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.hc_attn_layer.hc_pre.hc_scale", l));
+        lw.hc_attn_base             = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.hc_attn_layer.hc_pre.hc_base", l));
+        lw.hc_mlp_fn                = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.hc_mlp_layer.hc_pre.hc_fn", l));
+        lw.hc_mlp_scale             = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.hc_mlp_layer.hc_pre.hc_scale", l));
+        lw.hc_mlp_base              = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.hc_mlp_layer.hc_pre.hc_base", l));
 
         lw.q_a_proj          = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.q_a_proj.weight", l));
         lw.q_a_layernorm     = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.q_a_layernorm.weight", l));
@@ -729,7 +729,7 @@ bool hy41_worker_create(hy41_worker             **out,
         lw.kv_a_proj_with_mqa= static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.kv_a_proj_with_mqa.weight", l));
         lw.kv_a_layernorm    = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.kv_a_layernorm.weight", l));
         lw.kv_b_proj         = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.kv_b_proj.weight", l));
-        lw.learnable_sink_param = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.learnable_sink_param", l));
+        lw.learnable_sink_param = static_cast<const float *>(resolve_s_fmt("model.layers.%u.self_attn.learnable_sink_param", l));
         lw.linear_gate       = { resolve_s_fmt("model.layers.%u.self_attn.linear_gate.weight", l),
                                  fp8_l ? static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.linear_gate.weight_scale", l)) : nullptr,
                                  fp8_l };
@@ -743,10 +743,10 @@ bool hy41_worker_create(hy41_worker             **out,
             lw.idx_head_weight_proj = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.head_weight_projection.weight", l));
             lw.idx_token_key_proj   = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.token_key_projection.weight", l));
             lw.idx_token_key_norm   = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.token_key_norm.weight", l));
-            lw.idx_key_val_proj     = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.key_value_projection.weight", l));
-            lw.idx_key_gate_proj    = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.key_gate_projection.weight", l));
-            lw.idx_intra_group_ape  = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.intra_group_ape", l));
-            lw.idx_key_norm         = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.key_norm.weight", l));
+            lw.idx_key_val_proj     = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.key_value_projection.weight", l));
+            lw.idx_key_gate_proj    = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.key_gate_projection.weight", l));
+            lw.idx_intra_group_ape  = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.intra_group_ape", l));
+            lw.idx_key_norm         = static_cast<const float    *>(resolve_s_fmt("model.layers.%u.self_attn.compressed_indexer.key_norm.weight", l));
         }
         if (hy41_layer_is_dense(l)) {
             lw.dense_gate_proj      = static_cast<const uint16_t *>(resolve_s_fmt("model.layers.%u.mlp.gate_proj.weight", l));
@@ -897,23 +897,28 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     /* Allocate ONE shared set of realistic weights (1 DSA template + 1 SWA template + 1 Dense + 1 MoE + 1 Engram + globals)
      * so all 42 layers execute full real geometry in < 2.2 GiB GPU RAM (and all 512 experts backed cleanly)! */
     struct syn_slot { const void **dst; uint64_t bytes; uint64_t off; int kind; };
-    /* kind: 0=bf16_small, 1=bf16_ones, 2=fp8, 3=f32_zero, 4=int4_packed, 5=bf16_scale */
+    /* kind: 0=bf16_small, 1=bf16_ones, 2=fp8, 3=f32_zero, 5=bf16_scale, 6=f32_small, 7=f32_ones, 8=f32_scale */
     std::vector<syn_slot> slots;
     auto add_slot = [&](auto **ptr, uint64_t bytes, int kind) {
         slots.push_back({ reinterpret_cast<const void **>(ptr), bytes, 0u, kind });
     };
 
-    const uint16_t *t_embed = nullptr, *t_hfn = nullptr, *t_hsc = nullptr, *t_hba = nullptr, *t_fnorm = nullptr, *t_lm = nullptr;
-    const uint16_t *t_norm_h = nullptr, *t_hc_fn = nullptr, *t_hc_sc = nullptr, *t_hc_ba = nullptr;
+    const uint16_t *t_embed = nullptr, *t_fnorm = nullptr, *t_lm = nullptr;
+    const float    *t_hfn = nullptr, *t_hsc = nullptr, *t_hba = nullptr;
+    const uint16_t *t_norm_h = nullptr;
+    const float    *t_hc_fn = nullptr, *t_hc_sc = nullptr, *t_hc_ba = nullptr;
     const uint16_t *t_qa = nullptr, *t_qan = nullptr, *t_kva = nullptr, *t_kvan = nullptr;
     const uint16_t *t_qb_bf16 = nullptr, *t_lg_bf16 = nullptr, *t_op_bf16 = nullptr;
     const uint8_t  *t_qb_dsa = nullptr, *t_lg_dsa = nullptr, *t_op_dsa = nullptr;
     const uint16_t *t_qbs_dsa = nullptr, *t_lgs_dsa = nullptr, *t_ops_dsa = nullptr;
-    const uint16_t *t_kvb_dsa = nullptr, *t_sink_dsa = nullptr;
+    const uint16_t *t_kvb_dsa = nullptr;
+    const float    *t_sink_dsa = nullptr;
     const uint8_t  *t_qb_swa = nullptr, *t_lg_swa = nullptr, *t_op_swa = nullptr;
     const uint16_t *t_qbs_swa = nullptr, *t_lgs_swa = nullptr, *t_ops_swa = nullptr;
-    const uint16_t *t_kvb_swa = nullptr, *t_sink_swa = nullptr;
-    const uint16_t *t_iq = nullptr, *t_ihw = nullptr, *t_itk = nullptr, *t_itkn = nullptr, *t_ikv = nullptr, *t_ikg = nullptr, *t_iape = nullptr, *t_ikn = nullptr;
+    const uint16_t *t_kvb_swa = nullptr;
+    const float    *t_sink_swa = nullptr;
+    const uint16_t *t_iq = nullptr, *t_ihw = nullptr, *t_itk = nullptr, *t_itkn = nullptr;
+    const float    *t_ikv = nullptr, *t_ikg = nullptr, *t_iape = nullptr, *t_ikn = nullptr;
     const uint16_t *t_dg = nullptr, *t_du = nullptr, *t_dd = nullptr;
     const uint16_t *t_mg = nullptr, *t_mrd = nullptr, *t_mru = nullptr, *t_msg = nullptr, *t_msu = nullptr, *t_msd = nullptr;
     const float    *t_mgb = nullptr;
@@ -921,14 +926,14 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
 
     add_slot(&t_embed,   static_cast<uint64_t>(kSyntheticVocab) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_lm,      static_cast<uint64_t>(kSyntheticVocab) * HY41_HIDDEN_SIZE * 2u, 0);
-    add_slot(&t_hfn,     static_cast<uint64_t>(HY41_HC_MULT) * HY41_HC_DIM * 2u, 0);
-    add_slot(&t_hsc,     2u, 5);
-    add_slot(&t_hba,     HY41_HC_MULT * 2u, 0);
+    add_slot(&t_hfn,     static_cast<uint64_t>(HY41_HC_MULT) * HY41_HC_DIM * 4u, 6);
+    add_slot(&t_hsc,     4u, 8);
+    add_slot(&t_hba,     HY41_HC_MULT * 4u, 6);
     add_slot(&t_fnorm,   HY41_HIDDEN_SIZE * 2u, 1);
     add_slot(&t_norm_h,  HY41_HIDDEN_SIZE * 2u, 1);
-    add_slot(&t_hc_fn,   static_cast<uint64_t>(HY41_HC_MIX_DIM) * HY41_HC_DIM * 2u, 0);
-    add_slot(&t_hc_sc,   4u, 5);
-    add_slot(&t_hc_ba,   HY41_HC_MIX_DIM * 2u, 0);
+    add_slot(&t_hc_fn,   static_cast<uint64_t>(HY41_HC_MIX_DIM) * HY41_HC_DIM * 4u, 6);
+    add_slot(&t_hc_sc,   8u, 8);
+    add_slot(&t_hc_ba,   HY41_HC_MIX_DIM * 4u, 6);
 
     add_slot(&t_qa,      static_cast<uint64_t>(HY41_Q_LORA_RANK) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_qan,     HY41_Q_LORA_RANK * 2u, 1);
@@ -948,7 +953,7 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     add_slot(&t_op_dsa,  static_cast<uint64_t>(HY41_HIDDEN_SIZE) * (HY41_DSA_HEADS * HY41_V_HEAD_DIM), 2);
     add_slot(&t_ops_dsa, static_cast<uint64_t>(HY41_HIDDEN_SIZE / 128u) * (HY41_DSA_HEADS * HY41_V_HEAD_DIM / 128u) * 2u, 5);
     add_slot(&t_kvb_dsa, static_cast<uint64_t>(HY41_DSA_HEADS * 448u) * HY41_KV_LORA_RANK * 2u, 0);
-    add_slot(&t_sink_dsa, HY41_DSA_HEADS * 2u, 0);
+    add_slot(&t_sink_dsa, HY41_DSA_HEADS * 4u, 6);
 
     /* SWA FP8 + kv_b */
     add_slot(&t_qb_swa,  static_cast<uint64_t>(HY41_SWA_HEADS * HY41_QK_HEAD_DIM) * HY41_Q_LORA_RANK, 2);
@@ -958,17 +963,17 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     add_slot(&t_op_swa,  static_cast<uint64_t>(HY41_HIDDEN_SIZE) * (HY41_SWA_HEADS * HY41_V_HEAD_DIM), 2);
     add_slot(&t_ops_swa, static_cast<uint64_t>(HY41_HIDDEN_SIZE / 128u) * (HY41_SWA_HEADS * HY41_V_HEAD_DIM / 128u) * 2u, 5);
     add_slot(&t_kvb_swa, static_cast<uint64_t>(HY41_SWA_HEADS * 448u) * HY41_KV_LORA_RANK * 2u, 0);
-    add_slot(&t_sink_swa, HY41_SWA_HEADS * 2u, 0);
+    add_slot(&t_sink_swa, HY41_SWA_HEADS * 4u, 6);
 
     /* IndexPool */
     add_slot(&t_iq,      static_cast<uint64_t>(HY41_INDEX_Q_DIM) * HY41_Q_LORA_RANK * 2u, 0);
     add_slot(&t_ihw,     static_cast<uint64_t>(HY41_INDEX_HEADS) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_itk,     static_cast<uint64_t>(HY41_INDEX_HEAD_DIM) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_itkn,    HY41_INDEX_HEAD_DIM * 2u, 1);
-    add_slot(&t_ikv,     static_cast<uint64_t>(HY41_INDEX_HEAD_DIM) * HY41_INDEX_HEAD_DIM * 2u, 0);
-    add_slot(&t_ikg,     static_cast<uint64_t>(HY41_INDEX_HEAD_DIM) * HY41_INDEX_HEAD_DIM * 2u, 0);
-    add_slot(&t_iape,    4u * HY41_INDEX_HEAD_DIM * 2u, 0);
-    add_slot(&t_ikn,     HY41_INDEX_HEAD_DIM * 2u, 1);
+    add_slot(&t_ikv,     static_cast<uint64_t>(HY41_INDEX_HEAD_DIM) * HY41_INDEX_HEAD_DIM * 4u, 6);
+    add_slot(&t_ikg,     static_cast<uint64_t>(HY41_INDEX_HEAD_DIM) * HY41_INDEX_HEAD_DIM * 4u, 6);
+    add_slot(&t_iape,    4u * HY41_INDEX_HEAD_DIM * 4u, 6);
+    add_slot(&t_ikn,     HY41_INDEX_HEAD_DIM * 4u, 7);
 
     /* Dense L0 */
     add_slot(&t_dg,      static_cast<uint64_t>(HY41_DENSE_INTERMEDIATE_SIZE) * HY41_HIDDEN_SIZE * 2u, 0);
@@ -1020,6 +1025,18 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
             uint16_t *q = reinterpret_cast<uint16_t *>(p);
             const size_t n = sl.bytes / 2u;
             for (size_t i = 0u; i < n; ++i) q[i] = bf16_scale;
+        } else if (sl.kind == 6) {
+            float *q = reinterpret_cast<float *>(p);
+            const size_t n = sl.bytes / 4u;
+            for (size_t i = 0u; i < n; ++i) q[i] = next_f();
+        } else if (sl.kind == 7) {
+            float *q = reinterpret_cast<float *>(p);
+            const size_t n = sl.bytes / 4u;
+            for (size_t i = 0u; i < n; ++i) q[i] = 1.0f;
+        } else if (sl.kind == 8) {
+            float *q = reinterpret_cast<float *>(p);
+            const size_t n = sl.bytes / 4u;
+            for (size_t i = 0u; i < n; ++i) q[i] = 0.01f;
         }
     }
 

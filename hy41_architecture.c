@@ -524,9 +524,9 @@ bool hy41_pack_validate_static(const hy41_pack_file *pack,
     }
     /* Global tensors */
     if (!expect_tensor(pack, "model.embed_tokens.weight", HY41_DTYPE_BF16, 2u, HY41_VOCAB_SIZE, HY41_HIDDEN_SIZE, 0, 0, error, error_size) ||
-        !expect_tensor(pack, "model.hc_head.hc_head_fn", HY41_DTYPE_BF16, 2u, HY41_HC_MULT, HY41_HC_DIM, 0, 0, error, error_size) ||
-        !expect_tensor(pack, "model.hc_head.hc_head_scale", HY41_DTYPE_BF16, 1u, 1u, 0, 0, 0, error, error_size) ||
-        !expect_tensor(pack, "model.hc_head.hc_head_base", HY41_DTYPE_BF16, 1u, HY41_HC_MULT, 0, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "model.hc_head.hc_head_fn", HY41_DTYPE_F32, 2u, HY41_HC_MULT, HY41_HC_DIM, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "model.hc_head.hc_head_scale", HY41_DTYPE_F32, 1u, 1u, 0, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "model.hc_head.hc_head_base", HY41_DTYPE_F32, 1u, HY41_HC_MULT, 0, 0, 0, error, error_size) ||
         !expect_tensor(pack, "model.norm.weight", HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
         !expect_tensor(pack, "lm_head.weight", HY41_DTYPE_BF16, 2u, HY41_VOCAB_SIZE, HY41_HIDDEN_SIZE, 0, 0, error, error_size) ||
         !expect_tensor(pack, "engram.token_map", HY41_DTYPE_I32, 1u, HY41_VOCAB_SIZE, 0, 0, 0, error, error_size)) {
@@ -541,15 +541,15 @@ bool hy41_pack_validate_static(const hy41_pack_file *pack,
         const bool     fp8_l    = expect_fp8_attn && (l > 0u);
         const uint32_t attn_dt  = fp8_l ? HY41_DTYPE_F8_E4M3 : HY41_DTYPE_BF16;
 
-        /* Norms + iHC */
+        /* Norms + iHC (iHC gates are stored in native FP32) */
         if (!expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size, "model.layers.%u.input_layernorm.weight", l) ||
             !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size, "model.layers.%u.post_attention_layernorm.weight", l) ||
-            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_HC_MIX_DIM, HY41_HC_DIM, 0, 0, error, error_size, "model.layers.%u.hc_attn_layer.hc_pre.hc_fn", l) ||
-            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, 2u, 0, 0, 0, error, error_size, "model.layers.%u.hc_attn_layer.hc_pre.hc_scale", l) ||
-            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_HC_MIX_DIM, 0, 0, 0, error, error_size, "model.layers.%u.hc_attn_layer.hc_pre.hc_base", l) ||
-            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_HC_MIX_DIM, HY41_HC_DIM, 0, 0, error, error_size, "model.layers.%u.hc_mlp_layer.hc_pre.hc_fn", l) ||
-            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, 2u, 0, 0, 0, error, error_size, "model.layers.%u.hc_mlp_layer.hc_pre.hc_scale", l) ||
-            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_HC_MIX_DIM, 0, 0, 0, error, error_size, "model.layers.%u.hc_mlp_layer.hc_pre.hc_base", l)) {
+            !expect_tensor_fmt(pack, HY41_DTYPE_F32, 2u, HY41_HC_MIX_DIM, HY41_HC_DIM, 0, 0, error, error_size, "model.layers.%u.hc_attn_layer.hc_pre.hc_fn", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_F32, 1u, 2u, 0, 0, 0, error, error_size, "model.layers.%u.hc_attn_layer.hc_pre.hc_scale", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_F32, 1u, HY41_HC_MIX_DIM, 0, 0, 0, error, error_size, "model.layers.%u.hc_attn_layer.hc_pre.hc_base", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_F32, 2u, HY41_HC_MIX_DIM, HY41_HC_DIM, 0, 0, error, error_size, "model.layers.%u.hc_mlp_layer.hc_pre.hc_fn", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_F32, 1u, 2u, 0, 0, 0, error, error_size, "model.layers.%u.hc_mlp_layer.hc_pre.hc_scale", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_F32, 1u, HY41_HC_MIX_DIM, 0, 0, 0, error, error_size, "model.layers.%u.hc_mlp_layer.hc_pre.hc_base", l)) {
             return false;
         }
 
@@ -560,7 +560,7 @@ bool hy41_pack_validate_static(const hy41_pack_file *pack,
             !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_KV_CACHE_DIM, HY41_HIDDEN_SIZE, 0, 0, error, error_size, "model.layers.%u.self_attn.kv_a_proj_with_mqa.weight", l) ||
             !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_KV_LORA_RANK, 0, 0, 0, error, error_size, "model.layers.%u.self_attn.kv_a_layernorm.weight", l) ||
             !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, kvb_rows, HY41_KV_LORA_RANK, 0, 0, error, error_size, "model.layers.%u.self_attn.kv_b_proj.weight", l) ||
-            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, nh, 0, 0, 0, error, error_size, "model.layers.%u.self_attn.learnable_sink_param", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_F32, 1u, nh, 0, 0, 0, error, error_size, "model.layers.%u.self_attn.learnable_sink_param", l) ||
             !expect_tensor_fmt(pack, attn_dt, 2u, v_dim, HY41_HIDDEN_SIZE, 0, 0, error, error_size, "model.layers.%u.self_attn.linear_gate.weight", l) ||
             !expect_tensor_fmt(pack, attn_dt, 2u, HY41_HIDDEN_SIZE, v_dim, 0, 0, error, error_size, "model.layers.%u.self_attn.o_proj.weight", l) ||
             !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size, "model.layers.%u.self_attn.post_proj_norm.weight", l)) {
@@ -574,16 +574,16 @@ bool hy41_pack_validate_static(const hy41_pack_file *pack,
             }
         }
 
-        /* IndexPool on the 12 DSA layers */
+        /* IndexPool on the 12 DSA layers (pooling matrices/APE/key_norm are native FP32) */
         if (hy41_layer_is_dsa(l)) {
             if (!expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_INDEX_Q_DIM, HY41_Q_LORA_RANK, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.query_projection.weight", l) ||
                 !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_INDEX_HEADS, HY41_HIDDEN_SIZE, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.head_weight_projection.weight", l) ||
                 !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_INDEX_HEAD_DIM, HY41_HIDDEN_SIZE, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.token_key_projection.weight", l) ||
                 !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_INDEX_HEAD_DIM, 0, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.token_key_norm.weight", l) ||
-                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_INDEX_HEAD_DIM, HY41_INDEX_HEAD_DIM, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.key_value_projection.weight", l) ||
-                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_INDEX_HEAD_DIM, HY41_INDEX_HEAD_DIM, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.key_gate_projection.weight", l) ||
-                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_INDEX_COMPRESS_RATIO, HY41_INDEX_HEAD_DIM, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.intra_group_ape", l) ||
-                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_INDEX_HEAD_DIM, 0, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.key_norm.weight", l)) {
+                !expect_tensor_fmt(pack, HY41_DTYPE_F32, 2u, HY41_INDEX_HEAD_DIM, HY41_INDEX_HEAD_DIM, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.key_value_projection.weight", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_F32, 2u, HY41_INDEX_HEAD_DIM, HY41_INDEX_HEAD_DIM, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.key_gate_projection.weight", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_F32, 2u, HY41_INDEX_COMPRESS_RATIO, HY41_INDEX_HEAD_DIM, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.intra_group_ape", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_F32, 1u, HY41_INDEX_HEAD_DIM, 0, 0, 0, error, error_size, "model.layers.%u.self_attn.compressed_indexer.key_norm.weight", l)) {
                 return false;
             }
         }
@@ -752,10 +752,10 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
 
     /* Exact static backbone size (BF16 global + L0 + L1..41 spine + Engram small projs). */
     const bool fp8_attn = (variant == HY41_VARIANT_INT4_NATIVE || variant == HY41_VARIANT_FP8_PACKED);
-    /* Global: embed + lm_head (2 * 120832 * 3072 * 2) + hc_head + norm = ~1.383 GiB.
-     * L0 dense + 41 layers attention + shared_experts + latent projs + router + iHC + IndexPool + Engram small:
-     * Verified against HF index_int4.json (14.88 GB = 13.86 GiB with FP8 attn) and index_bf16.json (~19.1 GiB BF16 attn). */
-    out->static_bytes = fp8_attn ? UINT64_C(14880000000) : UINT64_C(20520000000);
+    /* Exact packed static.hy41 size:
+     *   - Hy4.1-flash-INT4 (FP8 attn L1..41): 9,848,934,400 B (9.17 GiB) exact packed!
+     *   - Hy4.1-flash (BF16 attn L0..41):     ~13.85 GB (12.9 GiB). */
+    out->static_bytes = fp8_attn ? UINT64_C(9848934400) : UINT64_C(13850000000);
 
     switch (variant) {
         case HY41_VARIANT_INT4_NATIVE:
@@ -777,8 +777,8 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
             return false;
     }
 
-    out->dfly_bytes       = with_dfly ? (fp8_attn ? UINT64_C(1020000000) : UINT64_C(1760000000)) : 0u;
-    out->vision_bytes     = with_vision_resident ? UINT64_C(990000000) : 0u;
+    out->dfly_bytes       = with_dfly ? (fp8_attn ? UINT64_C(1277894656) : UINT64_C(1760000000)) : 0u;
+    out->vision_bytes     = with_vision_resident ? UINT64_C(933879808) : 0u;
     out->engram_ssd_bytes = engram_q8_0 ? HY41_ENGRAM_TOTAL_Q8_0_BYTES : HY41_ENGRAM_TOTAL_BF16_BYTES;
 
     /* 12 DSA layers: FP16 [576] = 1,152 B/tok/layer. */

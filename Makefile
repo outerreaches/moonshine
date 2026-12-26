@@ -1854,7 +1854,7 @@ clean:
 		ds41_*.o tools/ds41_*.o tools/transcode_ds41_mzg2_layer.o \
 		tools/ds41_bench tools/ds41_server tools/transcode_ds41_mzg2_layer \
 		tests/test_ds41_architecture tests/test_ds41_tokenizer tests/test_ds41_server tests/test_ds41_rocm_ops \
-		hy41_*.o tools/hy41_*.o tools/hy41_bench tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_rocm_ops \
+		hy41_*.o tools/hy41_*.o tools/hy41_bench tools/hy41_server tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_rocm_ops \
 		$(K3_OBJS) $(GLM53_OBJS) tests/*.o $(ALL_TESTS)
 
 mimo26_tokenizer.o: mimo26_tokenizer.c mimo26_tokenizer.h k3_json.h
@@ -2135,6 +2135,8 @@ hy41_worker.o: hy41_worker.cu hy41_worker.h hy41_rocm_ops.h hy41_architecture.h 
 	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
 tools/hy41_bench.o: tools/hy41_bench.cu hy41_worker.h hy41_tokenizer.h hy41_architecture.h
 	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
+tools/hy41_server.o: tools/hy41_server.cu hy41_worker.h hy41_tokenizer.h hy41_architecture.h ergo_openai.h k3_json.h nc5f_spec_sample.h
+	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
 tests/test_hy41_rocm_ops.o: tests/test_hy41_rocm_ops.cu hy41_rocm_ops.h hy41_architecture.h
 	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
 
@@ -2150,8 +2152,11 @@ tests/test_hy41_rocm_ops: tests/test_hy41_rocm_ops.o hy41_rocm_ops.o hy41_archit
 tools/hy41_bench: tools/hy41_bench.o hy41_worker.o hy41_rocm_ops.o hy41_architecture.o hy41_tokenizer.o ergo_tokenizer.o k3_io_uring.o k3_json.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ $(ICU_LDLIBS) -lpthread -lm
 
+tools/hy41_server: tools/hy41_server.o hy41_worker.o hy41_rocm_ops.o hy41_architecture.o hy41_tokenizer.o ergo_openai.o ergo_tokenizer.o k3_io_uring.o k3_json.o nc5f_spec_sample.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ $(ICU_LDLIBS) -lpthread -lm
+
 .PHONY: test-hy41-pack hy41-prep hy41
 test-hy41-pack:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tests/test_hy41_pack.py
 hy41-prep: tests/test_hy41_architecture tests/test_hy41_tokenizer test-hy41-pack
-hy41: hy41-prep tests/test_hy41_rocm_ops tools/hy41_bench
+hy41: hy41-prep tests/test_hy41_rocm_ops tools/hy41_bench tools/hy41_server

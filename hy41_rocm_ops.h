@@ -121,9 +121,9 @@ bool hy41_rocm_ihc_init_embed_f32(float          *inpL_Tx4xH,
 bool hy41_rocm_ihc_pre_f32(float          *cur_TxH,
                            float          *post_Tx4,
                            const float    *inpL_Tx4xH,
-                           const uint16_t *hc_fn_8x4H_bf16,
-                           const uint16_t *hc_scale_2_bf16,
-                           const uint16_t *hc_base_8_bf16,
+                           const float    *hc_fn_8x4H_f32,
+                           const float    *hc_scale_2_f32,
+                           const float    *hc_base_8_f32,
                            const uint16_t *layer_norm_bf16_opt,
                            uint32_t        T,
                            uint32_t        hidden_size,
@@ -148,9 +148,9 @@ bool hy41_rocm_ihc_post_f32(float       *dst_Tx4xH,
  *   out[t]   = (final_norm_bf16_opt ? RMSNorm : id)(sum_i pre[i] * inpL[t, i]). */
 bool hy41_rocm_ihc_head_f32(float          *out_TxH,
                             const float    *inpL_Tx4xH,
-                            const uint16_t *hc_head_fn_4x4H_bf16,
-                            const uint16_t *hc_head_scale_1_bf16,
-                            const uint16_t *hc_head_base_4_bf16,
+                            const float    *hc_head_fn_4x4H_f32,
+                            const float    *hc_head_scale_1_f32,
+                            const float    *hc_head_base_4_f32,
                             const uint16_t *final_norm_bf16_opt,
                             uint32_t        T,
                             uint32_t        hidden_size,
@@ -209,22 +209,22 @@ bool hy41_rocm_rope_interleaved_inplace_f32(float         *x_TxHxD,
 
 /* Gated 4-token IndexPool key pooling:
  *   normed_keys: [n_groups, 4, 128] F32 (output of token_key_projection -> token_key_norm)
- *   key_val_w, key_gate_w: [128, 128] BF16
- *   intra_group_ape: [4, 128] BF16
- *   key_norm: [128] BF16
+ *   key_val_w, key_gate_w: [128, 128] F32
+ *   intra_group_ape: [4, 128] F32
+ *   key_norm: [128] F32
  *   first_pos_dev: [n_groups] int32 (first token position of each group)
  *   out_pooled_f16: [n_groups, 128] FP16 (normed + interleaved RoPE on trailing 64 dims). */
-bool hy41_rocm_indexpool_pool_groups_f32(uint16_t       *out_pooled_f16,
-                                         const float    *normed_keys_Gx4x128,
-                                         const uint16_t *key_val_w_bf16,
-                                         const uint16_t *key_gate_w_bf16,
-                                         const uint16_t *intra_group_ape_4x128_bf16,
-                                         const uint16_t *key_norm_128_bf16,
-                                         const int32_t  *first_pos_dev,
-                                         uint32_t        n_groups,
-                                         float           rms_eps,
-                                         float           rope_theta,
-                                         void           *stream);
+bool hy41_rocm_indexpool_pool_groups_f32(uint16_t      *out_pooled_f16,
+                                         const float   *normed_keys_Gx4x128,
+                                         const float   *key_val_w_f32,
+                                         const float   *key_gate_w_f32,
+                                         const float   *intra_group_ape_4x128_f32,
+                                         const float   *key_norm_128_f32,
+                                         const int32_t *first_pos_dev,
+                                         uint32_t       n_groups,
+                                         float          rms_eps,
+                                         float          rope_theta,
+                                         void          *stream);
 
 /* IndexPool ReLU lightning score + top-K group selection + expansion to token indices:
  *   iq: [T, 16, 128] F32 (already rotated on trailing 64 dims)
@@ -301,7 +301,7 @@ bool hy41_rocm_indexpool_assemble_groups_f32(float       *out_groups_Gx4x128,
 /* Absorbed MLA attention with learnable attention sinks:
  *   q_absorbed: [T, n_heads, 576] F32 (first 512 = q_nope @ wk_b, last 64 = q_pe)
  *   kv_cache_f16: [kv_cap, 576] FP16 (first 512 = kv_cmpr, last 64 = k_pe)
- *   sinks_bf16: [n_heads] BF16 (learnable_sink_param)
+ *   sinks_f32: [n_heads] F32 (learnable_sink_param)
  *   query_pos_dev: [T] int32
  *   topk_tokens_opt: [T, topk_len] int32 for Sparse DSA, or NULL for SWA-512 ring buffer!
  *   swa_window: 0 for Sparse DSA, 512 for SWA-512 (indexed modulo kv_cap when ring=true).
@@ -309,7 +309,7 @@ bool hy41_rocm_indexpool_assemble_groups_f32(float       *out_groups_Gx4x128,
 bool hy41_rocm_mla_attn_latent_f32(float          *out_latent_TxHx512,
                                    const float    *q_absorbed_TxHx576,
                                    const uint16_t *kv_cache_f16,
-                                   const uint16_t *sinks_bf16,
+                                   const float    *sinks_f32,
                                    const int32_t  *query_pos_dev,
                                    const int32_t  *topk_tokens_opt,
                                    uint32_t        T,

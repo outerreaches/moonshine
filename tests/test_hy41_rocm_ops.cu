@@ -218,17 +218,18 @@ static int test_ihc_pipeline(void)
 {
     const uint32_t T = 3u, H = 256u, flat = 4u * H;
     std::vector<float> h_inpL(T * flat);
-    std::vector<uint16_t> h_fn(8u * flat), h_scale(2u), h_base(8u), h_ln(H);
-    std::vector<uint16_t> h_hfn(4u * flat), h_hscale(1u), h_hbase(4u), h_fln(H);
+    std::vector<float> h_fn(8u * flat), h_scale(2u), h_base(8u);
+    std::vector<float> h_hfn(4u * flat), h_hscale(1u), h_hbase(4u);
+    std::vector<uint16_t> h_ln(H), h_fln(H);
     for (auto &x : h_inpL) x = randf(-1.0f, 1.0f);
-    for (auto &x : h_fn) x = host_f32_to_bf16(randf(-0.05f, 0.05f));
-    for (auto &x : h_base) x = host_f32_to_bf16(randf(-0.5f, 0.5f));
+    for (auto &x : h_fn) x = randf(-0.05f, 0.05f);
+    for (auto &x : h_base) x = randf(-0.5f, 0.5f);
     for (auto &x : h_ln) x = host_f32_to_bf16(randf(0.5f, 1.5f));
-    h_scale[0] = host_f32_to_bf16(0.25f);
-    h_scale[1] = host_f32_to_bf16(0.5f);
-    for (auto &x : h_hfn) x = host_f32_to_bf16(randf(-0.05f, 0.05f));
-    h_hscale[0] = host_f32_to_bf16(0.3f);
-    for (auto &x : h_hbase) x = host_f32_to_bf16(randf(-0.3f, 0.3f));
+    h_scale[0] = 0.25f;
+    h_scale[1] = 0.5f;
+    for (auto &x : h_hfn) x = randf(-0.05f, 0.05f);
+    h_hscale[0] = 0.3f;
+    for (auto &x : h_hbase) x = randf(-0.3f, 0.3f);
     for (auto &x : h_fln) x = host_f32_to_bf16(randf(0.5f, 1.5f));
 
     /* CPU F64 reference */
@@ -240,9 +241,9 @@ static int test_ihc_pipeline(void)
         double pre[4], post[4];
         for (uint32_t r = 0u; r < 8u; ++r) {
             double dot = 0.0;
-            for (uint32_t i = 0u; i < flat; ++i) dot += host_bf16_to_f32(h_fn[r * flat + i]) * (h_inpL[t * flat + i] * inv);
-            if (r < 4u) pre[r] = 1.0 / (1.0 + exp(-(dot * host_bf16_to_f32(h_scale[0]) + host_bf16_to_f32(h_base[r])))) + 1e-6;
-            else        post[r - 4u] = 2.0 / (1.0 + exp(-(dot * host_bf16_to_f32(h_scale[1]) + host_bf16_to_f32(h_base[r])))) + 1e-6;
+            for (uint32_t i = 0u; i < flat; ++i) dot += h_fn[r * flat + i] * (h_inpL[t * flat + i] * inv);
+            if (r < 4u) pre[r] = 1.0 / (1.0 + exp(-(dot * h_scale[0] + h_base[r]))) + 1e-6;
+            else        post[r - 4u] = 2.0 / (1.0 + exp(-(dot * h_scale[1] + h_base[r]))) + 1e-6;
         }
         double css = 0.0;
         for (uint32_t d = 0u; d < H; ++d) {
@@ -266,8 +267,8 @@ static int test_ihc_pipeline(void)
         double hpre[4];
         for (uint32_t r = 0u; r < 4u; ++r) {
             double dot = 0.0;
-            for (uint32_t i = 0u; i < flat; ++i) dot += host_bf16_to_f32(h_hfn[r * flat + i]) * (ref_inpL_after[t * flat + i] * hinv);
-            hpre[r] = 1.0 / (1.0 + exp(-(dot * host_bf16_to_f32(h_hscale[0]) + host_bf16_to_f32(h_hbase[r])))) + 1e-6;
+            for (uint32_t i = 0u; i < flat; ++i) dot += h_hfn[r * flat + i] * (ref_inpL_after[t * flat + i] * hinv);
+            hpre[r] = 1.0 / (1.0 + exp(-(dot * h_hscale[0] + h_hbase[r]))) + 1e-6;
         }
         double oss = 0.0;
         for (uint32_t d = 0u; d < H; ++d) {
@@ -281,28 +282,29 @@ static int test_ihc_pipeline(void)
     }
 
     float *d_inpL = nullptr, *d_cur = nullptr, *d_post = nullptr, *d_head = nullptr;
-    uint16_t *d_fn = nullptr, *d_sc = nullptr, *d_ba = nullptr, *d_ln = nullptr;
-    uint16_t *d_hfn = nullptr, *d_hsc = nullptr, *d_hba = nullptr, *d_fln = nullptr;
+    float *d_fn = nullptr, *d_sc = nullptr, *d_ba = nullptr;
+    float *d_hfn = nullptr, *d_hsc = nullptr, *d_hba = nullptr;
+    uint16_t *d_ln = nullptr, *d_fln = nullptr;
     HIP_CHECK(hipMalloc(&d_inpL, h_inpL.size() * 4u));
     HIP_CHECK(hipMalloc(&d_cur, T * H * 4u));
     HIP_CHECK(hipMalloc(&d_post, T * 4u * 4u));
     HIP_CHECK(hipMalloc(&d_head, T * H * 4u));
-    HIP_CHECK(hipMalloc(&d_fn, h_fn.size() * 2u));
-    HIP_CHECK(hipMalloc(&d_sc, 4u));
-    HIP_CHECK(hipMalloc(&d_ba, 16u));
+    HIP_CHECK(hipMalloc(&d_fn, h_fn.size() * 4u));
+    HIP_CHECK(hipMalloc(&d_sc, 8u));
+    HIP_CHECK(hipMalloc(&d_ba, 32u));
     HIP_CHECK(hipMalloc(&d_ln, H * 2u));
-    HIP_CHECK(hipMalloc(&d_hfn, h_hfn.size() * 2u));
-    HIP_CHECK(hipMalloc(&d_hsc, 2u));
-    HIP_CHECK(hipMalloc(&d_hba, 8u));
+    HIP_CHECK(hipMalloc(&d_hfn, h_hfn.size() * 4u));
+    HIP_CHECK(hipMalloc(&d_hsc, 4u));
+    HIP_CHECK(hipMalloc(&d_hba, 16u));
     HIP_CHECK(hipMalloc(&d_fln, H * 2u));
     HIP_CHECK(hipMemcpy(d_inpL, h_inpL.data(), h_inpL.size() * 4u, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_fn, h_fn.data(), h_fn.size() * 2u, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_sc, h_scale.data(), 4u, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_ba, h_base.data(), 16u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_fn, h_fn.data(), h_fn.size() * 4u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_sc, h_scale.data(), 8u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_ba, h_base.data(), 32u, hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_ln, h_ln.data(), H * 2u, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_hfn, h_hfn.data(), h_hfn.size() * 2u, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_hsc, h_hscale.data(), 2u, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_hba, h_hbase.data(), 8u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_hfn, h_hfn.data(), h_hfn.size() * 4u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_hsc, h_hscale.data(), 4u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_hba, h_hbase.data(), 16u, hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_fln, h_fln.data(), H * 2u, hipMemcpyHostToDevice));
 
     CHECK(hy41_rocm_ihc_pre_f32(d_cur, d_post, d_inpL, d_fn, d_sc, d_ba, d_ln, T, H, 1e-5f, 2.0f, 1e-6f, nullptr), "ihc_pre");
@@ -488,17 +490,17 @@ static int test_indexpool_and_mla(void)
 
     /* 5b. Absorbed MLA with learnable sinks (SWA-512 ring buffer wrap-around test!) */
     const uint32_t n_heads = 4u, kv_cap = 16u, swa_win = 12u;
-    std::vector<float> h_q(1u * n_heads * HY41_KV_CACHE_DIM);
-    std::vector<uint16_t> h_kv(kv_cap * HY41_KV_CACHE_DIM), h_sink(n_heads);
+    std::vector<float> h_q(1u * n_heads * HY41_KV_CACHE_DIM), h_sink(n_heads);
+    std::vector<uint16_t> h_kv(kv_cap * HY41_KV_CACHE_DIM);
     const int32_t qpos_swa = 21; /* attends over [10..21] wrapped mod 16! */
     for (auto &x : h_q) x = randf(-0.4f, 0.4f);
     for (auto &x : h_kv) x = host_f32_to_f16(randf(-0.4f, 0.4f));
-    for (uint32_t h = 0u; h < n_heads; ++h) h_sink[h] = host_f32_to_bf16(randf(-1.0f, 1.5f));
+    for (uint32_t h = 0u; h < n_heads; ++h) h_sink[h] = randf(-1.0f, 1.5f);
     const float kq_scale = 1.0f / sqrtf(256.0f);
 
     std::vector<double> ref_mla(n_heads * HY41_KV_LORA_RANK, 0.0);
     for (uint32_t h = 0u; h < n_heads; ++h) {
-        double m = host_bf16_to_f32(h_sink[h]);
+        double m = h_sink[h];
         double l = 1.0;
         for (int32_t kp = 10; kp <= 21; ++kp) {
             const uint32_t slot = static_cast<uint32_t>(kp) % kv_cap;
@@ -521,17 +523,17 @@ static int test_indexpool_and_mla(void)
         for (uint32_t d = 0u; d < HY41_KV_LORA_RANK; ++d) ref_mla[h * HY41_KV_LORA_RANK + d] /= l;
     }
 
-    float *d_q = nullptr, *d_out = nullptr;
-    uint16_t *d_kv = nullptr, *d_sk = nullptr;
+    float *d_q = nullptr, *d_out = nullptr, *d_sk = nullptr;
+    uint16_t *d_kv = nullptr;
     int32_t *d_qps = nullptr;
     HIP_CHECK(hipMalloc(&d_q, h_q.size() * 4u));
     HIP_CHECK(hipMalloc(&d_kv, h_kv.size() * 2u));
-    HIP_CHECK(hipMalloc(&d_sk, h_sink.size() * 2u));
+    HIP_CHECK(hipMalloc(&d_sk, h_sink.size() * 4u));
     HIP_CHECK(hipMalloc(&d_qps, 4u));
     HIP_CHECK(hipMalloc(&d_out, n_heads * HY41_KV_LORA_RANK * 4u));
     HIP_CHECK(hipMemcpy(d_q, h_q.data(), h_q.size() * 4u, hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_kv, h_kv.data(), h_kv.size() * 2u, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_sk, h_sink.data(), h_sink.size() * 2u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_sk, h_sink.data(), h_sink.size() * 4u, hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_qps, &qpos_swa, 4u, hipMemcpyHostToDevice));
 
     CHECK(hy41_rocm_mla_attn_latent_f32(d_out, d_q, d_kv, d_sk, d_qps, nullptr,
@@ -741,13 +743,13 @@ static int test_bf16_mrope_pool_q8_argmax(void)
     {
         const uint32_t G = 3u, D = HY41_INDEX_HEAD_DIM;
         std::vector<float> h_nk(G * 4u * D);
-        std::vector<uint16_t> h_wv(D * D), h_wg(D * D), h_ape(4u * D), h_kn(D);
+        std::vector<float> h_wv(D * D), h_wg(D * D), h_ape(4u * D), h_kn(D);
         const int32_t h_fpos[3] = { 0, 4, 8 };
         for (auto &v : h_nk)  v = randf(-1.0f, 1.0f);
-        for (auto &v : h_wv)  v = host_f32_to_bf16(randf(-0.1f, 0.1f));
-        for (auto &v : h_wg)  v = host_f32_to_bf16(randf(-0.1f, 0.1f));
-        for (auto &v : h_ape) v = host_f32_to_bf16(randf(-0.2f, 0.2f));
-        for (auto &v : h_kn)  v = host_f32_to_bf16(randf(0.5f, 1.5f));
+        for (auto &v : h_wv)  v = randf(-0.1f, 0.1f);
+        for (auto &v : h_wg)  v = randf(-0.1f, 0.1f);
+        for (auto &v : h_ape) v = randf(-0.2f, 0.2f);
+        for (auto &v : h_kn)  v = randf(0.5f, 1.5f);
 
         std::vector<double> ref(G * D, 0.0);
         for (uint32_t g = 0u; g < G; ++g) {
@@ -756,10 +758,10 @@ static int test_bf16_mrope_pool_q8_argmax(void)
                 double pv[4] = {0,0,0,0}, pg[4] = {0,0,0,0};
                 for (uint32_t m = 0u; m < 4u; ++m) {
                     for (uint32_t k = 0u; k < D; ++k) {
-                        pv[m] += host_bf16_to_f32(h_wv[d * D + k]) * h_nk[(g * 4u + m) * D + k];
-                        pg[m] += host_bf16_to_f32(h_wg[d * D + k]) * h_nk[(g * 4u + m) * D + k];
+                        pv[m] += h_wv[d * D + k] * h_nk[(g * 4u + m) * D + k];
+                        pg[m] += h_wg[d * D + k] * h_nk[(g * 4u + m) * D + k];
                     }
-                    pg[m] += host_bf16_to_f32(h_ape[m * D + d]);
+                    pg[m] += h_ape[m * D + d];
                 }
                 double mx = fmax(fmax(pg[0], pg[1]), fmax(pg[2], pg[3]));
                 double se = 0.0;
@@ -769,7 +771,7 @@ static int test_bf16_mrope_pool_q8_argmax(void)
             double ss = 0.0;
             for (uint32_t d = 0u; d < D; ++d) ss += pooled[d] * pooled[d];
             double inv = 1.0 / sqrt(ss / D + 1e-5);
-            for (uint32_t d = 0u; d < D; ++d) pooled[d] *= inv * host_bf16_to_f32(h_kn[d]);
+            for (uint32_t d = 0u; d < D; ++d) pooled[d] *= inv * h_kn[d];
             for (uint32_t d = 0u; d < 64u; ++d) ref[g * D + d] = pooled[d];
             for (uint32_t k = 0u; k < 32u; ++k) {
                 double ang = h_fpos[g] * pow(10000000.0, -static_cast<double>(2u * k) / 64.0);
@@ -779,20 +781,21 @@ static int test_bf16_mrope_pool_q8_argmax(void)
             }
         }
 
-        float *d_nk = nullptr; uint16_t *d_wv = nullptr, *d_wg = nullptr, *d_ape = nullptr, *d_kn = nullptr, *d_out = nullptr;
+        float *d_nk = nullptr, *d_wv = nullptr, *d_wg = nullptr, *d_ape = nullptr, *d_kn = nullptr;
+        uint16_t *d_out = nullptr;
         int32_t *d_fp = nullptr;
         HIP_CHECK(hipMalloc(&d_nk, h_nk.size() * 4u));
-        HIP_CHECK(hipMalloc(&d_wv, h_wv.size() * 2u));
-        HIP_CHECK(hipMalloc(&d_wg, h_wg.size() * 2u));
-        HIP_CHECK(hipMalloc(&d_ape, h_ape.size() * 2u));
-        HIP_CHECK(hipMalloc(&d_kn, h_kn.size() * 2u));
+        HIP_CHECK(hipMalloc(&d_wv, h_wv.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_wg, h_wg.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_ape, h_ape.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_kn, h_kn.size() * 4u));
         HIP_CHECK(hipMalloc(&d_fp, sizeof h_fpos));
         HIP_CHECK(hipMalloc(&d_out, G * D * 2u));
         HIP_CHECK(hipMemcpy(d_nk, h_nk.data(), h_nk.size() * 4u, hipMemcpyHostToDevice));
-        HIP_CHECK(hipMemcpy(d_wv, h_wv.data(), h_wv.size() * 2u, hipMemcpyHostToDevice));
-        HIP_CHECK(hipMemcpy(d_wg, h_wg.data(), h_wg.size() * 2u, hipMemcpyHostToDevice));
-        HIP_CHECK(hipMemcpy(d_ape, h_ape.data(), h_ape.size() * 2u, hipMemcpyHostToDevice));
-        HIP_CHECK(hipMemcpy(d_kn, h_kn.data(), h_kn.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_wv, h_wv.data(), h_wv.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_wg, h_wg.data(), h_wg.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_ape, h_ape.data(), h_ape.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_kn, h_kn.data(), h_kn.size() * 4u, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_fp, h_fpos, sizeof h_fpos, hipMemcpyHostToDevice));
         CHECK(hy41_rocm_indexpool_pool_groups_f32(d_out, d_nk, d_wv, d_wg, d_ape, d_kn, d_fp, G, 1e-5f, 10000000.0f, nullptr), "pool_groups");
         HIP_CHECK(hipDeviceSynchronize());
@@ -827,13 +830,13 @@ static int test_bf16_mrope_pool_q8_argmax(void)
     {
         const uint32_t T = 3u, nh = 2u, kv_cap = 8u;
         const uint32_t head_rows = HY41_QK_NOPE_HEAD_DIM + HY41_V_HEAD_DIM; /* 448 */
-        std::vector<float> h_q(T * nh * HY41_QK_HEAD_DIM), h_kv_raw(T * HY41_KV_CACHE_DIM);
-        std::vector<uint16_t> h_kvb(nh * head_rows * HY41_KV_LORA_RANK), h_kvan(HY41_KV_LORA_RANK), h_sink(nh);
+        std::vector<float> h_q(T * nh * HY41_QK_HEAD_DIM), h_kv_raw(T * HY41_KV_CACHE_DIM), h_sink(nh);
+        std::vector<uint16_t> h_kvb(nh * head_rows * HY41_KV_LORA_RANK), h_kvan(HY41_KV_LORA_RANK);
         for (auto &v : h_q)      v = randf(-0.4f, 0.4f);
         for (auto &v : h_kv_raw) v = randf(-0.4f, 0.4f);
         for (auto &v : h_kvb)    v = host_f32_to_bf16(randf(-0.15f, 0.15f));
         for (auto &v : h_kvan)   v = host_f32_to_bf16(randf(0.5f, 1.5f));
-        for (auto &v : h_sink)   v = host_f32_to_bf16(randf(-0.5f, 0.8f));
+        for (auto &v : h_sink)   v = randf(-0.5f, 0.8f);
         const int32_t h_pos[3] = { 0, 1, 2 };
         const float kq_scale = 1.0f / sqrtf(256.0f);
 
@@ -863,7 +866,7 @@ static int test_bf16_mrope_pool_q8_argmax(void)
         for (uint32_t t = 0u; t < T; ++t) {
             for (uint32_t h = 0u; h < nh; ++h) {
                 std::vector<double> logits(t + 1u);
-                double mx = host_bf16_to_f32(h_sink[h]);
+                double mx = h_sink[h];
                 for (uint32_t s = 0u; s <= t; ++s) {
                     double dot = 0.0;
                     for (uint32_t i = 0u; i < HY41_QK_NOPE_HEAD_DIM; ++i) {
@@ -879,7 +882,7 @@ static int test_bf16_mrope_pool_q8_argmax(void)
                     logits[s] = dot * kq_scale;
                     if (logits[s] > mx) mx = logits[s];
                 }
-                double denom = exp(host_bf16_to_f32(h_sink[h]) - mx);
+                double denom = exp(h_sink[h] - mx);
                 for (uint32_t s = 0u; s <= t; ++s) denom += exp(logits[s] - mx);
                 for (uint32_t s = 0u; s <= t; ++s) {
                     double p = exp(logits[s] - mx) / denom;
@@ -894,8 +897,8 @@ static int test_bf16_mrope_pool_q8_argmax(void)
             }
         }
 
-        float *d_q = nullptr, *d_qabs = nullptr, *d_kvraw = nullptr, *d_lat = nullptr, *d_v = nullptr;
-        uint16_t *d_kvb = nullptr, *d_kvan = nullptr, *d_sink = nullptr, *d_kvc = nullptr;
+        float *d_q = nullptr, *d_qabs = nullptr, *d_kvraw = nullptr, *d_lat = nullptr, *d_v = nullptr, *d_sink = nullptr;
+        uint16_t *d_kvb = nullptr, *d_kvan = nullptr, *d_kvc = nullptr;
         int32_t *d_pos = nullptr;
         HIP_CHECK(hipMalloc(&d_q, h_q.size() * 4u));
         HIP_CHECK(hipMalloc(&d_qabs, T * nh * HY41_KV_CACHE_DIM * 4u));
@@ -904,14 +907,14 @@ static int test_bf16_mrope_pool_q8_argmax(void)
         HIP_CHECK(hipMalloc(&d_v, T * nh * HY41_V_HEAD_DIM * 4u));
         HIP_CHECK(hipMalloc(&d_kvb, h_kvb.size() * 2u));
         HIP_CHECK(hipMalloc(&d_kvan, h_kvan.size() * 2u));
-        HIP_CHECK(hipMalloc(&d_sink, h_sink.size() * 2u));
+        HIP_CHECK(hipMalloc(&d_sink, h_sink.size() * 4u));
         HIP_CHECK(hipMalloc(&d_kvc, kv_cap * HY41_KV_CACHE_DIM * 2u));
         HIP_CHECK(hipMalloc(&d_pos, sizeof h_pos));
         HIP_CHECK(hipMemcpy(d_q, h_q.data(), h_q.size() * 4u, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_kvraw, h_kv_raw.data(), h_kv_raw.size() * 4u, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_kvb, h_kvb.data(), h_kvb.size() * 2u, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_kvan, h_kvan.data(), h_kvan.size() * 2u, hipMemcpyHostToDevice));
-        HIP_CHECK(hipMemcpy(d_sink, h_sink.data(), h_sink.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_sink, h_sink.data(), h_sink.size() * 4u, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_pos, h_pos, sizeof h_pos, hipMemcpyHostToDevice));
 
         CHECK(hy41_rocm_mla_write_kv_f16(d_kvc, d_kvraw, d_kvan, d_pos, nullptr, 0, T, kv_cap, true, 1e-5f, 10000.0f, nullptr), "write_kv");

@@ -23,13 +23,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import mmap
 import os
 import shutil
 import struct
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
@@ -138,41 +137,35 @@ def f32_to_q8_0_bytes(x_f32: np.ndarray) -> bytes:
 
 
 class SafeTensorsReader:
-    """Minimal zero-copy SafeTensors shard reader using mmap."""
+    """Streaming SafeTensors shard reader using plain seek/read (zero mmap bloat on 30 GiB shards)."""
 
     def __init__(self, model_dir: Path, weight_map: Dict[str, str]):
         self.model_dir = model_dir
         self.weight_map = weight_map
         self._headers: Dict[str, Tuple[int, Dict[str, dict]]] = {}
         self._open_shard: Optional[str] = None
-        self._open_fd: Optional[int] = None
-        self._open_mm: Optional[mmap.mmap] = None
+        self._open_fp = None
 
     def close(self) -> None:
-        if self._open_mm is not None:
-            self._open_mm.close()
-            self._open_mm = None
-        if self._open_fd is not None:
-            os.close(self._open_fd)
-            self._open_fd = None
+        if self._open_fp is not None:
+            self._open_fp.close()
+            self._open_fp = None
         self._open_shard = None
 
-    def _ensure_shard(self, shard: str) -> Tuple[int, Dict[str, dict], mmap.mmap]:
+    def _ensure_shard(self, shard: str):
         if shard != self._open_shard:
             self.close()
             path = self.model_dir / shard
-            fd = os.open(str(path), os.O_RDONLY)
-            mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            fp = open(path, "rb")
             if shard not in self._headers:
-                hdr_len = struct.unpack_from("<Q", mm, 0)[0]
-                hdr = json.loads(mm[8 : 8 + hdr_len].decode("utf-8"))
+                hdr_len = struct.unpack("<Q", fp.read(8))[0]
+                hdr = json.loads(fp.read(hdr_len).decode("utf-8"))
                 self._headers[shard] = (8 + hdr_len, hdr)
             self._open_shard = shard
-            self._open_fd = fd
-            self._open_mm = mm
+            self._open_fp = fp
         data_start, hdr = self._headers[shard]
-        assert self._open_mm is not None
-        return data_start, hdr, self._open_mm
+        assert self._open_fp is not None
+        return data_start, hdr, self._open_fp
 
     def meta(self, name: str) -> Tuple[str, Tuple[int, ...], int]:
         shard = self.weight_map[name]
@@ -181,18 +174,31 @@ class SafeTensorsReader:
         s, e = info["data_offsets"]
         return info["dtype"], tuple(info["shape"]), e - s
 
-    def view(self, name: str) -> Tuple[str, Tuple[int, ...], memoryview]:
+    def read_bytes(self, name: str) -> Tuple[str, Tuple[int, ...], bytes]:
         shard = self.weight_map[name]
-        data_start, hdr, mm = self._ensure_shard(shard)
+        data_start, hdr, fp = self._ensure_shard(shard)
         info = hdr[name]
         s, e = info["data_offsets"]
-        return info["dtype"], tuple(info["shape"]), memoryview(mm)[data_start + s : data_start + e]
+        fp.seek(data_start + s)
+        data = fp.read(e - s)
+        if len(data) != e - s:
+            raise IOError(f"Short read for {name}: expected {e - s}, got {len(data)}")
+        return info["dtype"], tuple(info["shape"]), data
 
-    def read_bytes(self, name: str) -> Tuple[str, Tuple[int, ...], bytes]:
-        dt, sh, mv = self.view(name)
-        b = bytes(mv)
-        mv.release()
-        return dt, sh, b
+    def iter_chunks(self, name: str, chunk_bytes: int = 64 * 1024 * 1024) -> Iterator[bytes]:
+        shard = self.weight_map[name]
+        data_start, hdr, fp = self._ensure_shard(shard)
+        info = hdr[name]
+        s, e = info["data_offsets"]
+        fp.seek(data_start + s)
+        rem = e - s
+        while rem > 0:
+            n = chunk_bytes if rem > chunk_bytes else rem
+            buf = fp.read(n)
+            if len(buf) != n:
+                raise IOError(f"Short read for {name}: expected {n}, got {len(buf)}")
+            yield buf
+            rem -= n
 
 
 class Hy41PackWriter:
@@ -350,7 +356,7 @@ def pack_static(
     info: dict,
     out_dir: Path,
     flags: int,
-) -> Tuple[Path, np.ndarray]:
+) -> Tuple[Path, np.ndarray, int]:
     planned: List[Tuple[str, int, Tuple[int, ...]]] = []
     for name in info["static_src"]:
         dt_s, sh, _ = reader.meta(name)
@@ -366,14 +372,13 @@ def pack_static(
         by_shard.setdefault(reader.weight_map[name], []).append(name)
     for shard in sorted(by_shard.keys()):
         for name in by_shard[shard]:
-            _, _, mv = reader.view(name)
-            try:
-                writer.write_tensor_bytes(name, mv)
-            finally:
-                mv.release()
+            writer.write_tensor_chunked(name, reader.iter_chunks(name))
 
-    # Extract and verify identical Engram lookup_table across all 4 Engram layers
+    # Extract and verify identical Engram lookup_table across all 4 Engram layers.
+    # CRITICAL: compressed_vocab MUST be computed as int(raw_lookup.max()) + 1 BEFORE
+    # extending to VOCAB_SIZE (matching FlashEngramHasher.load_lookup in SGLang)!
     lookup_ref: Optional[np.ndarray] = None
+    raw_compressed_vocab: int = 0
     for l in ENGRAM_LAYERS_0BASED:
         lt_name = f"model.layers.{l}.engram_layer.lookup_table"
         dt_s, sh, raw = reader.read_bytes(lt_name)
@@ -383,6 +388,7 @@ def pack_static(
             arr = np.frombuffer(raw, dtype=np.int32).copy()
         else:
             raise ValueError(f"Unexpected lookup_table dtype {dt_s} shape {sh}")
+        raw_cv = int(arr.max()) + 1
         if len(arr) < VOCAB_SIZE:
             ext = np.arange(len(arr), VOCAB_SIZE, dtype=np.int32)
             arr = np.concatenate([arr, ext])
@@ -390,6 +396,7 @@ def pack_static(
             arr = arr[:VOCAB_SIZE]
         if lookup_ref is None:
             lookup_ref = arr
+            raw_compressed_vocab = raw_cv
         elif not np.array_equal(lookup_ref, arr):
             raise ValueError(f"Engram lookup_table mismatch at layer {l}!")
     assert lookup_ref is not None
@@ -423,7 +430,7 @@ def pack_static(
         writer.write_tensor_bytes(f"{p}.unified_per_hc_scales", hs)
 
     writer.finalize()
-    return out_path, lookup_ref
+    return out_path, lookup_ref, raw_compressed_vocab
 
 
 def pack_direct_copy(
@@ -444,17 +451,7 @@ def pack_direct_copy(
         by_shard.setdefault(reader.weight_map[name], []).append(name)
     for shard in sorted(by_shard.keys()):
         for name in by_shard[shard]:
-            _, _, mv = reader.view(name)
-            try:
-                if len(mv) <= chunk_bytes:
-                    writer.write_tensor_bytes(name, mv)
-                else:
-                    def _chunks(view=mv, step=chunk_bytes):
-                        for off in range(0, len(view), step):
-                            yield view[off : off + step]
-                    writer.write_tensor_chunked(name, _chunks())
-            finally:
-                mv.release()
+            writer.write_tensor_chunked(name, reader.iter_chunks(name, chunk_bytes))
     writer.finalize()
     return out_path
 
@@ -475,20 +472,14 @@ def pack_engram(
         planned.append((name, DTYPE_Q8_0, sh))
     writer = Hy41PackWriter(out_path, ROLE_ENGRAM, flags, planned)
     rows_per_chunk = 262144  # 262K * 96 * 2 B = 48 MiB BF16 input per chunk
+    chunk_bytes = rows_per_chunk * ENGRAM_HEAD_DIM * 2
     for name in table_names:
-        dt_s, sh, mv = reader.view(name)
+        dt_s, sh, _ = reader.meta(name)
         assert dt_s == "BF16" and len(sh) == 2 and sh[1] == ENGRAM_HEAD_DIM
-        row_bytes = sh[1] * 2
-        total_rows = sh[0]
-        try:
-            def _q8_chunks(view=mv, nrows=total_rows, rbytes=row_bytes, step=rows_per_chunk):
-                for r0 in range(0, nrows, step):
-                    r1 = min(nrows, r0 + step)
-                    f32 = bf16_bytes_to_f32(view[r0 * rbytes : r1 * rbytes])
-                    yield f32_to_q8_0_bytes(f32)
-            writer.write_tensor_chunked(name, _q8_chunks())
-        finally:
-            mv.release()
+        def _q8_chunks(tname=name, cbytes=chunk_bytes):
+            for chunk in reader.iter_chunks(tname, cbytes):
+                yield f32_to_q8_0_bytes(bf16_bytes_to_f32(chunk))
+        writer.write_tensor_chunked(name, _q8_chunks())
     writer.finalize()
     return out_path
 
@@ -569,7 +560,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     files_meta: Dict[str, dict] = {}
     try:
         print("[1/5] Packing static.hy41 ...", flush=True)
-        static_path, lookup_table = pack_static(reader, info, args.out_dir, flags)
+        static_path, lookup_table, compressed_vocab = pack_static(reader, info, args.out_dir, flags)
         files_meta["static"] = {"path": static_path.name, "bytes": static_path.stat().st_size}
 
         if not args.skip_experts:
@@ -600,7 +591,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         if src.exists():
             shutil.copy2(src, args.out_dir / asset)
 
-    compressed_vocab = int(lookup_table.max()) + 1
     compressed_pad_id = int(lookup_table[int(tc["engram_pad_id"])])
     multipliers = compute_engram_multipliers(
         compressed_vocab,

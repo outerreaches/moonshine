@@ -705,9 +705,9 @@ __global__ void k_ihc_init_embed_f32(float          *inpL,
 __global__ void k_ihc_pre_f32(float          *cur_TxH,
                               float          *post_Tx4,
                               const float    *inpL_Tx4xH,
-                              const uint16_t *hc_fn,
-                              const uint16_t *hc_scale,
-                              const uint16_t *hc_base,
+                              const float    *hc_fn,
+                              const float    *hc_scale,
+                              const float    *hc_base,
                               const uint16_t *layer_norm,
                               uint32_t        T,
                               uint32_t        H,
@@ -746,10 +746,10 @@ __global__ void k_ihc_pre_f32(float          *cur_TxH,
 
     /* 2. 8 warps compute the 8 rows of hc_fn[8, 4*H] @ (x * inv_flat) in parallel! */
     if (wid < 8u) {
-        const uint16_t *fn_row = hc_fn + static_cast<size_t>(wid) * flat_dim;
+        const float *fn_row = hc_fn + static_cast<size_t>(wid) * flat_dim;
         float dot = 0.0f;
         for (uint32_t i = lane; i < flat_dim; i += 32u) {
-            dot += bf16_to_f32(fn_row[i]) * (x[i] * inv_flat);
+            dot += fn_row[i] * (x[i] * inv_flat);
         }
         dot = warp_sum32(dot);
         if (lane == 0u) s_mix[wid] = dot;
@@ -758,10 +758,10 @@ __global__ void k_ihc_pre_f32(float          *cur_TxH,
 
     /* 3. Compute pre[0..3] and post[0..3]. */
     if (tid < 4u) {
-        const float sc_pre  = bf16_to_f32(hc_scale[0]);
-        const float sc_post = bf16_to_f32(hc_scale[1]);
-        const float pre_v   = fast_sigmoid(s_mix[tid] * sc_pre + bf16_to_f32(hc_base[tid])) + hc_eps;
-        const float post_v  = hc_magnitude * fast_sigmoid(s_mix[4u + tid] * sc_post + bf16_to_f32(hc_base[4u + tid])) + hc_eps;
+        const float sc_pre  = hc_scale[0];
+        const float sc_post = hc_scale[1];
+        const float pre_v   = fast_sigmoid(s_mix[tid] * sc_pre + hc_base[tid]) + hc_eps;
+        const float post_v  = hc_magnitude * fast_sigmoid(s_mix[4u + tid] * sc_post + hc_base[4u + tid]) + hc_eps;
         s_pre[tid] = pre_v;
         post_Tx4[static_cast<size_t>(t) * 4u + tid] = post_v;
     }
@@ -816,9 +816,9 @@ __global__ void k_ihc_post_f32(float       *dst,
 
 __global__ void k_ihc_head_f32(float          *out_TxH,
                                const float    *inpL_Tx4xH,
-                               const uint16_t *hc_head_fn,
-                               const uint16_t *hc_head_scale,
-                               const uint16_t *hc_head_base,
+                               const float    *hc_head_fn,
+                               const float    *hc_head_scale,
+                               const float    *hc_head_base,
                                const uint16_t *final_norm,
                                uint32_t        T,
                                uint32_t        H,
@@ -853,15 +853,15 @@ __global__ void k_ihc_head_f32(float          *out_TxH,
     const float inv_flat = s_red[0];
 
     if (wid < 4u) {
-        const uint16_t *fn_row = hc_head_fn + static_cast<size_t>(wid) * flat_dim;
+        const float *fn_row = hc_head_fn + static_cast<size_t>(wid) * flat_dim;
         float dot = 0.0f;
         for (uint32_t i = lane; i < flat_dim; i += 32u) {
-            dot += bf16_to_f32(fn_row[i]) * (x[i] * inv_flat);
+            dot += fn_row[i] * (x[i] * inv_flat);
         }
         dot = warp_sum32(dot);
         if (lane == 0u) {
-            const float sc = bf16_to_f32(hc_head_scale[0]);
-            s_pre[wid] = fast_sigmoid(dot * sc + bf16_to_f32(hc_head_base[wid])) + hc_eps;
+            const float sc = hc_head_scale[0];
+            s_pre[wid] = fast_sigmoid(dot * sc + hc_head_base[wid]) + hc_eps;
         }
     }
     __syncthreads();
@@ -1088,16 +1088,16 @@ __global__ void k_rope_interleaved_inplace_f32(float         *x,
 
 /* ---------------- IndexPool Gated 4-Token Pooling & Top-K Selection ---------------- */
 
-__global__ void k_indexpool_pool_groups_f32(uint16_t       *out_pooled_f16,
-                                            const float    *normed_keys,
-                                            const uint16_t *key_val_w,
-                                            const uint16_t *key_gate_w,
-                                            const uint16_t *ape,
-                                            const uint16_t *key_norm,
-                                            const int32_t  *first_pos,
-                                            uint32_t        n_groups,
-                                            float           rms_eps,
-                                            float           rope_theta)
+__global__ void k_indexpool_pool_groups_f32(uint16_t      *out_pooled_f16,
+                                            const float   *normed_keys,
+                                            const float   *key_val_w,
+                                            const float   *key_gate_w,
+                                            const float   *ape,
+                                            const float   *key_norm,
+                                            const int32_t *first_pos,
+                                            uint32_t       n_groups,
+                                            float          rms_eps,
+                                            float          rope_theta)
 {
     /* 1 block of 128 threads per group g: thread d computes output dim d in [0..127]! */
     const uint32_t g = blockIdx.x;
@@ -1116,13 +1116,13 @@ __global__ void k_indexpool_pool_groups_f32(uint16_t       *out_pooled_f16,
     __syncthreads();
 
     /* Compute pv[m, d] and pg[m, d] for m = 0..3 using row d of key_val_w & key_gate_w. */
-    const uint16_t *wv = key_val_w  + static_cast<size_t>(d) * HY41_INDEX_HEAD_DIM;
-    const uint16_t *wg = key_gate_w + static_cast<size_t>(d) * HY41_INDEX_HEAD_DIM;
+    const float *wv = key_val_w  + static_cast<size_t>(d) * HY41_INDEX_HEAD_DIM;
+    const float *wg = key_gate_w + static_cast<size_t>(d) * HY41_INDEX_HEAD_DIM;
     float pv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     float pg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     for (uint32_t k = 0u; k < HY41_INDEX_HEAD_DIM; ++k) {
-        const float wvv = bf16_to_f32(wv[k]);
-        const float wgv = bf16_to_f32(wg[k]);
+        const float wvv = wv[k];
+        const float wgv = wg[k];
         #pragma unroll
         for (uint32_t m = 0u; m < 4u; ++m) {
             const float xk = s_keys[m][k];
@@ -1135,7 +1135,7 @@ __global__ void k_indexpool_pool_groups_f32(uint16_t       *out_pooled_f16,
     float mx = -INFINITY;
     #pragma unroll
     for (uint32_t m = 0u; m < 4u; ++m) {
-        pg[m] += bf16_to_f32(ape[m * HY41_INDEX_HEAD_DIM + d]);
+        pg[m] += ape[m * HY41_INDEX_HEAD_DIM + d];
         if (pg[m] > mx) mx = pg[m];
     }
     float se = 0.0f;
@@ -1155,7 +1155,7 @@ __global__ void k_indexpool_pool_groups_f32(uint16_t       *out_pooled_f16,
     __syncthreads();
     const float tot_ss = s_red[0] + s_red[1] + s_red[2] + s_red[3];
     const float inv_rms = rsqrtf(tot_ss / static_cast<float>(HY41_INDEX_HEAD_DIM) + rms_eps);
-    s_pooled[d] = val * inv_rms * bf16_to_f32(key_norm[d]);
+    s_pooled[d] = val * inv_rms * key_norm[d];
     __syncthreads();
 
     /* Trailing 64 dims get interleaved RoPE at first_pos[g]; front 64 dims stay untouched. */
@@ -1526,7 +1526,7 @@ __global__ void k_indexpool_update_carry_f32(float       *carry,
 __global__ void k_mla_attn_latent_f32(float          *out_latent,
                                       const float    *q_absorbed,
                                       const uint16_t *kv_cache_f16,
-                                      const uint16_t *sinks_bf16,
+                                      const float    *sinks_f32,
                                       const int32_t  *query_pos,
                                       const int32_t  *topk_tokens,
                                       uint32_t        T,
@@ -1556,7 +1556,7 @@ __global__ void k_mla_attn_latent_f32(float          *out_latent,
     const float q3 = q[tid + 384u];
     const float qp = (tid < HY41_QK_ROPE_HEAD_DIM) ? q[HY41_KV_LORA_RANK + tid] : 0.0f;
 
-    float m_max = bf16_to_f32(sinks_bf16[h]);
+    float m_max = sinks_f32[h];
     float l_sum = 1.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
@@ -1953,9 +1953,9 @@ bool hy41_rocm_ihc_init_embed_f32(float          *inpL_Tx4xH,
 bool hy41_rocm_ihc_pre_f32(float          *cur_TxH,
                            float          *post_Tx4,
                            const float    *inpL_Tx4xH,
-                           const uint16_t *hc_fn_8x4H_bf16,
-                           const uint16_t *hc_scale_2_bf16,
-                           const uint16_t *hc_base_8_bf16,
+                           const float    *hc_fn_8x4H_f32,
+                           const float    *hc_scale_2_f32,
+                           const float    *hc_base_8_f32,
                            const uint16_t *layer_norm_bf16_opt,
                            uint32_t        T,
                            uint32_t        hidden_size,
@@ -1964,13 +1964,13 @@ bool hy41_rocm_ihc_pre_f32(float          *cur_TxH,
                            float           hc_eps,
                            void           *stream)
 {
-    if (!cur_TxH || !post_Tx4 || !inpL_Tx4xH || !hc_fn_8x4H_bf16 ||
-        !hc_scale_2_bf16 || !hc_base_8_bf16 || T == 0u || hidden_size == 0u) {
+    if (!cur_TxH || !post_Tx4 || !inpL_Tx4xH || !hc_fn_8x4H_f32 ||
+        !hc_scale_2_f32 || !hc_base_8_f32 || T == 0u || hidden_size == 0u) {
         return false;
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
-    k_ihc_pre_f32<<<T, 256u, 0u, s>>>(cur_TxH, post_Tx4, inpL_Tx4xH, hc_fn_8x4H_bf16,
-                                      hc_scale_2_bf16, hc_base_8_bf16, layer_norm_bf16_opt,
+    k_ihc_pre_f32<<<T, 256u, 0u, s>>>(cur_TxH, post_Tx4, inpL_Tx4xH, hc_fn_8x4H_f32,
+                                      hc_scale_2_f32, hc_base_8_f32, layer_norm_bf16_opt,
                                       T, hidden_size, rms_eps, hc_magnitude, hc_eps);
     return hipGetLastError() == hipSuccess;
 }
@@ -1994,9 +1994,9 @@ bool hy41_rocm_ihc_post_f32(float       *dst_Tx4xH,
 
 bool hy41_rocm_ihc_head_f32(float          *out_TxH,
                             const float    *inpL_Tx4xH,
-                            const uint16_t *hc_head_fn_4x4H_bf16,
-                            const uint16_t *hc_head_scale_1_bf16,
-                            const uint16_t *hc_head_base_4_bf16,
+                            const float    *hc_head_fn_4x4H_f32,
+                            const float    *hc_head_scale_1_f32,
+                            const float    *hc_head_base_4_f32,
                             const uint16_t *final_norm_bf16_opt,
                             uint32_t        T,
                             uint32_t        hidden_size,
@@ -2004,13 +2004,13 @@ bool hy41_rocm_ihc_head_f32(float          *out_TxH,
                             float           hc_eps,
                             void           *stream)
 {
-    if (!out_TxH || !inpL_Tx4xH || !hc_head_fn_4x4H_bf16 ||
-        !hc_head_scale_1_bf16 || !hc_head_base_4_bf16 || T == 0u || hidden_size == 0u) {
+    if (!out_TxH || !inpL_Tx4xH || !hc_head_fn_4x4H_f32 ||
+        !hc_head_scale_1_f32 || !hc_head_base_4_f32 || T == 0u || hidden_size == 0u) {
         return false;
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
-    k_ihc_head_f32<<<T, 256u, 0u, s>>>(out_TxH, inpL_Tx4xH, hc_head_fn_4x4H_bf16,
-                                       hc_head_scale_1_bf16, hc_head_base_4_bf16,
+    k_ihc_head_f32<<<T, 256u, 0u, s>>>(out_TxH, inpL_Tx4xH, hc_head_fn_4x4H_f32,
+                                       hc_head_scale_1_f32, hc_head_base_4_f32,
                                        final_norm_bf16_opt, T, hidden_size, rms_eps, hc_eps);
     return hipGetLastError() == hipSuccess;
 }
@@ -2082,26 +2082,26 @@ bool hy41_rocm_rope_interleaved_inplace_f32(float         *x_TxHxD,
     return hipGetLastError() == hipSuccess;
 }
 
-bool hy41_rocm_indexpool_pool_groups_f32(uint16_t       *out_pooled_f16,
-                                         const float    *normed_keys_Gx4x128,
-                                         const uint16_t *key_val_w_bf16,
-                                         const uint16_t *key_gate_w_bf16,
-                                         const uint16_t *intra_group_ape_4x128_bf16,
-                                         const uint16_t *key_norm_128_bf16,
-                                         const int32_t  *first_pos_dev,
-                                         uint32_t        n_groups,
-                                         float           rms_eps,
-                                         float           rope_theta,
-                                         void           *stream)
+bool hy41_rocm_indexpool_pool_groups_f32(uint16_t      *out_pooled_f16,
+                                         const float   *normed_keys_Gx4x128,
+                                         const float   *key_val_w_f32,
+                                         const float   *key_gate_w_f32,
+                                         const float   *intra_group_ape_4x128_f32,
+                                         const float   *key_norm_128_f32,
+                                         const int32_t *first_pos_dev,
+                                         uint32_t       n_groups,
+                                         float          rms_eps,
+                                         float          rope_theta,
+                                         void          *stream)
 {
-    if (!out_pooled_f16 || !normed_keys_Gx4x128 || !key_val_w_bf16 || !key_gate_w_bf16 ||
-        !intra_group_ape_4x128_bf16 || !key_norm_128_bf16 || !first_pos_dev || n_groups == 0u) {
+    if (!out_pooled_f16 || !normed_keys_Gx4x128 || !key_val_w_f32 || !key_gate_w_f32 ||
+        !intra_group_ape_4x128_f32 || !key_norm_128_f32 || !first_pos_dev || n_groups == 0u) {
         return false;
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
     k_indexpool_pool_groups_f32<<<n_groups, HY41_INDEX_HEAD_DIM, 0u, s>>>(
-        out_pooled_f16, normed_keys_Gx4x128, key_val_w_bf16, key_gate_w_bf16,
-        intra_group_ape_4x128_bf16, key_norm_128_bf16, first_pos_dev, n_groups, rms_eps, rope_theta);
+        out_pooled_f16, normed_keys_Gx4x128, key_val_w_f32, key_gate_w_f32,
+        intra_group_ape_4x128_f32, key_norm_128_f32, first_pos_dev, n_groups, rms_eps, rope_theta);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -2213,7 +2213,7 @@ bool hy41_rocm_indexpool_assemble_groups_f32(float       *out_groups_Gx4x128,
 bool hy41_rocm_mla_attn_latent_f32(float          *out_latent_TxHx512,
                                    const float    *q_absorbed_TxHx576,
                                    const uint16_t *kv_cache_f16,
-                                   const uint16_t *sinks_bf16,
+                                   const float    *sinks_f32,
                                    const int32_t  *query_pos_dev,
                                    const int32_t  *topk_tokens_opt,
                                    uint32_t        T,
@@ -2225,14 +2225,14 @@ bool hy41_rocm_mla_attn_latent_f32(float          *out_latent_TxHx512,
                                    float           kq_scale,
                                    void           *stream)
 {
-    if (!out_latent_TxHx512 || !q_absorbed_TxHx576 || !kv_cache_f16 || !sinks_bf16 ||
+    if (!out_latent_TxHx512 || !q_absorbed_TxHx576 || !kv_cache_f16 || !sinks_f32 ||
         !query_pos_dev || T == 0u || n_heads == 0u || kv_cap == 0u) {
         return false;
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
     dim3 grid(n_heads, T, 1u);
     k_mla_attn_latent_f32<<<grid, 128u, 0u, s>>>(out_latent_TxHx512, q_absorbed_TxHx576, kv_cache_f16,
-                                                 sinks_bf16, query_pos_dev, topk_tokens_opt,
+                                                 sinks_f32, query_pos_dev, topk_tokens_opt,
                                                  T, n_heads, kv_cap, topk_len, swa_window,
                                                  swa_is_ring, kq_scale);
     return hipGetLastError() == hipSuccess;
