@@ -4,6 +4,7 @@
 #include "hy41_worker.h"
 
 #include "hy41_rocm_ops.h"
+#include "hy41_tokenizer.h"
 #include "k3_io_uring.h"
 #include "k3_json.h"
 #include "nc5f_spec_sample.h"
@@ -31,7 +32,6 @@ constexpr uint32_t kMaxChunkSize         = 1024u;
 constexpr uint32_t kMaxKvSlots           = 8u;
 constexpr uint32_t kEngramIoMaxSlots     = 512u;
 constexpr size_t   kEngramIoSlotBytes    = 8192u; /* 2 x 4096 B handles any page-straddling row */
-constexpr uint32_t kSwaRingMargin        = 16u;
 constexpr uint32_t kSyntheticVocab       = 1024u;
 constexpr uint32_t kSyntheticEngRows     = 256u;
 constexpr uint32_t kDflyDraftTopkStride  = HY41_INDEX_TOP_K + HY41_DFLY_BLOCK_SIZE; /* 2056 */
@@ -484,7 +484,7 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
 {
     const uint32_t C = w->chunk_size;
     const uint32_t max_groups = (w->max_context + HY41_INDEX_COMPRESS_RATIO - 1u) / HY41_INDEX_COMPRESS_RATIO;
-    w->swa_ring_cap = HY41_SWA_WINDOW + kSwaRingMargin;
+    w->swa_ring_cap = hy41_swa_ring_capacity(C);
     uint64_t kv_bytes = 0u, sc_bytes = 0u;
 
     auto dalloc = [&](auto **ptr, size_t bytes, uint64_t *acct) -> bool {
@@ -998,6 +998,10 @@ static bool forward_chunk(hy41_worker    *w,
 {
     hy41_kv_slot_state &ks = w->slots[w->active_slot];
     const uint32_t pos0 = ks.seq_pos;
+    if (T == 0u || T > w->chunk_size || (HY41_SWA_WINDOW - 1u) + T > w->swa_ring_cap) {
+        return set_err(error, error_size, "invalid chunk size T=%u (chunk=%u, swa_ring_cap=%u)",
+                       T, w->chunk_size, w->swa_ring_cap);
+    }
     if (pos0 + T > w->max_context) {
         return set_err(error, error_size, "context overflow (%u + %u > max_context %u)", pos0, T, w->max_context);
     }
@@ -2357,15 +2361,14 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
     }
 
     /* 3. Exact lossless acceptance (greedy argmax match OR Leviathan rejection sampling).
-     *    Stop before committing EOS/EOT (120025/120026) into KV so multi-turn KV prefix reuse
-     *    never gets polluted by post-EOS speculative tokens. */
-    constexpr uint32_t kHy41EosEnd = 120025u;
-    constexpr uint32_t kHy41EosEot = 120026u;
+     *    Stop before committing EOS/EOT (HY41_TOKEN_END / HY41_TOKEN_EOT, shared with the
+     *    stream parser via hy41_token_is_stop) into KV so multi-turn KV prefix reuse never
+     *    gets polluted by post-stop speculative tokens. */
     uint32_t accepted = 0u;
     uint32_t next_bonus = 0u;
     if (greedy) {
         while (accepted < K && w->verify_argmax_id_host[accepted] == drafts[accepted]) {
-            if (drafts[accepted] == kHy41EosEnd || drafts[accepted] == kHy41EosEot) break;
+            if (hy41_token_is_stop(drafts[accepted])) break;
             ++accepted;
         }
         next_bonus = w->verify_argmax_id_host[accepted];
@@ -2383,7 +2386,7 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
             const bool acc = nc5f_spec_accept_or_resample(&p_j, &q_dists[j], drafts[j], dp.rng_state, &tok);
             nc5f_sparse_dist_free(&p_j);
             if (acc) {
-                if (drafts[j] == kHy41EosEnd || drafts[j] == kHy41EosEot) {
+                if (hy41_token_is_stop(drafts[j])) {
                     next_bonus = drafts[j];
                     all_acc = false;
                     break;

@@ -190,7 +190,7 @@ static bool run_base_decode(hy41_worker                 *w,
     double dec_ms = 0.0, dec_io = 0.0;
     uint64_t dec_rows = 0u;
     for (uint32_t step = 1u; step < n_gen; ++step) {
-        if (next_id == HY41_TOKEN_END || next_id == HY41_TOKEN_EOT) break;
+        if (hy41_token_is_stop(next_id)) break;
         hy41_forward_stats st;
         if (!hy41_worker_forward(w, &next_id, 1u, nullptr, &next_id, &next_val, &st, err, err_sz)) {
             return false;
@@ -247,9 +247,11 @@ static bool run_dfly_decode(hy41_worker                 *w,
 
     double draft_ms = 0.0, verify_ms = 0.0, io_ms = 0.0;
     uint32_t steps = 0u, tot_drafted = 0u, tot_accepted = 0u;
-    bool stopped = (bonus_tok == HY41_TOKEN_END || bonus_tok == HY41_TOKEN_EOT);
+    bool stopped = hy41_token_is_stop(bonus_tok);
 
     while (!stopped && generated.size() < n_gen) {
+        const uint32_t rem = n_gen - static_cast<uint32_t>(generated.size());
+        sp.max_draft = (rem < dfly_k) ? rem : dfly_k;
         hy41_spec_step_result sr;
         if (!hy41_worker_spec_decode_step(w, bonus_tok, &sp, &sr, err, err_sz)) return false;
         steps++;
@@ -261,7 +263,7 @@ static bool run_dfly_decode(hy41_worker                 *w,
         for (uint32_t i = 0u; i < sr.emitted_count && generated.size() < n_gen; ++i) {
             const uint32_t tok = sr.out_tokens[i];
             generated.push_back(tok);
-            if (tok == HY41_TOKEN_END || tok == HY41_TOKEN_EOT) {
+            if (hy41_token_is_stop(tok)) {
                 stopped = true;
                 break;
             }
@@ -501,18 +503,26 @@ int main(int argc, char **argv)
                 d_steps ? draft_d / d_steps : 0.0, d_steps ? verify_d / d_steps : 0.0,
                 d_steps ? io_d / d_steps : 0.0);
 
-        const size_t n_cmp = (base_ids.size() < generated.size()) ? base_ids.size() : generated.size();
+        const size_t n_cmp   = (base_ids.size() < generated.size()) ? base_ids.size() : generated.size();
+        const size_t n_total = (base_ids.size() > generated.size()) ? base_ids.size() : generated.size();
         size_t matches = 0u;
         int first_diff = -1;
         for (size_t i = 0u; i < n_cmp; ++i) {
             if (base_ids[i] == generated[i]) matches++;
             else if (first_diff < 0) first_diff = static_cast<int>(i);
         }
-        printf("DFly2.1 greedy parity: %zu/%zu matched (base=%zu dfly=%zu, first_diff=%d)\n",
-               matches, n_cmp, base_ids.size(), generated.size(), first_diff);
+        const bool len_match = (base_ids.size() == generated.size());
+        const bool parity_ok = len_match && (matches == base_ids.size());
+        printf("DFly2.1 greedy parity: %zu/%zu matched (base=%zu dfly=%zu, first_diff=%d) [%s]\n",
+               matches, n_total, base_ids.size(), generated.size(), first_diff,
+               parity_ok ? "PASS" : "FAIL");
         if (first_diff >= 0) {
             printf("  first diff at idx %d: base=%u dfly=%u\n", first_diff, base_ids[first_diff], generated[first_diff]);
+        } else if (!len_match) {
+            printf("  length mismatch at idx %zu: base_len=%zu dfly_len=%zu\n",
+                   n_cmp, base_ids.size(), generated.size());
         }
+        if (!parity_ok) rc = 1;
     } else if (winfo.dfly_enabled) {
         double pf_d = 0.0, dec_d = 0.0, draft_d = 0.0, verify_d = 0.0, io_d = 0.0;
         uint32_t d_steps = 0u, d_drafted = 0u, d_accepted = 0u;

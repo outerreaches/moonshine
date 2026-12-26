@@ -1415,6 +1415,145 @@ static int test_dfly_and_rewind_helpers(void)
     return 0;
 }
 
+/* ---------------- Test 9: SWA ring-buffer wrap vs non-wrapping linear KV parity ---------------- */
+static int test_swa_ring_wrap_parity(void)
+{
+    const uint32_t nh = 4u; /* small head count for fast full-sequence check */
+    const uint32_t W  = HY41_SWA_WINDOW;
+    const float kq_scale = 1.0f / sqrtf(256.0f);
+    const float rms_eps  = HY41_RMS_NORM_EPS;
+    const float theta    = HY41_SWA_ROPE_THETA;
+
+    /* 9a. Review's exact uniform-weight overwrite probe: first 512 rows = +1, next 512 rows = -1,
+     *     zero RoPE/Q so all scores equal 0; query 512 must average 511 (+1) and 1 (-1) = +510/512! */
+    {
+        const uint32_t total = 1024u;
+        const uint32_t chunk = 512u;
+        const uint32_t ring_cap = hy41_swa_ring_capacity(chunk); /* 1023 */
+        CHECK(ring_cap == 1023u, "ring_cap(512) must be 1023");
+
+        std::vector<float> h_kv_raw(total * HY41_KV_CACHE_DIM, 0.0f);
+        for (uint32_t p = 0u; p < total; ++p) {
+            const float val = (p < 512u) ? 1.0f : -1.0f;
+            for (uint32_t d = 0u; d < HY41_KV_LORA_RANK; ++d) {
+                h_kv_raw[static_cast<size_t>(p) * HY41_KV_CACHE_DIM + d] = val;
+            }
+        }
+        std::vector<uint16_t> h_norm(HY41_KV_LORA_RANK, host_f32_to_bf16(1.0f));
+        std::vector<float> h_q(chunk * nh * HY41_KV_CACHE_DIM, 0.0f);
+        std::vector<float> h_sinks(nh, -1e9f); /* suppress sink weight so softmax is pure average over window */
+
+        uint16_t *d_ring = nullptr, *d_lin = nullptr, *d_norm = nullptr;
+        float *d_kv = nullptr, *d_q = nullptr, *d_sinks = nullptr, *d_out_ring = nullptr, *d_out_lin = nullptr;
+        int32_t *d_pos = nullptr;
+        HIP_CHECK(hipMalloc(&d_ring,     static_cast<size_t>(ring_cap) * HY41_KV_CACHE_DIM * 2u));
+        HIP_CHECK(hipMalloc(&d_lin,      static_cast<size_t>(total)    * HY41_KV_CACHE_DIM * 2u));
+        HIP_CHECK(hipMalloc(&d_norm,     HY41_KV_LORA_RANK * 2u));
+        HIP_CHECK(hipMalloc(&d_kv,       static_cast<size_t>(chunk)    * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&d_q,        static_cast<size_t>(chunk)    * nh * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&d_sinks,    nh * 4u));
+        HIP_CHECK(hipMalloc(&d_out_ring, static_cast<size_t>(chunk)    * nh * HY41_KV_LORA_RANK * 4u));
+        HIP_CHECK(hipMalloc(&d_out_lin,  static_cast<size_t>(chunk)    * nh * HY41_KV_LORA_RANK * 4u));
+        HIP_CHECK(hipMalloc(&d_pos,      chunk * 4u));
+        HIP_CHECK(hipMemcpy(d_norm,  h_norm.data(),  h_norm.size()  * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_q,     h_q.data(),     h_q.size()     * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * 4u, hipMemcpyHostToDevice));
+
+        for (uint32_t c = 0u; c < 2u; ++c) {
+            const uint32_t pos0 = c * chunk;
+            std::vector<int32_t> h_pos(chunk);
+            for (uint32_t t = 0u; t < chunk; ++t) h_pos[t] = static_cast<int32_t>(pos0 + t);
+            HIP_CHECK(hipMemcpy(d_pos, h_pos.data(), chunk * 4u, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_kv,  h_kv_raw.data() + static_cast<size_t>(pos0) * HY41_KV_CACHE_DIM,
+                                static_cast<size_t>(chunk) * HY41_KV_CACHE_DIM * 4u, hipMemcpyHostToDevice));
+            CHECK(hy41_rocm_mla_write_kv_f16(d_ring, d_kv, d_norm, d_pos, nullptr, static_cast<int32_t>(pos0),
+                                             chunk, ring_cap, true,  rms_eps, theta, nullptr), "write ring");
+            CHECK(hy41_rocm_mla_write_kv_f16(d_lin,  d_kv, d_norm, d_pos, nullptr, static_cast<int32_t>(pos0),
+                                             chunk, total,    false, rms_eps, theta, nullptr), "write lin");
+            CHECK(hy41_rocm_mla_attn_latent_f32(d_out_ring, d_q, d_ring, d_sinks, d_pos, nullptr,
+                                                chunk, nh, ring_cap, 0u, W, true,  kq_scale, nullptr), "attn ring");
+            CHECK(hy41_rocm_mla_attn_latent_f32(d_out_lin,  d_q, d_lin,  d_sinks, d_pos, nullptr,
+                                                chunk, nh, total,    0u, W, false, kq_scale, nullptr), "attn lin");
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> o_ring(chunk * nh * HY41_KV_LORA_RANK), o_lin(chunk * nh * HY41_KV_LORA_RANK);
+        HIP_CHECK(hipMemcpy(o_ring.data(), d_out_ring, o_ring.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(o_lin.data(),  d_out_lin,  o_lin.size()  * 4u, hipMemcpyDeviceToHost));
+        const double want_q512 = 510.0 / 512.0; /* +0.99609375 */
+        CHECK(fabs(static_cast<double>(o_ring[0]) - want_q512) < 1e-3, "SWA q512 uniform-weight avg mismatch");
+        std::vector<double> o_lind(o_lin.begin(), o_lin.end());
+        CHECK(max_abs_diff(o_ring, o_lind) < 1e-6, "SWA ring(1023) vs linear(4096) mismatch on uniform probe");
+
+        HIP_FREE(d_ring); HIP_FREE(d_lin); HIP_FREE(d_norm); HIP_FREE(d_kv);
+        HIP_FREE(d_q); HIP_FREE(d_sinks); HIP_FREE(d_out_ring); HIP_FREE(d_out_lin); HIP_FREE(d_pos);
+    }
+
+    /* 9b. Multi-wrap randomized parity across chunk=18 (cap=529), chunk=512 (cap=1023), chunk=1024 (cap=1535). */
+    const uint32_t chunks[3] = { 18u, 512u, 1024u };
+    for (uint32_t ci = 0u; ci < 3u; ++ci) {
+        const uint32_t chunk    = chunks[ci];
+        const uint32_t total    = (chunk < 256u) ? 1100u : (chunk * 2u + 137u);
+        const uint32_t ring_cap = hy41_swa_ring_capacity(chunk);
+
+        std::vector<float> h_kv(static_cast<size_t>(total) * HY41_KV_CACHE_DIM);
+        std::vector<float> h_q(static_cast<size_t>(chunk) * nh * HY41_KV_CACHE_DIM);
+        std::vector<uint16_t> h_norm(HY41_KV_LORA_RANK);
+        std::vector<float> h_sinks(nh);
+        for (auto &x : h_kv)   x = randf(-1.0f, 1.0f);
+        for (auto &x : h_q)    x = randf(-0.5f, 0.5f);
+        for (auto &x : h_norm) x = host_f32_to_bf16(randf(0.8f, 1.2f));
+        for (auto &x : h_sinks) x = randf(-2.0f, 1.0f);
+
+        uint16_t *d_ring = nullptr, *d_lin = nullptr, *d_norm = nullptr;
+        float *d_kv = nullptr, *d_q = nullptr, *d_sinks = nullptr, *d_out_ring = nullptr, *d_out_lin = nullptr;
+        int32_t *d_pos = nullptr;
+        HIP_CHECK(hipMalloc(&d_ring,     static_cast<size_t>(ring_cap) * HY41_KV_CACHE_DIM * 2u));
+        HIP_CHECK(hipMalloc(&d_lin,      static_cast<size_t>(total)    * HY41_KV_CACHE_DIM * 2u));
+        HIP_CHECK(hipMalloc(&d_norm,     HY41_KV_LORA_RANK * 2u));
+        HIP_CHECK(hipMalloc(&d_kv,       static_cast<size_t>(chunk)    * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&d_q,        static_cast<size_t>(chunk)    * nh * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&d_sinks,    nh * 4u));
+        HIP_CHECK(hipMalloc(&d_out_ring, static_cast<size_t>(chunk)    * nh * HY41_KV_LORA_RANK * 4u));
+        HIP_CHECK(hipMalloc(&d_out_lin,  static_cast<size_t>(chunk)    * nh * HY41_KV_LORA_RANK * 4u));
+        HIP_CHECK(hipMalloc(&d_pos,      chunk * 4u));
+        HIP_CHECK(hipMemcpy(d_norm,  h_norm.data(),  h_norm.size()  * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_q,     h_q.data(),     h_q.size()     * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * 4u, hipMemcpyHostToDevice));
+
+        double worst = 0.0;
+        for (uint32_t pos0 = 0u; pos0 < total; pos0 += chunk) {
+            const uint32_t T = (total - pos0 < chunk) ? (total - pos0) : chunk;
+            std::vector<int32_t> h_pos(T);
+            for (uint32_t t = 0u; t < T; ++t) h_pos[t] = static_cast<int32_t>(pos0 + t);
+            HIP_CHECK(hipMemcpy(d_pos, h_pos.data(), T * 4u, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_kv,  h_kv.data() + static_cast<size_t>(pos0) * HY41_KV_CACHE_DIM,
+                                static_cast<size_t>(T) * HY41_KV_CACHE_DIM * 4u, hipMemcpyHostToDevice));
+            CHECK(hy41_rocm_mla_write_kv_f16(d_ring, d_kv, d_norm, d_pos, nullptr, static_cast<int32_t>(pos0),
+                                             T, ring_cap, true,  rms_eps, theta, nullptr), "write ring rand");
+            CHECK(hy41_rocm_mla_write_kv_f16(d_lin,  d_kv, d_norm, d_pos, nullptr, static_cast<int32_t>(pos0),
+                                             T, total,    false, rms_eps, theta, nullptr), "write lin rand");
+            CHECK(hy41_rocm_mla_attn_latent_f32(d_out_ring, d_q, d_ring, d_sinks, d_pos, nullptr,
+                                                T, nh, ring_cap, 0u, W, true,  kq_scale, nullptr), "attn ring rand");
+            CHECK(hy41_rocm_mla_attn_latent_f32(d_out_lin,  d_q, d_lin,  d_sinks, d_pos, nullptr,
+                                                T, nh, total,    0u, W, false, kq_scale, nullptr), "attn lin rand");
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<float> o_ring(static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK);
+            std::vector<float> o_lin(static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK);
+            HIP_CHECK(hipMemcpy(o_ring.data(), d_out_ring, o_ring.size() * 4u, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(o_lin.data(),  d_out_lin,  o_lin.size()  * 4u, hipMemcpyDeviceToHost));
+            std::vector<double> o_lind(o_lin.begin(), o_lin.end());
+            const double diff = max_abs_diff(o_ring, o_lind);
+            if (diff > worst) worst = diff;
+        }
+        CHECK(worst < 1e-6, "SWA multi-wrap ring vs linear parity mismatch");
+
+        HIP_FREE(d_ring); HIP_FREE(d_lin); HIP_FREE(d_norm); HIP_FREE(d_kv);
+        HIP_FREE(d_q); HIP_FREE(d_sinks); HIP_FREE(d_out_ring); HIP_FREE(d_out_lin); HIP_FREE(d_pos);
+    }
+    printf("  [9] SWA ring wrap vs linear KV parity (chunk=18/512/1024): OK\n");
+    return 0;
+}
+
 int main(void)
 {
     int ndev = 0;
@@ -1434,6 +1573,7 @@ int main(void)
     if (test_latent_moe_and_router() != 0) return 1;
     if (test_bf16_mrope_pool_q8_argmax() != 0) return 1;
     if (test_dfly_and_rewind_helpers() != 0) return 1;
+    if (test_swa_ring_wrap_parity() != 0) return 1;
 
     printf("test_hy41_rocm_ops: ALL PASS\n");
     return 0;

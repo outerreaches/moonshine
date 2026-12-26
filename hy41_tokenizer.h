@@ -57,6 +57,12 @@ enum {
     HY41_TOKEN_VOCAB_SIZE      = 120832u
 };
 
+/* Shared EOS/EOT stop-token check used by both the stream parser and DFly2.1 worker. */
+static inline bool hy41_token_is_stop(uint32_t token_id)
+{
+    return token_id == HY41_TOKEN_END || token_id == HY41_TOKEN_EOT;
+}
+
 typedef struct hy41_tokenizer hy41_tokenizer;
 
 /* Load directly from a Hugging Face tokenizer.json file. */

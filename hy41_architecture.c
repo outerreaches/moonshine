@@ -802,12 +802,22 @@ bool hy41_pack_validate_vision(const hy41_pack_file *pack,
     return true;
 }
 
+uint32_t hy41_swa_ring_capacity(uint32_t max_chunk_tokens)
+{
+    const uint32_t chunk     = (max_chunk_tokens > 0u) ? max_chunk_tokens : HY41_DEFAULT_PREFILL_CHUNK;
+    const uint32_t max_write = (chunk > HY41_DFLY_BLOCK_SIZE) ? chunk : HY41_DFLY_BLOCK_SIZE;
+    const uint32_t need      = (HY41_SWA_WINDOW - 1u) + max_write;
+    const uint32_t min_cap   = HY41_SWA_WINDOW + HY41_SWA_RING_MIN_MARGIN;
+    return (need > min_cap) ? need : min_cap;
+}
+
 /* ---------------- Memory Budget Estimator ---------------- */
 
 bool hy41_estimate_memory_budget(hy41_variant        variant,
                                  bool                engram_q8_0,
                                  uint32_t            max_context,
                                  uint32_t            n_slots,
+                                 uint32_t            max_chunk_tokens,
                                  bool                with_dfly,
                                  bool                with_vision_resident,
                                  uint64_t            target_ram_bytes,
@@ -852,8 +862,8 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
     /* 12 IndexPool pooled-key caches: (max_context / 4) * 128 * 2 B per DSA layer. */
     const uint64_t n_groups = ((uint64_t)max_context + HY41_INDEX_COMPRESS_RATIO - 1u) / HY41_INDEX_COMPRESS_RATIO;
     out->indexpool_cache_bytes = (uint64_t)n_slots * n_groups * HY41_DSA_LAYER_COUNT * (HY41_INDEX_HEAD_DIM * 2u);
-    /* 30 SWA layers: fixed 512-token ring buffer per slot (plus 8-token verify margin). */
-    const uint64_t swa_ring = HY41_SWA_WINDOW + HY41_DFLY_BLOCK_SIZE;
+    /* 30 SWA layers: sliding ring buffer sized for simultaneous chunk writes without overwrite. */
+    const uint64_t swa_ring = hy41_swa_ring_capacity(max_chunk_tokens);
     out->swa_cache_bytes = (uint64_t)n_slots * swa_ring * HY41_SWA_LAYER_COUNT * (HY41_KV_CACHE_DIM * 2u);
     /* Scratch activations + HIP runtime overhead (~1.5 GiB). */
     out->scratch_overhead_bytes = UINT64_C(1610612736);

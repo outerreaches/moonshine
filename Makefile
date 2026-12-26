@@ -1591,7 +1591,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 		tests/test_glm53_fp8_dynamic tests/test_glm53_process_memory \
 		tests/test_glm53_static_layout tests/test_ds41_architecture \
 		tests/test_ds41_tokenizer tests/test_ds41_server \
-		tests/test_hy41_architecture tests/test_hy41_tokenizer \
+		tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_server \
 		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler tests/test_nc5f_server \
 		test-cache-analyzer \
 	test-prefill-screen-analyzer test-anchor-recovery-analyzer \
@@ -1631,6 +1631,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 	./tests/test_ds41_server
 	./tests/test_hy41_architecture
 	./tests/test_hy41_tokenizer
+	./tests/test_hy41_server
 	./tests/test_nc5f_kv_pool
 	./tests/test_nc5f_scheduler
 	./tests/test_nc5f_server
@@ -1854,7 +1855,7 @@ clean:
 		ds41_*.o tools/ds41_*.o tools/transcode_ds41_mzg2_layer.o \
 		tools/ds41_bench tools/ds41_server tools/transcode_ds41_mzg2_layer \
 		tests/test_ds41_architecture tests/test_ds41_tokenizer tests/test_ds41_server tests/test_ds41_rocm_ops \
-		hy41_*.o tools/hy41_*.o tools/hy41_bench tools/hy41_server tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_rocm_ops \
+		hy41_*.o tools/hy41_*.o tools/hy41_bench tools/hy41_server tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_server tests/test_hy41_rocm_ops \
 		$(K3_OBJS) $(GLM53_OBJS) tests/*.o $(ALL_TESTS)
 
 mimo26_tokenizer.o: mimo26_tokenizer.c mimo26_tokenizer.h k3_json.h
@@ -2131,7 +2132,7 @@ hy41_tokenizer.o: hy41_tokenizer.c hy41_tokenizer.h hy41_architecture.h ergo_tok
 	$(CC) $(HY41_CFLAGS) -c $< -o $@
 hy41_rocm_ops.o: hy41_rocm_ops.cu hy41_rocm_ops.h hy41_architecture.h
 	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
-hy41_worker.o: hy41_worker.cu hy41_worker.h hy41_rocm_ops.h hy41_architecture.h k3_io_uring.h k3_json.h nc5f_spec_sample.h
+hy41_worker.o: hy41_worker.cu hy41_worker.h hy41_rocm_ops.h hy41_architecture.h hy41_tokenizer.h k3_io_uring.h k3_json.h nc5f_spec_sample.h
 	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
 hy41_vision.o: hy41_vision.cu hy41_vision.h hy41_rocm_ops.h hy41_architecture.h vendor/wuffs/wuffs-image.h
 	$(HIPCC) $(HY41_HIPFLAGS) -Wno-unused-function -c $< -o $@
@@ -2148,6 +2149,9 @@ tests/test_hy41_architecture: tests/test_hy41_architecture.c hy41_architecture.o
 tests/test_hy41_tokenizer: tests/test_hy41_tokenizer.c hy41_tokenizer.o hy41_architecture.o ergo_tokenizer.o k3_json.o
 	$(CC) $(HY41_CFLAGS) -o $@ $^ $(ICU_LDLIBS) -lm
 
+tests/test_hy41_server: tests/test_hy41_server.cpp tools/hy41_server.cu hy41_tokenizer.o hy41_architecture.o ergo_openai.o ergo_tokenizer.o k3_json.o nc5f_spec_sample.o
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I. -o $@ tests/test_hy41_server.cpp hy41_tokenizer.o hy41_architecture.o ergo_openai.o ergo_tokenizer.o k3_json.o nc5f_spec_sample.o $(ICU_LDLIBS) -lm
+
 tests/test_hy41_rocm_ops: tests/test_hy41_rocm_ops.o hy41_rocm_ops.o hy41_architecture.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
 
@@ -2162,5 +2166,5 @@ tools/hy41_server: tools/hy41_server.o hy41_worker.o $(HY41_VISION_OBJS) hy41_ro
 .PHONY: test-hy41-pack hy41-prep hy41
 test-hy41-pack:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tests/test_hy41_pack.py
-hy41-prep: tests/test_hy41_architecture tests/test_hy41_tokenizer test-hy41-pack
+hy41-prep: tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_server test-hy41-pack
 hy41: hy41-prep tests/test_hy41_rocm_ops tools/hy41_bench tools/hy41_server

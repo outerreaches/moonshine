@@ -327,6 +327,25 @@ int main(void)
     CHECK(hy41_tokenizer_create_test(&tok, err, sizeof err), err);
     if (test_synthetic_bpe_and_injection(tok) != 0) { hy41_tokenizer_destroy(tok); return 1; }
     if (test_chat_template_rendering(tok) != 0)     { hy41_tokenizer_destroy(tok); return 1; }
+    /* Stop-token helper contract: END (120025) and EOT (120008) stop; placeholder 120026 does not. */
+    CHECK(hy41_token_is_stop(HY41_TOKEN_END), "END must be stop");
+    CHECK(hy41_token_is_stop(HY41_TOKEN_EOT), "EOT must be stop");
+    CHECK(HY41_TOKEN_EOT == 120008u && HY41_TOKEN_END == 120025u, "pinned stop IDs");
+    CHECK(!hy41_token_is_stop(120026u), "placeholder 120026 must not be stop");
+    CHECK(!hy41_token_is_stop(42u), "normal token must not be stop");
+
+    {
+        hy41_stream_parser sp;
+        hy41_stream_delta d;
+        CHECK(hy41_stream_parser_init(&sp, tok, false, false, NULL, 0u, NULL, 0u, err, sizeof err), err);
+        CHECK(hy41_stream_parser_push(&sp, 120026u, &d, err, sizeof err), err);
+        CHECK(!sp.stopped && !sp.stopped_on_eos, "120026 must not stop stream parser");
+        CHECK(hy41_stream_parser_push(&sp, HY41_TOKEN_EOT, &d, err, sizeof err), err);
+        CHECK(sp.stopped && sp.stopped_on_eos && strcmp(sp.finish_reason, "stop") == 0,
+              "HY41_TOKEN_EOT (120008) must stop stream parser with finish_reason=stop");
+        hy41_stream_parser_free(&sp);
+    }
+
     if (test_stream_and_batch_parser(tok) != 0)     { hy41_tokenizer_destroy(tok); return 1; }
     hy41_tokenizer_destroy(tok);
 

@@ -213,24 +213,46 @@ static int test_memory_budgets(void)
     const uint64_t gib = UINT64_C(1024) * 1024u * 1024u;
     hy41_memory_budget b;
 
+    /* SWA ring capacity must prevent overwrite across simultaneous chunk writes. */
+    CHECK(hy41_swa_ring_capacity(0u)    == 1023u, "default chunk=512 -> 1023 SWA rows");
+    CHECK(hy41_swa_ring_capacity(1u)    == 528u,  "chunk=1 keeps 528 SWA rows");
+    CHECK(hy41_swa_ring_capacity(16u)   == 528u,  "chunk=16 keeps 528 SWA rows");
+    CHECK(hy41_swa_ring_capacity(17u)   == 528u,  "chunk=17 fits in 528 SWA rows");
+    CHECK(hy41_swa_ring_capacity(18u)   == 529u,  "chunk=18 needs 529 SWA rows");
+    CHECK(hy41_swa_ring_capacity(512u)  == 1023u, "chunk=512 needs 1023 SWA rows");
+    CHECK(hy41_swa_ring_capacity(1024u) == 1535u, "chunk=1024 needs 1535 SWA rows");
+
     /* Hy4.1-flash-INT4 + DFly2.1 + 1M context on 128 GiB Strix Halo must fit! */
-    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, false, 1048576u, 1u,
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, false, 1048576u, 1u, 0u,
                                       true, false, 128u * gib, &b), "budget 128G 1M");
     CHECK(b.experts_bytes == HY41_INT4_ALL_EXPERTS_BYTES, "INT4 expert bytes exact");
     CHECK(b.engram_ssd_bytes == HY41_ENGRAM_TOTAL_BF16_BYTES, "BF16 engram bytes exact");
+    CHECK(b.swa_cache_bytes == UINT64_C(1023) * HY41_SWA_LAYER_COUNT * HY41_KV_CACHE_DIM * 2u,
+          "default SWA cache bytes must match 1023 rows");
     CHECK(b.fits_target_ram, "INT4 + DFly + 1M KV must fit 128 GiB");
 
+    /* Chunk-size scaling in SWA cache estimate. */
+    hy41_memory_budget b_c16, b_c1024;
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, false, 131072u, 4u, 16u,
+                                      true, false, 192u * gib, &b_c16), "budget chunk=16");
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, false, 131072u, 4u, 1024u,
+                                      true, false, 192u * gib, &b_c1024), "budget chunk=1024");
+    CHECK(b_c16.swa_cache_bytes   == UINT64_C(4) * 528u  * HY41_SWA_LAYER_COUNT * HY41_KV_CACHE_DIM * 2u,
+          "chunk=16 SWA bytes");
+    CHECK(b_c1024.swa_cache_bytes == UINT64_C(4) * 1535u * HY41_SWA_LAYER_COUNT * HY41_KV_CACHE_DIM * 2u,
+          "chunk=1024 SWA bytes");
+
     /* Hy4.1-flash-INT4 + DFly2.1 + 4x 1M slots on 192 GiB Gorgon must fit! */
-    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, true, 1048576u, 4u,
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, true, 1048576u, 4u, 512u,
                                       true, false, 192u * gib, &b), "budget 192G 4x1M");
     CHECK(b.engram_ssd_bytes == HY41_ENGRAM_TOTAL_Q8_0_BYTES, "Q8_0 engram bytes exact");
     CHECK(b.fits_target_ram, "INT4 + DFly + 4x 1M KV must fit 192 GiB");
 
     /* Hy4.1-flash FP8 packed + 1x 512K slot on 192 GiB Gorgon must fit, NOT on 128 GiB! */
-    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_FP8_PACKED, false, 524288u, 1u,
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_FP8_PACKED, false, 524288u, 1u, 512u,
                                       true, false, 192u * gib, &b), "budget 192G FP8");
     CHECK(b.fits_target_ram, "FP8 packed + 512K must fit 192 GiB");
-    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_FP8_PACKED, false, 524288u, 1u,
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_FP8_PACKED, false, 524288u, 1u, 512u,
                                       true, false, 128u * gib, &b), "budget 128G FP8");
     CHECK(!b.fits_target_ram, "FP8 packed must NOT fit 128 GiB");
     return 0;

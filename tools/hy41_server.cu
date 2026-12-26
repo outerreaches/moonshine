@@ -31,10 +31,12 @@ namespace {
 
 static volatile sig_atomic_t g_stop = 0;
 
+#ifndef HY41_SERVER_TESTING
 static void handle_signal(int)
 {
     g_stop = 1;
 }
+#endif
 
 static double now_sec(void)
 {
@@ -43,11 +45,13 @@ static double now_sec(void)
     return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
 
+#ifndef HY41_SERVER_TESTING
 static bool file_exists(const char *path)
 {
     struct stat st;
     return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
+#endif
 
 static bool send_all(int fd, const void *buf, size_t len)
 {
@@ -91,6 +95,23 @@ static void send_http_error(int fd, int status, const char *status_text,
         const char *fallback = "{\"error\":{\"message\":\"internal error\"}}";
         send_http_json(fd, status, status_text, fallback, strlen(fallback));
     }
+}
+
+static void send_sse_error_and_done(int fd, const char *type, const char *code, const char *msg)
+{
+    char *json = nullptr;
+    size_t sz = 0u;
+    std::string payload;
+    if (ergo_openai_build_error_json(type, code, msg, &json, &sz) && json) {
+        payload.reserve(sz + 32u);
+        payload.append("data: ");
+        payload.append(json, sz);
+        payload.append("\n\ndata: [DONE]\n\n");
+        free(json);
+    } else {
+        payload = "data: {\"error\":{\"message\":\"internal error\"}}\n\ndata: [DONE]\n\n";
+    }
+    (void)send_all(fd, payload.data(), payload.size());
 }
 
 static bool send_sse_headers(int fd)
@@ -673,11 +694,17 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
     double dec_io_ms = 0.0;
     uint32_t dfly_steps = 0u;
     uint32_t dfly_emitted_tot = 0u;
+    bool decode_failed = false;
+    const char *fail_code = "decode_failed";
 
     auto push_emitted = [&](uint32_t tok_id) -> bool {
         gen_tokens++;
         hy41_stream_delta d;
-        if (!hy41_stream_parser_push(&sp, tok_id, &d, err, sizeof err)) return false;
+        if (!hy41_stream_parser_push(&sp, tok_id, &d, err, sizeof err)) {
+            decode_failed = true;
+            fail_code = "parser_failed";
+            return false;
+        }
         emit_sse_delta(d);
         return (!sp.stopped && gen_tokens < max_gen && client_ok && !g_stop);
     };
@@ -694,12 +721,20 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
         dp.rng_state   = greedy ? nullptr : &rng_state;
 
         while (keep_going) {
+            /* Cap drafts to the remaining output budget so KV never commits tokens past max_gen. */
+            const uint32_t rem = (max_gen > gen_tokens) ? (max_gen - gen_tokens) : 0u;
+            dp.max_draft = (rem < st.dfly_k) ? rem : st.dfly_k;
+
             const uint32_t bonus_fed = next_id;
             hy41_spec_step_result sr;
-            if (!hy41_worker_spec_decode_step(st.worker, bonus_fed, &dp, &sr, err, sizeof err)) {
+            if (!hy41_worker_spec_decode_step(st.worker, bonus_fed, &dp, &sr, err, sizeof err) ||
+                sr.emitted_count == 0u) {
+                if (!err[0]) snprintf(err, sizeof err, "speculative decode returned no tokens");
                 hy41_worker_reset(st.worker);
                 slot.tokens.clear();
                 slot.has_images = false;
+                decode_failed = true;
+                fail_code = "decode_failed";
                 break;
             }
             /* Record the exact 1 + accepted_count tokens committed into KV cache! */
@@ -727,6 +762,8 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
                 hy41_worker_reset(st.worker);
                 slot.tokens.clear();
                 slot.has_images = false;
+                decode_failed = true;
+                fail_code = "decode_failed";
                 break;
             }
             slot.tokens.push_back(fed_id);
@@ -741,9 +778,45 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
     hy41_worker_get_info(st.worker, &wi);
     if (slot.tokens.size() > wi.seq_pos) slot.tokens.resize(wi.seq_pos);
 
-    hy41_stream_delta dfin;
-    (void)hy41_stream_parser_finish(&sp, &dfin, err, sizeof err);
-    emit_sse_delta(dfin);
+    if (!decode_failed) {
+        hy41_stream_delta dfin;
+        if (!hy41_stream_parser_finish(&sp, &dfin, err, sizeof err)) {
+            decode_failed = true;
+            fail_code = "parser_finish_failed";
+        } else {
+            emit_sse_delta(dfin);
+        }
+    }
+
+    if (decode_failed) {
+        if (strcmp(fail_code, "decode_failed") != 0) {
+            hy41_worker_reset(st.worker);
+            slot.tokens.clear();
+            slot.has_images = false;
+        }
+        const char *emsg = err[0] ? err : "decode failed";
+        if (req.stream) {
+            if (client_ok) send_sse_error_and_done(cfd, "server_error", fail_code, emsg);
+        } else {
+            send_http_error(cfd, 500, "Internal Server Error", "server_error", fail_code, emsg);
+        }
+        const double t_end = now_sec();
+        const double pf_s  = t_pf_end - t_pf0;
+        const double dec_s = t_end - t_pf_end;
+        (void)t0;
+        fprintf(stderr,
+                "[REQ %s] slot=%u stream=%d temp=%.2f effort=%s imgs=%zu(%.0fms) prompt=%zu(cached=%u,new=%u %.2fs %.1f t/s) "
+                "gen=%u (%.2fs) ERROR=%s: %s\n",
+                comp_id, slot_idx, req.stream ? 1 : 0, req.temperature, effort,
+                raw_images.size(), vis_ms,
+                prompt_tb.count, cached_prefix, new_prompt, pf_s,
+                pf_s > 1e-6 ? static_cast<double>(new_prompt) / pf_s : 0.0,
+                gen_tokens, dec_s, fail_code, emsg);
+        hy41_stream_parser_free(&sp);
+        ergo_token_buffer_free(&prompt_tb);
+        ergo_openai_request_free(&req);
+        return;
+    }
 
     if (req.stream && client_ok) {
         char *frame = nullptr; size_t fsz = 0u;
@@ -806,6 +879,7 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
     ergo_openai_request_free(&req);
 }
 
+#ifndef HY41_SERVER_TESTING
 static void print_usage(const char *prog)
 {
     fprintf(stderr,
@@ -829,9 +903,11 @@ static void print_usage(const char *prog)
             "  --vision-on-demand   Load vision.hy41 per image request (0 B idle GPU RAM)\n",
             prog);
 }
+#endif
 
 } /* namespace */
 
+#ifndef HY41_SERVER_TESTING
 int main(int argc, char **argv)
 {
     hy41_worker_config cfg;
@@ -1033,3 +1109,4 @@ int main(int argc, char **argv)
     hy41_tokenizer_destroy(tok);
     return 0;
 }
+#endif

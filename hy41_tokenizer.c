@@ -1889,7 +1889,7 @@ bool hy41_stream_parser_push(hy41_stream_parser *p,
     if (p->stopped) return true;
 
     /* End-of-turn / EOS tokens terminate generation cleanly. */
-    if (token_id == HY41_TOKEN_END || token_id == HY41_TOKEN_EOT) {
+    if (hy41_token_is_stop(token_id)) {
         p->stopped = true;
         p->stopped_on_eos = true;
         return hy41_stream_parser_finish(p, delta_opt, error, error_size);

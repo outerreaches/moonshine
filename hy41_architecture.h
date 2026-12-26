@@ -67,6 +67,8 @@ extern "C" {
 #define HY41_DSA_HEADS                  32u
 #define HY41_SWA_HEADS                  64u
 #define HY41_SWA_WINDOW                512u
+#define HY41_DEFAULT_PREFILL_CHUNK     512u
+#define HY41_SWA_RING_MIN_MARGIN        16u
 #define HY41_Q_LORA_RANK              1024u
 #define HY41_KV_LORA_RANK              512u
 #define HY41_QK_NOPE_HEAD_DIM          192u
@@ -281,6 +283,10 @@ int32_t  hy41_layer_swa_slot(uint32_t layer);           /* 0..29 for SWA, -1 for
 int32_t  hy41_layer_engram_slot(uint32_t layer);        /* 0..3 for {1,11,21,31}, -1 else */
 int32_t  hy41_dfly_target_kv_layer(uint32_t dfly_layer);/* {25,29,33,37,41} for 0..4, -1 else */
 bool     hy41_token_is_engram_dead(uint32_t token_id);  /* pad / image_pad / video_pad / OOV */
+/* Minimum safe SWA ring buffer capacity (rows per SWA layer per slot) so writing a chunk of
+ * `max_chunk_tokens` tokens (0 = HY41_DEFAULT_PREFILL_CHUNK) never overwrites rows still needed
+ * by the first query in that chunk: max(HY41_SWA_WINDOW + 16, (HY41_SWA_WINDOW - 1) + max(chunk, 8)). */
+uint32_t hy41_swa_ring_capacity(uint32_t max_chunk_tokens);
 
 /* Exact byte size of a tensor payload for a given hy41_dtype + shape. Returns 0 on error. */
 uint64_t    hy41_dtype_nbytes(uint32_t dtype, uint32_t ndim, const uint64_t shape[4]);
@@ -349,11 +355,13 @@ bool hy41_pack_validate_vision(const hy41_pack_file *pack,
                                char                 *error,
                                size_t                error_size);
 
-/* Compute exact memory footprint for deployment planning (128 GiB / 192 GiB boxes). */
+/* Compute exact memory footprint for deployment planning (128 GiB / 192 GiB boxes).
+ * `max_chunk_tokens == 0` uses HY41_DEFAULT_PREFILL_CHUNK (512). */
 bool hy41_estimate_memory_budget(hy41_variant        variant,
                                  bool                engram_q8_0,
                                  uint32_t            max_context,
                                  uint32_t            n_slots,
+                                 uint32_t            max_chunk_tokens,
                                  bool                with_dfly,
                                  bool                with_vision_resident,
                                  uint64_t            target_ram_bytes,
