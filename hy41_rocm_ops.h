@@ -49,6 +49,12 @@ bool hy41_rocm_swiglu_f32(float       *out_f32,
                           uint64_t     count,
                           void        *stream);
 
+/* In-place vector addition: dst[i] += src[i]. */
+bool hy41_rocm_add_inplace_f32(float       *dst_f32,
+                               const float *src_f32,
+                               uint64_t     count,
+                               void        *stream);
+
 /* Exact lower-ID tie-break greedy argmax over F32 logits[T, count]. */
 bool hy41_rocm_argmax_batch_f32(uint32_t    *out_ids,
                                 float       *out_vals,
@@ -238,6 +244,59 @@ bool hy41_rocm_indexpool_select_f32(int32_t        *out_topk_tokens,
                                     uint32_t        total_groups,
                                     uint32_t        topk_tokens,
                                     void           *stream);
+
+/* Fused MLA KV cache write:
+ *   kv_raw[T, 576] = [kv_cmpr_raw(512), k_pe_raw(64)]
+ *   1) RMSNorm(kv_cmpr_raw, kv_a_norm_bf16, rms_eps) -> [0..511]
+ *   2) Interleaved RoPE / MRoPE(k_pe_raw, rope_theta) -> [512..575]
+ *   3) Convert to FP16 and write into kv_cache_f16[slot] (slot = is_ring ? pos % kv_cap : pos). */
+bool hy41_rocm_mla_write_kv_f16(uint16_t       *kv_cache_f16,
+                                const float    *kv_raw_Tx576,
+                                const uint16_t *kv_a_norm_512_bf16,
+                                const int32_t  *pos_1d_dev,
+                                const int32_t  *pos_xyz_dev,
+                                int32_t         pos0,
+                                uint32_t        T,
+                                uint32_t        kv_cap,
+                                bool            is_ring,
+                                float           rms_eps,
+                                float           rope_theta,
+                                void           *stream);
+
+/* Absorbed Q projection:
+ *   q_TxHx256: [T, n_heads, 256] (first 192 = q_nope, last 64 = rotated q_pe)
+ *   kv_b_bf16: [n_heads, 448, 512] (first 192 rows per head = W_kc[192, 512])
+ *   out_q_absorbed: [T, n_heads, 576] = [q_nope @ W_kc, q_pe]. */
+bool hy41_rocm_mla_absorb_q_f32(float          *out_q_absorbed_TxHx576,
+                                const float    *q_TxHx256,
+                                const uint16_t *kv_b_bf16,
+                                uint32_t        T,
+                                uint32_t        n_heads,
+                                void           *stream);
+
+/* Unabsorbed V projection:
+ *   attn_latent: [T, n_heads, 512]
+ *   kv_b_bf16:   [n_heads, 448, 512] (rows 192..447 per head = W_vc[256, 512])
+ *   out_v:       [T, n_heads, 256] = attn_latent @ W_vc^T. */
+bool hy41_rocm_mla_unabsorb_v_f32(float          *out_v_TxHx256,
+                                  const float    *attn_latent_TxHx512,
+                                  const uint16_t *kv_b_bf16,
+                                  uint32_t        T,
+                                  uint32_t        n_heads,
+                                  void           *stream);
+
+/* Assemble completed 4-token IndexPool groups from carry_4x128 + normed_keys_Tx128:
+ *   pos0: starting logical token position of this contiguous batch of T tokens.
+ *   n_emit = ((pos0 + T) / 4) - (pos0 / 4).
+ *   Writes out_groups[n_emit, 4, 128] and out_first_pos[n_emit], and updates carry_4x128
+ *   with the 0..3 open tail tokens for the next step. */
+bool hy41_rocm_indexpool_assemble_groups_f32(float       *out_groups_Gx4x128,
+                                             int32_t     *out_first_pos_G,
+                                             float       *carry_4x128,
+                                             const float *normed_keys_Tx128,
+                                             uint32_t     pos0,
+                                             uint32_t     T,
+                                             void        *stream);
 
 /* Absorbed MLA attention with learnable attention sinks:
  *   q_absorbed: [T, n_heads, 576] F32 (first 512 = q_nope @ wk_b, last 64 = q_pe)

@@ -119,8 +119,14 @@ static int test_int4_g128_matmul(uint32_t T, double tol)
             for (uint32_t c = 0u; c < cols; ++c) {
                 const uint32_t word = h_wp[r * p_cols + (c / 8u)];
                 const int q = static_cast<int>((word >> (4u * (c & 7u))) & 0xFu) - 8;
-                const double sc = static_cast<double>(host_bf16_to_f32(h_ws[r * s_cols + (c / 128u)]));
-                acc += static_cast<double>(q) * sc * static_cast<double>(h_in[t * cols + c]);
+                const float sc = host_bf16_to_f32(h_ws[r * s_cols + (c / 128u)]);
+                float wf = static_cast<float>(q) * sc;
+                float xf = h_in[t * cols + c];
+                if (T >= 5u) {
+                    wf = host_bf16_to_f32(host_f32_to_bf16(wf));
+                    xf = host_bf16_to_f32(host_f32_to_bf16(xf));
+                }
+                acc += static_cast<double>(wf) * static_cast<double>(xf);
             }
             ref[t * rows + r] = acc;
         }
@@ -172,8 +178,14 @@ static int test_fp8_block128_matmul(uint32_t T, double tol)
         for (uint32_t r = 0u; r < rows; ++r) {
             double acc = 0.0;
             for (uint32_t c = 0u; c < cols; ++c) {
-                const double s = static_cast<double>(host_bf16_to_f32(h_s[(r / 128u) * sc + (c / 128u)]));
-                acc += host_fp8_e4m3_to_f64(h_w[r * cols + c]) * s * static_cast<double>(h_in[t * cols + c]);
+                const float s = host_bf16_to_f32(h_s[(r / 128u) * sc + (c / 128u)]);
+                float wf = static_cast<float>(host_fp8_e4m3_to_f64(h_w[r * cols + c])) * s;
+                float xf = h_in[t * cols + c];
+                if (T >= 5u) {
+                    wf = host_bf16_to_f32(host_f32_to_bf16(wf));
+                    xf = host_bf16_to_f32(host_f32_to_bf16(xf));
+                }
+                acc += static_cast<double>(wf) * static_cast<double>(xf);
             }
             ref[t * rows + r] = acc;
         }
@@ -666,7 +678,10 @@ static int test_bf16_mrope_pool_q8_argmax(void)
         for (uint32_t t = 0u; t < T; ++t) {
             for (uint32_t r = 0u; r < rows; ++r) {
                 double acc = host_bf16_to_f32(h_b[r]);
-                for (uint32_t c = 0u; c < cols; ++c) acc += host_bf16_to_f32(h_w[r * cols + c]) * h_in[t * cols + c];
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    const float xf = host_bf16_to_f32(host_f32_to_bf16(h_in[t * cols + c]));
+                    acc += static_cast<double>(host_bf16_to_f32(h_w[r * cols + c])) * static_cast<double>(xf);
+                }
                 ref[t * rows + r] = acc;
             }
         }
@@ -683,7 +698,7 @@ static int test_bf16_mrope_pool_q8_argmax(void)
         std::vector<float> got(T * rows);
         HIP_CHECK(hipMemcpy(got.data(), d_out, got.size() * 4u, hipMemcpyDeviceToHost));
         HIP_FREE(d_w); HIP_FREE(d_b); HIP_FREE(d_in); HIP_FREE(d_out);
-        CHECK(max_abs_diff(got, ref) < 3e-2, "bf16 wmma mismatch");
+        CHECK(max_abs_diff(got, ref) < 1e-4, "bf16 wmma mismatch");
     }
 
     /* 7b. Interleaved 3D MRoPE [12, 10, 10] */
@@ -807,6 +822,110 @@ static int test_bf16_mrope_pool_q8_argmax(void)
         HIP_FREE(d_lg); HIP_FREE(d_ids); HIP_FREE(d_vals);
         CHECK(ids[0] == 137u && vals[0] == 5.0f && ids[1] == 299u && vals[1] == 9.25f, "argmax tiebreak");
     }
+
+    /* 7e. Absorbed MLA (write_kv + absorb_q + attn_latent + unabsorb_v) vs explicit unabsorbed full-head MLA! */
+    {
+        const uint32_t T = 3u, nh = 2u, kv_cap = 8u;
+        const uint32_t head_rows = HY41_QK_NOPE_HEAD_DIM + HY41_V_HEAD_DIM; /* 448 */
+        std::vector<float> h_q(T * nh * HY41_QK_HEAD_DIM), h_kv_raw(T * HY41_KV_CACHE_DIM);
+        std::vector<uint16_t> h_kvb(nh * head_rows * HY41_KV_LORA_RANK), h_kvan(HY41_KV_LORA_RANK), h_sink(nh);
+        for (auto &v : h_q)      v = randf(-0.4f, 0.4f);
+        for (auto &v : h_kv_raw) v = randf(-0.4f, 0.4f);
+        for (auto &v : h_kvb)    v = host_f32_to_bf16(randf(-0.15f, 0.15f));
+        for (auto &v : h_kvan)   v = host_f32_to_bf16(randf(0.5f, 1.5f));
+        for (auto &v : h_sink)   v = host_f32_to_bf16(randf(-0.5f, 0.8f));
+        const int32_t h_pos[3] = { 0, 1, 2 };
+        const float kq_scale = 1.0f / sqrtf(256.0f);
+
+        /* Explicit UNABSORBED full-head reference: expand c_kv through W_kc and W_vc! */
+        std::vector<std::vector<double>> c_kv_f16(T, std::vector<double>(HY41_KV_LORA_RANK));
+        std::vector<std::vector<double>> k_pe_f16(T, std::vector<double>(HY41_QK_ROPE_HEAD_DIM));
+        for (uint32_t t = 0u; t < T; ++t) {
+            double ss = 0.0;
+            for (uint32_t d = 0u; d < HY41_KV_LORA_RANK; ++d) {
+                double v = h_kv_raw[t * HY41_KV_CACHE_DIM + d]; ss += v * v;
+            }
+            double inv = 1.0 / sqrt(ss / HY41_KV_LORA_RANK + 1e-5);
+            for (uint32_t d = 0u; d < HY41_KV_LORA_RANK; ++d) {
+                float f = static_cast<float>(h_kv_raw[t * HY41_KV_CACHE_DIM + d] * inv * host_bf16_to_f32(h_kvan[d]));
+                c_kv_f16[t][d] = host_f16_to_f32(host_f32_to_f16(f));
+            }
+            for (uint32_t k = 0u; k < 32u; ++k) {
+                double ang = h_pos[t] * pow(10000.0, -static_cast<double>(2u * k) / 64.0);
+                double c = cos(ang), s = sin(ang);
+                double x0 = h_kv_raw[t * HY41_KV_CACHE_DIM + 512u + 2u * k];
+                double x1 = h_kv_raw[t * HY41_KV_CACHE_DIM + 512u + 2u * k + 1u];
+                k_pe_f16[t][2u * k]      = host_f16_to_f32(host_f32_to_f16(static_cast<float>(x0 * c - x1 * s)));
+                k_pe_f16[t][2u * k + 1u] = host_f16_to_f32(host_f32_to_f16(static_cast<float>(x0 * s + x1 * c)));
+            }
+        }
+        std::vector<double> ref_v(T * nh * HY41_V_HEAD_DIM, 0.0);
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t h = 0u; h < nh; ++h) {
+                std::vector<double> logits(t + 1u);
+                double mx = host_bf16_to_f32(h_sink[h]);
+                for (uint32_t s = 0u; s <= t; ++s) {
+                    double dot = 0.0;
+                    for (uint32_t i = 0u; i < HY41_QK_NOPE_HEAD_DIM; ++i) {
+                        double kn = 0.0;
+                        for (uint32_t j = 0u; j < HY41_KV_LORA_RANK; ++j) {
+                            kn += host_bf16_to_f32(h_kvb[(h * head_rows + i) * HY41_KV_LORA_RANK + j]) * c_kv_f16[s][j];
+                        }
+                        dot += h_q[(t * nh + h) * HY41_QK_HEAD_DIM + i] * kn;
+                    }
+                    for (uint32_t r = 0u; r < HY41_QK_ROPE_HEAD_DIM; ++r) {
+                        dot += h_q[(t * nh + h) * HY41_QK_HEAD_DIM + HY41_QK_NOPE_HEAD_DIM + r] * k_pe_f16[s][r];
+                    }
+                    logits[s] = dot * kq_scale;
+                    if (logits[s] > mx) mx = logits[s];
+                }
+                double denom = exp(host_bf16_to_f32(h_sink[h]) - mx);
+                for (uint32_t s = 0u; s <= t; ++s) denom += exp(logits[s] - mx);
+                for (uint32_t s = 0u; s <= t; ++s) {
+                    double p = exp(logits[s] - mx) / denom;
+                    for (uint32_t d = 0u; d < HY41_V_HEAD_DIM; ++d) {
+                        double vd = 0.0;
+                        for (uint32_t j = 0u; j < HY41_KV_LORA_RANK; ++j) {
+                            vd += host_bf16_to_f32(h_kvb[(h * head_rows + HY41_QK_NOPE_HEAD_DIM + d) * HY41_KV_LORA_RANK + j]) * c_kv_f16[s][j];
+                        }
+                        ref_v[(t * nh + h) * HY41_V_HEAD_DIM + d] += p * vd;
+                    }
+                }
+            }
+        }
+
+        float *d_q = nullptr, *d_qabs = nullptr, *d_kvraw = nullptr, *d_lat = nullptr, *d_v = nullptr;
+        uint16_t *d_kvb = nullptr, *d_kvan = nullptr, *d_sink = nullptr, *d_kvc = nullptr;
+        int32_t *d_pos = nullptr;
+        HIP_CHECK(hipMalloc(&d_q, h_q.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_qabs, T * nh * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&d_kvraw, h_kv_raw.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_lat, T * nh * HY41_KV_LORA_RANK * 4u));
+        HIP_CHECK(hipMalloc(&d_v, T * nh * HY41_V_HEAD_DIM * 4u));
+        HIP_CHECK(hipMalloc(&d_kvb, h_kvb.size() * 2u));
+        HIP_CHECK(hipMalloc(&d_kvan, h_kvan.size() * 2u));
+        HIP_CHECK(hipMalloc(&d_sink, h_sink.size() * 2u));
+        HIP_CHECK(hipMalloc(&d_kvc, kv_cap * HY41_KV_CACHE_DIM * 2u));
+        HIP_CHECK(hipMalloc(&d_pos, sizeof h_pos));
+        HIP_CHECK(hipMemcpy(d_q, h_q.data(), h_q.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_kvraw, h_kv_raw.data(), h_kv_raw.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_kvb, h_kvb.data(), h_kvb.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_kvan, h_kvan.data(), h_kvan.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_sink, h_sink.data(), h_sink.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_pos, h_pos, sizeof h_pos, hipMemcpyHostToDevice));
+
+        CHECK(hy41_rocm_mla_write_kv_f16(d_kvc, d_kvraw, d_kvan, d_pos, nullptr, 0, T, kv_cap, true, 1e-5f, 10000.0f, nullptr), "write_kv");
+        CHECK(hy41_rocm_mla_absorb_q_f32(d_qabs, d_q, d_kvb, T, nh, nullptr), "absorb_q");
+        CHECK(hy41_rocm_mla_attn_latent_f32(d_lat, d_qabs, d_kvc, d_sink, d_pos, nullptr, T, nh, kv_cap, 0u, 512u, true, kq_scale, nullptr), "attn_lat");
+        CHECK(hy41_rocm_mla_unabsorb_v_f32(d_v, d_lat, d_kvb, T, nh, nullptr), "unabsorb_v");
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> got_v(T * nh * HY41_V_HEAD_DIM);
+        HIP_CHECK(hipMemcpy(got_v.data(), d_v, got_v.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_FREE(d_q); HIP_FREE(d_qabs); HIP_FREE(d_kvraw); HIP_FREE(d_lat); HIP_FREE(d_v);
+        HIP_FREE(d_kvb); HIP_FREE(d_kvan); HIP_FREE(d_sink); HIP_FREE(d_kvc); HIP_FREE(d_pos);
+        CHECK(max_abs_diff(got_v, ref_v) < 5e-4, "absorbed MLA vs unabsorbed full-head MLA mismatch");
+    }
     return 0;
 }
 
@@ -820,9 +939,9 @@ int main(void)
     printf("test_hy41_rocm_ops: running on %s (%s)\n", prop.name, prop.gcnArchName);
 
     if (test_int4_g128_matmul(2u,  1e-4) != 0) return 1;
-    if (test_int4_g128_matmul(17u, 6e-2) != 0) return 1; /* BF16 WMMA tolerance */
+    if (test_int4_g128_matmul(17u, 1e-4) != 0) return 1; /* exact BF16-input WMMA match! */
     if (test_fp8_block128_matmul(3u,  1e-4) != 0) return 1;
-    if (test_fp8_block128_matmul(19u, 6e-2) != 0) return 1; /* BF16 WMMA tolerance */
+    if (test_fp8_block128_matmul(19u, 1e-4) != 0) return 1; /* exact BF16-input WMMA match! */
     if (test_ihc_pipeline() != 0) return 1;
     if (test_engram_ops() != 0) return 1;
     if (test_indexpool_and_mla() != 0) return 1;
