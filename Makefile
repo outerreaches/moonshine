@@ -1591,10 +1591,11 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 		tests/test_glm53_fp8_dynamic tests/test_glm53_process_memory \
 		tests/test_glm53_static_layout tests/test_ds41_architecture \
 		tests/test_ds41_tokenizer tests/test_ds41_server \
+		tests/test_hy41_architecture tests/test_hy41_tokenizer \
 		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler tests/test_nc5f_server \
 		test-cache-analyzer \
 	test-prefill-screen-analyzer test-anchor-recovery-analyzer \
-	test-mzg2-bundle test-k31-checkpoint test-placement test-k31-bundle-roundtrip
+	test-mzg2-bundle test-k31-checkpoint test-placement test-k31-bundle-roundtrip test-hy41-pack
 	./tests/test_ergo_architecture
 	./tests/test_ergo_config
 	./tests/test_ergo_manifest
@@ -1628,6 +1629,8 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 	./tests/test_ds41_architecture
 	./tests/test_ds41_tokenizer
 	./tests/test_ds41_server
+	./tests/test_hy41_architecture
+	./tests/test_hy41_tokenizer
 	./tests/test_nc5f_kv_pool
 	./tests/test_nc5f_scheduler
 	./tests/test_nc5f_server
@@ -1851,6 +1854,7 @@ clean:
 		ds41_*.o tools/ds41_*.o tools/transcode_ds41_mzg2_layer.o \
 		tools/ds41_bench tools/ds41_server tools/transcode_ds41_mzg2_layer \
 		tests/test_ds41_architecture tests/test_ds41_tokenizer tests/test_ds41_server tests/test_ds41_rocm_ops \
+		hy41_*.o tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_rocm_ops \
 		$(K3_OBJS) $(GLM53_OBJS) tests/*.o $(ALL_TESTS)
 
 mimo26_tokenizer.o: mimo26_tokenizer.c mimo26_tokenizer.h k3_json.h
@@ -2116,3 +2120,31 @@ tests/test_ds41_rocm_ops: tests/test_ds41_rocm_ops.o ds41_rocm_ops.o ds41_dspark
 .PHONY: ds41-prep ds41
 ds41-prep: tools/transcode_ds41_mzg2_layer tests/test_ds41_architecture tests/test_ds41_tokenizer tests/test_ds41_server
 ds41: ds41-prep tools/ds41_bench tools/ds41_server tests/test_ds41_rocm_ops
+
+# ---- Tencent Hy4.1-flash (hy41) ----
+HY41_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -fPIC -Wall -Wextra -I.
+HY41_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I$(ROCM_HOME)/include
+
+hy41_architecture.o: hy41_architecture.c hy41_architecture.h
+	$(CC) $(HY41_CFLAGS) -c $< -o $@
+hy41_tokenizer.o: hy41_tokenizer.c hy41_tokenizer.h hy41_architecture.h ergo_tokenizer.h k3_json.h
+	$(CC) $(HY41_CFLAGS) -c $< -o $@
+hy41_rocm_ops.o: hy41_rocm_ops.cu hy41_rocm_ops.h hy41_architecture.h
+	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
+tests/test_hy41_rocm_ops.o: tests/test_hy41_rocm_ops.cu hy41_rocm_ops.h hy41_architecture.h
+	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
+
+tests/test_hy41_architecture: tests/test_hy41_architecture.c hy41_architecture.o hy41_architecture.h
+	$(CC) $(HY41_CFLAGS) -o $@ $(filter %.c %.o,$^) -lm
+
+tests/test_hy41_tokenizer: tests/test_hy41_tokenizer.c hy41_tokenizer.o hy41_architecture.o ergo_tokenizer.o k3_json.o
+	$(CC) $(HY41_CFLAGS) -o $@ $^ $(ICU_LDLIBS) -lm
+
+tests/test_hy41_rocm_ops: tests/test_hy41_rocm_ops.o hy41_rocm_ops.o hy41_architecture.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+.PHONY: test-hy41-pack hy41-prep hy41
+test-hy41-pack:
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tests/test_hy41_pack.py
+hy41-prep: tests/test_hy41_architecture tests/test_hy41_tokenizer test-hy41-pack
+hy41: hy41-prep tests/test_hy41_rocm_ops

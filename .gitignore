@@ -128,3 +128,13 @@ tests/test_ds41_*
 !tests/test_ds41_*.cpp
 !tests/test_ds41_*.cu
 !tests/test_ds41_*.py
+/tools/hy41_*
+!/tools/hy41_*.c
+!/tools/hy41_*.cu
+!/tools/hy41_*.h
+!/tools/hy41_*.py
+tests/test_hy41_*
+!tests/test_hy41_*.c
+!tests/test_hy41_*.cpp
+!tests/test_hy41_*.cu
+!tests/test_hy41_*.py

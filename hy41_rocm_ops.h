@@ -1,0 +1,310 @@
+#ifndef HY41_ROCM_OPS_H
+#define HY41_ROCM_OPS_H
+
+#include "hy41_architecture.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * ROCm/HIP kernels for Tencent Hy4.1-flash on gfx1151 (RDNA 3.5) and generic HIP GPUs:
+ *   - Compressed-tensors symmetric group-128 INT4 packed GEMV & WMMA prefill
+ *     (I32 [out, K/8] + BF16 [out, K/128], LSB-first unsigned nibbles minus 8)
+ *   - Block-128x128 FP8 E4M3FN + BF16 weight_scale GEMV & WMMA prefill
+ *   - BF16 GEMV & WMMA prefill + exact F32 router / RMSNorm / argmax
+ *   - 4-stream Identity Hyper-Connections (iHC: comb = I, magnitude = 2.0, eps = 1e-6)
+ *   - Engram lookup RMSNorm (FLT_EPSILON) + signed-sqrt gate + additive per-HC scales
+ *   - Interleaved GPT-J / MRoPE ([12, 10, 10]), gated IndexPool (ratio=4) & top-K
+ *   - Gated MLA with learnable attention sinks (32-head Sparse DSA & 64-head SWA-512)
+ *   - LatentMoE top-16 sigmoid+bias router (scale=3.998) + clamped SwiGLU (limit=10.0).
+ */
+
+/* ---- Basic Ops: RMSNorm, Elementwise Gate, Argmax ---- */
+
+bool hy41_rocm_rmsnorm_f32(float          *out_f32,
+                           const float    *x_f32,
+                           const uint16_t *weight_bf16_opt,
+                           uint32_t        rows,
+                           uint32_t        dim,
+                           float           eps,
+                           void           *stream);
+
+/* Elementwise gated attention output: out[i] = attn[i] * sigmoid(gate[i]). */
+bool hy41_rocm_sigmoid_mul_f32(float       *out_f32,
+                               const float *attn_f32,
+                               const float *gate_f32,
+                               uint64_t     count,
+                               void        *stream);
+
+/* Unclamped SwiGLU (for L0 dense FFN, shared experts, DFly2.1 dense FFN):
+ * out[i] = silu(gate[i]) * up[i]. */
+bool hy41_rocm_swiglu_f32(float       *out_f32,
+                          const float *gate_f32,
+                          const float *up_f32,
+                          uint64_t     count,
+                          void        *stream);
+
+/* Exact lower-ID tie-break greedy argmax over F32 logits[T, count]. */
+bool hy41_rocm_argmax_batch_f32(uint32_t    *out_ids,
+                                float       *out_vals,
+                                const float *logits_TxV,
+                                uint32_t     T,
+                                uint32_t     count,
+                                void        *stream);
+
+/* ---- Quantized & BF16 Linear Kernels ---- */
+
+/* BF16 [rows, cols] x F32 [T, cols] (+ optional BF16 bias[rows]) -> F32 [T, rows]. */
+bool hy41_rocm_bf16_matmul_f32(float          *out_TxR,
+                               const uint16_t *w_bf16,
+                               const uint16_t *bias_bf16_opt,
+                               const float    *in_TxC,
+                               uint32_t        T,
+                               uint32_t        rows,
+                               uint32_t        cols,
+                               bool            force_exact_f32,
+                               void           *stream);
+
+/* Block-128x128 FP8 E4M3FN [rows, cols] + BF16 weight_scale[ceil(rows/128), ceil(cols/128)]
+ * x F32 [T, cols] -> F32 [T, rows]. Exact F32 GEMV for T <= 4, BF16 WMMA for T >= 5. */
+bool hy41_rocm_fp8_block128_matmul_f32(float          *out_TxR,
+                                       const uint8_t  *w_fp8_e4m3,
+                                       const uint16_t *scale_bf16,
+                                       const float    *in_TxC,
+                                       uint32_t        T,
+                                       uint32_t        rows,
+                                       uint32_t        cols,
+                                       void           *stream);
+
+/* Compressed-tensors symmetric group-128 INT4:
+ *   w_packed: uint32_t [rows, cols / 8] (8 LSB-first nibbles, signed = nibble - 8)
+ *   w_scale:  uint16_t BF16 [rows, cols / 128]
+ *   in:       F32 [T, cols] -> out: F32 [T, rows].
+ * Requires cols % 128 == 0. Exact F32 GEMV for T <= 4, BF16 WMMA for T >= 5. */
+bool hy41_rocm_int4_g128_matmul_f32(float          *out_TxR,
+                                    const uint32_t *w_packed,
+                                    const uint16_t *w_scale_bf16,
+                                    const float    *in_TxC,
+                                    uint32_t        T,
+                                    uint32_t        rows,
+                                    uint32_t        cols,
+                                    void           *stream);
+
+/* ---- 4-Stream Identity Hyper-Connections (iHC: comb = I) ---- */
+
+/* Broadcast token embeddings [T, H] (from BF16 table) across 4 streams -> inpL[T, 4, H] F32. */
+bool hy41_rocm_ihc_init_embed_f32(float          *inpL_Tx4xH,
+                                  const uint16_t *embed_table_bf16,
+                                  const uint32_t *token_ids_dev,
+                                  uint32_t        T,
+                                  uint32_t        hidden_size,
+                                  void           *stream);
+
+/* Compute iHC pre-reduce + post gates:
+ *   flat_norm = rms_norm(inpL[t, 0..4H-1], rms_eps)
+ *   mixes[8]  = hc_fn[8, 4H] @ flat_norm
+ *   pre[i]    = sigmoid(mixes[i] * scale[0] + base[i]) + hc_eps
+ *   post[i]   = hc_magnitude * sigmoid(mixes[4+i] * scale[1] + base[4+i]) + hc_eps
+ *   cur[t, d] = sum_i pre[i] * inpL[t, i, d]
+ * If `layer_norm_bf16_opt` != NULL, applies RMSNorm(cur, layer_norm, rms_eps) into `cur_TxH`. */
+bool hy41_rocm_ihc_pre_f32(float          *cur_TxH,
+                           float          *post_Tx4,
+                           const float    *inpL_Tx4xH,
+                           const uint16_t *hc_fn_8x4H_bf16,
+                           const uint16_t *hc_scale_2_bf16,
+                           const uint16_t *hc_base_8_bf16,
+                           const uint16_t *layer_norm_bf16_opt,
+                           uint32_t        T,
+                           uint32_t        hidden_size,
+                           float           rms_eps,
+                           float           hc_magnitude,
+                           float           hc_eps,
+                           void           *stream);
+
+/* Apply iHC post update (comb = I, safe for dst_Tx4xH == res_Tx4xH):
+ *   dst[t, i, d] = res[t, i, d] + post[t, i] * block_out[t, d]. */
+bool hy41_rocm_ihc_post_f32(float       *dst_Tx4xH,
+                            const float *res_Tx4xH,
+                            const float *block_out_TxH,
+                            const float *post_Tx4,
+                            uint32_t     T,
+                            uint32_t     hidden_size,
+                            void        *stream);
+
+/* Final iHC head reduction + optional final RMSNorm:
+ *   mixes[4] = hc_head_fn[4, 4H] @ rms_norm(inpL[t], rms_eps)
+ *   pre[i]   = sigmoid(mixes[i] * hc_head_scale[0] + hc_head_base[i]) + hc_eps
+ *   out[t]   = (final_norm_bf16_opt ? RMSNorm : id)(sum_i pre[i] * inpL[t, i]). */
+bool hy41_rocm_ihc_head_f32(float          *out_TxH,
+                            const float    *inpL_Tx4xH,
+                            const uint16_t *hc_head_fn_4x4H_bf16,
+                            const uint16_t *hc_head_scale_1_bf16,
+                            const uint16_t *hc_head_base_4_bf16,
+                            const uint16_t *final_norm_bf16_opt,
+                            uint32_t        T,
+                            uint32_t        hidden_size,
+                            float           rms_eps,
+                            float           hc_eps,
+                            void           *stream);
+
+/* ---- Engram Conditional Memory ---- */
+
+/* Per-head RMSNorm (eps = FLT_EPSILON = 1.1920929e-7f) + lookup_gamma + valid mask:
+ *   raw_rows: [T, 16, 96] BF16 (if is_q8_0=false) or [T, 16, 102 B] Q8_0 (if is_q8_0=true)
+ *   valid:    [T, 16] uint8_t (1 = valid hash, 0 = dead/invalid)
+ *   out:      [T, 1536] F32. */
+bool hy41_rocm_engram_lookup_norm_f32(float          *out_Tx1536,
+                                      const void     *raw_rows,
+                                      const uint8_t  *valid_Tx16,
+                                      const uint16_t *lookup_gamma_16x96_bf16,
+                                      uint32_t        T,
+                                      bool            is_q8_0,
+                                      float           rms_eps,
+                                      void           *stream);
+
+/* Fused Engram signed-sqrt gating + additive per-HC scale residual update (in-place):
+ *   inpL[T, 4, H] += token_valid[t] * rms(value[t], val_eps) * pre_gamma
+ *                    * (sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)) + per_hc_scales[hc]). */
+bool hy41_rocm_engram_combine_inplace_f32(float          *inpL_Tx4xH,
+                                          const float    *kv_Tx5xH,
+                                          const uint8_t  *token_valid_T,
+                                          const uint16_t *norm_key_4xH_bf16,
+                                          const uint16_t *norm_query_4xH_bf16,
+                                          const uint16_t *unified_pre_gamma_H_bf16,
+                                          const uint16_t *unified_per_hc_scales_4xH_bf16,
+                                          uint32_t        T,
+                                          uint32_t        hidden_size,
+                                          float           kq_rms_eps,
+                                          float           val_rms_eps,
+                                          void           *stream);
+
+/* ---- Interleaved RoPE / MRoPE, IndexPool, and Gated MLA ---- */
+
+/* In-place interleaved GPT-J / MRoPE on trailing `rot_dim` dims (offset = head_dim - rot_dim)
+ * of x[T, n_heads, head_dim] F32.
+ *   - If `pos_xyz_dev` != NULL: [T, 3] int32 MRoPE positions with sections [12, 10, 10] interleaved.
+ *   - Else if `pos_1d_dev` != NULL: [T] int32 1D positions.
+ *   - Else: contiguous pos0 + t. */
+bool hy41_rocm_rope_interleaved_inplace_f32(float         *x_TxHxD,
+                                            const int32_t *pos_1d_dev,
+                                            const int32_t *pos_xyz_dev,
+                                            int32_t        pos0,
+                                            uint32_t       T,
+                                            uint32_t       n_heads,
+                                            uint32_t       head_dim,
+                                            uint32_t       rot_dim,
+                                            float          rope_theta,
+                                            void          *stream);
+
+/* Gated 4-token IndexPool key pooling:
+ *   normed_keys: [n_groups, 4, 128] F32 (output of token_key_projection -> token_key_norm)
+ *   key_val_w, key_gate_w: [128, 128] BF16
+ *   intra_group_ape: [4, 128] BF16
+ *   key_norm: [128] BF16
+ *   first_pos_dev: [n_groups] int32 (first token position of each group)
+ *   out_pooled_f16: [n_groups, 128] FP16 (normed + interleaved RoPE on trailing 64 dims). */
+bool hy41_rocm_indexpool_pool_groups_f32(uint16_t       *out_pooled_f16,
+                                         const float    *normed_keys_Gx4x128,
+                                         const uint16_t *key_val_w_bf16,
+                                         const uint16_t *key_gate_w_bf16,
+                                         const uint16_t *intra_group_ape_4x128_bf16,
+                                         const uint16_t *key_norm_128_bf16,
+                                         const int32_t  *first_pos_dev,
+                                         uint32_t        n_groups,
+                                         float           rms_eps,
+                                         float           rope_theta,
+                                         void           *stream);
+
+/* IndexPool ReLU lightning score + top-K group selection + expansion to token indices:
+ *   iq: [T, 16, 128] F32 (already rotated on trailing 64 dims)
+ *   head_weights: [T, 16] F32 (unscaled output of head_weight_projection; scaled internally
+ *                             by 1/sqrt(128*16) = 1/sqrt(2048))
+ *   pooled_k_f16: [total_groups, 128] FP16
+ *   query_pos_dev: [T] int32 logical token positions
+ *   out_topk_tokens: [T, topk_tokens] int32 (-1 padded; includes query's own group!).
+ *   scratch_scores: [T, total_groups] F32 (caller-provided workspace, may be NULL if total_groups == 0). */
+bool hy41_rocm_indexpool_select_f32(int32_t        *out_topk_tokens,
+                                    float          *scratch_scores,
+                                    const float    *iq_Tx16x128,
+                                    const float    *head_weights_Tx16,
+                                    const uint16_t *pooled_k_f16,
+                                    const int32_t  *query_pos_dev,
+                                    uint32_t        T,
+                                    uint32_t        total_groups,
+                                    uint32_t        topk_tokens,
+                                    void           *stream);
+
+/* Absorbed MLA attention with learnable attention sinks:
+ *   q_absorbed: [T, n_heads, 576] F32 (first 512 = q_nope @ wk_b, last 64 = q_pe)
+ *   kv_cache_f16: [kv_cap, 576] FP16 (first 512 = kv_cmpr, last 64 = k_pe)
+ *   sinks_bf16: [n_heads] BF16 (learnable_sink_param)
+ *   query_pos_dev: [T] int32
+ *   topk_tokens_opt: [T, topk_len] int32 for Sparse DSA, or NULL for SWA-512 ring buffer!
+ *   swa_window: 0 for Sparse DSA, 512 for SWA-512 (indexed modulo kv_cap when ring=true).
+ *   out_latent: [T, n_heads, 512] F32 (weighted sum of kv_cmpr, ready for wv_b projection!). */
+bool hy41_rocm_mla_attn_latent_f32(float          *out_latent_TxHx512,
+                                   const float    *q_absorbed_TxHx576,
+                                   const uint16_t *kv_cache_f16,
+                                   const uint16_t *sinks_bf16,
+                                   const int32_t  *query_pos_dev,
+                                   const int32_t  *topk_tokens_opt,
+                                   uint32_t        T,
+                                   uint32_t        n_heads,
+                                   uint32_t        kv_cap,
+                                   uint32_t        topk_len,
+                                   uint32_t        swa_window,
+                                   bool            swa_is_ring,
+                                   float           kq_scale,
+                                   void           *stream);
+
+/* ---- LatentMoE Top-16 Sigmoid Router & Stacked INT4 Experts ---- */
+
+/* Exact Hy4.1 top-16 sigmoid + e_score_correction_bias router:
+ *   logits: [T, 512] F32, bias: [512] F32
+ *   out_ids: [T, 16] int32, out_weights: [T, 16] F32 (normalized * routed_scaling_factor). */
+bool hy41_rocm_moe_topk_router_f32(int32_t     *out_ids_TxK,
+                                   float       *out_weights_TxK,
+                                   const float *logits_TxE,
+                                   const float *bias_E_f32,
+                                   uint32_t     T,
+                                   uint32_t     n_experts,
+                                   uint32_t     top_k,
+                                   float        routed_scaling_factor,
+                                   void        *stream);
+
+/* Stacked symmetric group-128 INT4 routed expert forward (gate_up + clamped SwiGLU + down + weighted sum):
+ *   gate_up_packed: [512, 3072, 192] uint32 (first 1536 rows = gate, second 1536 = up)
+ *   gate_up_scale:  [512, 3072, 12]  BF16
+ *   down_packed:    [512, 1536, 192] uint32
+ *   down_scale:     [512, 1536, 12]  BF16
+ *   routed_in:      [T, 1536] F32
+ *   topk_ids:       [T, top_k] int32
+ *   topk_weights:   [T, top_k] F32
+ *   scratch_inter:  [T, top_k, 1536] F32
+ *   out_latent:     [T, 1536] F32. */
+bool hy41_rocm_int4_latent_moe_f32(float          *out_latent_Tx1536,
+                                   float          *scratch_inter_TxKx1536,
+                                   const uint32_t *gate_up_packed,
+                                   const uint16_t *gate_up_scale_bf16,
+                                   const uint32_t *down_packed,
+                                   const uint16_t *down_scale_bf16,
+                                   const float    *routed_in_Tx1536,
+                                   const int32_t  *topk_ids_TxK,
+                                   const float    *topk_weights_TxK,
+                                   uint32_t        T,
+                                   uint32_t        top_k,
+                                   uint32_t        latent_dim,
+                                   uint32_t        inter_dim,
+                                   float           swiglu_limit,
+                                   void           *stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
