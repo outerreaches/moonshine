@@ -1,0 +1,55 @@
+# Moonshine Tencent Hy4.1-flash-INT4 — Example systemd User Unit
+#
+# Install as ~/.config/systemd/user/moonshine-hy41-server.service (or /etc/systemd/system/),
+# adjust paths, model ID, and port, then run:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now moonshine-hy41-server.service
+#
+# Target profile: single-node 192 GiB unified-memory APU (gfx1151, NVMe SSD, VmSwap=0 KiB)
+#   - Weights:  static.hy41 (9.17 GiB) + experts.hy41 (71.35 GiB) + dfly.hy41 (1.19 GiB)
+#               + vision.hy41 (0.87 GiB resident, or add --vision-on-demand for 0 B idle)
+#   - Engram:   engram.hy41 (118.02 GiB BF16 or 62.70 GiB Q8_0) streamed via O_DIRECT + io_uring
+#   - Context:  131072 tokens x 4 multi-slot LRU prefix-reusing GPU KV slots (~7.3 GiB total KV)
+#   - Decode:   DFly2.1 built-in speculative drafter (k=7, conf=0.50, 100% lossless greedy & sampled)
+#   - Vision:   Native 27-layer SigLIP2 ViT + 3D MRoPE [12, 10, 10] via OpenAI image_url base64
+
+[Unit]
+Description=Moonshine Tencent Hy4.1-flash-INT4 OpenAI Server (DFly2.1 + SigLIP2 + 4-Slot KV)
+Wants=network-online.target
+After=network-online.target local-fs.target
+StartLimitIntervalSec=3600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=ROCM_PATH=/opt/rocm
+Environment=LD_LIBRARY_PATH=/opt/rocm/lib
+Environment=HSA_ENABLE_SDMA=0
+ExecStart=%h/Workspace/moonshine-hy41/tools/hy41_server \
+    --bundle /srv/modelstore/hy41-flash-int4-moonshine \
+    --max-ctx 131072 \
+    --kv-slots 4 \
+    --chunk 512 \
+    --dfly-k 7 \
+    --dfly-conf 0.50 \
+    --max-tokens 8192 \
+    --model-id hy4.1-flash-int4 \
+    --host 0.0.0.0 \
+    --port 8141
+
+# Guardrails: zero swap, unlimited memlock for pinned HIP/io_uring buffers, clean SIGINT shutdown
+MemorySwapMax=0
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+OOMScoreAdjust=1000
+KillSignal=SIGINT
+TimeoutStartSec=180
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

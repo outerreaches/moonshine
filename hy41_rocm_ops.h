@@ -76,6 +76,19 @@ bool hy41_rocm_bf16_matmul_f32(float          *out_TxR,
                                bool            force_exact_f32,
                                void           *stream);
 
+/* Fused unclamped BF16 gate+up+SwiGLU:
+ *   out[T, rows] = silu(in @ w_gate^T) * (in @ w_up^T).
+ * On decode (T <= 4) reads `in` ONCE per warp; on prefill uses WMMA + scratch_up_opt. */
+bool hy41_rocm_bf16_swiglu_matmul_f32(float          *out_TxR,
+                                      float          *scratch_up_TxR,
+                                      const uint16_t *w_gate_bf16,
+                                      const uint16_t *w_up_bf16,
+                                      const float    *in_TxC,
+                                      uint32_t        T,
+                                      uint32_t        rows,
+                                      uint32_t        cols,
+                                      void           *stream);
+
 /* Block-128x128 FP8 E4M3FN [rows, cols] + BF16 weight_scale[ceil(rows/128), ceil(cols/128)]
  * x F32 [T, cols] -> F32 [T, rows]. Exact F32 GEMV for T <= 4, BF16 WMMA for T >= 5. */
 bool hy41_rocm_fp8_block128_matmul_f32(float          *out_TxR,
@@ -226,6 +239,20 @@ bool hy41_rocm_indexpool_pool_groups_f32(uint16_t      *out_pooled_f16,
                                          float          rope_theta,
                                          void          *stream);
 
+/* Same as hy41_rocm_indexpool_pool_groups_f32 with optional [n_groups, 3] MRoPE positions. */
+bool hy41_rocm_indexpool_pool_groups_mrope_f32(uint16_t      *out_pooled_f16,
+                                               const float   *normed_keys_Gx4x128,
+                                               const float   *key_val_w_f32,
+                                               const float   *key_gate_w_f32,
+                                               const float   *intra_group_ape_4x128_f32,
+                                               const float   *key_norm_128_f32,
+                                               const int32_t *first_pos_dev,
+                                               const int32_t *first_pos_xyz_dev_opt,
+                                               uint32_t       n_groups,
+                                               float          rms_eps,
+                                               float          rope_theta,
+                                               void          *stream);
+
 /* IndexPool ReLU lightning score + top-K group selection + expansion to token indices:
  *   iq: [T, 16, 128] F32 (already rotated on trailing 64 dims)
  *   head_weights: [T, 16] F32 (unscaled output of head_weight_projection; scaled internally
@@ -336,6 +363,12 @@ bool hy41_rocm_moe_topk_router_f32(int32_t     *out_ids_TxK,
                                    float        routed_scaling_factor,
                                    void        *stream);
 
+/* Scratch bytes required by hy41_rocm_int4_latent_moe_grouped_f32 for up to max_T tokens. */
+size_t hy41_rocm_int4_moe_grouped_scratch_bytes(uint32_t max_T,
+                                                uint32_t top_k,
+                                                uint32_t latent_dim,
+                                                uint32_t inter_dim);
+
 /* Stacked symmetric group-128 INT4 routed expert forward (gate_up + clamped SwiGLU + down + weighted sum):
  *   gate_up_packed: [512, 3072, 192] uint32 (first 1536 rows = gate, second 1536 = up)
  *   gate_up_scale:  [512, 3072, 12]  BF16
@@ -344,8 +377,29 @@ bool hy41_rocm_moe_topk_router_f32(int32_t     *out_ids_TxK,
  *   routed_in:      [T, 1536] F32
  *   topk_ids:       [T, top_k] int32
  *   topk_weights:   [T, top_k] F32
- *   scratch_inter:  [T, top_k, 1536] F32
+ *   scratch_inter:  [T, top_k, 1536] F32 (used for T == 1 decode or non-WMMA fallback)
+ *   grouped_scratch_opt: optional GPU buffer of size >= hy41_rocm_int4_moe_grouped_scratch_bytes(...)
+ *                        enabling GPU-sorted grouped INT4 WMMA for T >= 2!
  *   out_latent:     [T, 1536] F32. */
+bool hy41_rocm_int4_latent_moe_ex_f32(float          *out_latent_Tx1536,
+                                      float          *scratch_inter_TxKx1536,
+                                      void           *grouped_scratch_opt,
+                                      size_t          grouped_scratch_bytes,
+                                      const uint32_t *gate_up_packed,
+                                      const uint16_t *gate_up_scale_bf16,
+                                      const uint32_t *down_packed,
+                                      const uint16_t *down_scale_bf16,
+                                      const float    *routed_in_Tx1536,
+                                      const int32_t  *topk_ids_TxK,
+                                      const float    *topk_weights_TxK,
+                                      uint32_t        T,
+                                      uint32_t        n_experts,
+                                      uint32_t        top_k,
+                                      uint32_t        latent_dim,
+                                      uint32_t        inter_dim,
+                                      float           swiglu_limit,
+                                      void           *stream);
+
 bool hy41_rocm_int4_latent_moe_f32(float          *out_latent_Tx1536,
                                    float          *scratch_inter_TxKx1536,
                                    const uint32_t *gate_up_packed,
@@ -361,6 +415,71 @@ bool hy41_rocm_int4_latent_moe_f32(float          *out_latent_Tx1536,
                                    uint32_t        inter_dim,
                                    float           swiglu_limit,
                                    void           *stream);
+
+/* ---- DFly2.1 Speculative Drafter & Multimodal / Rewind Helpers ---- */
+
+/* Plain BF16 embedding lookup: out[T, H] = embed_table[token_ids[t]]. */
+bool hy41_rocm_embed_lookup_f32(float          *out_TxH,
+                                const uint16_t *embed_table_bf16,
+                                const uint32_t *token_ids_dev,
+                                uint32_t        T,
+                                uint32_t        hidden_size,
+                                void           *stream);
+
+/* Broadcast pre-computed F32 embeddings [T, H] across 4 iHC streams -> inpL[T, 4, H]. */
+bool hy41_rocm_ihc_init_from_embeds_f32(float       *inpL_Tx4xH,
+                                        const float *embeds_TxH,
+                                        uint32_t     T,
+                                        uint32_t     hidden_size,
+                                        void        *stream);
+
+/* Save normed IndexPool token keys into a 16-slot ring (indexed by (pos0+t) & 15) for exact rewind. */
+bool hy41_rocm_indexpool_save_tk_ring_f32(float       *tk_ring_16x128,
+                                          const float *normed_keys_Tx128,
+                                          uint32_t     pos0,
+                                          uint32_t     T,
+                                          void        *stream);
+
+/* Restore IndexPool 4-slot carry buffer from 16-slot ring after speculative rewind to new_seq_pos. */
+bool hy41_rocm_indexpool_restore_carry_f32(float       *carry_4x128,
+                                           const float *tk_ring_16x128,
+                                           uint32_t     new_seq_pos,
+                                           void        *stream);
+
+/* DFly2.1 fuse012 residual injection:
+ *   hidden[0] += gate * fused; hidden[1] += gate1 * fused; hidden[2] += gate2 * fused. */
+bool hy41_rocm_dfly_fuse012_apply_f32(float          *hidden_WxH,
+                                      const float    *fused_H,
+                                      const uint16_t *gate_bf16,
+                                      const uint16_t *gate1_bf16,
+                                      const uint16_t *gate2_bf16,
+                                      uint32_t        width,
+                                      uint32_t        hidden_size,
+                                      void           *stream);
+
+/* Build DFly2.1 causal draft top-k rows [5, width, out_stride] from captured target top-k [5, target_topk]:
+ *   row(l, j) = [valid entries of target_topk[l], anchor, anchor+1, ..., anchor+j, -1, ...]. */
+bool hy41_rocm_dfly_build_draft_topk_i32(int32_t       *out_5xWxS,
+                                         const int32_t *target_topk_5xK,
+                                         int32_t        anchor,
+                                         uint32_t       width,
+                                         uint32_t       target_topk,
+                                         uint32_t       out_stride,
+                                         void          *stream);
+
+/* DFly2.1 logit_correction slot_scale + confidence_head:
+ *   low[0..rank-1] *= bf16_to_f32(slot_scale[slot_idx]);
+ *   *out_conf_dev = sigmoid(dot(conf_w, [hidden_H, low_rank]) + conf_b). */
+bool hy41_rocm_dfly_lc_scale_and_conf_f32(float          *low_rank,
+                                          float          *out_conf_dev_opt,
+                                          const float    *hidden_H,
+                                          const uint16_t *slot_scale_bf16,
+                                          uint32_t        slot_idx,
+                                          const uint16_t *conf_w_bf16_opt,
+                                          const uint16_t *conf_b_bf16_opt,
+                                          uint32_t        hidden_size,
+                                          uint32_t        rank,
+                                          void           *stream);
 
 #ifdef __cplusplus
 }

@@ -6,6 +6,7 @@
 #include "hy41_rocm_ops.h"
 #include "k3_io_uring.h"
 #include "k3_json.h"
+#include "nc5f_spec_sample.h"
 
 #include <hip/hip_runtime.h>
 
@@ -24,14 +25,17 @@
 
 namespace {
 
-constexpr uint32_t kDefaultMaxContext  = 32768u;
-constexpr uint32_t kDefaultChunkSize   = 64u;
-constexpr uint32_t kMaxChunkSize       = 512u;
-constexpr uint32_t kEngramIoBatchSlots = 64u;
-constexpr size_t   kEngramIoSlotBytes  = 8192u; /* 2 x 4096 B handles any page-straddling row */
-constexpr uint32_t kSwaRingMargin      = 16u;
-constexpr uint32_t kSyntheticVocab     = 1024u;
-constexpr uint32_t kSyntheticEngRows   = 256u;
+constexpr uint32_t kDefaultMaxContext    = 32768u;
+constexpr uint32_t kDefaultChunkSize     = 512u;
+constexpr uint32_t kMaxChunkSize         = 1024u;
+constexpr uint32_t kMaxKvSlots           = 8u;
+constexpr uint32_t kEngramIoMaxSlots     = 512u;
+constexpr size_t   kEngramIoSlotBytes    = 8192u; /* 2 x 4096 B handles any page-straddling row */
+constexpr uint32_t kSwaRingMargin        = 16u;
+constexpr uint32_t kSyntheticVocab       = 1024u;
+constexpr uint32_t kSyntheticEngRows     = 256u;
+constexpr uint32_t kDflyDraftTopkStride  = HY41_INDEX_TOP_K + HY41_DFLY_BLOCK_SIZE; /* 2056 */
+constexpr uint32_t kDefaultDflyMaxDraft  = 7u;
 
 static bool set_err(char *error, size_t size, const char *fmt, ...)
 {
@@ -78,6 +82,24 @@ static uint16_t host_f32_to_bf16(float v)
     memcpy(&bits, &v, 4u);
     const uint32_t rounding = ((bits >> 16u) & 1u) + 0x7FFFu;
     return static_cast<uint16_t>((bits + rounding) >> 16u);
+}
+
+static float host_bf16_to_f32(uint16_t b)
+{
+    const uint32_t bits = static_cast<uint32_t>(b) << 16u;
+    float f;
+    memcpy(&f, &bits, 4u);
+    return f;
+}
+
+static int32_t dfly_target_layer_to_plane(uint32_t layer)
+{
+    for (uint32_t dl = 0u; dl < HY41_DFLY_LAYER_COUNT; ++dl) {
+        if (static_cast<uint32_t>(hy41_dfly_target_kv_layer(dl)) == layer) {
+            return static_cast<int32_t>(dl);
+        }
+    }
+    return -1;
 }
 
 struct hy41_mat_ref {
@@ -148,6 +170,66 @@ struct hy41_layer_weights {
     const uint16_t *engram_norm_query;
     const uint16_t *engram_pre_gamma;
     const uint16_t *engram_per_hc_scales;
+};
+
+struct hy41_dfly_layer_weights {
+    const uint16_t *input_layernorm;
+    const uint16_t *post_attention_layernorm;
+    const uint16_t *q_a_proj;
+    const uint16_t *q_a_layernorm;
+    hy41_mat_ref    q_b_proj;
+    const uint16_t *kv_a_proj_with_mqa;
+    const uint16_t *kv_a_layernorm;
+    const uint16_t *kv_b_proj;
+    const float    *learnable_sink_f32;
+    hy41_mat_ref    linear_gate;
+    hy41_mat_ref    o_proj;
+    const uint16_t *post_proj_norm;
+    hy41_mat_ref    mlp_gate_proj;
+    hy41_mat_ref    mlp_up_proj;
+    hy41_mat_ref    mlp_down_proj;
+};
+
+struct hy41_dfly_weights {
+    hy41_dfly_layer_weights layers[HY41_DFLY_LAYER_COUNT];
+    const uint16_t *final_norm;
+    hy41_mat_ref    lm_head;
+    const uint16_t *mtp_eh_proj;
+    const uint16_t *mtp_enorm;
+    const uint16_t *mtp_hnorm;
+    const uint16_t *mtp_gate;
+    const uint16_t *mtp_gate1;
+    const uint16_t *mtp_gate2;
+    const uint16_t *conf_w;
+    const uint16_t *conf_b;
+    const uint16_t *lc_hidden_norm;
+    const uint16_t *lc_embed_norm;
+    const uint16_t *lc_slot_scale;
+    const uint32_t *lc_gate_packed;
+    const uint16_t *lc_gate_scale;
+    const uint32_t *lc_up_packed;
+    const uint16_t *lc_up_scale;
+    const uint32_t *lc_down_packed;
+    const uint16_t *lc_down_scale;
+    const uint32_t *lc_out_packed;
+    const uint16_t *lc_out_scale;
+};
+
+struct hy41_kv_slot_state {
+    uint16_t *dsa_kv_cache[HY41_DSA_LAYER_COUNT];        /* [max_context, 576] FP16 */
+    uint16_t *dsa_indexpool_cache[HY41_DSA_LAYER_COUNT]; /* [max_groups, 128] FP16 */
+    float    *dsa_indexpool_carry[HY41_DSA_LAYER_COUNT]; /* [4, 128] F32 */
+    float    *dsa_tk_ring[HY41_DSA_LAYER_COUNT];         /* [16, 128] F32 for exact rewind */
+    uint16_t *swa_kv_cache[HY41_SWA_LAYER_COUNT];        /* [swa_ring_cap, 576] FP16 */
+    float    *dfly_target_hidden;                        /* [3072] F32 (last committed token) */
+    int32_t  *dfly_target_topk;                          /* [5, 2048] int32 */
+
+    uint32_t  seq_pos;
+    int32_t   mrope_delta;
+    int32_t   mrope_ring[16][3];
+    uint32_t  engram_prev[2];
+    bool      dfly_state_valid;
+    uint32_t  dfly_state_seq_pos;
 };
 
 static bool linear_f32(float              *out,
@@ -264,21 +346,27 @@ struct hy41_worker {
     bool               engram_enabled;
     bool               engram_q8_0;
     bool               engram_direct_io;
+    bool               dfly_enabled;
     float              engram_kq_eps;
     uint32_t           vocab_size;
     uint32_t           max_context;
     uint32_t           chunk_size;
     uint32_t           swa_ring_cap;
 
-    /* Sequence state */
-    uint32_t           seq_pos;
-    uint32_t           engram_prev[2];
+    /* Multi-slot GPU KV pool */
+    uint32_t           kv_slots;
+    uint32_t           active_slot;
+    hy41_kv_slot_state slots[kMaxKvSlots];
+    uint64_t           kv_gpu_bytes;
 
     /* GPU weight arenas */
     uint8_t           *static_arena;
     uint64_t           static_arena_bytes;
     uint8_t           *experts_arena;
     uint64_t           experts_arena_bytes;
+    uint8_t           *dfly_arena;
+    uint64_t           dfly_arena_bytes;
+    float             *dfly_sinks_f32; /* [5, 32] F32 converted from BF16 */
 
     /* Global weights */
     const uint16_t    *embed_tokens;
@@ -289,6 +377,7 @@ struct hy41_worker {
     const uint16_t    *lm_head;
 
     hy41_layer_weights layers[HY41_LAYER_COUNT];
+    hy41_dfly_weights  dfly;
 
     /* SSD Engram state */
     hy41_engram_meta   engram_meta;
@@ -296,31 +385,29 @@ struct hy41_worker {
     bool               engram_pack_open;
     uint64_t           engram_table_off[HY41_ENGRAM_LAYER_COUNT];
     uint32_t           engram_row_bytes;
-    uint16_t          *synthetic_engram_table_host; /* only in synthetic mode */
+    uint16_t          *synthetic_engram_table_host;
     k3_io_uring       *engram_ring;
-    uint8_t           *engram_io_buf; /* kEngramIoBatchSlots * kEngramIoSlotBytes (4K aligned) */
+    uint16_t           engram_io_slots;
+    uint8_t           *engram_io_buf;
 
-    /* Mapped Engram staging buffers (CPU write -> GPU read) */
-    uint8_t           *engram_rows_host;
-    uint8_t           *engram_rows_dev;
-    uint8_t           *engram_valid_host;
-    uint8_t           *engram_valid_dev;
-    uint8_t           *engram_tok_valid_host;
-    uint8_t           *engram_tok_valid_dev;
+    /* 4 per-layer mapped Engram staging slices */
+    uint8_t           *engram_rows_host[HY41_ENGRAM_LAYER_COUNT];
+    uint8_t           *engram_rows_dev[HY41_ENGRAM_LAYER_COUNT];
+    uint8_t           *engram_valid_host[HY41_ENGRAM_LAYER_COUNT];
+    uint8_t           *engram_valid_dev[HY41_ENGRAM_LAYER_COUNT];
+    uint8_t           *engram_tok_valid_host[HY41_ENGRAM_LAYER_COUNT];
+    uint8_t           *engram_tok_valid_dev[HY41_ENGRAM_LAYER_COUNT];
     int64_t           *engram_hash_host; /* [chunk_size, 4, 16] */
-
-    /* KV & IndexPool Caches */
-    uint16_t          *dsa_kv_cache[HY41_DSA_LAYER_COUNT];       /* [max_context, 576] FP16 */
-    uint16_t          *dsa_indexpool_cache[HY41_DSA_LAYER_COUNT];/* [max_groups, 128] FP16 */
-    float             *dsa_indexpool_carry[HY41_DSA_LAYER_COUNT];/* [4, 128] F32 */
-    uint16_t          *swa_kv_cache[HY41_SWA_LAYER_COUNT];       /* [swa_ring_cap, 576] FP16 */
-    uint64_t           kv_gpu_bytes;
 
     /* Activation scratch buffers (sized for chunk_size) */
     uint32_t          *tok_ids_host;
     uint32_t          *tok_ids_dev;
     int32_t           *pos_host;
     int32_t           *pos_dev;
+    int32_t           *pos_xyz_host;          /* [C, 3] */
+    int32_t           *pos_xyz_dev;
+    int32_t           *idx_first_pos_xyz_host;/* [(C/4 + 2), 3] */
+    int32_t           *idx_first_pos_xyz_dev;
 
     float             *inpL;             /* [C, 4, 3072] */
     float             *cur;              /* [C, 3072] */
@@ -329,7 +416,7 @@ struct hy41_worker {
     float             *engram_kv;        /* [C, 15360] */
 
     float             *qr;               /* [C, 1024] */
-    float             *q_full;           /* [C, 64 * 256] (max across SWA 64 heads) */
+    float             *q_full;           /* [C, 64 * 256] */
     float             *q_absorbed;       /* [C, 64 * 576] */
     float             *kv_raw;           /* [C, 576] */
     float             *attn_latent;      /* [C, 64 * 512] */
@@ -338,8 +425,8 @@ struct hy41_worker {
     float             *attn_o;           /* [C, 3072] */
 
     float             *idx_tk;           /* [C, 128] */
-    float             *idx_groups_f32;   /* [(C/4 + 1), 4, 128] */
-    int32_t           *idx_first_pos;    /* [C/4 + 1] */
+    float             *idx_groups_f32;   /* [(C/4 + 2), 4, 128] */
+    int32_t           *idx_first_pos;    /* [C/4 + 2] */
     float             *idx_iq;           /* [C, 16, 128] */
     float             *idx_hw;           /* [C, 16] */
     float             *idx_scores;       /* [C, max_groups] */
@@ -352,6 +439,8 @@ struct hy41_worker {
     float             *topk_weights;     /* [C, 16] */
     float             *routed_in;        /* [C, 1536] */
     float             *moe_inter;        /* [C, 16, 1536] */
+    void              *moe_grouped_scratch;
+    size_t             moe_grouped_scratch_bytes;
     float             *routed_lat;       /* [C, 1536] */
     float             *routed_out;       /* [C, 3072] */
     float             *shared_g;         /* [C, 1536] */
@@ -362,6 +451,32 @@ struct hy41_worker {
     float             *logits_dev;       /* [1, vocab_size] */
     uint32_t          *argmax_id_dev;    /* [1] */
     float             *argmax_val_dev;   /* [1] */
+
+    /* DFly2.1 + verify scratch (allocated when dfly_enabled) */
+    float             *dfly_hidden;      /* [7, 3072] */
+    float             *dfly_fused;       /* [3072] */
+    float             *dfly_concat;      /* [6144] */
+    float             *dfly_mlp_g;       /* [7, 9216] */
+    float             *dfly_mlp_u;       /* [7, 9216] */
+    float             *dfly_base_logits; /* [7, vocab_size] */
+    float             *dfly_lc_g;        /* [3072] */
+    float             *dfly_lc_u;        /* [3072] */
+    float             *dfly_lc_low;      /* [128] */
+    float             *dfly_lc_delta;    /* [vocab_size] */
+    int32_t           *dfly_draft_topk;  /* [5, 7, 2056] */
+    uint32_t          *dfly_draft_ids_host; /* mapped [8] */
+    uint32_t          *dfly_draft_ids_dev;
+    float             *dfly_confs_host;  /* mapped [8] */
+    float             *dfly_confs_dev;
+    float             *verify_final_h;   /* [8, 3072] */
+    int32_t           *verify_topk;      /* [5, 8, 2048] */
+    float             *verify_logits_dev;/* [8, vocab_size] */
+    uint32_t          *verify_argmax_id_host;  /* mapped [8] */
+    uint32_t          *verify_argmax_id_dev;
+    float             *verify_argmax_val_host; /* mapped [8] */
+    float             *verify_argmax_val_dev;
+    std::vector<float> *host_tmp_logits; /* lazily allocated for temp > 0 spec sampling */
+
     uint64_t           scratch_gpu_bytes;
 };
 
@@ -382,18 +497,27 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
                hipHostGetDevicePointer(reinterpret_cast<void **>(d), *h, 0) == hipSuccess;
     };
 
-    /* 12 DSA KV + IndexPool caches */
-    for (uint32_t s = 0u; s < HY41_DSA_LAYER_COUNT; ++s) {
-        if (!dalloc(&w->dsa_kv_cache[s],        static_cast<size_t>(w->max_context) * HY41_KV_CACHE_DIM * 2u, &kv_bytes) ||
-            !dalloc(&w->dsa_indexpool_cache[s], static_cast<size_t>(max_groups) * HY41_INDEX_HEAD_DIM * 2u, &kv_bytes) ||
-            !dalloc(&w->dsa_indexpool_carry[s], 4u * HY41_INDEX_HEAD_DIM * sizeof(float), &kv_bytes)) {
-            return set_err(error, error_size, "hipMalloc DSA KV/IndexPool cache failed (slot %u)", s);
+    /* Allocate KV / IndexPool / rewind ring / DFly state for each of w->kv_slots independent slots. */
+    for (uint32_t sl = 0u; sl < w->kv_slots; ++sl) {
+        hy41_kv_slot_state &ks = w->slots[sl];
+        for (uint32_t s = 0u; s < HY41_DSA_LAYER_COUNT; ++s) {
+            if (!dalloc(&ks.dsa_kv_cache[s],        static_cast<size_t>(w->max_context) * HY41_KV_CACHE_DIM * 2u, &kv_bytes) ||
+                !dalloc(&ks.dsa_indexpool_cache[s], static_cast<size_t>(max_groups) * HY41_INDEX_HEAD_DIM * 2u, &kv_bytes) ||
+                !dalloc(&ks.dsa_indexpool_carry[s], 4u * HY41_INDEX_HEAD_DIM * sizeof(float), &kv_bytes) ||
+                !dalloc(&ks.dsa_tk_ring[s],         16u * HY41_INDEX_HEAD_DIM * sizeof(float), &kv_bytes)) {
+                return set_err(error, error_size, "hipMalloc DSA KV/IndexPool cache failed (kv_slot=%u dsa=%u)", sl, s);
+            }
         }
-    }
-    /* 30 SWA-512 ring KV caches */
-    for (uint32_t s = 0u; s < HY41_SWA_LAYER_COUNT; ++s) {
-        if (!dalloc(&w->swa_kv_cache[s], static_cast<size_t>(w->swa_ring_cap) * HY41_KV_CACHE_DIM * 2u, &kv_bytes)) {
-            return set_err(error, error_size, "hipMalloc SWA KV cache failed (slot %u)", s);
+        for (uint32_t s = 0u; s < HY41_SWA_LAYER_COUNT; ++s) {
+            if (!dalloc(&ks.swa_kv_cache[s], static_cast<size_t>(w->swa_ring_cap) * HY41_KV_CACHE_DIM * 2u, &kv_bytes)) {
+                return set_err(error, error_size, "hipMalloc SWA KV cache failed (kv_slot=%u swa=%u)", sl, s);
+            }
+        }
+        if (w->dfly_enabled) {
+            if (!dalloc(&ks.dfly_target_hidden, static_cast<size_t>(HY41_HIDDEN_SIZE) * sizeof(float), &kv_bytes) ||
+                !dalloc(&ks.dfly_target_topk,   static_cast<size_t>(HY41_DFLY_LAYER_COUNT) * HY41_INDEX_TOP_K * sizeof(int32_t), &kv_bytes)) {
+                return set_err(error, error_size, "hipMalloc DFly slot state failed (kv_slot=%u)", sl);
+            }
         }
     }
     w->kv_gpu_bytes = kv_bytes;
@@ -401,11 +525,15 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
     /* Scratch activations */
     const uint32_t max_emit_g = (C / 4u) + 2u;
     bool ok = true;
-    ok = ok && malloc_mapped(&w->tok_ids_host, &w->tok_ids_dev, static_cast<size_t>(C) * sizeof(uint32_t));
-    ok = ok && malloc_mapped(&w->pos_host,     &w->pos_dev,     static_cast<size_t>(C) * sizeof(int32_t));
-    ok = ok && malloc_mapped(&w->engram_rows_host,      &w->engram_rows_dev,      static_cast<size_t>(C) * HY41_ENGRAM_COLS_PER_LAYER * HY41_ENGRAM_BF16_ROW_BYTES);
-    ok = ok && malloc_mapped(&w->engram_valid_host,     &w->engram_valid_dev,     static_cast<size_t>(C) * HY41_ENGRAM_COLS_PER_LAYER);
-    ok = ok && malloc_mapped(&w->engram_tok_valid_host, &w->engram_tok_valid_dev, static_cast<size_t>(C));
+    ok = ok && malloc_mapped(&w->tok_ids_host,           &w->tok_ids_dev,           static_cast<size_t>(C) * sizeof(uint32_t));
+    ok = ok && malloc_mapped(&w->pos_host,               &w->pos_dev,               static_cast<size_t>(C) * sizeof(int32_t));
+    ok = ok && malloc_mapped(&w->pos_xyz_host,           &w->pos_xyz_dev,           static_cast<size_t>(C) * 3u * sizeof(int32_t));
+    ok = ok && malloc_mapped(&w->idx_first_pos_xyz_host, &w->idx_first_pos_xyz_dev, static_cast<size_t>(max_emit_g) * 3u * sizeof(int32_t));
+    for (uint32_t el = 0u; el < HY41_ENGRAM_LAYER_COUNT; ++el) {
+        ok = ok && malloc_mapped(&w->engram_rows_host[el],      &w->engram_rows_dev[el],      static_cast<size_t>(C) * HY41_ENGRAM_COLS_PER_LAYER * HY41_ENGRAM_BF16_ROW_BYTES);
+        ok = ok && malloc_mapped(&w->engram_valid_host[el],     &w->engram_valid_dev[el],     static_cast<size_t>(C) * HY41_ENGRAM_COLS_PER_LAYER);
+        ok = ok && malloc_mapped(&w->engram_tok_valid_host[el], &w->engram_tok_valid_dev[el], static_cast<size_t>(C));
+    }
     w->engram_hash_host = static_cast<int64_t *>(calloc(static_cast<size_t>(C) * HY41_ENGRAM_LAYER_COUNT * HY41_ENGRAM_COLS_PER_LAYER, sizeof(int64_t)));
     ok = ok && (w->engram_hash_host != nullptr);
 
@@ -439,6 +567,10 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
     ok = ok && dalloc(&w->topk_weights,   static_cast<size_t>(C) * HY41_EXPERTS_PER_TOK * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->routed_in,      static_cast<size_t>(C) * HY41_ROUTED_LATENT_SIZE * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->moe_inter,      static_cast<size_t>(C) * HY41_EXPERTS_PER_TOK * HY41_MOE_INTERMEDIATE_SIZE * sizeof(float), &sc_bytes);
+    w->moe_grouped_scratch_bytes = hy41_rocm_int4_moe_grouped_scratch_bytes(C, HY41_EXPERTS_PER_TOK, HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE);
+    if (w->moe_grouped_scratch_bytes > 0u) {
+        ok = ok && dalloc(&w->moe_grouped_scratch, w->moe_grouped_scratch_bytes, &sc_bytes);
+    }
     ok = ok && dalloc(&w->routed_lat,     static_cast<size_t>(C) * HY41_ROUTED_LATENT_SIZE * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->routed_out,     static_cast<size_t>(C) * HY41_HIDDEN_SIZE * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->shared_g,       static_cast<size_t>(C) * HY41_MOE_INTERMEDIATE_SIZE * sizeof(float), &sc_bytes);
@@ -450,17 +582,39 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
     ok = ok && dalloc(&w->argmax_id_dev,  sizeof(uint32_t), &sc_bytes);
     ok = ok && dalloc(&w->argmax_val_dev, sizeof(float), &sc_bytes);
 
+    if (w->dfly_enabled) {
+        ok = ok && dalloc(&w->dfly_hidden,      static_cast<size_t>(HY41_DFLY_LC_NUM_SLOTS) * HY41_HIDDEN_SIZE * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_fused,       static_cast<size_t>(HY41_HIDDEN_SIZE) * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_concat,      static_cast<size_t>(2u * HY41_HIDDEN_SIZE) * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_mlp_g,       static_cast<size_t>(HY41_DFLY_LC_NUM_SLOTS) * HY41_DFLY_INTERMEDIATE_SIZE * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_mlp_u,       static_cast<size_t>(HY41_DFLY_LC_NUM_SLOTS) * HY41_DFLY_INTERMEDIATE_SIZE * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_base_logits, static_cast<size_t>(HY41_DFLY_LC_NUM_SLOTS) * w->vocab_size * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_lc_g,        static_cast<size_t>(HY41_DFLY_LC_INTERMEDIATE) * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_lc_u,        static_cast<size_t>(HY41_DFLY_LC_INTERMEDIATE) * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_lc_low,      static_cast<size_t>(HY41_DFLY_LC_RANK) * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_lc_delta,    static_cast<size_t>(w->vocab_size) * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->dfly_draft_topk,  static_cast<size_t>(HY41_DFLY_LAYER_COUNT) * HY41_DFLY_LC_NUM_SLOTS * kDflyDraftTopkStride * sizeof(int32_t), &sc_bytes);
+        ok = ok && malloc_mapped(&w->dfly_draft_ids_host, &w->dfly_draft_ids_dev, HY41_DFLY_BLOCK_SIZE * sizeof(uint32_t));
+        ok = ok && malloc_mapped(&w->dfly_confs_host,     &w->dfly_confs_dev,     HY41_DFLY_BLOCK_SIZE * sizeof(float));
+
+        ok = ok && dalloc(&w->verify_final_h,    static_cast<size_t>(HY41_DFLY_BLOCK_SIZE) * HY41_HIDDEN_SIZE * sizeof(float), &sc_bytes);
+        ok = ok && dalloc(&w->verify_topk,       static_cast<size_t>(HY41_DFLY_LAYER_COUNT) * HY41_DFLY_BLOCK_SIZE * HY41_INDEX_TOP_K * sizeof(int32_t), &sc_bytes);
+        ok = ok && dalloc(&w->verify_logits_dev, static_cast<size_t>(HY41_DFLY_BLOCK_SIZE) * w->vocab_size * sizeof(float), &sc_bytes);
+        ok = ok && malloc_mapped(&w->verify_argmax_id_host,  &w->verify_argmax_id_dev,  HY41_DFLY_BLOCK_SIZE * sizeof(uint32_t));
+        ok = ok && malloc_mapped(&w->verify_argmax_val_host, &w->verify_argmax_val_dev, HY41_DFLY_BLOCK_SIZE * sizeof(float));
+    }
+
     w->scratch_gpu_bytes = sc_bytes;
     if (!ok) return set_err(error, error_size, "GPU scratch allocation failed");
     return true;
 }
 
-static bool load_pack_into_gpu_arena(const hy41_pack_file *pack,
-                                     uint8_t             **out_arena,
-                                     uint64_t             *out_bytes,
+static bool load_pack_into_gpu_arena(const hy41_pack_file  *pack,
+                                     uint8_t              **out_arena,
+                                     uint64_t              *out_bytes,
                                      std::vector<uint64_t> &out_offsets,
-                                     char                 *error,
-                                     size_t                error_size)
+                                     char                  *error,
+                                     size_t                 error_size)
 {
     const uint32_t n = pack->header.tensor_count;
     out_offsets.resize(n);
@@ -496,7 +650,6 @@ static bool load_pack_into_gpu_arena(const hy41_pack_file *pack,
             }
             done += chunk;
         }
-        /* Advise OS not to pin streamed weight pages in page cache. */
         (void)posix_fadvise(pack->fd, static_cast<off_t>(t.offset), static_cast<off_t>(t.nbytes), POSIX_FADV_DONTNEED);
     }
 
@@ -510,76 +663,258 @@ static bool load_pack_into_gpu_arena(const hy41_pack_file *pack,
     return true;
 }
 
-static bool gather_engram_layer_to_host(hy41_worker *w,
-                                        uint32_t     el,
-                                        uint32_t     T,
-                                        uint64_t    *out_rows_read,
-                                        char        *error,
-                                        size_t       error_size)
+static bool load_dfly_pack(hy41_worker *w, const char *dfly_path, char *error, size_t error_size)
+{
+    hy41_pack_file pack;
+    if (!hy41_pack_open(&pack, dfly_path, false, false, error, error_size) ||
+        !hy41_pack_validate_dfly(&pack, true, error, error_size)) {
+        hy41_pack_close(&pack);
+        return false;
+    }
+
+    /* Read 5 x 32 BF16 learnable_sink_param tensors and convert to F32 for MLA kernel. */
+    float sinks_host[HY41_DFLY_LAYER_COUNT * HY41_DFLY_HEADS];
+    for (uint32_t dl = 0u; dl < HY41_DFLY_LAYER_COUNT; ++dl) {
+        char nm[HY41_PACK_NAME_MAX];
+        snprintf(nm, sizeof nm, "model.dfly_layers.%u.self_attn.learnable_sink_param", dl);
+        const hy41_pack_tensor *t = hy41_pack_find(&pack, nm);
+        uint16_t bf[HY41_DFLY_HEADS];
+        if (!t || !pread_exact(pack.fd, bf, sizeof bf, t->offset)) {
+            hy41_pack_close(&pack);
+            return set_err(error, error_size, "failed reading DFly sink param for layer %u", dl);
+        }
+        for (uint32_t h = 0u; h < HY41_DFLY_HEADS; ++h) {
+            sinks_host[dl * HY41_DFLY_HEADS + h] = host_bf16_to_f32(bf[h]);
+        }
+    }
+    if (hipMalloc(reinterpret_cast<void **>(&w->dfly_sinks_f32), sizeof sinks_host) != hipSuccess ||
+        hipMemcpy(w->dfly_sinks_f32, sinks_host, sizeof sinks_host, hipMemcpyHostToDevice) != hipSuccess) {
+        hy41_pack_close(&pack);
+        return set_err(error, error_size, "hipMalloc/Memcpy DFly sinks failed");
+    }
+
+    std::vector<uint64_t> offs;
+    if (!load_pack_into_gpu_arena(&pack, &w->dfly_arena, &w->dfly_arena_bytes, offs, error, error_size)) {
+        hy41_pack_close(&pack);
+        return false;
+    }
+
+    auto resolve = [&](const char *name) -> const void * {
+        for (uint32_t i = 0u; i < pack.header.tensor_count; ++i) {
+            if (strcmp(pack.tensors[i].name, name) == 0) return w->dfly_arena + offs[i];
+        }
+        return nullptr;
+    };
+    auto resolve_fmt = [&](const char *fmt, uint32_t l) -> const void * {
+        char nm[HY41_PACK_NAME_MAX];
+        snprintf(nm, sizeof nm, fmt, l);
+        return resolve(nm);
+    };
+
+    hy41_dfly_weights &df = w->dfly;
+    for (uint32_t l = 0u; l < HY41_DFLY_LAYER_COUNT; ++l) {
+        hy41_dfly_layer_weights &dl = df.layers[l];
+        dl.input_layernorm          = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.input_layernorm.weight", l));
+        dl.post_attention_layernorm = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.post_attention_layernorm.weight", l));
+        dl.q_a_proj                 = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.q_a_proj.weight", l));
+        dl.q_a_layernorm            = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.q_a_layernorm.weight", l));
+        dl.q_b_proj                 = { resolve_fmt("model.dfly_layers.%u.self_attn.q_b_proj.weight", l),
+                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.q_b_proj.weight_scale", l)), true };
+        dl.kv_a_proj_with_mqa       = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.kv_a_proj_with_mqa.weight", l));
+        dl.kv_a_layernorm           = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.kv_a_layernorm.weight", l));
+        dl.kv_b_proj                = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.kv_b_proj.weight", l));
+        dl.learnable_sink_f32       = w->dfly_sinks_f32 + l * HY41_DFLY_HEADS;
+        dl.linear_gate              = { resolve_fmt("model.dfly_layers.%u.self_attn.linear_gate.weight", l),
+                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.linear_gate.weight_scale", l)), true };
+        dl.o_proj                   = { resolve_fmt("model.dfly_layers.%u.self_attn.o_proj.weight", l),
+                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.o_proj.weight_scale", l)), true };
+        dl.post_proj_norm           = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.post_proj_norm.weight", l));
+        dl.mlp_gate_proj            = { resolve_fmt("model.dfly_layers.%u.mlp.gate_proj.weight", l),
+                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.mlp.gate_proj.weight_scale", l)), true };
+        dl.mlp_up_proj              = { resolve_fmt("model.dfly_layers.%u.mlp.up_proj.weight", l),
+                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.mlp.up_proj.weight_scale", l)), true };
+        dl.mlp_down_proj            = { resolve_fmt("model.dfly_layers.%u.mlp.down_proj.weight", l),
+                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.mlp.down_proj.weight_scale", l)), true };
+    }
+    df.final_norm     = static_cast<const uint16_t *>(resolve("model.dfly_layers.final_norm.weight"));
+    df.lm_head        = { resolve("model.dfly_layers.lm_head.weight"),
+                          static_cast<const uint16_t *>(resolve("model.dfly_layers.lm_head.weight_scale")), true };
+    df.mtp_eh_proj    = static_cast<const uint16_t *>(resolve("model.dfly_layers.mtp_fusion.eh_proj.weight"));
+    df.mtp_enorm      = static_cast<const uint16_t *>(resolve("model.dfly_layers.mtp_fusion.enorm.weight"));
+    df.mtp_hnorm      = static_cast<const uint16_t *>(resolve("model.dfly_layers.mtp_fusion.hnorm.weight"));
+    df.mtp_gate       = static_cast<const uint16_t *>(resolve("model.dfly_layers.mtp_fusion.gate"));
+    df.mtp_gate1      = static_cast<const uint16_t *>(resolve("model.dfly_layers.mtp_fusion.gate1"));
+    df.mtp_gate2      = static_cast<const uint16_t *>(resolve("model.dfly_layers.mtp_fusion.gate2"));
+    df.conf_w         = static_cast<const uint16_t *>(resolve("model.dfly_layers.confidence_head.proj.weight"));
+    df.conf_b         = static_cast<const uint16_t *>(resolve("model.dfly_layers.confidence_head.proj.bias"));
+    df.lc_hidden_norm = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.hidden_norm.weight"));
+    df.lc_embed_norm  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.embed_norm.weight"));
+    df.lc_slot_scale  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.slot_scale"));
+    df.lc_gate_packed = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.gate_proj.weight_packed"));
+    df.lc_gate_scale  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.gate_proj.weight_scale"));
+    df.lc_up_packed   = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.up_proj.weight_packed"));
+    df.lc_up_scale    = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.up_proj.weight_scale"));
+    df.lc_down_packed = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.down_proj.weight_packed"));
+    df.lc_down_scale  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.down_proj.weight_scale"));
+    df.lc_out_packed  = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.out_proj.weight_packed"));
+    df.lc_out_scale   = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.out_proj.weight_scale"));
+
+    hy41_pack_close(&pack);
+    w->dfly_enabled = true;
+    return true;
+}
+
+struct engram_pending_copy {
+    uint32_t el;
+    uint32_t slot;
+    uint32_t in_buf_off;
+    uint16_t buf_idx;
+};
+
+struct engram_inflight {
+    engram_pending_copy pending[kEngramIoMaxSlots];
+    uint16_t            submitted;
+    bool                active;
+};
+
+static void fill_engram_valid_masks(hy41_worker *w, uint32_t T)
+{
+    for (uint32_t el = 0u; el < HY41_ENGRAM_LAYER_COUNT; ++el) {
+        for (uint32_t t = 0u; t < T; ++t) {
+            const int64_t *hrow = w->engram_hash_host +
+                                  (static_cast<size_t>(t) * HY41_ENGRAM_LAYER_COUNT + el) * HY41_ENGRAM_COLS_PER_LAYER;
+            uint8_t any = 0u;
+            for (uint32_t c = 0u; c < HY41_ENGRAM_COLS_PER_LAYER; ++c) {
+                const uint8_t ok = (hrow[c] >= 0) ? 1u : 0u;
+                w->engram_valid_host[el][t * HY41_ENGRAM_COLS_PER_LAYER + c] = ok;
+                any |= ok;
+            }
+            w->engram_tok_valid_host[el][t] = any;
+        }
+    }
+}
+
+static bool engram_submit_all_layers_async(hy41_worker     *w,
+                                           uint32_t         T,
+                                           engram_inflight *out,
+                                           char            *error,
+                                           size_t           error_size)
+{
+    out->submitted = 0u;
+    out->active = false;
+    if (w->synthetic || !w->engram_ring || w->engram_pack.direct_fd < 0) return true;
+    const uint32_t max_reads = T * HY41_ENGRAM_LAYER_COUNT * HY41_ENGRAM_COLS_PER_LAYER;
+    if (max_reads > w->engram_io_slots) return true;
+
+    const uint32_t rb = w->engram_row_bytes;
+    k3_io_request reqs[kEngramIoMaxSlots];
+    uint16_t batch = 0u;
+
+    for (uint32_t el = 0u; el < HY41_ENGRAM_LAYER_COUNT; ++el) {
+        const uint64_t base_off = w->engram_table_off[el];
+        const uint32_t total_slots = T * HY41_ENGRAM_COLS_PER_LAYER;
+        for (uint32_t s = 0u; s < total_slots; ++s) {
+            if (!w->engram_valid_host[el][s]) continue;
+            const uint32_t t = s / HY41_ENGRAM_COLS_PER_LAYER;
+            const uint32_t c = s % HY41_ENGRAM_COLS_PER_LAYER;
+            const int64_t rid = w->engram_hash_host[(static_cast<size_t>(t) * HY41_ENGRAM_LAYER_COUNT + el) * HY41_ENGRAM_COLS_PER_LAYER + c];
+            const uint64_t foff = base_off + static_cast<uint64_t>(rid) * rb;
+            const uint64_t aoff = foff & ~UINT64_C(4095);
+            const uint32_t diff = static_cast<uint32_t>(foff - aoff);
+            const uint32_t alen = static_cast<uint32_t>(align_up_u64(diff + rb, 4096u));
+            reqs[batch] = { w->engram_pack.direct_fd, aoff, alen, batch, batch };
+            out->pending[batch] = { el, s, diff, batch };
+            batch++;
+        }
+    }
+    out->active = true;
+    out->submitted = batch;
+    if (batch == 0u) return true;
+    return k3_io_uring_submit(w->engram_ring, reqs, batch, error, error_size);
+}
+
+static bool engram_reap_all_layers_async(hy41_worker     *w,
+                                         engram_inflight *in,
+                                         uint64_t        *out_rows_read,
+                                         char            *error,
+                                         size_t           error_size)
+{
+    if (!in->active || in->submitted == 0u) return true;
+    const uint32_t rb = w->engram_row_bytes;
+    k3_io_completion comps[kEngramIoMaxSlots];
+    uint16_t reaped = 0u;
+    while (reaped < in->submitted) {
+        uint16_t got = 0u;
+        if (!k3_io_uring_wait(w->engram_ring, comps, in->submitted, &got, error, error_size)) return false;
+        for (uint16_t i = 0u; i < got; ++i) {
+            if (comps[i].result < 0) {
+                return set_err(error, error_size, "engram async io_uring read failed: %d", comps[i].result);
+            }
+            const uint16_t bi = static_cast<uint16_t>(comps[i].user_data);
+            const engram_pending_copy &pc = in->pending[bi];
+            memcpy(w->engram_rows_host[pc.el] + static_cast<size_t>(pc.slot) * rb,
+                   w->engram_io_buf + static_cast<size_t>(pc.buf_idx) * kEngramIoSlotBytes + pc.in_buf_off,
+                   rb);
+            reaped++;
+        }
+    }
+    if (out_rows_read) *out_rows_read += in->submitted;
+    return true;
+}
+
+static bool gather_all_engram_layers_to_host(hy41_worker *w,
+                                             uint32_t     T,
+                                             uint64_t    *out_rows_read,
+                                             char        *error,
+                                             size_t       error_size)
 {
     const uint32_t rb = w->engram_row_bytes;
     const uint32_t total_slots = T * HY41_ENGRAM_COLS_PER_LAYER;
     uint64_t n_valid_reads = 0u;
 
-    /* Fill valid masks first. */
-    for (uint32_t t = 0u; t < T; ++t) {
-        const int64_t *hrow = w->engram_hash_host +
-                              (static_cast<size_t>(t) * HY41_ENGRAM_LAYER_COUNT + el) * HY41_ENGRAM_COLS_PER_LAYER;
-        uint8_t any = 0u;
-        for (uint32_t c = 0u; c < HY41_ENGRAM_COLS_PER_LAYER; ++c) {
-            const uint8_t ok = (hrow[c] >= 0) ? 1u : 0u;
-            w->engram_valid_host[t * HY41_ENGRAM_COLS_PER_LAYER + c] = ok;
-            any |= ok;
-        }
-        w->engram_tok_valid_host[t] = any;
-    }
-
-    /* Synthetic in-memory table path (weight-free testing). */
     if (w->synthetic) {
-        for (uint32_t s = 0u; s < total_slots; ++s) {
-            if (!w->engram_valid_host[s]) continue;
-            const uint32_t t = s / HY41_ENGRAM_COLS_PER_LAYER;
-            const uint32_t c = s % HY41_ENGRAM_COLS_PER_LAYER;
-            const int64_t rid = w->engram_hash_host[(static_cast<size_t>(t) * HY41_ENGRAM_LAYER_COUNT + el) * HY41_ENGRAM_COLS_PER_LAYER + c];
-            const uint32_t wrapped = static_cast<uint32_t>(rid % kSyntheticEngRows);
-            memcpy(w->engram_rows_host + static_cast<size_t>(s) * rb,
-                   w->synthetic_engram_table_host + static_cast<size_t>(wrapped) * HY41_ENGRAM_HEAD_DIM,
-                   rb);
-            n_valid_reads++;
+        for (uint32_t el = 0u; el < HY41_ENGRAM_LAYER_COUNT; ++el) {
+            for (uint32_t s = 0u; s < total_slots; ++s) {
+                if (!w->engram_valid_host[el][s]) continue;
+                const uint32_t t = s / HY41_ENGRAM_COLS_PER_LAYER;
+                const uint32_t c = s % HY41_ENGRAM_COLS_PER_LAYER;
+                const int64_t rid = w->engram_hash_host[(static_cast<size_t>(t) * HY41_ENGRAM_LAYER_COUNT + el) * HY41_ENGRAM_COLS_PER_LAYER + c];
+                const uint32_t wrapped = static_cast<uint32_t>(rid % kSyntheticEngRows);
+                memcpy(w->engram_rows_host[el] + static_cast<size_t>(s) * rb,
+                       w->synthetic_engram_table_host + static_cast<size_t>(wrapped) * HY41_ENGRAM_HEAD_DIM,
+                       rb);
+                n_valid_reads++;
+            }
         }
         if (out_rows_read) *out_rows_read += n_valid_reads;
         return true;
     }
 
-    const uint64_t base_off = w->engram_table_off[el];
     const bool use_uring = (w->engram_ring != nullptr && w->engram_pack.direct_fd >= 0);
-
     if (use_uring) {
-        /* Batched parallel O_DIRECT io_uring reads (up to 64 in flight in ONE syscall!). */
-        struct pending_copy {
-            uint32_t slot;
-            uint32_t in_buf_off;
-            uint16_t buf_idx;
-        };
-        pending_copy pending[kEngramIoBatchSlots];
-        k3_io_request reqs[kEngramIoBatchSlots];
-        k3_io_completion comps[kEngramIoBatchSlots];
+        engram_pending_copy pending[kEngramIoMaxSlots];
+        k3_io_request reqs[kEngramIoMaxSlots];
+        k3_io_completion comps[kEngramIoMaxSlots];
+        const uint16_t max_batch = w->engram_io_slots;
+        const uint32_t grand_total = HY41_ENGRAM_LAYER_COUNT * total_slots;
 
         uint32_t cursor = 0u;
-        while (cursor < total_slots) {
+        while (cursor < grand_total) {
             uint16_t batch = 0u;
-            while (cursor < total_slots && batch < kEngramIoBatchSlots) {
-                const uint32_t s = cursor++;
-                if (!w->engram_valid_host[s]) continue;
+            while (cursor < grand_total && batch < max_batch) {
+                const uint32_t idx = cursor++;
+                const uint32_t el  = idx / total_slots;
+                const uint32_t s   = idx % total_slots;
+                if (!w->engram_valid_host[el][s]) continue;
                 const uint32_t t = s / HY41_ENGRAM_COLS_PER_LAYER;
                 const uint32_t c = s % HY41_ENGRAM_COLS_PER_LAYER;
                 const int64_t rid = w->engram_hash_host[(static_cast<size_t>(t) * HY41_ENGRAM_LAYER_COUNT + el) * HY41_ENGRAM_COLS_PER_LAYER + c];
-                const uint64_t foff = base_off + static_cast<uint64_t>(rid) * rb;
+                const uint64_t foff = w->engram_table_off[el] + static_cast<uint64_t>(rid) * rb;
                 const uint64_t aoff = foff & ~UINT64_C(4095);
                 const uint32_t diff = static_cast<uint32_t>(foff - aoff);
                 const uint32_t alen = static_cast<uint32_t>(align_up_u64(diff + rb, 4096u));
                 reqs[batch] = { w->engram_pack.direct_fd, aoff, alen, batch, batch };
-                pending[batch] = { s, diff, batch };
+                pending[batch] = { el, s, diff, batch };
                 batch++;
             }
             if (batch == 0u) break;
@@ -593,8 +928,8 @@ static bool gather_engram_layer_to_host(hy41_worker *w,
                         return set_err(error, error_size, "engram io_uring read failed: %d", comps[i].result);
                     }
                     const uint16_t bi = static_cast<uint16_t>(comps[i].user_data);
-                    const pending_copy &pc = pending[bi];
-                    memcpy(w->engram_rows_host + static_cast<size_t>(pc.slot) * rb,
+                    const engram_pending_copy &pc = pending[bi];
+                    memcpy(w->engram_rows_host[pc.el] + static_cast<size_t>(pc.slot) * rb,
                            w->engram_io_buf + static_cast<size_t>(pc.buf_idx) * kEngramIoSlotBytes + pc.in_buf_off,
                            rb);
                     n_valid_reads++;
@@ -603,21 +938,575 @@ static bool gather_engram_layer_to_host(hy41_worker *w,
             }
         }
     } else {
-        /* Buffered pread fallback. */
-        for (uint32_t s = 0u; s < total_slots; ++s) {
-            if (!w->engram_valid_host[s]) continue;
-            const uint32_t t = s / HY41_ENGRAM_COLS_PER_LAYER;
-            const uint32_t c = s % HY41_ENGRAM_COLS_PER_LAYER;
-            const int64_t rid = w->engram_hash_host[(static_cast<size_t>(t) * HY41_ENGRAM_LAYER_COUNT + el) * HY41_ENGRAM_COLS_PER_LAYER + c];
-            const uint64_t foff = base_off + static_cast<uint64_t>(rid) * rb;
-            if (!pread_exact(w->engram_pack.fd, w->engram_rows_host + static_cast<size_t>(s) * rb, rb, foff)) {
-                return set_err(error, error_size, "engram pread failed at layer %u row %" PRId64, el, rid);
+        for (uint32_t el = 0u; el < HY41_ENGRAM_LAYER_COUNT; ++el) {
+            const uint64_t base_off = w->engram_table_off[el];
+            for (uint32_t s = 0u; s < total_slots; ++s) {
+                if (!w->engram_valid_host[el][s]) continue;
+                const uint32_t t = s / HY41_ENGRAM_COLS_PER_LAYER;
+                const uint32_t c = s % HY41_ENGRAM_COLS_PER_LAYER;
+                const int64_t rid = w->engram_hash_host[(static_cast<size_t>(t) * HY41_ENGRAM_LAYER_COUNT + el) * HY41_ENGRAM_COLS_PER_LAYER + c];
+                const uint64_t foff = base_off + static_cast<uint64_t>(rid) * rb;
+                if (!pread_exact(w->engram_pack.fd, w->engram_rows_host[el] + static_cast<size_t>(s) * rb, rb, foff)) {
+                    return set_err(error, error_size, "engram pread failed at layer %u row %" PRId64, el, rid);
+                }
+                n_valid_reads++;
             }
-            n_valid_reads++;
         }
     }
 
     if (out_rows_read) *out_rows_read += n_valid_reads;
+    return true;
+}
+
+static void reset_slot_state(hy41_worker *w, uint32_t sl)
+{
+    hy41_kv_slot_state &ks = w->slots[sl];
+    ks.seq_pos            = 0u;
+    ks.mrope_delta        = 0;
+    memset(ks.mrope_ring, 0, sizeof ks.mrope_ring);
+    ks.engram_prev[0]     = w->engram_meta.pad_id;
+    ks.engram_prev[1]     = w->engram_meta.pad_id;
+    ks.dfly_state_valid   = false;
+    ks.dfly_state_seq_pos = 0u;
+    for (uint32_t s = 0u; s < HY41_DSA_LAYER_COUNT; ++s) {
+        if (ks.dsa_indexpool_carry[s]) {
+            (void)hipMemsetAsync(ks.dsa_indexpool_carry[s], 0, 4u * HY41_INDEX_HEAD_DIM * sizeof(float), w->stream);
+        }
+        if (ks.dsa_tk_ring[s]) {
+            (void)hipMemsetAsync(ks.dsa_tk_ring[s], 0, 16u * HY41_INDEX_HEAD_DIM * sizeof(float), w->stream);
+        }
+    }
+}
+
+/* Forward a single chunk of T tokens (1 <= T <= chunk_size) on active slot.
+ *   - compute_last_logits: computes final head + logits + argmax for token T-1 (and saves DFly state).
+ *   - compute_all_logits:  verify mode (T <= 8), computes final head + logits + argmax for ALL T tokens
+ *                          and captures verify_topk for target layers {25,29,33,37,41}. */
+static bool forward_chunk(hy41_worker    *w,
+                          const uint32_t *tokens,
+                          const float    *vis_embeds_host_opt,
+                          uint32_t        vis_embed_count,
+                          uint32_t       *vis_cursor_opt,
+                          const int32_t  *pos_xyz_host_opt,
+                          uint32_t        T,
+                          bool            compute_last_logits,
+                          bool            compute_all_logits,
+                          double         *io_ms_acc,
+                          uint64_t       *engram_rows_acc,
+                          char           *error,
+                          size_t          error_size)
+{
+    hy41_kv_slot_state &ks = w->slots[w->active_slot];
+    const uint32_t pos0 = ks.seq_pos;
+    if (pos0 + T > w->max_context) {
+        return set_err(error, error_size, "context overflow (%u + %u > max_context %u)", pos0, T, w->max_context);
+    }
+
+    const bool use_mrope_xyz = (pos_xyz_host_opt != nullptr) || (ks.mrope_delta != 0);
+    for (uint32_t t = 0u; t < T; ++t) {
+        w->tok_ids_host[t] = (tokens[t] < w->vocab_size) ? tokens[t] : 0u;
+        const int32_t lp   = static_cast<int32_t>(pos0 + t);
+        w->pos_host[t]     = lp;
+        int32_t rx, ry, rz;
+        if (pos_xyz_host_opt) {
+            rx = pos_xyz_host_opt[t * 3u + 0u];
+            ry = pos_xyz_host_opt[t * 3u + 1u];
+            rz = pos_xyz_host_opt[t * 3u + 2u];
+        } else {
+            rx = ry = rz = lp + ks.mrope_delta;
+        }
+        ks.mrope_ring[(pos0 + t) & 15u][0] = rx;
+        ks.mrope_ring[(pos0 + t) & 15u][1] = ry;
+        ks.mrope_ring[(pos0 + t) & 15u][2] = rz;
+        if (use_mrope_xyz) {
+            w->pos_xyz_host[t * 3u + 0u] = rx;
+            w->pos_xyz_host[t * 3u + 1u] = ry;
+            w->pos_xyz_host[t * 3u + 2u] = rz;
+        }
+    }
+
+    const uint32_t first_g    = pos0 >> 2u;
+    const uint32_t end_groups = (pos0 + T) >> 2u;
+    const uint32_t n_emit     = (end_groups > first_g) ? (end_groups - first_g) : 0u;
+    if (use_mrope_xyz && n_emit > 0u) {
+        for (uint32_t gi = 0u; gi < n_emit; ++gi) {
+            const uint32_t g_pos0 = (first_g + gi) << 2u;
+            if (g_pos0 >= pos0) {
+                const uint32_t lt = g_pos0 - pos0;
+                w->idx_first_pos_xyz_host[gi * 3u + 0u] = w->pos_xyz_host[lt * 3u + 0u];
+                w->idx_first_pos_xyz_host[gi * 3u + 1u] = w->pos_xyz_host[lt * 3u + 1u];
+                w->idx_first_pos_xyz_host[gi * 3u + 2u] = w->pos_xyz_host[lt * 3u + 2u];
+            } else {
+                w->idx_first_pos_xyz_host[gi * 3u + 0u] = ks.mrope_ring[g_pos0 & 15u][0];
+                w->idx_first_pos_xyz_host[gi * 3u + 1u] = ks.mrope_ring[g_pos0 & 15u][1];
+                w->idx_first_pos_xyz_host[gi * 3u + 2u] = ks.mrope_ring[g_pos0 & 15u][2];
+            }
+        }
+    }
+    const int32_t *pos_xyz_dev_use = use_mrope_xyz ? w->pos_xyz_dev : nullptr;
+    const int32_t *idx_xyz_dev_use = use_mrope_xyz ? w->idx_first_pos_xyz_dev : nullptr;
+
+    engram_inflight eng_flight;
+    eng_flight.submitted = 0u;
+    eng_flight.active = false;
+    bool engram_ready = false;
+
+    if (w->engram_enabled) {
+        uint32_t next_prev[2];
+        hy41_engram_hash_batch(&w->engram_meta, tokens, nullptr, pos0, T, ks.engram_prev, w->engram_hash_host, next_prev);
+        ks.engram_prev[0] = next_prev[0];
+        ks.engram_prev[1] = next_prev[1];
+        fill_engram_valid_masks(w, T);
+        const double t_sub = now_ms();
+        if (!engram_submit_all_layers_async(w, T, &eng_flight, error, error_size)) return false;
+        if (io_ms_acc && eng_flight.active) *io_ms_acc += (now_ms() - t_sub);
+    }
+
+    hipStream_t s = w->stream;
+
+    /* 1. Token embeddings (+ optional multimodal visual splice) -> 4-stream iHC state inpL[T, 4, 3072]. */
+    if (!hy41_rocm_ihc_init_embed_f32(w->inpL, w->embed_tokens, w->tok_ids_dev, T, HY41_HIDDEN_SIZE, s)) {
+        return set_err(error, error_size, "ihc_init_embed failed");
+    }
+    if (vis_embeds_host_opt && vis_cursor_opt) {
+        uint32_t t = 0u;
+        while (t < T) {
+            if (tokens[t] == HY41_TOKEN_IMAGE_PAD || tokens[t] == HY41_TOKEN_VIDEO_PAD) {
+                uint32_t r = t + 1u;
+                while (r < T && (tokens[r] == HY41_TOKEN_IMAGE_PAD || tokens[r] == HY41_TOKEN_VIDEO_PAD)) ++r;
+                const uint32_t rlen = r - t;
+                if (*vis_cursor_opt + rlen > vis_embed_count) {
+                    return set_err(error, error_size, "visual embedding count mismatch (need >= %u, have %u)",
+                                   *vis_cursor_opt + rlen, vis_embed_count);
+                }
+                const float *vsrc = vis_embeds_host_opt + static_cast<size_t>(*vis_cursor_opt) * HY41_HIDDEN_SIZE;
+                if (hipMemcpyAsync(w->cur, vsrc, static_cast<size_t>(rlen) * HY41_HIDDEN_SIZE * sizeof(float),
+                                   hipMemcpyHostToDevice, s) != hipSuccess ||
+                    !hy41_rocm_ihc_init_from_embeds_f32(w->inpL + static_cast<size_t>(t) * HY41_HC_DIM,
+                                                        w->cur, rlen, HY41_HIDDEN_SIZE, s)) {
+                    return set_err(error, error_size, "multimodal embedding splice failed");
+                }
+                *vis_cursor_opt += rlen;
+                t = r;
+            } else {
+                ++t;
+            }
+        }
+    }
+
+    /* 2. Run all 42 transformer layers with ZERO mid-pass hipStreamSynchronize! */
+    const bool do_prof = (getenv("HY41_PROFILE") != nullptr && getenv("HY41_PROFILE")[0] == '1');
+    double p_engram = 0, p_ihc = 0, p_qkv = 0, p_absorb = 0, p_idx = 0, p_attn = 0, p_unabs = 0, p_gate_o = 0, p_moe_pre = 0, p_moe_int4 = 0, p_moe_post = 0, p_dense = 0, p_head = 0;
+    auto ptick = [&](double &acc) {
+        if (!do_prof) return;
+        (void)hipStreamSynchronize(s);
+        acc -= now_ms();
+    };
+    auto ptock = [&](double &acc) {
+        if (!do_prof) return;
+        (void)hipStreamSynchronize(s);
+        acc += now_ms();
+    };
+    const float kq_scale = 1.0f / sqrtf(static_cast<float>(HY41_QK_HEAD_DIM));
+
+    for (uint32_t l = 0u; l < HY41_LAYER_COUNT; ++l) {
+        const hy41_layer_weights &lw = w->layers[l];
+
+        /* 2a. Optional 4-layer SSD Engram (layers 1, 11, 21, 31) before attention iHC pre. */
+        const int32_t eslot = hy41_layer_engram_slot(l);
+        if (w->engram_enabled && eslot >= 0) {
+            if (!engram_ready) {
+                const double t0 = now_ms();
+                if (eng_flight.active) {
+                    if (!engram_reap_all_layers_async(w, &eng_flight, engram_rows_acc, error, error_size)) return false;
+                } else {
+                    if (!gather_all_engram_layers_to_host(w, T, engram_rows_acc, error, error_size)) return false;
+                }
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (io_ms_acc) *io_ms_acc += (now_ms() - t0);
+                engram_ready = true;
+            }
+            ptick(p_engram);
+            if (!hy41_rocm_engram_lookup_norm_f32(w->engram_normed, w->engram_rows_dev[eslot], w->engram_valid_dev[eslot],
+                                                  lw.engram_lookup_gamma, T, w->engram_q8_0, HY41_ENGRAM_EPS, s) ||
+                !hy41_rocm_bf16_matmul_f32(w->engram_kv, lw.engram_kv_proj_w, lw.engram_kv_proj_b,
+                                           w->engram_normed, T, HY41_ENGRAM_KV_OUT_DIM, HY41_ENGRAM_FLAT_DIM, false, s) ||
+                !hy41_rocm_engram_combine_inplace_f32(w->inpL, w->engram_kv, w->engram_tok_valid_dev[eslot],
+                                                      lw.engram_norm_key, lw.engram_norm_query,
+                                                      lw.engram_pre_gamma, lw.engram_per_hc_scales,
+                                                      T, HY41_HIDDEN_SIZE, w->engram_kq_eps, HY41_ENGRAM_EPS, s)) {
+                return set_err(error, error_size, "engram GPU ops failed at layer %u", l);
+            }
+            ptock(p_engram);
+        }
+
+        /* 2b. Attention iHC pre + input_layernorm -> cur[T, 3072], hc_post[T, 4]. */
+        ptick(p_ihc);
+        if (!hy41_rocm_ihc_pre_f32(w->cur, w->hc_post, w->inpL, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
+                                   lw.input_layernorm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS,
+                                   HY41_HC_MAGNITUDE, HY41_HC_EPS, s)) {
+            return set_err(error, error_size, "ihc_pre(attn) failed at layer %u", l);
+        }
+        ptock(p_ihc);
+
+        /* 2c. Gated MLA (32-head Sparse DSA + IndexPool vs 64-head SWA-512). */
+        const bool is_dsa = hy41_layer_is_dsa(l);
+        const uint32_t nh = hy41_layer_num_heads(l);
+        const float theta = hy41_layer_rope_theta(l);
+        const int32_t dsa_slot = hy41_layer_dsa_slot(l);
+        const int32_t swa_slot = hy41_layer_swa_slot(l);
+        uint16_t *kv_cache = is_dsa ? ks.dsa_kv_cache[dsa_slot] : ks.swa_kv_cache[swa_slot];
+        const uint32_t kv_cap = is_dsa ? w->max_context : w->swa_ring_cap;
+
+        ptick(p_qkv);
+        if (!hy41_rocm_bf16_matmul_f32(w->qr, lw.q_a_proj, nullptr, w->cur, T, HY41_Q_LORA_RANK, HY41_HIDDEN_SIZE, false, s) ||
+            !hy41_rocm_rmsnorm_f32(w->qr, w->qr, lw.q_a_layernorm, T, HY41_Q_LORA_RANK, HY41_RMS_NORM_EPS, s) ||
+            !linear_f32(w->q_full, lw.q_b_proj, w->qr, T, nh * HY41_QK_HEAD_DIM, HY41_Q_LORA_RANK, s) ||
+            !hy41_rocm_rope_interleaved_inplace_f32(w->q_full, w->pos_dev, pos_xyz_dev_use, static_cast<int32_t>(pos0),
+                                                    T, nh, HY41_QK_HEAD_DIM, HY41_QK_ROPE_HEAD_DIM, theta, s) ||
+            !hy41_rocm_bf16_matmul_f32(w->kv_raw, lw.kv_a_proj_with_mqa, nullptr, w->cur, T, HY41_KV_CACHE_DIM, HY41_HIDDEN_SIZE, false, s) ||
+            !hy41_rocm_mla_write_kv_f16(kv_cache, w->kv_raw, lw.kv_a_layernorm, w->pos_dev, pos_xyz_dev_use,
+                                        static_cast<int32_t>(pos0), T, kv_cap, !is_dsa, HY41_RMS_NORM_EPS, theta, s)) {
+            return set_err(error, error_size, "MLA Q/KV prep failed at layer %u", l);
+        }
+        ptock(p_qkv);
+        ptick(p_absorb);
+        if (!hy41_rocm_mla_absorb_q_f32(w->q_absorbed, w->q_full, lw.kv_b_proj, T, nh, s)) {
+            return set_err(error, error_size, "MLA absorb_q failed at layer %u", l);
+        }
+        ptock(p_absorb);
+
+        if (is_dsa) {
+            ptick(p_idx);
+            if (!hy41_rocm_bf16_matmul_f32(w->idx_tk, lw.idx_token_key_proj, nullptr, w->cur, T, HY41_INDEX_HEAD_DIM, HY41_HIDDEN_SIZE, false, s) ||
+                !hy41_rocm_rmsnorm_f32(w->idx_tk, w->idx_tk, lw.idx_token_key_norm, T, HY41_INDEX_HEAD_DIM, HY41_RMS_NORM_EPS, s) ||
+                !hy41_rocm_indexpool_save_tk_ring_f32(ks.dsa_tk_ring[dsa_slot], w->idx_tk, pos0, T, s) ||
+                !hy41_rocm_indexpool_assemble_groups_f32(w->idx_groups_f32, w->idx_first_pos,
+                                                         ks.dsa_indexpool_carry[dsa_slot], w->idx_tk, pos0, T, s)) {
+                return set_err(error, error_size, "IndexPool key update failed at layer %u", l);
+            }
+            if (n_emit > 0u) {
+                uint16_t *dst_pool = ks.dsa_indexpool_cache[dsa_slot] + static_cast<size_t>(first_g) * HY41_INDEX_HEAD_DIM;
+                if (!hy41_rocm_indexpool_pool_groups_mrope_f32(dst_pool, w->idx_groups_f32, lw.idx_key_val_proj,
+                                                               lw.idx_key_gate_proj, lw.idx_intra_group_ape, lw.idx_key_norm,
+                                                               w->idx_first_pos, idx_xyz_dev_use, n_emit, HY41_RMS_NORM_EPS, theta, s)) {
+                    return set_err(error, error_size, "IndexPool pool_groups failed at layer %u", l);
+                }
+            }
+            if (!hy41_rocm_bf16_matmul_f32(w->idx_iq, lw.idx_query_proj, nullptr, w->qr, T, HY41_INDEX_Q_DIM, HY41_Q_LORA_RANK, false, s) ||
+                !hy41_rocm_rope_interleaved_inplace_f32(w->idx_iq, w->pos_dev, pos_xyz_dev_use, static_cast<int32_t>(pos0),
+                                                        T, HY41_INDEX_HEADS, HY41_INDEX_HEAD_DIM, HY41_INDEX_ROPE_DIM, theta, s) ||
+                !hy41_rocm_bf16_matmul_f32(w->idx_hw, lw.idx_head_weight_proj, nullptr, w->cur, T, HY41_INDEX_HEADS, HY41_HIDDEN_SIZE, true, s) ||
+                !hy41_rocm_indexpool_select_f32(w->idx_topk, w->idx_scores, w->idx_iq, w->idx_hw,
+                                                ks.dsa_indexpool_cache[dsa_slot], w->pos_dev,
+                                                T, end_groups, HY41_INDEX_TOP_K, s)) {
+                return set_err(error, error_size, "DSA IndexPool failed at layer %u", l);
+            }
+            /* Capture IndexPool top-k for DFly2.1 target layers {25, 29, 33, 37, 41}. */
+            if (w->dfly_enabled && (compute_all_logits || compute_last_logits)) {
+                const int32_t dplane = dfly_target_layer_to_plane(l);
+                if (dplane >= 0) {
+                    if (compute_all_logits) {
+                        if (hipMemcpyAsync(w->verify_topk + static_cast<size_t>(dplane) * HY41_DFLY_BLOCK_SIZE * HY41_INDEX_TOP_K,
+                                           w->idx_topk,
+                                           static_cast<size_t>(T) * HY41_INDEX_TOP_K * sizeof(int32_t),
+                                           hipMemcpyDeviceToDevice, s) != hipSuccess) {
+                            return set_err(error, error_size, "DFly verify_topk capture failed at layer %u", l);
+                        }
+                    } else {
+                        if (hipMemcpyAsync(ks.dfly_target_topk + static_cast<size_t>(dplane) * HY41_INDEX_TOP_K,
+                                           w->idx_topk + static_cast<size_t>(T - 1u) * HY41_INDEX_TOP_K,
+                                           HY41_INDEX_TOP_K * sizeof(int32_t),
+                                           hipMemcpyDeviceToDevice, s) != hipSuccess) {
+                            return set_err(error, error_size, "DFly target_topk capture failed at layer %u", l);
+                        }
+                    }
+                }
+            }
+            ptock(p_idx);
+            ptick(p_attn);
+            if (!hy41_rocm_mla_attn_latent_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_param,
+                                               w->pos_dev, w->idx_topk, T, nh, kv_cap, HY41_INDEX_TOP_K, 0u, false, kq_scale, s)) {
+                return set_err(error, error_size, "DSA MLA failed at layer %u", l);
+            }
+            ptock(p_attn);
+        } else {
+            ptick(p_attn);
+            if (!hy41_rocm_mla_attn_latent_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_param,
+                                               w->pos_dev, nullptr, T, nh, kv_cap, 0u, HY41_SWA_WINDOW, true, kq_scale, s)) {
+                return set_err(error, error_size, "SWA MLA failed at layer %u", l);
+            }
+            ptock(p_attn);
+        }
+
+        /* Unabsorb V -> elementwise sigmoid(linear_gate) -> o_proj -> post_proj_norm -> iHC post. */
+        ptick(p_unabs);
+        if (!hy41_rocm_mla_unabsorb_v_f32(w->attn_v, w->attn_latent, lw.kv_b_proj, T, nh, s)) {
+            return set_err(error, error_size, "MLA unabsorb_v failed at layer %u", l);
+        }
+        ptock(p_unabs);
+        ptick(p_gate_o);
+        if (!linear_f32(w->attn_gate, lw.linear_gate, w->cur, T, nh * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s) ||
+            !hy41_rocm_sigmoid_mul_f32(w->attn_v, w->attn_v, w->attn_gate, static_cast<uint64_t>(T) * nh * HY41_V_HEAD_DIM, s) ||
+            !linear_f32(w->attn_o, lw.o_proj, w->attn_v, T, HY41_HIDDEN_SIZE, nh * HY41_V_HEAD_DIM, s) ||
+            !hy41_rocm_rmsnorm_f32(w->attn_o, w->attn_o, lw.post_proj_norm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s)) {
+            return set_err(error, error_size, "MLA gate/out failed at layer %u", l);
+        }
+        ptock(p_gate_o);
+        ptick(p_ihc);
+        if (!hy41_rocm_ihc_post_f32(w->inpL, w->inpL, w->attn_o, w->hc_post, T, HY41_HIDDEN_SIZE, s) ||
+            !hy41_rocm_ihc_pre_f32(w->cur, w->hc_post, w->inpL, lw.hc_mlp_fn, lw.hc_mlp_scale, lw.hc_mlp_base,
+                                   lw.post_attention_layernorm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS,
+                                   HY41_HC_MAGNITUDE, HY41_HC_EPS, s)) {
+            return set_err(error, error_size, "ihc_post(attn)/pre(mlp) failed at layer %u", l);
+        }
+        ptock(p_ihc);
+
+        /* 2e. Dense L0 vs LatentMoE L1..41 + sandwich norm + iHC post. */
+        if (hy41_layer_is_dense(l)) {
+            ptick(p_dense);
+            if (!hy41_rocm_bf16_swiglu_matmul_f32(w->dense_g, w->dense_u, lw.dense_gate_proj, lw.dense_up_proj,
+                                                  w->cur, T, HY41_DENSE_INTERMEDIATE_SIZE, HY41_HIDDEN_SIZE, s) ||
+                !hy41_rocm_bf16_matmul_f32(w->attn_o, lw.dense_down_proj, nullptr, w->dense_g, T, HY41_HIDDEN_SIZE, HY41_DENSE_INTERMEDIATE_SIZE, false, s) ||
+                !hy41_rocm_rmsnorm_f32(w->attn_o, w->attn_o, lw.dense_post_fc2_norm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s)) {
+                return set_err(error, error_size, "Dense L0 MLP failed");
+            }
+            ptock(p_dense);
+        } else {
+            ptick(p_moe_pre);
+            if (!hy41_rocm_bf16_matmul_f32(w->router_logits, lw.moe_gate_weight, nullptr, w->cur, T, HY41_ROUTED_EXPERTS, HY41_HIDDEN_SIZE, true, s) ||
+                !hy41_rocm_moe_topk_router_f32(w->topk_ids, w->topk_weights, w->router_logits, lw.moe_gate_bias_f32,
+                                               T, HY41_ROUTED_EXPERTS, HY41_EXPERTS_PER_TOK, HY41_ROUTED_SCALING_FACTOR, s) ||
+                !hy41_rocm_bf16_matmul_f32(w->routed_in, lw.moe_routed_down, nullptr, w->cur, T, HY41_ROUTED_LATENT_SIZE, HY41_HIDDEN_SIZE, false, s)) {
+                return set_err(error, error_size, "LatentMoE pre failed at layer %u", l);
+            }
+            ptock(p_moe_pre);
+            ptick(p_moe_int4);
+            if (!hy41_rocm_int4_latent_moe_ex_f32(w->routed_lat, w->moe_inter,
+                                                  w->moe_grouped_scratch, w->moe_grouped_scratch_bytes,
+                                                  lw.moe_exp_gate_up_packed, lw.moe_exp_gate_up_scale,
+                                                  lw.moe_exp_down_packed, lw.moe_exp_down_scale,
+                                                  w->routed_in, w->topk_ids, w->topk_weights,
+                                                  T, HY41_ROUTED_EXPERTS, HY41_EXPERTS_PER_TOK,
+                                                  HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE,
+                                                  HY41_SWIGLU_LIMIT, s)) {
+                return set_err(error, error_size, "LatentMoE int4 failed at layer %u", l);
+            }
+            ptock(p_moe_int4);
+            ptick(p_moe_post);
+            if (!hy41_rocm_bf16_matmul_f32(w->routed_out, lw.moe_routed_up, nullptr, w->routed_lat, T, HY41_HIDDEN_SIZE, HY41_ROUTED_LATENT_SIZE, false, s) ||
+                !hy41_rocm_bf16_swiglu_matmul_f32(w->shared_g, w->shared_u, lw.moe_shared_gate, lw.moe_shared_up,
+                                                  w->cur, T, HY41_MOE_INTERMEDIATE_SIZE, HY41_HIDDEN_SIZE, s) ||
+                !hy41_rocm_bf16_matmul_f32(w->shared_out, lw.moe_shared_down, nullptr, w->shared_g, T, HY41_HIDDEN_SIZE, HY41_MOE_INTERMEDIATE_SIZE, false, s) ||
+                !hy41_rocm_add_inplace_f32(w->routed_out, w->shared_out, static_cast<uint64_t>(T) * HY41_HIDDEN_SIZE, s) ||
+                !hy41_rocm_rmsnorm_f32(w->attn_o, w->routed_out, lw.moe_combine_norm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s)) {
+                return set_err(error, error_size, "LatentMoE post failed at layer %u", l);
+            }
+            ptock(p_moe_post);
+        }
+
+        ptick(p_ihc);
+        if (!hy41_rocm_ihc_post_f32(w->inpL, w->inpL, w->attn_o, w->hc_post, T, HY41_HIDDEN_SIZE, s)) {
+            return set_err(error, error_size, "ihc_post(mlp) failed at layer %u", l);
+        }
+        ptock(p_ihc);
+    }
+
+    /* 3. Final iHC head + final RMSNorm + lm_head logits + argmax! */
+    if (compute_all_logits) {
+        ptick(p_head);
+        const bool exact_lm = (T <= 4u) || (getenv("HY41_EXACT_VERIFY") != nullptr && getenv("HY41_EXACT_VERIFY")[0] == '1');
+        if (!hy41_rocm_ihc_head_f32(w->verify_final_h, w->inpL, w->hc_head_fn, w->hc_head_scale, w->hc_head_base,
+                                    w->final_norm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, HY41_HC_EPS, s) ||
+            !hy41_rocm_bf16_matmul_f32(w->verify_logits_dev, w->lm_head, nullptr, w->verify_final_h, T, w->vocab_size, HY41_HIDDEN_SIZE, exact_lm, s) ||
+            !hy41_rocm_argmax_batch_f32(w->verify_argmax_id_dev, w->verify_argmax_val_dev, w->verify_logits_dev, T, w->vocab_size, s)) {
+            return set_err(error, error_size, "verify head / lm_head / argmax failed");
+        }
+        ptock(p_head);
+    } else if (compute_last_logits) {
+        ptick(p_head);
+        const float *last_inpL = w->inpL + static_cast<size_t>(T - 1u) * HY41_HC_DIM;
+        if (!hy41_rocm_ihc_head_f32(w->final_h, last_inpL, w->hc_head_fn, w->hc_head_scale, w->hc_head_base,
+                                    w->final_norm, 1u, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, HY41_HC_EPS, s) ||
+            !hy41_rocm_bf16_matmul_f32(w->logits_dev, w->lm_head, nullptr, w->final_h, 1u, w->vocab_size, HY41_HIDDEN_SIZE, true, s) ||
+            !hy41_rocm_argmax_batch_f32(w->argmax_id_dev, w->argmax_val_dev, w->logits_dev, 1u, w->vocab_size, s)) {
+            return set_err(error, error_size, "final head / lm_head / argmax failed");
+        }
+        if (w->dfly_enabled) {
+            if (hipMemcpyAsync(ks.dfly_target_hidden, w->final_h, HY41_HIDDEN_SIZE * sizeof(float),
+                               hipMemcpyDeviceToDevice, s) != hipSuccess) {
+                return set_err(error, error_size, "DFly target_hidden capture failed");
+            }
+            ks.dfly_state_valid   = true;
+            ks.dfly_state_seq_pos = pos0 + T;
+        }
+        ptock(p_head);
+    }
+    if (do_prof) {
+        fprintf(stderr,
+                "[PROF T=%u pos0=%u] eng=%.1f ihc=%.1f qkv=%.1f abs=%.1f idx=%.1f attn=%.1f unabs=%.1f gate_o=%.1f dense=%.1f m_pre=%.1f m_int4=%.1f m_post=%.1f head=%.1f (sum=%.1f ms)\n",
+                T, pos0, p_engram, p_ihc, p_qkv, p_absorb, p_idx, p_attn, p_unabs, p_gate_o,
+                p_dense, p_moe_pre, p_moe_int4, p_moe_post, p_head,
+                p_engram + p_ihc + p_qkv + p_absorb + p_idx + p_attn + p_unabs + p_gate_o +
+                p_dense + p_moe_pre + p_moe_int4 + p_moe_post + p_head);
+    }
+
+    ks.seq_pos += T;
+    return true;
+}
+
+/* Exact DFly2.1 proposal: fuse012 -> 5 KV-Share/Index-Share layers -> final_norm -> FP8 lm_head ->
+ * 7-step INT4 logit_correction + confidence_head. Writes `W` draft tokens + `W` confidence scores. */
+static bool dfly_propose(hy41_worker             *w,
+                         uint32_t                 bonus_token,
+                         uint32_t                 W,
+                         bool                     greedy,
+                         const hy41_spec_params  *params,
+                         uint32_t                *out_drafts,
+                         float                   *out_confs,
+                         nc5f_sparse_dist        *out_q_dists_opt,
+                         char                    *error,
+                         size_t                   error_size)
+{
+    hy41_kv_slot_state &ks = w->slots[w->active_slot];
+    const uint32_t anchor  = ks.seq_pos;
+    hipStream_t s          = w->stream;
+    const hy41_dfly_weights &df = w->dfly;
+
+    /* 1. Prepare block_ids = [bonus_token, MASK, ..., MASK] and positions [anchor .. anchor+W-1]. */
+    const bool use_mrope = (ks.mrope_delta != 0);
+    for (uint32_t j = 0u; j < W; ++j) {
+        const uint32_t tid = (j == 0u) ? bonus_token : HY41_DFLY_MASK_TOKEN_ID;
+        w->tok_ids_host[j] = (tid < w->vocab_size) ? tid : 0u;
+        w->pos_host[j]     = static_cast<int32_t>(anchor + j);
+        if (use_mrope) {
+            const int32_t rp = static_cast<int32_t>(anchor + j) + ks.mrope_delta;
+            w->pos_xyz_host[j * 3u + 0u] = rp;
+            w->pos_xyz_host[j * 3u + 1u] = rp;
+            w->pos_xyz_host[j * 3u + 2u] = rp;
+        }
+    }
+    const int32_t *pos_xyz_use = use_mrope ? w->pos_xyz_dev : nullptr;
+
+    /* 2. Build causal draft top-k rows [5, W, 2056] from captured target top-k [5, 2048]. */
+    if (!hy41_rocm_dfly_build_draft_topk_i32(w->dfly_draft_topk, ks.dfly_target_topk,
+                                             static_cast<int32_t>(anchor), W, HY41_INDEX_TOP_K,
+                                             kDflyDraftTopkStride, s)) {
+        return set_err(error, error_size, "dfly_build_draft_topk failed");
+    }
+
+    /* 3. Embed block_ids + fuse012 injection using target_hidden. */
+    if (!hy41_rocm_embed_lookup_f32(w->dfly_hidden, w->embed_tokens, w->tok_ids_dev, W, HY41_HIDDEN_SIZE, s) ||
+        !hy41_rocm_rmsnorm_f32(w->dfly_concat, w->dfly_hidden, df.mtp_enorm, 1u, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
+        !hy41_rocm_rmsnorm_f32(w->dfly_concat + HY41_HIDDEN_SIZE, ks.dfly_target_hidden, df.mtp_hnorm, 1u, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
+        !hy41_rocm_bf16_matmul_f32(w->dfly_fused, df.mtp_eh_proj, nullptr, w->dfly_concat, 1u, HY41_HIDDEN_SIZE, 2u * HY41_HIDDEN_SIZE, false, s) ||
+        !hy41_rocm_dfly_fuse012_apply_f32(w->dfly_hidden, w->dfly_fused, df.mtp_gate, df.mtp_gate1, df.mtp_gate2, W, HY41_HIDDEN_SIZE, s)) {
+        return set_err(error, error_size, "dfly embed / fuse012 failed");
+    }
+
+    /* 4. Run 5 DFly layers sharing target DSA KV caches {25, 29, 33, 37, 41}. */
+    const float kq_scale = 1.0f / sqrtf(static_cast<float>(HY41_QK_HEAD_DIM));
+    for (uint32_t dl = 0u; dl < HY41_DFLY_LAYER_COUNT; ++dl) {
+        const hy41_dfly_layer_weights &lw = df.layers[dl];
+        const int32_t tgt_layer = hy41_dfly_target_kv_layer(dl);
+        const int32_t dsa_slot  = hy41_layer_dsa_slot(static_cast<uint32_t>(tgt_layer));
+        uint16_t *kv_cache      = ks.dsa_kv_cache[dsa_slot];
+        const int32_t *dl_topk  = w->dfly_draft_topk + static_cast<size_t>(dl) * W * kDflyDraftTopkStride;
+
+        if (!hy41_rocm_rmsnorm_f32(w->cur, w->dfly_hidden, lw.input_layernorm, W, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
+            !hy41_rocm_bf16_matmul_f32(w->qr, lw.q_a_proj, nullptr, w->cur, W, HY41_Q_LORA_RANK, HY41_HIDDEN_SIZE, false, s) ||
+            !hy41_rocm_rmsnorm_f32(w->qr, w->qr, lw.q_a_layernorm, W, HY41_Q_LORA_RANK, HY41_RMS_NORM_EPS, s) ||
+            !linear_f32(w->q_full, lw.q_b_proj, w->qr, W, HY41_DFLY_HEADS * HY41_QK_HEAD_DIM, HY41_Q_LORA_RANK, s) ||
+            !hy41_rocm_rope_interleaved_inplace_f32(w->q_full, w->pos_dev, pos_xyz_use, static_cast<int32_t>(anchor),
+                                                    W, HY41_DFLY_HEADS, HY41_QK_HEAD_DIM, HY41_QK_ROPE_HEAD_DIM, HY41_DSA_ROPE_THETA, s) ||
+            !hy41_rocm_bf16_matmul_f32(w->kv_raw, lw.kv_a_proj_with_mqa, nullptr, w->cur, W, HY41_KV_CACHE_DIM, HY41_HIDDEN_SIZE, false, s) ||
+            !hy41_rocm_mla_write_kv_f16(kv_cache, w->kv_raw, lw.kv_a_layernorm, w->pos_dev, pos_xyz_use,
+                                        static_cast<int32_t>(anchor), W, w->max_context, false, HY41_RMS_NORM_EPS, HY41_DSA_ROPE_THETA, s) ||
+            !hy41_rocm_mla_absorb_q_f32(w->q_absorbed, w->q_full, lw.kv_b_proj, W, HY41_DFLY_HEADS, s) ||
+            !hy41_rocm_mla_attn_latent_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_f32,
+                                           w->pos_dev, dl_topk, W, HY41_DFLY_HEADS, w->max_context,
+                                           kDflyDraftTopkStride, 0u, false, kq_scale, s) ||
+            !hy41_rocm_mla_unabsorb_v_f32(w->attn_v, w->attn_latent, lw.kv_b_proj, W, HY41_DFLY_HEADS, s) ||
+            !linear_f32(w->attn_gate, lw.linear_gate, w->cur, W, HY41_DFLY_HEADS * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s) ||
+            !hy41_rocm_sigmoid_mul_f32(w->attn_v, w->attn_v, w->attn_gate, static_cast<uint64_t>(W) * HY41_DFLY_HEADS * HY41_V_HEAD_DIM, s) ||
+            !linear_f32(w->attn_o, lw.o_proj, w->attn_v, W, HY41_HIDDEN_SIZE, HY41_DFLY_HEADS * HY41_V_HEAD_DIM, s) ||
+            !hy41_rocm_rmsnorm_f32(w->attn_o, w->attn_o, lw.post_proj_norm, W, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
+            !hy41_rocm_add_inplace_f32(w->dfly_hidden, w->attn_o, static_cast<uint64_t>(W) * HY41_HIDDEN_SIZE, s)) {
+            return set_err(error, error_size, "dfly attn failed at layer %u", dl);
+        }
+
+        if (!hy41_rocm_rmsnorm_f32(w->cur, w->dfly_hidden, lw.post_attention_layernorm, W, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
+            !linear_f32(w->dfly_mlp_g, lw.mlp_gate_proj, w->cur, W, HY41_DFLY_INTERMEDIATE_SIZE, HY41_HIDDEN_SIZE, s) ||
+            !linear_f32(w->dfly_mlp_u, lw.mlp_up_proj, w->cur, W, HY41_DFLY_INTERMEDIATE_SIZE, HY41_HIDDEN_SIZE, s) ||
+            !hy41_rocm_swiglu_f32(w->dfly_mlp_g, w->dfly_mlp_g, w->dfly_mlp_u, static_cast<uint64_t>(W) * HY41_DFLY_INTERMEDIATE_SIZE, s) ||
+            !linear_f32(w->attn_o, lw.mlp_down_proj, w->dfly_mlp_g, W, HY41_HIDDEN_SIZE, HY41_DFLY_INTERMEDIATE_SIZE, s) ||
+            !hy41_rocm_add_inplace_f32(w->dfly_hidden, w->attn_o, static_cast<uint64_t>(W) * HY41_HIDDEN_SIZE, s)) {
+            return set_err(error, error_size, "dfly mlp failed at layer %u", dl);
+        }
+    }
+
+    /* 5. Final norm + batched private FP8 lm_head -> dfly_base_logits[W, vocab_size]. */
+    if (!hy41_rocm_rmsnorm_f32(w->dfly_hidden, w->dfly_hidden, df.final_norm, W, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
+        !linear_f32(w->dfly_base_logits, df.lm_head, w->dfly_hidden, W, w->vocab_size, HY41_HIDDEN_SIZE, s)) {
+        return set_err(error, error_size, "dfly final_norm / lm_head failed");
+    }
+
+    /* 6. Autoregressive rank-128 INT4 logit_correction + confidence_head across steps 0..W-1!
+     *    In greedy mode this runs with ZERO mid-loop CPU-GPU syncs! */
+    if (!greedy) {
+        if (!w->host_tmp_logits) w->host_tmp_logits = new std::vector<float>();
+        if (w->host_tmp_logits->size() < w->vocab_size) w->host_tmp_logits->resize(w->vocab_size);
+    }
+
+    for (uint32_t step = 0u; step < W; ++step) {
+        const float *slot_h   = w->dfly_hidden + static_cast<size_t>(step) * HY41_HIDDEN_SIZE;
+        float       *step_lg  = w->dfly_base_logits + static_cast<size_t>(step) * w->vocab_size;
+        const uint32_t *prev_dev = (step == 0u) ? w->tok_ids_dev : (w->dfly_draft_ids_dev + (step - 1u));
+
+        if (!hy41_rocm_rmsnorm_f32(w->dfly_concat, slot_h, df.lc_hidden_norm, 1u, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
+            !hy41_rocm_embed_lookup_f32(w->dfly_fused, w->embed_tokens, prev_dev, 1u, HY41_HIDDEN_SIZE, s) ||
+            !hy41_rocm_rmsnorm_f32(w->dfly_concat + HY41_HIDDEN_SIZE, w->dfly_fused, df.lc_embed_norm, 1u, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
+            !hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_g, df.lc_gate_packed, df.lc_gate_scale, w->dfly_concat, 1u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, s) ||
+            !hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_u, df.lc_up_packed, df.lc_up_scale, w->dfly_concat, 1u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, s) ||
+            !hy41_rocm_swiglu_f32(w->dfly_lc_g, w->dfly_lc_g, w->dfly_lc_u, HY41_DFLY_LC_INTERMEDIATE, s) ||
+            !hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_low, df.lc_down_packed, df.lc_down_scale, w->dfly_lc_g, 1u, HY41_DFLY_LC_RANK, HY41_DFLY_LC_INTERMEDIATE, s) ||
+            !hy41_rocm_dfly_lc_scale_and_conf_f32(w->dfly_lc_low, w->dfly_confs_dev + step, slot_h, df.lc_slot_scale, step,
+                                                  df.conf_w, df.conf_b, HY41_HIDDEN_SIZE, HY41_DFLY_LC_RANK, s) ||
+            !hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_delta, df.lc_out_packed, df.lc_out_scale, w->dfly_lc_low, 1u, w->vocab_size, HY41_DFLY_LC_RANK, s) ||
+            !hy41_rocm_add_inplace_f32(step_lg, w->dfly_lc_delta, w->vocab_size, s)) {
+            return set_err(error, error_size, "dfly logit_correction failed at step %u", step);
+        }
+
+        if (greedy) {
+            if (!hy41_rocm_argmax_batch_f32(w->dfly_draft_ids_dev + step, w->argmax_val_dev, step_lg, 1u, w->vocab_size, s)) {
+                return set_err(error, error_size, "dfly argmax failed at step %u", step);
+            }
+        } else {
+            if (hipMemcpyAsync(w->host_tmp_logits->data(), step_lg, static_cast<size_t>(w->vocab_size) * sizeof(float),
+                               hipMemcpyDeviceToHost, s) != hipSuccess ||
+                hipStreamSynchronize(s) != hipSuccess) {
+                return set_err(error, error_size, "dfly sampled logits sync failed at step %u", step);
+            }
+            if (!nc5f_sparse_dist_from_dense(w->host_tmp_logits->data(), w->vocab_size,
+                                             params->temperature, params->top_k, params->top_p,
+                                             &out_q_dists_opt[step])) {
+                return set_err(error, error_size, "dfly sparse_dist failed at step %u", step);
+            }
+            const uint32_t sampled = nc5f_sparse_dist_sample(&out_q_dists_opt[step], params->rng_state, nullptr);
+            w->dfly_draft_ids_host[step] = sampled;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+    }
+
+    if (greedy) {
+        if (hipStreamSynchronize(s) != hipSuccess) {
+            return set_err(error, error_size, "dfly propose stream sync failed");
+        }
+    }
+    for (uint32_t step = 0u; step < W; ++step) {
+        out_drafts[step] = w->dfly_draft_ids_host[step];
+        out_confs[step]  = w->dfly_confs_host[step];
+    }
     return true;
 }
 
@@ -629,7 +1518,20 @@ void hy41_worker_config_init(hy41_worker_config *cfg)
     memset(cfg, 0, sizeof *cfg);
     cfg->max_context      = kDefaultMaxContext;
     cfg->chunk_size       = kDefaultChunkSize;
+    cfg->kv_slots         = 1u;
     cfg->engram_direct_io = true;
+}
+
+void hy41_spec_params_init(hy41_spec_params *p)
+{
+    if (!p) return;
+    memset(p, 0, sizeof *p);
+    p->max_draft   = kDefaultDflyMaxDraft;
+    p->conf_thresh = 0.50f;
+    p->temperature = 0.0f;
+    p->top_p       = 1.0f;
+    p->top_k       = 0u;
+    p->rng_state   = nullptr;
 }
 
 bool hy41_worker_create(hy41_worker             **out,
@@ -645,6 +1547,8 @@ bool hy41_worker_create(hy41_worker             **out,
     w->vocab_size       = HY41_VOCAB_SIZE;
     w->max_context      = (cfg->max_context > 0u && cfg->max_context <= HY41_MAX_CONTEXT) ? cfg->max_context : kDefaultMaxContext;
     w->chunk_size       = (cfg->chunk_size > 0u && cfg->chunk_size <= kMaxChunkSize) ? cfg->chunk_size : kDefaultChunkSize;
+    w->kv_slots         = (cfg->kv_slots > 0u && cfg->kv_slots <= kMaxKvSlots) ? cfg->kv_slots : 1u;
+    w->active_slot      = 0u;
     w->engram_kq_eps    = cfg->engram_bf16_eps ? HY41_ENGRAM_BF16_EPS : HY41_ENGRAM_EPS;
     w->engram_direct_io = cfg->engram_direct_io;
     if (hipStreamCreate(&w->stream) != hipSuccess) {
@@ -673,7 +1577,6 @@ bool hy41_worker_create(hy41_worker             **out,
         hy41_worker_destroy(w);
         return false;
     }
-    /* Read engram.token_map directly into host engram_meta before streaming static tensors. */
     const hy41_pack_tensor *tmap = hy41_pack_find(&static_pack, "engram.token_map");
     if (!tmap || !pread_exact(static_pack.fd, w->engram_meta.token_map, sizeof w->engram_meta.token_map, tmap->offset)) {
         hy41_pack_close(&static_pack);
@@ -775,7 +1678,7 @@ bool hy41_worker_create(hy41_worker             **out,
     }
     hy41_pack_close(&static_pack);
 
-    /* 2. Open, validate, and stream 71.35 GiB experts.hy41 to GPU arena (100% resident!). */
+    /* 2. Open, validate, and stream 71.35 GiB experts.hy41 to GPU arena (100% resident). */
     hy41_pack_file exp_pack;
     snprintf(path, sizeof path, "%s/experts.hy41", cfg->bundle_dir);
     if (!hy41_pack_open(&exp_pack, path, false, false, error, error_size) ||
@@ -806,7 +1709,19 @@ bool hy41_worker_create(hy41_worker             **out,
     }
     hy41_pack_close(&exp_pack);
 
-    /* 3. Open 4-layer SSD Engram sidecar (zero RAM footprint!). */
+    /* 3. Optional DFly2.1 speculative drafter (auto-load dfly.hy41 if present & not disabled). */
+    if (!cfg->disable_dfly) {
+        snprintf(path, sizeof path, "%s/dfly.hy41", cfg->bundle_dir);
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (!load_dfly_pack(w, path, error, error_size)) {
+                hy41_worker_destroy(w);
+                return false;
+            }
+        }
+    }
+
+    /* 4. Open 4-layer SSD Engram sidecar (zero RAM footprint). */
     if (!cfg->disable_engram) {
         if (cfg->engram_path_override && cfg->engram_path_override[0]) {
             snprintf(path, sizeof path, "%s", cfg->engram_path_override);
@@ -828,15 +1743,22 @@ bool hy41_worker_create(hy41_worker             **out,
             w->engram_table_off[el] = et->offset;
         }
         if (cfg->engram_direct_io && w->engram_pack.direct_fd >= 0) {
-            if (posix_memalign(reinterpret_cast<void **>(&w->engram_io_buf), 4096u,
-                               kEngramIoBatchSlots * kEngramIoSlotBytes) == 0) {
-                struct iovec iovs[kEngramIoBatchSlots];
-                for (uint32_t i = 0u; i < kEngramIoBatchSlots; ++i) {
-                    iovs[i] = { w->engram_io_buf + static_cast<size_t>(i) * kEngramIoSlotBytes, kEngramIoSlotBytes };
-                }
-                char ring_err[128];
-                if (!k3_io_uring_create(&w->engram_ring, iovs, kEngramIoBatchSlots, ring_err, sizeof ring_err)) {
-                    w->engram_ring = nullptr; /* fall back cleanly to pread */
+            const uint16_t try_slots[2] = { static_cast<uint16_t>(kEngramIoMaxSlots), 64u };
+            for (int ti = 0; ti < 2 && !w->engram_ring; ++ti) {
+                const uint16_t ns = try_slots[ti];
+                uint8_t *buf = nullptr;
+                if (posix_memalign(reinterpret_cast<void **>(&buf), 4096u, static_cast<size_t>(ns) * kEngramIoSlotBytes) == 0) {
+                    struct iovec iovs[kEngramIoMaxSlots];
+                    for (uint16_t i = 0u; i < ns; ++i) {
+                        iovs[i] = { buf + static_cast<size_t>(i) * kEngramIoSlotBytes, kEngramIoSlotBytes };
+                    }
+                    char ring_err[128];
+                    if (k3_io_uring_create(&w->engram_ring, iovs, ns, ring_err, sizeof ring_err)) {
+                        w->engram_io_buf   = buf;
+                        w->engram_io_slots = ns;
+                    } else {
+                        free(buf);
+                    }
                 }
             }
         }
@@ -847,14 +1769,18 @@ bool hy41_worker_create(hy41_worker             **out,
         return false;
     }
 
-    hy41_worker_reset(w);
+    for (uint32_t sl = 0u; sl < w->kv_slots; ++sl) reset_slot_state(w, sl);
     if (cfg->verbose) {
         fprintf(stderr,
-                "[hy41] loaded %s: static=%.2f GiB experts=%.2f GiB kv=%.2f GiB scratch=%.2f MiB engram=%s(%s)\n",
+                "[hy41] loaded %s: static=%.2f GiB experts=%.2f GiB dfly=%.2f GiB(%s) "
+                "kv=%.2f GiB(%ux%u) scratch=%.2f MiB engram=%s(%s)\n",
                 cfg->bundle_dir,
                 static_cast<double>(w->static_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
                 static_cast<double>(w->experts_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(w->dfly_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
+                w->dfly_enabled ? "on" : "off",
                 static_cast<double>(w->kv_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
+                w->kv_slots, w->max_context,
                 static_cast<double>(w->scratch_gpu_bytes) / (1024.0 * 1024.0),
                 w->engram_enabled ? (w->engram_q8_0 ? "q8_0" : "bf16") : "disabled",
                 (w->engram_ring && w->engram_pack.direct_fd >= 0) ? "O_DIRECT+io_uring" : "pread");
@@ -885,6 +1811,8 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     w->vocab_size       = kSyntheticVocab;
     w->max_context      = max_context ? max_context : 2048u;
     w->chunk_size       = (chunk_size > 0u && chunk_size <= kMaxChunkSize) ? chunk_size : 32u;
+    w->kv_slots         = 2u; /* exercises multi-slot isolation too */
+    w->active_slot      = 0u;
     if (hipStreamCreate(&w->stream) != hipSuccess) { free(w); return set_err(error, error_size, "hipStreamCreate failed"); }
 
     hy41_engram_meta_init_defaults(&w->engram_meta);
@@ -894,10 +1822,7 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
         w->engram_meta.multipliers[el][2] = UINT64_C(18572685455693) + el * 2u;
     }
 
-    /* Allocate ONE shared set of realistic weights (1 DSA template + 1 SWA template + 1 Dense + 1 MoE + 1 Engram + globals)
-     * so all 42 layers execute full real geometry in < 2.2 GiB GPU RAM (and all 512 experts backed cleanly)! */
     struct syn_slot { const void **dst; uint64_t bytes; uint64_t off; int kind; };
-    /* kind: 0=bf16_small, 1=bf16_ones, 2=fp8, 3=f32_zero, 5=bf16_scale, 6=f32_small, 7=f32_ones, 8=f32_scale */
     std::vector<syn_slot> slots;
     auto add_slot = [&](auto **ptr, uint64_t bytes, int kind) {
         slots.push_back({ reinterpret_cast<const void **>(ptr), bytes, 0u, kind });
@@ -940,12 +1865,10 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     add_slot(&t_kva,     static_cast<uint64_t>(HY41_KV_CACHE_DIM) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_kvan,    HY41_KV_LORA_RANK * 2u, 1);
 
-    /* L0 BF16 DSA */
     add_slot(&t_qb_bf16, static_cast<uint64_t>(HY41_DSA_HEADS * HY41_QK_HEAD_DIM) * HY41_Q_LORA_RANK * 2u, 0);
     add_slot(&t_lg_bf16, static_cast<uint64_t>(HY41_DSA_HEADS * HY41_V_HEAD_DIM) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_op_bf16, static_cast<uint64_t>(HY41_HIDDEN_SIZE) * (HY41_DSA_HEADS * HY41_V_HEAD_DIM) * 2u, 0);
 
-    /* DSA FP8 + kv_b */
     add_slot(&t_qb_dsa,  static_cast<uint64_t>(HY41_DSA_HEADS * HY41_QK_HEAD_DIM) * HY41_Q_LORA_RANK, 2);
     add_slot(&t_qbs_dsa, static_cast<uint64_t>(HY41_DSA_HEADS * HY41_QK_HEAD_DIM / 128u) * (HY41_Q_LORA_RANK / 128u) * 2u, 5);
     add_slot(&t_lg_dsa,  static_cast<uint64_t>(HY41_DSA_HEADS * HY41_V_HEAD_DIM) * HY41_HIDDEN_SIZE, 2);
@@ -955,7 +1878,6 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     add_slot(&t_kvb_dsa, static_cast<uint64_t>(HY41_DSA_HEADS * 448u) * HY41_KV_LORA_RANK * 2u, 0);
     add_slot(&t_sink_dsa, HY41_DSA_HEADS * 4u, 6);
 
-    /* SWA FP8 + kv_b */
     add_slot(&t_qb_swa,  static_cast<uint64_t>(HY41_SWA_HEADS * HY41_QK_HEAD_DIM) * HY41_Q_LORA_RANK, 2);
     add_slot(&t_qbs_swa, static_cast<uint64_t>(HY41_SWA_HEADS * HY41_QK_HEAD_DIM / 128u) * (HY41_Q_LORA_RANK / 128u) * 2u, 5);
     add_slot(&t_lg_swa,  static_cast<uint64_t>(HY41_SWA_HEADS * HY41_V_HEAD_DIM) * HY41_HIDDEN_SIZE, 2);
@@ -965,7 +1887,6 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     add_slot(&t_kvb_swa, static_cast<uint64_t>(HY41_SWA_HEADS * 448u) * HY41_KV_LORA_RANK * 2u, 0);
     add_slot(&t_sink_swa, HY41_SWA_HEADS * 4u, 6);
 
-    /* IndexPool */
     add_slot(&t_iq,      static_cast<uint64_t>(HY41_INDEX_Q_DIM) * HY41_Q_LORA_RANK * 2u, 0);
     add_slot(&t_ihw,     static_cast<uint64_t>(HY41_INDEX_HEADS) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_itk,     static_cast<uint64_t>(HY41_INDEX_HEAD_DIM) * HY41_HIDDEN_SIZE * 2u, 0);
@@ -975,12 +1896,10 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     add_slot(&t_iape,    4u * HY41_INDEX_HEAD_DIM * 4u, 6);
     add_slot(&t_ikn,     HY41_INDEX_HEAD_DIM * 4u, 7);
 
-    /* Dense L0 */
     add_slot(&t_dg,      static_cast<uint64_t>(HY41_DENSE_INTERMEDIATE_SIZE) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_du,      static_cast<uint64_t>(HY41_DENSE_INTERMEDIATE_SIZE) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_dd,      static_cast<uint64_t>(HY41_HIDDEN_SIZE) * HY41_DENSE_INTERMEDIATE_SIZE * 2u, 0);
 
-    /* MoE spine */
     add_slot(&t_mg,      static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_mgb,     static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * 4u, 3);
     add_slot(&t_mrd,     static_cast<uint64_t>(HY41_ROUTED_LATENT_SIZE) * HY41_HIDDEN_SIZE * 2u, 0);
@@ -989,7 +1908,6 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     add_slot(&t_msu,     static_cast<uint64_t>(HY41_MOE_INTERMEDIATE_SIZE) * HY41_HIDDEN_SIZE * 2u, 0);
     add_slot(&t_msd,     static_cast<uint64_t>(HY41_HIDDEN_SIZE) * HY41_MOE_INTERMEDIATE_SIZE * 2u, 0);
 
-    /* Engram spine */
     add_slot(&t_elg,     static_cast<uint64_t>(HY41_ENGRAM_COLS_PER_LAYER) * HY41_ENGRAM_HEAD_DIM * 2u, 1);
     add_slot(&t_ekvw,    static_cast<uint64_t>(HY41_ENGRAM_KV_OUT_DIM) * HY41_ENGRAM_FLAT_DIM * 2u, 0);
     add_slot(&t_ekvb,    static_cast<uint64_t>(HY41_ENGRAM_KV_OUT_DIM) * 2u, 0);
@@ -1019,7 +1937,6 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
             const size_t n = sl.bytes / 2u;
             for (size_t i = 0u; i < n; ++i) q[i] = bf16_one;
         } else if (sl.kind == 2) {
-            /* FP8 E4M3FN small values (~ +/- 0.5..1.5) */
             for (uint64_t i = 0u; i < sl.bytes; ++i) p[i] = (i & 1u) ? 0x34u : 0xB4u;
         } else if (sl.kind == 5) {
             uint16_t *q = reinterpret_cast<uint16_t *>(p);
@@ -1048,7 +1965,6 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     w->static_arena_bytes = s_tot;
     for (auto &sl : slots) *sl.dst = w->static_arena + sl.off;
 
-    /* 1 shared 512-expert layer of INT4 weights (1.74 GiB) backing all 41 MoE layers! */
     const uint64_t gup_b = HY41_ROUTED_EXPERTS * HY41_INT4_EXPERT_GATE_UP_PACKED_BYTES;
     const uint64_t gus_b = HY41_ROUTED_EXPERTS * HY41_INT4_EXPERT_GATE_UP_SCALE_BYTES;
     const uint64_t dnp_b = HY41_ROUTED_EXPERTS * HY41_INT4_EXPERT_DOWN_PACKED_BYTES;
@@ -1058,7 +1974,6 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
         hy41_worker_destroy(w);
         return set_err(error, error_size, "synthetic experts arena alloc failed");
     }
-    /* Fill packed INT4 nibbles with 0x97979797 (+1/-1 alternating) and scales with 0.005 BF16! */
     (void)hipMemset(w->experts_arena, 0x97, static_cast<size_t>(gup_b));
     std::vector<uint16_t> h_sc(static_cast<size_t>(gus_b / 2u), host_f32_to_bf16(0.005f));
     (void)hipMemcpy(w->experts_arena + gup_b, h_sc.data(), static_cast<size_t>(gus_b), hipMemcpyHostToDevice);
@@ -1129,7 +2044,6 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
         }
     }
 
-    /* Compact host Engram table (256 rows x 96 BF16). */
     w->synthetic_engram_table_host = static_cast<uint16_t *>(malloc(kSyntheticEngRows * HY41_ENGRAM_HEAD_DIM * 2u));
     if (!w->synthetic_engram_table_host) { hy41_worker_destroy(w); return set_err(error, error_size, "OOM"); }
     for (size_t i = 0u; i < kSyntheticEngRows * HY41_ENGRAM_HEAD_DIM; ++i) {
@@ -1141,7 +2055,7 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
         return false;
     }
 
-    hy41_worker_reset(w);
+    for (uint32_t sl = 0u; sl < w->kv_slots; ++sl) reset_slot_state(w, sl);
     *out = w;
     return true;
 }
@@ -1155,17 +2069,29 @@ void hy41_worker_destroy(hy41_worker *w)
     if (w->engram_pack_open) hy41_pack_close(&w->engram_pack);
     free(w->synthetic_engram_table_host);
     free(w->engram_hash_host);
+    delete w->host_tmp_logits;
 
     auto hfree = [](void *p) { if (p) (void)hipHostFree(p); };
     auto dfree = [](void *p) { if (p) (void)hipFree(p); };
 
-    hfree(w->tok_ids_host); hfree(w->pos_host);
-    hfree(w->engram_rows_host); hfree(w->engram_valid_host); hfree(w->engram_tok_valid_host);
-
-    for (uint32_t s = 0u; s < HY41_DSA_LAYER_COUNT; ++s) {
-        dfree(w->dsa_kv_cache[s]); dfree(w->dsa_indexpool_cache[s]); dfree(w->dsa_indexpool_carry[s]);
+    hfree(w->tok_ids_host); hfree(w->pos_host); hfree(w->pos_xyz_host); hfree(w->idx_first_pos_xyz_host);
+    hfree(w->dfly_draft_ids_host); hfree(w->dfly_confs_host);
+    hfree(w->verify_argmax_id_host); hfree(w->verify_argmax_val_host);
+    for (uint32_t el = 0u; el < HY41_ENGRAM_LAYER_COUNT; ++el) {
+        hfree(w->engram_rows_host[el]);
+        hfree(w->engram_valid_host[el]);
+        hfree(w->engram_tok_valid_host[el]);
     }
-    for (uint32_t s = 0u; s < HY41_SWA_LAYER_COUNT; ++s) dfree(w->swa_kv_cache[s]);
+
+    for (uint32_t sl = 0u; sl < kMaxKvSlots; ++sl) {
+        hy41_kv_slot_state &ks = w->slots[sl];
+        for (uint32_t s = 0u; s < HY41_DSA_LAYER_COUNT; ++s) {
+            dfree(ks.dsa_kv_cache[s]); dfree(ks.dsa_indexpool_cache[s]);
+            dfree(ks.dsa_indexpool_carry[s]); dfree(ks.dsa_tk_ring[s]);
+        }
+        for (uint32_t s = 0u; s < HY41_SWA_LAYER_COUNT; ++s) dfree(ks.swa_kv_cache[s]);
+        dfree(ks.dfly_target_hidden); dfree(ks.dfly_target_topk);
+    }
 
     dfree(w->inpL); dfree(w->cur); dfree(w->hc_post); dfree(w->engram_normed); dfree(w->engram_kv);
     dfree(w->qr); dfree(w->q_full); dfree(w->q_absorbed); dfree(w->kv_raw);
@@ -1174,267 +2100,103 @@ void hy41_worker_destroy(hy41_worker *w)
     dfree(w->idx_iq); dfree(w->idx_hw); dfree(w->idx_scores); dfree(w->idx_topk);
     dfree(w->dense_g); dfree(w->dense_u); dfree(w->router_logits);
     dfree(w->topk_ids); dfree(w->topk_weights); dfree(w->routed_in); dfree(w->moe_inter);
+    dfree(w->moe_grouped_scratch);
     dfree(w->routed_lat); dfree(w->routed_out); dfree(w->shared_g); dfree(w->shared_u); dfree(w->shared_out);
     dfree(w->final_h); dfree(w->logits_dev); dfree(w->argmax_id_dev); dfree(w->argmax_val_dev);
+
+    dfree(w->dfly_hidden); dfree(w->dfly_fused); dfree(w->dfly_concat);
+    dfree(w->dfly_mlp_g); dfree(w->dfly_mlp_u); dfree(w->dfly_base_logits);
+    dfree(w->dfly_lc_g); dfree(w->dfly_lc_u); dfree(w->dfly_lc_low); dfree(w->dfly_lc_delta);
+    dfree(w->dfly_draft_topk);
+    dfree(w->verify_final_h); dfree(w->verify_topk); dfree(w->verify_logits_dev);
+
+    dfree(w->dfly_sinks_f32); dfree(w->dfly_arena);
     dfree(w->experts_arena); dfree(w->static_arena);
     if (w->stream) (void)hipStreamDestroy(w->stream);
     free(w);
 }
 
+bool hy41_worker_select_slot(hy41_worker *w, uint32_t slot)
+{
+    if (!w || slot >= w->kv_slots) return false;
+    w->active_slot = slot;
+    return true;
+}
+
 void hy41_worker_reset(hy41_worker *w)
 {
     if (!w) return;
-    w->seq_pos        = 0u;
-    w->engram_prev[0] = w->engram_meta.pad_id;
-    w->engram_prev[1] = w->engram_meta.pad_id;
-    for (uint32_t s = 0u; s < HY41_DSA_LAYER_COUNT; ++s) {
-        if (w->dsa_indexpool_carry[s]) {
-            (void)hipMemsetAsync(w->dsa_indexpool_carry[s], 0, 4u * HY41_INDEX_HEAD_DIM * sizeof(float), w->stream);
-        }
-    }
+    reset_slot_state(w, w->active_slot);
 }
 
 void hy41_worker_get_info(const hy41_worker *w, hy41_worker_info *info)
 {
     if (!w || !info) return;
+    const hy41_kv_slot_state &ks = w->slots[w->active_slot];
     memset(info, 0, sizeof *info);
     info->variant                = w->variant;
     info->engram_enabled         = w->engram_enabled;
     info->engram_q8_0            = w->engram_q8_0;
     info->engram_using_direct_io = (w->engram_ring != nullptr && w->engram_pack.direct_fd >= 0);
+    info->dfly_enabled           = w->dfly_enabled;
     info->max_context            = w->max_context;
     info->chunk_size             = w->chunk_size;
-    info->seq_pos                = w->seq_pos;
+    info->kv_slots               = w->kv_slots;
+    info->active_slot            = w->active_slot;
+    info->seq_pos                = ks.seq_pos;
+    info->mrope_delta            = ks.mrope_delta;
     info->static_gpu_bytes       = w->static_arena_bytes;
     info->experts_gpu_bytes      = w->experts_arena_bytes;
+    info->dfly_gpu_bytes         = w->dfly_arena_bytes;
     info->kv_gpu_bytes           = w->kv_gpu_bytes;
     info->scratch_gpu_bytes      = w->scratch_gpu_bytes;
 }
 
-static bool forward_chunk(hy41_worker *w,
-                          const uint32_t *tokens,
-                          uint32_t        T,
-                          bool            compute_last_logits,
-                          double         *io_ms_acc,
-                          uint64_t       *engram_rows_acc,
-                          char           *error,
-                          size_t          error_size)
-{
-    const uint32_t pos0 = w->seq_pos;
-    if (pos0 + T > w->max_context) {
-        return set_err(error, error_size, "context overflow (%u + %u > max_context %u)", pos0, T, w->max_context);
-    }
-
-    for (uint32_t t = 0u; t < T; ++t) {
-        w->tok_ids_host[t] = (tokens[t] < w->vocab_size) ? tokens[t] : 0u;
-        w->pos_host[t]     = static_cast<int32_t>(pos0 + t);
-    }
-    if (w->engram_enabled) {
-        uint32_t next_prev[2];
-        hy41_engram_hash_batch(&w->engram_meta, tokens, nullptr, pos0, T, w->engram_prev, w->engram_hash_host, next_prev);
-        w->engram_prev[0] = next_prev[0];
-        w->engram_prev[1] = next_prev[1];
-    }
-
-    hipStream_t s = w->stream;
-
-    /* 1. Token embeddings -> 4-stream iHC state inpL[T, 4, 3072]. */
-    if (!hy41_rocm_ihc_init_embed_f32(w->inpL, w->embed_tokens, w->tok_ids_dev, T, HY41_HIDDEN_SIZE, s)) {
-        return set_err(error, error_size, "ihc_init_embed failed");
-    }
-
-    /* 2. Run all 42 transformer layers! */
-    const float kq_scale = 1.0f / sqrtf(static_cast<float>(HY41_QK_HEAD_DIM));
-    const uint32_t end_groups = (pos0 + T) >> 2u;
-
-    for (uint32_t l = 0u; l < HY41_LAYER_COUNT; ++l) {
-        const hy41_layer_weights &lw = w->layers[l];
-
-        /* 2a. Optional 4-layer SSD Engram (layers 1, 11, 21, 31) before attention iHC pre. */
-        const int32_t eslot = hy41_layer_engram_slot(l);
-        if (w->engram_enabled && eslot >= 0) {
-            /* Synchronize before overwriting host-mapped engram staging buffer! */
-            if (hipStreamSynchronize(s) != hipSuccess) return set_err(error, error_size, "stream sync before engram failed");
-            const double t0 = now_ms();
-            if (!gather_engram_layer_to_host(w, static_cast<uint32_t>(eslot), T, engram_rows_acc, error, error_size)) {
-                return false;
-            }
-            if (io_ms_acc) *io_ms_acc += (now_ms() - t0);
-
-            if (!hy41_rocm_engram_lookup_norm_f32(w->engram_normed, w->engram_rows_dev, w->engram_valid_dev,
-                                                  lw.engram_lookup_gamma, T, w->engram_q8_0, HY41_ENGRAM_EPS, s) ||
-                !hy41_rocm_bf16_matmul_f32(w->engram_kv, lw.engram_kv_proj_w, lw.engram_kv_proj_b,
-                                           w->engram_normed, T, HY41_ENGRAM_KV_OUT_DIM, HY41_ENGRAM_FLAT_DIM, false, s) ||
-                !hy41_rocm_engram_combine_inplace_f32(w->inpL, w->engram_kv, w->engram_tok_valid_dev,
-                                                      lw.engram_norm_key, lw.engram_norm_query,
-                                                      lw.engram_pre_gamma, lw.engram_per_hc_scales,
-                                                      T, HY41_HIDDEN_SIZE, w->engram_kq_eps, HY41_ENGRAM_EPS, s)) {
-                return set_err(error, error_size, "engram GPU ops failed at layer %u", l);
-            }
-        }
-
-        /* 2b. Attention iHC pre + input_layernorm -> cur[T, 3072], hc_post[T, 4]. */
-        if (!hy41_rocm_ihc_pre_f32(w->cur, w->hc_post, w->inpL, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
-                                   lw.input_layernorm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS,
-                                   HY41_HC_MAGNITUDE, HY41_HC_EPS, s)) {
-            return set_err(error, error_size, "ihc_pre(attn) failed at layer %u", l);
-        }
-
-        /* 2c. Gated MLA (32-head Sparse DSA + IndexPool vs 64-head SWA-512). */
-        const bool is_dsa = hy41_layer_is_dsa(l);
-        const uint32_t nh = hy41_layer_num_heads(l);
-        const float theta = hy41_layer_rope_theta(l);
-        const int32_t dsa_slot = hy41_layer_dsa_slot(l);
-        const int32_t swa_slot = hy41_layer_swa_slot(l);
-        uint16_t *kv_cache = is_dsa ? w->dsa_kv_cache[dsa_slot] : w->swa_kv_cache[swa_slot];
-        const uint32_t kv_cap = is_dsa ? w->max_context : w->swa_ring_cap;
-
-        if (!hy41_rocm_bf16_matmul_f32(w->qr, lw.q_a_proj, nullptr, w->cur, T, HY41_Q_LORA_RANK, HY41_HIDDEN_SIZE, false, s) ||
-            !hy41_rocm_rmsnorm_f32(w->qr, w->qr, lw.q_a_layernorm, T, HY41_Q_LORA_RANK, HY41_RMS_NORM_EPS, s) ||
-            !linear_f32(w->q_full, lw.q_b_proj, w->qr, T, nh * HY41_QK_HEAD_DIM, HY41_Q_LORA_RANK, s) ||
-            !hy41_rocm_rope_interleaved_inplace_f32(w->q_full, w->pos_dev, nullptr, static_cast<int32_t>(pos0),
-                                                    T, nh, HY41_QK_HEAD_DIM, HY41_QK_ROPE_HEAD_DIM, theta, s) ||
-            !hy41_rocm_bf16_matmul_f32(w->kv_raw, lw.kv_a_proj_with_mqa, nullptr, w->cur, T, HY41_KV_CACHE_DIM, HY41_HIDDEN_SIZE, false, s) ||
-            !hy41_rocm_mla_write_kv_f16(kv_cache, w->kv_raw, lw.kv_a_layernorm, w->pos_dev, nullptr,
-                                        static_cast<int32_t>(pos0), T, kv_cap, !is_dsa, HY41_RMS_NORM_EPS, theta, s) ||
-            !hy41_rocm_mla_absorb_q_f32(w->q_absorbed, w->q_full, lw.kv_b_proj, T, nh, s)) {
-            return set_err(error, error_size, "MLA Q/KV prep failed at layer %u", l);
-        }
-
-        if (is_dsa) {
-            /* Update IndexPool pooled keys for any 4-token groups completed in [pos0 .. pos0+T). */
-            const uint32_t first_g = pos0 >> 2u;
-            const uint32_t n_emit  = (end_groups > first_g) ? (end_groups - first_g) : 0u;
-            if (!hy41_rocm_bf16_matmul_f32(w->idx_tk, lw.idx_token_key_proj, nullptr, w->cur, T, HY41_INDEX_HEAD_DIM, HY41_HIDDEN_SIZE, false, s) ||
-                !hy41_rocm_rmsnorm_f32(w->idx_tk, w->idx_tk, lw.idx_token_key_norm, T, HY41_INDEX_HEAD_DIM, HY41_RMS_NORM_EPS, s) ||
-                !hy41_rocm_indexpool_assemble_groups_f32(w->idx_groups_f32, w->idx_first_pos,
-                                                         w->dsa_indexpool_carry[dsa_slot], w->idx_tk, pos0, T, s)) {
-                return set_err(error, error_size, "IndexPool key update failed at layer %u", l);
-            }
-            if (n_emit > 0u) {
-                uint16_t *dst_pool = w->dsa_indexpool_cache[dsa_slot] + static_cast<size_t>(first_g) * HY41_INDEX_HEAD_DIM;
-                if (!hy41_rocm_indexpool_pool_groups_f32(dst_pool, w->idx_groups_f32, lw.idx_key_val_proj,
-                                                         lw.idx_key_gate_proj, lw.idx_intra_group_ape, lw.idx_key_norm,
-                                                         w->idx_first_pos, n_emit, HY41_RMS_NORM_EPS, theta, s)) {
-                    return set_err(error, error_size, "IndexPool pool_groups failed at layer %u", l);
-                }
-            }
-            /* Compute IndexPool queries & head weights, then select top-2048 tokens! */
-            if (!hy41_rocm_bf16_matmul_f32(w->idx_iq, lw.idx_query_proj, nullptr, w->qr, T, HY41_INDEX_Q_DIM, HY41_Q_LORA_RANK, false, s) ||
-                !hy41_rocm_rope_interleaved_inplace_f32(w->idx_iq, w->pos_dev, nullptr, static_cast<int32_t>(pos0),
-                                                        T, HY41_INDEX_HEADS, HY41_INDEX_HEAD_DIM, HY41_INDEX_ROPE_DIM, theta, s) ||
-                !hy41_rocm_bf16_matmul_f32(w->idx_hw, lw.idx_head_weight_proj, nullptr, w->cur, T, HY41_INDEX_HEADS, HY41_HIDDEN_SIZE, true, s) ||
-                !hy41_rocm_indexpool_select_f32(w->idx_topk, w->idx_scores, w->idx_iq, w->idx_hw,
-                                                w->dsa_indexpool_cache[dsa_slot], w->pos_dev,
-                                                T, end_groups, HY41_INDEX_TOP_K, s) ||
-                !hy41_rocm_mla_attn_latent_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_param,
-                                               w->pos_dev, w->idx_topk, T, nh, kv_cap, HY41_INDEX_TOP_K, 0u, false, kq_scale, s)) {
-                return set_err(error, error_size, "DSA IndexPool/MLA failed at layer %u", l);
-            }
-        } else {
-            if (!hy41_rocm_mla_attn_latent_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_param,
-                                               w->pos_dev, nullptr, T, nh, kv_cap, 0u, HY41_SWA_WINDOW, true, kq_scale, s)) {
-                return set_err(error, error_size, "SWA MLA failed at layer %u", l);
-            }
-        }
-
-        /* Unabsorb V -> elementwise sigmoid(linear_gate) -> o_proj -> post_proj_norm -> iHC post. */
-        if (!hy41_rocm_mla_unabsorb_v_f32(w->attn_v, w->attn_latent, lw.kv_b_proj, T, nh, s) ||
-            !linear_f32(w->attn_gate, lw.linear_gate, w->cur, T, nh * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s) ||
-            !hy41_rocm_sigmoid_mul_f32(w->attn_v, w->attn_v, w->attn_gate, static_cast<uint64_t>(T) * nh * HY41_V_HEAD_DIM, s) ||
-            !linear_f32(w->attn_o, lw.o_proj, w->attn_v, T, HY41_HIDDEN_SIZE, nh * HY41_V_HEAD_DIM, s) ||
-            !hy41_rocm_rmsnorm_f32(w->attn_o, w->attn_o, lw.post_proj_norm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
-            !hy41_rocm_ihc_post_f32(w->inpL, w->inpL, w->attn_o, w->hc_post, T, HY41_HIDDEN_SIZE, s)) {
-            return set_err(error, error_size, "MLA gate/out/iHC post failed at layer %u", l);
-        }
-
-        /* 2d. MLP iHC pre + post_attention_layernorm -> cur[T, 3072], hc_post[T, 4]. */
-        if (!hy41_rocm_ihc_pre_f32(w->cur, w->hc_post, w->inpL, lw.hc_mlp_fn, lw.hc_mlp_scale, lw.hc_mlp_base,
-                                   lw.post_attention_layernorm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS,
-                                   HY41_HC_MAGNITUDE, HY41_HC_EPS, s)) {
-            return set_err(error, error_size, "ihc_pre(mlp) failed at layer %u", l);
-        }
-
-        /* 2e. Dense L0 vs LatentMoE L1..41 + sandwich norm + iHC post. */
-        if (hy41_layer_is_dense(l)) {
-            if (!hy41_rocm_bf16_matmul_f32(w->dense_g, lw.dense_gate_proj, nullptr, w->cur, T, HY41_DENSE_INTERMEDIATE_SIZE, HY41_HIDDEN_SIZE, false, s) ||
-                !hy41_rocm_bf16_matmul_f32(w->dense_u, lw.dense_up_proj,   nullptr, w->cur, T, HY41_DENSE_INTERMEDIATE_SIZE, HY41_HIDDEN_SIZE, false, s) ||
-                !hy41_rocm_swiglu_f32(w->dense_g, w->dense_g, w->dense_u, static_cast<uint64_t>(T) * HY41_DENSE_INTERMEDIATE_SIZE, s) ||
-                !hy41_rocm_bf16_matmul_f32(w->attn_o, lw.dense_down_proj, nullptr, w->dense_g, T, HY41_HIDDEN_SIZE, HY41_DENSE_INTERMEDIATE_SIZE, false, s) ||
-                !hy41_rocm_rmsnorm_f32(w->attn_o, w->attn_o, lw.dense_post_fc2_norm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s)) {
-                return set_err(error, error_size, "Dense L0 MLP failed");
-            }
-        } else {
-            if (!hy41_rocm_bf16_matmul_f32(w->router_logits, lw.moe_gate_weight, nullptr, w->cur, T, HY41_ROUTED_EXPERTS, HY41_HIDDEN_SIZE, true, s) ||
-                !hy41_rocm_moe_topk_router_f32(w->topk_ids, w->topk_weights, w->router_logits, lw.moe_gate_bias_f32,
-                                               T, HY41_ROUTED_EXPERTS, HY41_EXPERTS_PER_TOK, HY41_ROUTED_SCALING_FACTOR, s) ||
-                !hy41_rocm_bf16_matmul_f32(w->routed_in, lw.moe_routed_down, nullptr, w->cur, T, HY41_ROUTED_LATENT_SIZE, HY41_HIDDEN_SIZE, false, s) ||
-                !hy41_rocm_int4_latent_moe_f32(w->routed_lat, w->moe_inter,
-                                               lw.moe_exp_gate_up_packed, lw.moe_exp_gate_up_scale,
-                                               lw.moe_exp_down_packed, lw.moe_exp_down_scale,
-                                               w->routed_in, w->topk_ids, w->topk_weights,
-                                               T, HY41_EXPERTS_PER_TOK, HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE,
-                                               HY41_SWIGLU_LIMIT, s) ||
-                !hy41_rocm_bf16_matmul_f32(w->routed_out, lw.moe_routed_up, nullptr, w->routed_lat, T, HY41_HIDDEN_SIZE, HY41_ROUTED_LATENT_SIZE, false, s) ||
-                /* Shared expert (full H=3072, unclamped SwiGLU) */
-                !hy41_rocm_bf16_matmul_f32(w->shared_g, lw.moe_shared_gate, nullptr, w->cur, T, HY41_MOE_INTERMEDIATE_SIZE, HY41_HIDDEN_SIZE, false, s) ||
-                !hy41_rocm_bf16_matmul_f32(w->shared_u, lw.moe_shared_up,   nullptr, w->cur, T, HY41_MOE_INTERMEDIATE_SIZE, HY41_HIDDEN_SIZE, false, s) ||
-                !hy41_rocm_swiglu_f32(w->shared_g, w->shared_g, w->shared_u, static_cast<uint64_t>(T) * HY41_MOE_INTERMEDIATE_SIZE, s) ||
-                !hy41_rocm_bf16_matmul_f32(w->shared_out, lw.moe_shared_down, nullptr, w->shared_g, T, HY41_HIDDEN_SIZE, HY41_MOE_INTERMEDIATE_SIZE, false, s) ||
-                !hy41_rocm_add_inplace_f32(w->routed_out, w->shared_out, static_cast<uint64_t>(T) * HY41_HIDDEN_SIZE, s) ||
-                !hy41_rocm_rmsnorm_f32(w->attn_o, w->routed_out, lw.moe_combine_norm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s)) {
-                return set_err(error, error_size, "LatentMoE failed at layer %u", l);
-            }
-        }
-
-        if (!hy41_rocm_ihc_post_f32(w->inpL, w->inpL, w->attn_o, w->hc_post, T, HY41_HIDDEN_SIZE, s)) {
-            return set_err(error, error_size, "ihc_post(mlp) failed at layer %u", l);
-        }
-    }
-
-    /* 3. Final iHC head + final RMSNorm + exact FP32 lm_head logits on the LAST token only! */
-    if (compute_last_logits) {
-        const float *last_inpL = w->inpL + static_cast<size_t>(T - 1u) * HY41_HC_DIM;
-        if (!hy41_rocm_ihc_head_f32(w->final_h, last_inpL, w->hc_head_fn, w->hc_head_scale, w->hc_head_base,
-                                    w->final_norm, 1u, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, HY41_HC_EPS, s) ||
-            !hy41_rocm_bf16_matmul_f32(w->logits_dev, w->lm_head, nullptr, w->final_h, 1u, w->vocab_size, HY41_HIDDEN_SIZE, true, s) ||
-            !hy41_rocm_argmax_batch_f32(w->argmax_id_dev, w->argmax_val_dev, w->logits_dev, 1u, w->vocab_size, s)) {
-            return set_err(error, error_size, "final head / lm_head / argmax failed");
-        }
-    }
-
-    w->seq_pos += T;
-    return true;
-}
-
-bool hy41_worker_forward(hy41_worker        *w,
-                         const uint32_t     *tokens,
-                         uint32_t            token_count,
-                         float              *out_logits_last_opt,
-                         uint32_t           *out_argmax_id_opt,
-                         float              *out_argmax_val_opt,
-                         hy41_forward_stats *stats_opt,
-                         char               *error,
-                         size_t              error_size)
+bool hy41_worker_forward_multimodal(hy41_worker        *w,
+                                    const uint32_t     *tokens,
+                                    uint32_t            token_count,
+                                    const float        *vis_embeds_host_opt,
+                                    uint32_t            vis_embed_count,
+                                    const int32_t      *pos_xyz_host_opt,
+                                    bool                set_mrope_delta,
+                                    int32_t             mrope_delta_after,
+                                    float              *out_logits_last_opt,
+                                    uint32_t           *out_argmax_id_opt,
+                                    float              *out_argmax_val_opt,
+                                    hy41_forward_stats *stats_opt,
+                                    char               *error,
+                                    size_t              error_size)
 {
     if (!w || !tokens || token_count == 0u) return set_err(error, error_size, "invalid forward args");
     const double t_start = now_ms();
     double io_ms = 0.0;
     uint64_t engram_rows = 0u;
     const bool want_logits = (out_logits_last_opt != nullptr || out_argmax_id_opt != nullptr || out_argmax_val_opt != nullptr);
+    uint32_t vis_cursor = 0u;
 
     uint32_t done = 0u;
     while (done < token_count) {
         const uint32_t T = (token_count - done > w->chunk_size) ? w->chunk_size : (token_count - done);
         const bool is_last = (done + T == token_count);
-        if (!forward_chunk(w, tokens + done, T, want_logits && is_last, &io_ms, &engram_rows, error, error_size)) {
+        const int32_t *chunk_xyz = pos_xyz_host_opt ? (pos_xyz_host_opt + static_cast<size_t>(done) * 3u) : nullptr;
+        if (!forward_chunk(w, tokens + done, vis_embeds_host_opt, vis_embed_count,
+                           vis_embeds_host_opt ? &vis_cursor : nullptr,
+                           chunk_xyz, T, want_logits && is_last, false,
+                           &io_ms, &engram_rows, error, error_size)) {
             return false;
         }
-        /* Synchronize between chunks so host-mapped tok_ids/pos buffers are safe to reuse. */
         if (!is_last && hipStreamSynchronize(w->stream) != hipSuccess) {
             return set_err(error, error_size, "stream sync between chunks failed");
         }
         done += T;
+    }
+
+    if (vis_embeds_host_opt && vis_cursor != vis_embed_count) {
+        return set_err(error, error_size, "multimodal visual embedding count mismatch (consumed %u, provided %u)",
+                       vis_cursor, vis_embed_count);
+    }
+    if (set_mrope_delta) {
+        w->slots[w->active_slot].mrope_delta = mrope_delta_after;
     }
 
     if (out_logits_last_opt) {
@@ -1463,6 +2225,232 @@ bool hy41_worker_forward(hy41_worker        *w,
         stats_opt->engram_io_ms     = io_ms;
         stats_opt->engram_rows_read = engram_rows;
     }
+    return true;
+}
+
+bool hy41_worker_forward(hy41_worker        *w,
+                         const uint32_t     *tokens,
+                         uint32_t            token_count,
+                         float              *out_logits_last_opt,
+                         uint32_t           *out_argmax_id_opt,
+                         float              *out_argmax_val_opt,
+                         hy41_forward_stats *stats_opt,
+                         char               *error,
+                         size_t              error_size)
+{
+    return hy41_worker_forward_multimodal(w, tokens, token_count, nullptr, 0u, nullptr, false, 0,
+                                          out_logits_last_opt, out_argmax_id_opt, out_argmax_val_opt,
+                                          stats_opt, error, error_size);
+}
+
+bool hy41_worker_spec_decode_step(hy41_worker            *w,
+                                  uint32_t                bonus_token,
+                                  const hy41_spec_params *params,
+                                  hy41_spec_step_result  *res,
+                                  char                   *error,
+                                  size_t                  error_size)
+{
+    if (!w || !res) return set_err(error, error_size, "invalid spec_decode_step args");
+    memset(res, 0, sizeof *res);
+
+    hy41_spec_params dp;
+    if (params) dp = *params;
+    else        hy41_spec_params_init(&dp);
+
+    const bool greedy = (dp.temperature <= 0.0f);
+    if (!greedy && !dp.rng_state) {
+        return set_err(error, error_size, "spec_decode_step: temperature > 0 requires rng_state");
+    }
+
+    hy41_kv_slot_state &ks = w->slots[w->active_slot];
+    const uint32_t anchor  = ks.seq_pos;
+
+    /* Fallback to plain 1-token forward when DFly is unavailable, unseeded, or near max_context. */
+    if (!w->dfly_enabled || !ks.dfly_state_valid || ks.dfly_state_seq_pos != anchor ||
+        anchor == 0u || anchor + 2u > w->max_context) {
+        uint32_t next_id = 0u;
+        hy41_forward_stats st;
+        memset(&st, 0, sizeof st);
+        float *lg_ptr = nullptr;
+        if (!greedy) {
+            if (!w->host_tmp_logits) w->host_tmp_logits = new std::vector<float>();
+            if (w->host_tmp_logits->size() < w->vocab_size) w->host_tmp_logits->resize(w->vocab_size);
+            lg_ptr = w->host_tmp_logits->data();
+        }
+        if (!hy41_worker_forward(w, &bonus_token, 1u, lg_ptr, greedy ? &next_id : nullptr, nullptr, &st, error, error_size)) {
+            return false;
+        }
+        if (!greedy) {
+            nc5f_sparse_dist p;
+            memset(&p, 0, sizeof p);
+            if (!nc5f_sparse_dist_from_dense(lg_ptr, w->vocab_size, dp.temperature, dp.top_k, dp.top_p, &p)) {
+                return set_err(error, error_size, "fallback sparse_dist failed");
+            }
+            next_id = nc5f_sparse_dist_sample(&p, dp.rng_state, nullptr);
+            nc5f_sparse_dist_free(&p);
+        }
+        res->out_tokens[0]    = next_id;
+        res->emitted_count    = 1u;
+        res->drafted_count    = 0u;
+        res->accepted_count   = 0u;
+        res->draft_ms         = 0.0;
+        res->verify_ms        = st.total_ms;
+        res->engram_io_ms     = st.engram_io_ms;
+        res->engram_rows_read = st.engram_rows_read;
+        return true;
+    }
+
+    uint32_t W = (dp.max_draft > 0u) ? dp.max_draft : kDefaultDflyMaxDraft;
+    if (W > HY41_DFLY_LC_NUM_SLOTS) W = HY41_DFLY_LC_NUM_SLOTS;
+    if (anchor + 1u + W > w->max_context) W = w->max_context - anchor - 1u;
+
+    /* 1. Propose W draft tokens with DFly2.1! */
+    uint32_t drafts[HY41_DFLY_LC_NUM_SLOTS] = {};
+    float    confs[HY41_DFLY_LC_NUM_SLOTS]  = {};
+    nc5f_sparse_dist q_dists[HY41_DFLY_LC_NUM_SLOTS];
+    memset(q_dists, 0, sizeof q_dists);
+
+    const double t_draft0 = now_ms();
+    if (!dfly_propose(w, bonus_token, W, greedy, &dp, drafts, confs, greedy ? nullptr : q_dists, error, error_size)) {
+        for (uint32_t j = 0u; j < W; ++j) nc5f_sparse_dist_free(&q_dists[j]);
+        return false;
+    }
+    res->draft_ms = now_ms() - t_draft0;
+
+    /* Optional confidence-based early trimming of trailing low-confidence drafts. */
+    uint32_t K = W;
+    if (dp.conf_thresh > 0.0f) {
+        K = 0u;
+        while (K < W && confs[K] >= dp.conf_thresh) ++K;
+    }
+
+    /* 2. Target verify forward over verify_ids = [bonus_token, draft_0 .. draft_{K-1}] (V_T = 1 + K <= 8). */
+    const uint32_t V_T = 1u + K;
+    uint32_t verify_ids[HY41_DFLY_BLOCK_SIZE];
+    verify_ids[0] = bonus_token;
+    for (uint32_t j = 0u; j < K; ++j) verify_ids[1u + j] = drafts[j];
+
+    const uint32_t prev_engram_before[2] = { ks.engram_prev[0], ks.engram_prev[1] };
+    double io_ms = 0.0;
+    uint64_t engram_rows = 0u;
+    const double t_ver0 = now_ms();
+
+    if (!forward_chunk(w, verify_ids, nullptr, 0u, nullptr, nullptr, V_T, false, true,
+                       &io_ms, &engram_rows, error, error_size)) {
+        for (uint32_t j = 0u; j < W; ++j) nc5f_sparse_dist_free(&q_dists[j]);
+        return false;
+    }
+
+    if (!greedy) {
+        if (!w->host_tmp_logits) w->host_tmp_logits = new std::vector<float>();
+        const size_t need = static_cast<size_t>(V_T) * w->vocab_size;
+        if (w->host_tmp_logits->size() < need) w->host_tmp_logits->resize(need);
+        if (hipMemcpyAsync(w->host_tmp_logits->data(), w->verify_logits_dev, need * sizeof(float),
+                           hipMemcpyDeviceToHost, w->stream) != hipSuccess) {
+            for (uint32_t j = 0u; j < W; ++j) nc5f_sparse_dist_free(&q_dists[j]);
+            return set_err(error, error_size, "copy verify logits to host failed");
+        }
+    }
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        for (uint32_t j = 0u; j < W; ++j) nc5f_sparse_dist_free(&q_dists[j]);
+        return set_err(error, error_size, "verify stream sync failed");
+    }
+
+    /* 3. Exact lossless acceptance (greedy argmax match OR Leviathan rejection sampling).
+     *    Stop before committing EOS/EOT (120025/120026) into KV so multi-turn KV prefix reuse
+     *    never gets polluted by post-EOS speculative tokens. */
+    constexpr uint32_t kHy41EosEnd = 120025u;
+    constexpr uint32_t kHy41EosEot = 120026u;
+    uint32_t accepted = 0u;
+    uint32_t next_bonus = 0u;
+    if (greedy) {
+        while (accepted < K && w->verify_argmax_id_host[accepted] == drafts[accepted]) {
+            if (drafts[accepted] == kHy41EosEnd || drafts[accepted] == kHy41EosEot) break;
+            ++accepted;
+        }
+        next_bonus = w->verify_argmax_id_host[accepted];
+    } else {
+        bool all_acc = true;
+        for (uint32_t j = 0u; j < K; ++j) {
+            nc5f_sparse_dist p_j;
+            memset(&p_j, 0, sizeof p_j);
+            const float *row_lg = w->host_tmp_logits->data() + static_cast<size_t>(j) * w->vocab_size;
+            if (!nc5f_sparse_dist_from_dense(row_lg, w->vocab_size, dp.temperature, dp.top_k, dp.top_p, &p_j)) {
+                for (uint32_t u = 0u; u < W; ++u) nc5f_sparse_dist_free(&q_dists[u]);
+                return set_err(error, error_size, "verify sparse_dist failed at row %u", j);
+            }
+            uint32_t tok = 0u;
+            const bool acc = nc5f_spec_accept_or_resample(&p_j, &q_dists[j], drafts[j], dp.rng_state, &tok);
+            nc5f_sparse_dist_free(&p_j);
+            if (acc) {
+                if (drafts[j] == kHy41EosEnd || drafts[j] == kHy41EosEot) {
+                    next_bonus = drafts[j];
+                    all_acc = false;
+                    break;
+                }
+                accepted = j + 1u;
+            } else {
+                next_bonus = tok;
+                all_acc = false;
+                break;
+            }
+        }
+        if (all_acc) {
+            nc5f_sparse_dist p_last;
+            memset(&p_last, 0, sizeof p_last);
+            const float *row_lg = w->host_tmp_logits->data() + static_cast<size_t>(K) * w->vocab_size;
+            if (!nc5f_sparse_dist_from_dense(row_lg, w->vocab_size, dp.temperature, dp.top_k, dp.top_p, &p_last)) {
+                for (uint32_t u = 0u; u < W; ++u) nc5f_sparse_dist_free(&q_dists[u]);
+                return set_err(error, error_size, "verify bonus sparse_dist failed");
+            }
+            next_bonus = nc5f_sparse_dist_sample(&p_last, dp.rng_state, nullptr);
+            nc5f_sparse_dist_free(&p_last);
+        }
+    }
+    for (uint32_t j = 0u; j < W; ++j) nc5f_sparse_dist_free(&q_dists[j]);
+
+    /* 4. Exact rewind of seq_pos, IndexPool carry (12 DSA layers), Engram prev, and DFly state! */
+    const uint32_t new_seq_pos = anchor + 1u + accepted;
+    ks.seq_pos = new_seq_pos;
+    if (accepted >= 1u) {
+        ks.engram_prev[0] = verify_ids[accepted - 1u];
+        ks.engram_prev[1] = verify_ids[accepted];
+    } else {
+        ks.engram_prev[0] = prev_engram_before[1];
+        ks.engram_prev[1] = verify_ids[0];
+    }
+
+    hipStream_t s = w->stream;
+    if (accepted < K) {
+        for (uint32_t ds = 0u; ds < HY41_DSA_LAYER_COUNT; ++ds) {
+            if (!hy41_rocm_indexpool_restore_carry_f32(ks.dsa_indexpool_carry[ds], ks.dsa_tk_ring[ds], new_seq_pos, s)) {
+                return set_err(error, error_size, "indexpool carry rewind failed at dsa slot %u", ds);
+            }
+        }
+    }
+    if (hipMemcpyAsync(ks.dfly_target_hidden,
+                       w->verify_final_h + static_cast<size_t>(accepted) * HY41_HIDDEN_SIZE,
+                       HY41_HIDDEN_SIZE * sizeof(float), hipMemcpyDeviceToDevice, s) != hipSuccess) {
+        return set_err(error, error_size, "dfly target_hidden rewind copy failed");
+    }
+    for (uint32_t dl = 0u; dl < HY41_DFLY_LAYER_COUNT; ++dl) {
+        if (hipMemcpyAsync(ks.dfly_target_topk + static_cast<size_t>(dl) * HY41_INDEX_TOP_K,
+                           w->verify_topk + (static_cast<size_t>(dl) * HY41_DFLY_BLOCK_SIZE + accepted) * HY41_INDEX_TOP_K,
+                           HY41_INDEX_TOP_K * sizeof(int32_t), hipMemcpyDeviceToDevice, s) != hipSuccess) {
+            return set_err(error, error_size, "dfly target_topk rewind copy failed");
+        }
+    }
+    ks.dfly_state_valid   = true;
+    ks.dfly_state_seq_pos = new_seq_pos;
+
+    res->verify_ms        = now_ms() - t_ver0;
+    res->engram_io_ms     = io_ms;
+    res->engram_rows_read = engram_rows;
+    res->drafted_count    = K;
+    res->accepted_count   = accepted;
+    for (uint32_t j = 0u; j < accepted; ++j) res->out_tokens[j] = drafts[j];
+    res->out_tokens[accepted] = next_bonus;
+    res->emitted_count        = 1u + accepted;
     return true;
 }
 

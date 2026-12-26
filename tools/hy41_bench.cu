@@ -1,5 +1,6 @@
 #include "hy41_architecture.h"
 #include "hy41_tokenizer.h"
+#include "hy41_vision.h"
 #include "hy41_worker.h"
 
 #include <inttypes.h>
@@ -7,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <vector>
 
 static void print_usage(const char *prog)
@@ -18,14 +20,20 @@ static void print_usage(const char *prog)
             "  --synthetic          Run weight-free 42-layer synthetic self-test & benchmark\n"
             "  --prompt <text>      User prompt (rendered with Hy4.1 chat template)\n"
             "  --raw-prompt <text>  Raw prompt (encoded directly without chat template)\n"
+            "  --image <path>       Optional image file (PNG/JPEG/GIF/BMP) encoded via vision.hy41\n"
+            "  --vision-on-demand   Load vision.hy41 on demand (0 B idle GPU RAM)\n"
             "  --tokens <csv>       Explicit comma-separated token IDs (e.g. 120000,42,99)\n"
             "  --max-ctx <N>        KV cache max context (default 32768)\n"
-            "  --chunk <N>          Prefill chunk size (default 64)\n"
+            "  --chunk <N>          Prefill chunk size (default 512)\n"
             "  --gen <N>            Number of greedy decode tokens (default 32)\n"
             "  --no-think           Set reasoning_effort=no_think\n"
             "  --no-engram          Disable 4-layer SSD Engram (ablation / bring-up)\n"
             "  --engram-bf16-eps    Use bf16_eps (SGLang eager) instead of FLT_EPSILON for Engram Q/K norm\n"
             "  --engram-buffered    Use buffered pread instead of O_DIRECT + io_uring\n"
+            "  --no-dfly            Disable DFly2.1 speculative decoding (1-tok base decode)\n"
+            "  --dfly-k <1..7>      DFly2.1 draft tokens per step (default 7)\n"
+            "  --dfly-conf <f>      DFly2.1 confidence early-trim threshold (default 0.50)\n"
+            "  --verify-dfly        Run BOTH 1-tok base decode and DFly2.1 on same prompt & compare\n"
             "  --quiet              Reduce stderr diagnostics\n",
             prog);
 }
@@ -55,14 +63,15 @@ static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_
     }
     hy41_worker_info info;
     hy41_worker_get_info(w, &info);
-    printf("hy41_bench [synthetic]: 42 layers (12 DSA / 30 SWA / 4 Engram / L0 dense / 41 INT4 LatentMoE)\n"
+    printf("hy41_bench [synthetic]: 42 layers (12 DSA / 30 SWA / 4 Engram / L0 dense / 41 INT4 LatentMoE, %u KV slots)\n"
            "  GPU static=%.2f MiB experts=%.2f MiB kv=%.2f MiB scratch=%.2f MiB\n",
+           info.kv_slots,
            static_cast<double>(info.static_gpu_bytes) / (1024.0 * 1024.0),
            static_cast<double>(info.experts_gpu_bytes) / (1024.0 * 1024.0),
            static_cast<double>(info.kv_gpu_bytes) / (1024.0 * 1024.0),
            static_cast<double>(info.scratch_gpu_bytes) / (1024.0 * 1024.0));
 
-    /* 1. Verify chunked prefill (11 tokens across misaligned 4-token IndexPool boundaries!)
+    /* 1. Verify chunked prefill (11 tokens across misaligned 4-token IndexPool boundaries)
      *    matches 1-by-1 token decode! */
     const uint32_t prompt[11] = { 17u, 42u, 108u, 255u, 7u, 99u, 301u, 12u, 64u, 511u, 88u };
     std::vector<float> logits_chunk(1024u), logits_step(1024u);
@@ -72,6 +81,24 @@ static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_
 
     if (!hy41_worker_forward(w, prompt, 11u, logits_chunk.data(), &id_chunk, &val_chunk, &st_pf, err, sizeof err)) {
         fprintf(stderr, "synthetic prefill failed: %s\n", err);
+        hy41_worker_destroy(w);
+        return 1;
+    }
+
+    /* 1b. Verify multi-slot KV isolation: run a completely different prompt in slot 1,
+     *     then switch back to slot 0 and verify next decode matches! */
+    const uint32_t prompt_b[7] = { 900u, 800u, 700u, 600u, 500u, 400u, 300u };
+    uint32_t id_b = 0u;
+    if (!hy41_worker_select_slot(w, 1u) ||
+        !hy41_worker_forward(w, prompt_b, 7u, nullptr, &id_b, nullptr, nullptr, err, sizeof err) ||
+        !hy41_worker_select_slot(w, 0u)) {
+        fprintf(stderr, "synthetic multi-slot switch failed: %s\n", err);
+        hy41_worker_destroy(w);
+        return 1;
+    }
+    uint32_t id_after_slot1 = 0u;
+    if (!hy41_worker_forward(w, &id_chunk, 1u, nullptr, &id_after_slot1, nullptr, nullptr, err, sizeof err)) {
+        fprintf(stderr, "synthetic slot-0 resume failed: %s\n", err);
         hy41_worker_destroy(w);
         return 1;
     }
@@ -105,7 +132,7 @@ static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_
         return 1;
     }
 
-    /* 2. Run greedy decode benchmark for n_gen tokens. */
+    /* 2. Run greedy decode benchmark for n_gen tokens and check slot-0 resume parity on step 0. */
     uint32_t cur_tok = id_step;
     double dec_ms = 0.0;
     for (uint32_t g = 0u; g < n_gen; ++g) {
@@ -115,16 +142,141 @@ static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_
             hy41_worker_destroy(w);
             return 1;
         }
-        if (g >= 2u) dec_ms += st.total_ms; /* exclude 2 warmup steps */
+        if (g == 0u && cur_tok != id_after_slot1) {
+            fprintf(stderr, "FAIL: multi-slot isolation mismatch (%u vs %u)\n", cur_tok, id_after_slot1);
+            hy41_worker_destroy(w);
+            return 1;
+        }
+        if (g >= 2u) dec_ms += st.total_ms;
     }
     const uint32_t measured = (n_gen > 2u) ? (n_gen - 2u) : 1u;
     const double tps = (dec_ms > 0.0) ? (1000.0 * static_cast<double>(measured) / dec_ms) : 0.0;
-    printf("  prefill: 11 tok in %.2f ms (%.2f tok/s) | decode(%u steady): %.2f ms/tok (%.2f tok/s)\n",
+    printf("  prefill: 11 tok in %.2f ms (%.2f tok/s) | decode(%u steady): %.2f ms/tok (%.2f tok/s) | multi-slot=OK\n",
            st_pf.total_ms, 1000.0 * 11.0 / st_pf.total_ms,
            measured, dec_ms / static_cast<double>(measured), tps);
     printf("hy41_bench [synthetic]: PASS\n");
     hy41_worker_destroy(w);
     return 0;
+}
+
+static bool run_base_decode(hy41_worker                 *w,
+                            const std::vector<uint32_t> &prompt_ids,
+                            const float                 *vis_embeds,
+                            uint32_t                     vis_count,
+                            const int32_t               *pos_xyz,
+                            bool                         has_mrope,
+                            int32_t                      mrope_delta,
+                            uint32_t                     n_gen,
+                            std::vector<uint32_t>       &generated,
+                            double                      *out_pf_ms,
+                            double                      *out_dec_ms,
+                            double                      *out_dec_io_ms,
+                            uint64_t                    *out_dec_rows,
+                            char                        *err,
+                            size_t                       err_sz)
+{
+    generated.clear();
+    hy41_worker_reset(w);
+    uint32_t next_id = 0u;
+    float next_val = 0.0f;
+    hy41_forward_stats pf_st;
+    if (!hy41_worker_forward_multimodal(w, prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()),
+                                        vis_embeds, vis_count, pos_xyz, has_mrope, mrope_delta,
+                                        nullptr, &next_id, &next_val, &pf_st, err, err_sz)) {
+        return false;
+    }
+    *out_pf_ms = pf_st.total_ms;
+    generated.push_back(next_id);
+    double dec_ms = 0.0, dec_io = 0.0;
+    uint64_t dec_rows = 0u;
+    for (uint32_t step = 1u; step < n_gen; ++step) {
+        if (next_id == HY41_TOKEN_END || next_id == HY41_TOKEN_EOT) break;
+        hy41_forward_stats st;
+        if (!hy41_worker_forward(w, &next_id, 1u, nullptr, &next_id, &next_val, &st, err, err_sz)) {
+            return false;
+        }
+        generated.push_back(next_id);
+        dec_ms   += st.total_ms;
+        dec_io   += st.engram_io_ms;
+        dec_rows += st.engram_rows_read;
+    }
+    *out_dec_ms    = dec_ms;
+    *out_dec_io_ms = dec_io;
+    *out_dec_rows  = dec_rows;
+    return true;
+}
+
+static bool run_dfly_decode(hy41_worker                 *w,
+                            const std::vector<uint32_t> &prompt_ids,
+                            const float                 *vis_embeds,
+                            uint32_t                     vis_count,
+                            const int32_t               *pos_xyz,
+                            bool                         has_mrope,
+                            int32_t                      mrope_delta,
+                            uint32_t                     n_gen,
+                            uint32_t                     dfly_k,
+                            float                        dfly_conf,
+                            std::vector<uint32_t>       &generated,
+                            double                      *out_pf_ms,
+                            double                      *out_dec_ms,
+                            double                      *out_draft_ms,
+                            double                      *out_verify_ms,
+                            double                      *out_io_ms,
+                            uint32_t                    *out_steps,
+                            uint32_t                    *out_drafted,
+                            uint32_t                    *out_accepted,
+                            char                        *err,
+                            size_t                       err_sz)
+{
+    generated.clear();
+    hy41_worker_reset(w);
+    uint32_t bonus_tok = 0u;
+    hy41_forward_stats pf_st;
+    if (!hy41_worker_forward_multimodal(w, prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()),
+                                        vis_embeds, vis_count, pos_xyz, has_mrope, mrope_delta,
+                                        nullptr, &bonus_tok, nullptr, &pf_st, err, err_sz)) {
+        return false;
+    }
+    *out_pf_ms = pf_st.total_ms;
+    generated.push_back(bonus_tok);
+
+    hy41_spec_params sp;
+    hy41_spec_params_init(&sp);
+    sp.max_draft   = dfly_k;
+    sp.conf_thresh = dfly_conf;
+
+    double draft_ms = 0.0, verify_ms = 0.0, io_ms = 0.0;
+    uint32_t steps = 0u, tot_drafted = 0u, tot_accepted = 0u;
+    bool stopped = (bonus_tok == HY41_TOKEN_END || bonus_tok == HY41_TOKEN_EOT);
+
+    while (!stopped && generated.size() < n_gen) {
+        hy41_spec_step_result sr;
+        if (!hy41_worker_spec_decode_step(w, bonus_tok, &sp, &sr, err, err_sz)) return false;
+        steps++;
+        tot_drafted  += sr.drafted_count;
+        tot_accepted += sr.accepted_count;
+        draft_ms     += sr.draft_ms;
+        verify_ms    += sr.verify_ms;
+        io_ms        += sr.engram_io_ms;
+        for (uint32_t i = 0u; i < sr.emitted_count && generated.size() < n_gen; ++i) {
+            const uint32_t tok = sr.out_tokens[i];
+            generated.push_back(tok);
+            if (tok == HY41_TOKEN_END || tok == HY41_TOKEN_EOT) {
+                stopped = true;
+                break;
+            }
+        }
+        bonus_tok = sr.out_tokens[sr.emitted_count - 1u];
+    }
+
+    *out_dec_ms    = draft_ms + verify_ms;
+    *out_draft_ms  = draft_ms;
+    *out_verify_ms = verify_ms;
+    *out_io_ms     = io_ms;
+    *out_steps     = steps;
+    *out_drafted   = tot_drafted;
+    *out_accepted  = tot_accepted;
+    return true;
 }
 
 int main(int argc, char **argv)
@@ -133,10 +285,15 @@ int main(int argc, char **argv)
     hy41_worker_config_init(&cfg);
     cfg.verbose = true;
 
-    bool synthetic = false;
-    bool no_think  = false;
+    bool synthetic        = false;
+    bool no_think         = false;
+    bool verify_dfly      = false;
+    bool vision_on_demand = false;
+    uint32_t dfly_k       = 7u;
+    float dfly_conf       = 0.50f;
     const char *prompt_text = nullptr;
     const char *raw_prompt  = nullptr;
+    const char *image_path  = nullptr;
     const char *tokens_csv  = nullptr;
     uint32_t n_gen = 32u;
 
@@ -146,6 +303,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--synthetic") == 0)                   synthetic = true;
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc)      prompt_text = argv[++i];
         else if (strcmp(argv[i], "--raw-prompt") == 0 && i + 1 < argc)  raw_prompt = argv[++i];
+        else if (strcmp(argv[i], "--image") == 0 && i + 1 < argc)       image_path = argv[++i];
+        else if (strcmp(argv[i], "--vision-on-demand") == 0)            vision_on_demand = true;
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc)      tokens_csv = argv[++i];
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc)     cfg.max_context = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc)       cfg.chunk_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
@@ -154,6 +313,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-engram") == 0)                   cfg.disable_engram = true;
         else if (strcmp(argv[i], "--engram-bf16-eps") == 0)             cfg.engram_bf16_eps = true;
         else if (strcmp(argv[i], "--engram-buffered") == 0)             cfg.engram_direct_io = false;
+        else if (strcmp(argv[i], "--no-dfly") == 0)                     cfg.disable_dfly = true;
+        else if (strcmp(argv[i], "--dfly-k") == 0 && i + 1 < argc)      dfly_k = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--dfly-conf") == 0 && i + 1 < argc)   dfly_conf = static_cast<float>(atof(argv[++i]));
+        else if (strcmp(argv[i], "--verify-dfly") == 0)                 verify_dfly = true;
         else if (strcmp(argv[i], "--quiet") == 0)                       cfg.verbose = false;
         else { print_usage(argv[0]); return 2; }
     }
@@ -171,10 +334,53 @@ int main(int argc, char **argv)
     char err[256];
     hy41_tokenizer *tok = nullptr;
     std::vector<uint32_t> prompt_ids;
+    hy41_vision_output vout;
+    memset(&vout, 0, sizeof vout);
+    std::vector<int32_t> pos_xyz;
+    bool has_mrope = false;
+    int32_t mrope_delta = 0;
+
+    if (image_path) {
+        FILE *fp = fopen(image_path, "rb");
+        if (!fp) {
+            fprintf(stderr, "cannot open image '%s'\n", image_path);
+            return 1;
+        }
+        fseek(fp, 0, SEEK_END);
+        long fsz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (fsz <= 0 || fsz > 32L * 1024L * 1024L) {
+            fclose(fp);
+            fprintf(stderr, "invalid image file size %ld\n", fsz);
+            return 1;
+        }
+        std::vector<uint8_t> raw_img(static_cast<size_t>(fsz));
+        if (fread(raw_img.data(), 1u, raw_img.size(), fp) != raw_img.size()) {
+            fclose(fp);
+            fprintf(stderr, "failed reading image '%s'\n", image_path);
+            return 1;
+        }
+        fclose(fp);
+
+        char vis_path[1024];
+        snprintf(vis_path, sizeof vis_path, "%s/vision.hy41", cfg.bundle_dir);
+        hy41_vision *vis = nullptr;
+        if (!hy41_vision_create(&vis, vis_path, vision_on_demand, err, sizeof err) ||
+            !hy41_vision_encode_memory(vis, raw_img.data(), raw_img.size(), &vout, err, sizeof err)) {
+            fprintf(stderr, "vision encode failed: %s\n", err);
+            hy41_vision_destroy(vis);
+            return 1;
+        }
+        hy41_vision_destroy(vis);
+        fprintf(stderr, "[hy41] vision encoded %s -> %ux%u (grid %ux%u = %u tok) preproc=%.1fms vit=%.1fms\n",
+                image_path, vout.resized_w, vout.resized_h, vout.grid_rows, vout.grid_cols,
+                vout.n_tokens, vout.preproc_ms, vout.encode_ms);
+    }
 
     if (tokens_csv) {
         if (!parse_csv_tokens(tokens_csv, prompt_ids)) {
             fprintf(stderr, "invalid --tokens CSV\n");
+            hy41_vision_output_free(&vout);
             return 2;
         }
     } else {
@@ -182,6 +388,7 @@ int main(int argc, char **argv)
         snprintf(tok_path, sizeof tok_path, "%s/tokenizer.json", cfg.bundle_dir);
         if (!hy41_tokenizer_create_file(&tok, tok_path, err, sizeof err)) {
             fprintf(stderr, "tokenizer load failed: %s\n", err);
+            hy41_vision_output_free(&vout);
             return 1;
         }
         ergo_token_buffer tb = { nullptr, 0u, 0u };
@@ -189,72 +396,167 @@ int main(int argc, char **argv)
             if (!hy41_tokenizer_encode(tok, raw_prompt, strlen(raw_prompt), &tb, err, sizeof err)) {
                 fprintf(stderr, "encode failed: %s\n", err);
                 hy41_tokenizer_destroy(tok);
+                hy41_vision_output_free(&vout);
                 return 1;
             }
         } else {
-            const char *msg_text = prompt_text ? prompt_text : "Explain what 2 + 2 equals in one sentence.";
+            std::string msg_str = prompt_text ? prompt_text : (image_path ? "Describe what is in this image concisely." : "Explain what 2 + 2 equals in one sentence.");
+            if (image_path) msg_str = std::string("@@HY41IMG_0:") + msg_str;
             ergo_chat_message m;
             memset(&m, 0, sizeof m);
             m.role = ERGO_ROLE_USER;
-            m.content = msg_text;
+            m.content = msg_str.c_str();
             hy41_chat_options copts;
             hy41_chat_options_init(&copts);
             if (no_think) copts.reasoning_effort = "no_think";
-            if (!hy41_chat_render(tok, &m, 1u, &copts, &tb, err, sizeof err)) {
+            if (image_path) {
+                copts.image_marker_prefix = "@@HY41IMG_";
+                copts.image_token_counts  = &vout.n_tokens;
+                copts.image_count         = 1u;
+            }
+            if (!hy41_chat_render_mm(tok, &m, 1u, &copts, &tb, nullptr, err, sizeof err)) {
                 fprintf(stderr, "chat render failed: %s\n", err);
                 hy41_tokenizer_destroy(tok);
+                hy41_vision_output_free(&vout);
                 return 1;
             }
         }
         prompt_ids.assign(tb.ids, tb.ids + tb.count);
         ergo_token_buffer_free(&tb);
+        if (image_path) {
+            pos_xyz.resize(prompt_ids.size() * 3u);
+            if (!hy41_build_mrope_positions(prompt_ids.data(), prompt_ids.size(),
+                                            &vout.grid_rows, &vout.grid_cols, 1u,
+                                            pos_xyz.data(), &mrope_delta, err, sizeof err)) {
+                fprintf(stderr, "mrope build failed: %s\n", err);
+                hy41_tokenizer_destroy(tok);
+                hy41_vision_output_free(&vout);
+                return 1;
+            }
+            has_mrope = true;
+        }
     }
 
     hy41_worker *w = nullptr;
     if (!hy41_worker_create(&w, &cfg, err, sizeof err)) {
         fprintf(stderr, "hy41_worker_create failed: %s\n", err);
         hy41_tokenizer_destroy(tok);
+        hy41_vision_output_free(&vout);
         return 1;
     }
-
-    uint32_t next_id = 0u;
-    float next_val = 0.0f;
-    hy41_forward_stats pf_st;
-    if (!hy41_worker_forward(w, prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()),
-                             nullptr, &next_id, &next_val, &pf_st, err, sizeof err)) {
-        fprintf(stderr, "prefill failed: %s\n", err);
-        hy41_worker_destroy(w);
-        hy41_tokenizer_destroy(tok);
-        return 1;
-    }
-    fprintf(stderr, "[hy41] prefill %zu tok in %.2f ms (%.2f tok/s, engram_io=%.2f ms, rows=%" PRIu64 ")\n",
-            prompt_ids.size(), pf_st.total_ms,
-            1000.0 * static_cast<double>(prompt_ids.size()) / pf_st.total_ms,
-            pf_st.engram_io_ms, pf_st.engram_rows_read);
+    hy41_worker_info winfo;
+    hy41_worker_get_info(w, &winfo);
 
     std::vector<uint32_t> generated;
-    generated.push_back(next_id);
-    double dec_ms = 0.0, dec_io_ms = 0.0;
-    uint64_t dec_rows = 0u;
+    int rc = 0;
 
-    for (uint32_t step = 1u; step < n_gen; ++step) {
-        if (next_id == HY41_TOKEN_END || next_id == HY41_TOKEN_EOT) break;
-        hy41_forward_stats st;
-        if (!hy41_worker_forward(w, &next_id, 1u, nullptr, &next_id, &next_val, &st, err, sizeof err)) {
-            fprintf(stderr, "decode step %u failed: %s\n", step, err);
-            break;
+    const float *vis_ptr   = image_path ? vout.embd_f32 : nullptr;
+    const uint32_t vis_cnt = image_path ? vout.n_tokens : 0u;
+    const int32_t *xyz_ptr = has_mrope ? pos_xyz.data() : nullptr;
+
+    if (verify_dfly) {
+        if (!winfo.dfly_enabled) {
+            fprintf(stderr, "--verify-dfly requires dfly.hy41 to be enabled\n");
+            hy41_worker_destroy(w);
+            hy41_tokenizer_destroy(tok);
+            hy41_vision_output_free(&vout);
+            return 1;
         }
-        generated.push_back(next_id);
-        dec_ms    += st.total_ms;
-        dec_io_ms += st.engram_io_ms;
-        dec_rows  += st.engram_rows_read;
-    }
+        std::vector<uint32_t> base_ids;
+        double pf_b = 0.0, dec_b = 0.0, io_b = 0.0;
+        uint64_t rows_b = 0u;
+        if (!run_base_decode(w, prompt_ids, vis_ptr, vis_cnt, xyz_ptr, has_mrope, mrope_delta,
+                             n_gen, base_ids, &pf_b, &dec_b, &io_b, &rows_b, err, sizeof err)) {
+            fprintf(stderr, "base decode failed: %s\n", err);
+            hy41_worker_destroy(w);
+            hy41_tokenizer_destroy(tok);
+            hy41_vision_output_free(&vout);
+            return 1;
+        }
+        const uint32_t b_steps = base_ids.size() > 1u ? static_cast<uint32_t>(base_ids.size() - 1u) : 0u;
+        fprintf(stderr, "[hy41 BASE] prefill %zu tok in %.2f ms (%.2f tok/s) | decode %u tok in %.2f ms (%.2f tok/s, %.2f ms/tok)\n",
+                prompt_ids.size(), pf_b, 1000.0 * prompt_ids.size() / pf_b,
+                b_steps, dec_b, b_steps ? 1000.0 * b_steps / dec_b : 0.0, b_steps ? dec_b / b_steps : 0.0);
 
-    const uint32_t dec_steps = generated.size() > 1u ? static_cast<uint32_t>(generated.size() - 1u) : 0u;
-    if (dec_steps > 0u) {
-        fprintf(stderr, "[hy41] decode %u tok in %.2f ms (%.2f tok/s, %.2f ms/tok, engram_io=%.2f ms/tok, rows=%" PRIu64 ")\n",
-                dec_steps, dec_ms, 1000.0 * dec_steps / dec_ms,
-                dec_ms / dec_steps, dec_io_ms / dec_steps, dec_rows);
+        double pf_d = 0.0, dec_d = 0.0, draft_d = 0.0, verify_d = 0.0, io_d = 0.0;
+        uint32_t d_steps = 0u, d_drafted = 0u, d_accepted = 0u;
+        if (!run_dfly_decode(w, prompt_ids, vis_ptr, vis_cnt, xyz_ptr, has_mrope, mrope_delta,
+                             n_gen, dfly_k, dfly_conf, generated,
+                             &pf_d, &dec_d, &draft_d, &verify_d, &io_d, &d_steps, &d_drafted, &d_accepted, err, sizeof err)) {
+            fprintf(stderr, "dfly decode failed: %s\n", err);
+            hy41_worker_destroy(w);
+            hy41_tokenizer_destroy(tok);
+            hy41_vision_output_free(&vout);
+            return 1;
+        }
+        const uint32_t d_gen = generated.size() > 1u ? static_cast<uint32_t>(generated.size() - 1u) : 0u;
+        const double d_tps = (d_gen && dec_d > 0.0) ? (1000.0 * d_gen / dec_d) : 0.0;
+        const double b_tps = (b_steps && dec_b > 0.0) ? (1000.0 * b_steps / dec_b) : 0.0;
+        fprintf(stderr,
+                "[hy41 DFLY k=%u conf=%.2f] decode %u tok in %.2f ms (%.2f tok/s, %.2fx vs base) | "
+                "steps=%u mean_emit=%.2f/step accept=%u/%u (%.1f%%) | draft=%.2fms/step verify=%.2fms/step io=%.2fms/step\n",
+                dfly_k, dfly_conf, d_gen, dec_d, d_tps, b_tps > 0.0 ? d_tps / b_tps : 0.0,
+                d_steps, d_steps ? static_cast<double>(d_gen) / d_steps : 0.0,
+                d_accepted, d_drafted, d_drafted ? 100.0 * d_accepted / d_drafted : 0.0,
+                d_steps ? draft_d / d_steps : 0.0, d_steps ? verify_d / d_steps : 0.0,
+                d_steps ? io_d / d_steps : 0.0);
+
+        const size_t n_cmp = (base_ids.size() < generated.size()) ? base_ids.size() : generated.size();
+        size_t matches = 0u;
+        int first_diff = -1;
+        for (size_t i = 0u; i < n_cmp; ++i) {
+            if (base_ids[i] == generated[i]) matches++;
+            else if (first_diff < 0) first_diff = static_cast<int>(i);
+        }
+        printf("DFly2.1 greedy parity: %zu/%zu matched (base=%zu dfly=%zu, first_diff=%d)\n",
+               matches, n_cmp, base_ids.size(), generated.size(), first_diff);
+        if (first_diff >= 0) {
+            printf("  first diff at idx %d: base=%u dfly=%u\n", first_diff, base_ids[first_diff], generated[first_diff]);
+        }
+    } else if (winfo.dfly_enabled) {
+        double pf_d = 0.0, dec_d = 0.0, draft_d = 0.0, verify_d = 0.0, io_d = 0.0;
+        uint32_t d_steps = 0u, d_drafted = 0u, d_accepted = 0u;
+        if (!run_dfly_decode(w, prompt_ids, vis_ptr, vis_cnt, xyz_ptr, has_mrope, mrope_delta,
+                             n_gen, dfly_k, dfly_conf, generated,
+                             &pf_d, &dec_d, &draft_d, &verify_d, &io_d, &d_steps, &d_drafted, &d_accepted, err, sizeof err)) {
+            fprintf(stderr, "dfly decode failed: %s\n", err);
+            hy41_worker_destroy(w);
+            hy41_tokenizer_destroy(tok);
+            hy41_vision_output_free(&vout);
+            return 1;
+        }
+        const uint32_t d_gen = generated.size() > 1u ? static_cast<uint32_t>(generated.size() - 1u) : 0u;
+        fprintf(stderr, "[hy41] prefill %zu tok in %.2f ms (%.2f tok/s)\n",
+                prompt_ids.size(), pf_d, 1000.0 * prompt_ids.size() / pf_d);
+        if (d_gen > 0u) {
+            fprintf(stderr,
+                    "[hy41 DFLY k=%u conf=%.2f] decode %u tok in %.2f ms (%.2f tok/s, %.2f ms/tok) | "
+                    "steps=%u mean_emit=%.2f/step accept=%u/%u (%.1f%%) | draft=%.2fms verify=%.2fms io=%.2fms\n",
+                    dfly_k, dfly_conf, d_gen, dec_d, 1000.0 * d_gen / dec_d, dec_d / d_gen,
+                    d_steps, d_steps ? static_cast<double>(d_gen) / d_steps : 0.0,
+                    d_accepted, d_drafted, d_drafted ? 100.0 * d_accepted / d_drafted : 0.0,
+                    d_steps ? draft_d / d_steps : 0.0, d_steps ? verify_d / d_steps : 0.0,
+                    d_steps ? io_d / d_steps : 0.0);
+        }
+    } else {
+        double pf_b = 0.0, dec_b = 0.0, io_b = 0.0;
+        uint64_t rows_b = 0u;
+        if (!run_base_decode(w, prompt_ids, vis_ptr, vis_cnt, xyz_ptr, has_mrope, mrope_delta,
+                             n_gen, generated, &pf_b, &dec_b, &io_b, &rows_b, err, sizeof err)) {
+            fprintf(stderr, "base decode failed: %s\n", err);
+            hy41_worker_destroy(w);
+            hy41_tokenizer_destroy(tok);
+            hy41_vision_output_free(&vout);
+            return 1;
+        }
+        fprintf(stderr, "[hy41] prefill %zu tok in %.2f ms (%.2f tok/s)\n",
+                prompt_ids.size(), pf_b, 1000.0 * prompt_ids.size() / pf_b);
+        const uint32_t dec_steps = generated.size() > 1u ? static_cast<uint32_t>(generated.size() - 1u) : 0u;
+        if (dec_steps > 0u) {
+            fprintf(stderr, "[hy41] decode %u tok in %.2f ms (%.2f tok/s, %.2f ms/tok, engram_io=%.2f ms/tok, rows=%" PRIu64 ")\n",
+                    dec_steps, dec_b, 1000.0 * dec_steps / dec_b,
+                    dec_b / dec_steps, io_b / dec_steps, rows_b);
+        }
     }
 
     printf("Generated IDs (%zu):", generated.size());
@@ -270,5 +572,6 @@ int main(int argc, char **argv)
 
     hy41_worker_destroy(w);
     hy41_tokenizer_destroy(tok);
-    return 0;
+    hy41_vision_output_free(&vout);
+    return rc;
 }

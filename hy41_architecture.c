@@ -719,9 +719,20 @@ bool hy41_pack_validate_dfly(const hy41_pack_file *pack,
             !expect_tensor_fmt(pack, q_dt, 2u, HY41_HIDDEN_SIZE, HY41_DFLY_INTERMEDIATE_SIZE, 0, 0, error, error_size, "model.dfly_layers.%u.mlp.down_proj.weight", l)) {
             return false;
         }
+        if (expect_quantized) {
+            if (!expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, q_dim / 128u, HY41_Q_LORA_RANK / 128u, 0, 0, error, error_size, "model.dfly_layers.%u.self_attn.q_b_proj.weight_scale", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, v_dim / 128u, HY41_HIDDEN_SIZE / 128u, 0, 0, error, error_size, "model.dfly_layers.%u.self_attn.linear_gate.weight_scale", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_HIDDEN_SIZE / 128u, v_dim / 128u, 0, 0, error, error_size, "model.dfly_layers.%u.self_attn.o_proj.weight_scale", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_DFLY_INTERMEDIATE_SIZE / 128u, HY41_HIDDEN_SIZE / 128u, 0, 0, error, error_size, "model.dfly_layers.%u.mlp.gate_proj.weight_scale", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_DFLY_INTERMEDIATE_SIZE / 128u, HY41_HIDDEN_SIZE / 128u, 0, 0, error, error_size, "model.dfly_layers.%u.mlp.up_proj.weight_scale", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_HIDDEN_SIZE / 128u, HY41_DFLY_INTERMEDIATE_SIZE / 128u, 0, 0, error, error_size, "model.dfly_layers.%u.mlp.down_proj.weight_scale", l)) {
+                return false;
+            }
+        }
     }
     if (!expect_tensor(pack, "model.dfly_layers.final_norm.weight", HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
         (expect_quantized && !expect_tensor(pack, "model.dfly_layers.lm_head.weight", q_dt, 2u, HY41_VOCAB_SIZE, HY41_HIDDEN_SIZE, 0, 0, error, error_size)) ||
+        (expect_quantized && !expect_tensor(pack, "model.dfly_layers.lm_head.weight_scale", HY41_DTYPE_BF16, 2u, HY41_VOCAB_SIZE / 128u, HY41_HIDDEN_SIZE / 128u, 0, 0, error, error_size)) ||
         !expect_tensor(pack, "model.dfly_layers.mtp_fusion.eh_proj.weight", HY41_DTYPE_BF16, 2u, HY41_HIDDEN_SIZE, 2u * HY41_HIDDEN_SIZE, 0, 0, error, error_size) ||
         !expect_tensor(pack, "model.dfly_layers.mtp_fusion.enorm.weight", HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
         !expect_tensor(pack, "model.dfly_layers.mtp_fusion.hnorm.weight", HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
@@ -730,8 +741,63 @@ bool hy41_pack_validate_dfly(const hy41_pack_file *pack,
         !expect_tensor(pack, "model.dfly_layers.mtp_fusion.gate2", HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
         !expect_tensor(pack, "model.dfly_layers.confidence_head.proj.weight", HY41_DTYPE_BF16, 2u, 1u, HY41_DFLY_CONF_DIM, 0, 0, error, error_size) ||
         !expect_tensor(pack, "model.dfly_layers.confidence_head.proj.bias", HY41_DTYPE_BF16, 1u, 1u, 0, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "model.dfly_layers.logit_correction.hidden_norm.weight", HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "model.dfly_layers.logit_correction.embed_norm.weight", HY41_DTYPE_BF16, 1u, HY41_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
         !expect_tensor(pack, "model.dfly_layers.logit_correction.slot_scale", HY41_DTYPE_BF16, 1u, HY41_DFLY_LC_NUM_SLOTS, 0, 0, 0, error, error_size)) {
         return false;
+    }
+    if (expect_quantized) {
+        if (!expect_tensor(pack, "model.dfly_layers.logit_correction.gate_proj.weight_packed", HY41_DTYPE_I32, 2u, HY41_DFLY_LC_INTERMEDIATE, (2u * HY41_HIDDEN_SIZE) / 8u, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.gate_proj.weight_scale",  HY41_DTYPE_BF16, 2u, HY41_DFLY_LC_INTERMEDIATE, (2u * HY41_HIDDEN_SIZE) / 128u, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.up_proj.weight_packed",   HY41_DTYPE_I32, 2u, HY41_DFLY_LC_INTERMEDIATE, (2u * HY41_HIDDEN_SIZE) / 8u, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.up_proj.weight_scale",    HY41_DTYPE_BF16, 2u, HY41_DFLY_LC_INTERMEDIATE, (2u * HY41_HIDDEN_SIZE) / 128u, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.down_proj.weight_packed", HY41_DTYPE_I32, 2u, HY41_DFLY_LC_RANK, HY41_DFLY_LC_INTERMEDIATE / 8u, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.down_proj.weight_scale",  HY41_DTYPE_BF16, 2u, HY41_DFLY_LC_RANK, HY41_DFLY_LC_INTERMEDIATE / 128u, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.out_proj.weight_packed",  HY41_DTYPE_I32, 2u, HY41_VOCAB_SIZE, HY41_DFLY_LC_RANK / 8u, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.out_proj.weight_scale",   HY41_DTYPE_BF16, 2u, HY41_VOCAB_SIZE, HY41_DFLY_LC_RANK / 128u, 0, 0, error, error_size)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hy41_pack_validate_vision(const hy41_pack_file *pack,
+                               char                 *error,
+                               size_t                error_size)
+{
+    if (!pack || pack->header.role != HY41_PACK_ROLE_VISION) {
+        return set_err(error, error_size, "vision pack: wrong role");
+    }
+    if (!expect_tensor(pack, "vit.embeddings.patch_embedding.weight", HY41_DTYPE_BF16, 4u, HY41_VIT_HIDDEN_SIZE, 3u, HY41_VIT_PATCH_SIZE, HY41_VIT_PATCH_SIZE, error, error_size) ||
+        !expect_tensor(pack, "vit.embeddings.patch_embedding.bias",   HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "vit.embeddings.position_embedding.weight", HY41_DTYPE_BF16, 2u, 16385u, HY41_VIT_HIDDEN_SIZE, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "vit.perceive.norm.weight", HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "vit.perceive.proj.0.weight", HY41_DTYPE_BF16, 4u, HY41_VIT_HIDDEN_SIZE * 4u, HY41_VIT_HIDDEN_SIZE, HY41_VIT_SPATIAL_MERGE, HY41_VIT_SPATIAL_MERGE, error, error_size) ||
+        !expect_tensor(pack, "vit.perceive.proj.0.bias",   HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE * 4u, 0, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "vit.perceive.proj.2.weight", HY41_DTYPE_BF16, 4u, HY41_VIT_OUT_HIDDEN_SIZE, HY41_VIT_HIDDEN_SIZE * 4u, 1u, 1u, error, error_size) ||
+        !expect_tensor(pack, "vit.perceive.proj.2.bias",   HY41_DTYPE_BF16, 1u, HY41_VIT_OUT_HIDDEN_SIZE, 0, 0, 0, error, error_size) ||
+        !expect_tensor(pack, "vit.perceive.image_newline", HY41_DTYPE_BF16, 1u, HY41_VIT_OUT_HIDDEN_SIZE, 0, 0, 0, error, error_size)) {
+        return false;
+    }
+    for (uint32_t l = 0u; l < HY41_VIT_LAYER_COUNT; ++l) {
+        if (!expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.input_layernorm.weight", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.input_layernorm.bias", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.post_attention_layernorm.weight", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.post_attention_layernorm.bias", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_VIT_HIDDEN_SIZE, HY41_VIT_HIDDEN_SIZE, 0, 0, error, error_size, "vit.layers.%u.self_attn.q_proj.weight", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.self_attn.q_proj.bias", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_VIT_HIDDEN_SIZE, HY41_VIT_HIDDEN_SIZE, 0, 0, error, error_size, "vit.layers.%u.self_attn.k_proj.weight", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.self_attn.k_proj.bias", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_VIT_HIDDEN_SIZE, HY41_VIT_HIDDEN_SIZE, 0, 0, error, error_size, "vit.layers.%u.self_attn.v_proj.weight", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.self_attn.v_proj.bias", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_VIT_HIDDEN_SIZE, HY41_VIT_HIDDEN_SIZE, 0, 0, error, error_size, "vit.layers.%u.self_attn.o_proj.weight", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.self_attn.o_proj.bias", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_VIT_INTERMEDIATE_SIZE, HY41_VIT_HIDDEN_SIZE, 0, 0, error, error_size, "vit.layers.%u.mlp.dense_h_to_4h.weight", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_INTERMEDIATE_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.mlp.dense_h_to_4h.bias", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 2u, HY41_VIT_HIDDEN_SIZE, HY41_VIT_INTERMEDIATE_SIZE, 0, 0, error, error_size, "vit.layers.%u.mlp.dense_4h_to_h.weight", l) ||
+            !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 1u, HY41_VIT_HIDDEN_SIZE, 0, 0, 0, error, error_size, "vit.layers.%u.mlp.dense_4h_to_h.bias", l)) {
+            return false;
+        }
     }
     return true;
 }

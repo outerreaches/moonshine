@@ -345,6 +345,10 @@ bool hy41_pack_validate_dfly(const hy41_pack_file *pack,
                              char                 *error,
                              size_t                error_size);
 
+bool hy41_pack_validate_vision(const hy41_pack_file *pack,
+                               char                 *error,
+                               size_t                error_size);
+
 /* Compute exact memory footprint for deployment planning (128 GiB / 192 GiB boxes). */
 bool hy41_estimate_memory_budget(hy41_variant        variant,
                                  bool                engram_q8_0,

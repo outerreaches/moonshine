@@ -658,10 +658,166 @@ static int test_latent_moe_and_router(void)
     HIP_CHECK(hipDeviceSynchronize());
     std::vector<float> got_moe(T * ldim);
     HIP_CHECK(hipMemcpy(got_moe.data(), d_out, got_moe.size() * 4u, hipMemcpyDeviceToHost));
+    CHECK(max_abs_diff(got_moe, ref_moe) < 2e-3, "INT4 LatentMoE decode/fallback mismatch");
+
+    /* Also test GPU-sorted Grouped INT4 WMMA path on the exact same inputs! */
+    const size_t gbytes = hy41_rocm_int4_moe_grouped_scratch_bytes(T, tk, ldim, idim);
+    void *d_gscratch = nullptr;
+    HIP_CHECK(hipMalloc(&d_gscratch, gbytes));
+    HIP_CHECK(hipMemset(d_out, 0, T * ldim * 4u));
+    CHECK(hy41_rocm_int4_latent_moe_ex_f32(d_out, d_inter, d_gscratch, gbytes,
+                                           d_gup, d_gus, d_dnp, d_dns,
+                                           d_rin, d_ids, d_wts, T, n_exp, tk, ldim, idim,
+                                           HY41_SWIGLU_LIMIT, nullptr), "int4_moe_grouped");
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(got_moe.data(), d_out, got_moe.size() * 4u, hipMemcpyDeviceToHost));
+    HIP_FREE(d_gscratch);
     HIP_FREE(d_gup); HIP_FREE(d_gus); HIP_FREE(d_dnp); HIP_FREE(d_dns);
     HIP_FREE(d_rin); HIP_FREE(d_ids); HIP_FREE(d_wts); HIP_FREE(d_inter); HIP_FREE(d_out);
+    /* Exact BF16-WMMA CPU reference (matches grouped WMMA inputs/weights/inter BF16 rounding to < 1e-3!) */
+    std::vector<double> ref_moe_wmma(T * ldim, 0.0);
+    for (uint32_t t = 0u; t < T; ++t) {
+        for (uint32_t k = 0u; k < tk; ++k) {
+            const uint32_t e = static_cast<uint32_t>(h_ids[t * tk + k]);
+            const double wt = h_wts[t * tk + k];
+            std::vector<float> inter(idim, 0.0f);
+            for (uint32_t r = 0u; r < idim; ++r) {
+                double ag = 0.0, au = 0.0;
+                const float sg = host_bf16_to_f32(h_gus[(e * 2u * idim + r) * s_cols]);
+                const float su = host_bf16_to_f32(h_gus[(e * 2u * idim + idim + r) * s_cols]);
+                for (uint32_t c = 0u; c < ldim; ++c) {
+                    const uint32_t wg = h_gup[(e * 2u * idim + r) * p_cols + (c / 8u)];
+                    const uint32_t wu = h_gup[(e * 2u * idim + idim + r) * p_cols + (c / 8u)];
+                    const float qg = host_bf16_to_f32(host_f32_to_bf16(static_cast<float>(static_cast<int>((wg >> (4u * (c & 7u))) & 0xFu) - 8) * sg));
+                    const float qu = host_bf16_to_f32(host_f32_to_bf16(static_cast<float>(static_cast<int>((wu >> (4u * (c & 7u))) & 0xFu) - 8) * su));
+                    const float xf = host_bf16_to_f32(host_f32_to_bf16(h_rin[t * ldim + c]));
+                    ag += static_cast<double>(qg) * static_cast<double>(xf);
+                    au += static_cast<double>(qu) * static_cast<double>(xf);
+                }
+                const double cg = fmin(ag, 10.0);
+                const double cu = fmax(fmin(au, 10.0), -10.0);
+                inter[r] = host_bf16_to_f32(host_f32_to_bf16(static_cast<float>((cg / (1.0 + exp(-cg))) * cu)));
+            }
+            for (uint32_t r = 0u; r < ldim; ++r) {
+                double ad = 0.0;
+                const float sd = host_bf16_to_f32(h_dns[(e * ldim + r) * s_cols]);
+                for (uint32_t c = 0u; c < idim; ++c) {
+                    const uint32_t wd = h_dnp[(e * ldim + r) * p_cols + (c / 8u)];
+                    const float qd = host_bf16_to_f32(host_f32_to_bf16(static_cast<float>(static_cast<int>((wd >> (4u * (c & 7u))) & 0xFu) - 8) * sd));
+                    ad += static_cast<double>(qd) * static_cast<double>(inter[c]);
+                }
+                ref_moe_wmma[t * ldim + r] += wt * ad;
+            }
+        }
+    }
+    const double gerr = max_abs_diff(got_moe, ref_moe);
+    if (!(gerr < 2e-3)) {
+        fprintf(stderr, "INT4 LatentMoE Grouped F32 GEMV (T=2) max_err=%.6e (got[0]=%.4f ref[0]=%.4f)\n",
+                gerr, got_moe[0], ref_moe[0]);
+        return 1;
+    }
 
-    CHECK(max_abs_diff(got_moe, ref_moe) < 2e-3, "INT4 LatentMoE mismatch");
+    /* Multi-tile (> 16 tokens per expert!) Grouped INT4 WMMA test (T=23, n_exp=6, top_k=3, ldim=256, idim=128) */
+    {
+        const uint32_t Tg = 23u, Eg = 6u, Kg = 3u, Lg = 256u, Ig = 128u;
+        const uint32_t pL = Lg / 8u, sL = Lg / 128u, pI = Ig / 8u, sI = Ig / 128u;
+        std::vector<uint32_t> gup(Eg * 2u * Ig * pL), dnp(Eg * Lg * pI);
+        std::vector<uint16_t> gus(Eg * 2u * Ig * sL), dns(Eg * Lg * sI);
+        std::vector<float> rin(Tg * Lg), wts(Tg * Kg);
+        std::vector<int32_t> ids(Tg * Kg);
+        for (auto &x : gup) x = (static_cast<uint32_t>(randf(0.0f, 1e6f)) * 2654435761u);
+        for (auto &x : dnp) x = (static_cast<uint32_t>(randf(0.0f, 1e6f)) * 2246822519u);
+        for (auto &x : gus) x = host_f32_to_bf16(randf(0.04f, 0.12f));
+        for (auto &x : dns) x = host_f32_to_bf16(randf(0.02f, 0.08f));
+        for (auto &x : rin) x = randf(-1.0f, 1.0f);
+        for (uint32_t t = 0u; t < Tg; ++t) {
+            /* Skew heavily to expert 0 & 1 so they span multiple 16-row M-tiles! */
+            ids[t * Kg + 0u] = 0;
+            ids[t * Kg + 1u] = (t % 3u == 0u) ? 2 : 1;
+            ids[t * Kg + 2u] = static_cast<int32_t>(3u + (t % 3u));
+            wts[t * Kg + 0u] = 1.8f; wts[t * Kg + 1u] = 1.2f; wts[t * Kg + 2u] = 0.998f;
+        }
+        uint32_t *dgup = nullptr, *ddnp = nullptr; uint16_t *dgus = nullptr, *ddns = nullptr;
+        float *drin = nullptr, *dwts = nullptr, *dinter = nullptr, *dout1 = nullptr, *dout2 = nullptr;
+        int32_t *dids = nullptr; void *dgs = nullptr;
+        const size_t gsz = hy41_rocm_int4_moe_grouped_scratch_bytes(Tg, Kg, Lg, Ig);
+        HIP_CHECK(hipMalloc(&dgup, gup.size() * 4u)); HIP_CHECK(hipMalloc(&dgus, gus.size() * 2u));
+        HIP_CHECK(hipMalloc(&ddnp, dnp.size() * 4u)); HIP_CHECK(hipMalloc(&ddns, dns.size() * 2u));
+        HIP_CHECK(hipMalloc(&drin, rin.size() * 4u)); HIP_CHECK(hipMalloc(&dids, ids.size() * 4u));
+        HIP_CHECK(hipMalloc(&dwts, wts.size() * 4u)); HIP_CHECK(hipMalloc(&dinter, Tg * Kg * Ig * 4u));
+        HIP_CHECK(hipMalloc(&dout1, Tg * Lg * 4u));   HIP_CHECK(hipMalloc(&dout2, Tg * Lg * 4u));
+        HIP_CHECK(hipMalloc(&dgs, gsz));
+        HIP_CHECK(hipMemcpy(dgup, gup.data(), gup.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dgus, gus.data(), gus.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(ddnp, dnp.data(), dnp.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(ddns, dns.data(), dns.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(drin, rin.data(), rin.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dids, ids.data(), ids.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dwts, wts.data(), wts.size() * 4u, hipMemcpyHostToDevice));
+        CHECK(hy41_rocm_int4_latent_moe_f32(dout1, dinter, dgup, dgus, ddnp, ddns, drin, dids, dwts,
+                                            Tg, Kg, Lg, Ig, HY41_SWIGLU_LIMIT, nullptr), "moe ref");
+        CHECK(hy41_rocm_int4_latent_moe_ex_f32(dout2, dinter, dgs, gsz, dgup, dgus, ddnp, ddns, drin, dids, dwts,
+                                               Tg, Eg, Kg, Lg, Ig, HY41_SWIGLU_LIMIT, nullptr), "moe grouped multi-tile");
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> o1(Tg * Lg), o2(Tg * Lg);
+        HIP_CHECK(hipMemcpy(o1.data(), dout1, o1.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(o2.data(), dout2, o2.size() * 4u, hipMemcpyDeviceToHost));
+        std::vector<double> o1d(o1.begin(), o1.end());
+        double max_rel = 0.0;
+        for (size_t i = 0u; i < o1.size(); ++i) {
+            double denom = fmax(1.0, fabs(o1d[i]));
+            double r = fabs(static_cast<double>(o2[i]) - o1d[i]) / denom;
+            if (r > max_rel) max_rel = r;
+        }
+        /* Also verify bit-exact BF16-WMMA CPU reference on token 0 & token Tg-1 (spans multiple 16-row tiles!). */
+        double exact_err = 0.0;
+        const uint32_t check_toks[2] = { 0u, Tg - 1u };
+        for (uint32_t t : check_toks) {
+            std::vector<double> ref_t(Lg, 0.0);
+            for (uint32_t k = 0u; k < Kg; ++k) {
+                const uint32_t e = static_cast<uint32_t>(ids[t * Kg + k]);
+                const double wt = wts[t * Kg + k];
+                std::vector<float> it(Ig, 0.0f);
+                for (uint32_t r = 0u; r < Ig; ++r) {
+                    double ag = 0.0, au = 0.0;
+                    for (uint32_t c = 0u; c < Lg; ++c) {
+                        const float sg = host_bf16_to_f32(gus[(e * 2u * Ig + r) * sL + (c / 128u)]);
+                        const float su = host_bf16_to_f32(gus[(e * 2u * Ig + Ig + r) * sL + (c / 128u)]);
+                        const uint32_t wg = gup[(e * 2u * Ig + r) * pL + (c / 8u)];
+                        const uint32_t wu = gup[(e * 2u * Ig + Ig + r) * pL + (c / 8u)];
+                        const float qg = host_bf16_to_f32(host_f32_to_bf16(static_cast<float>(static_cast<int>((wg >> (4u * (c & 7u))) & 0xFu) - 8) * sg));
+                        const float qu = host_bf16_to_f32(host_f32_to_bf16(static_cast<float>(static_cast<int>((wu >> (4u * (c & 7u))) & 0xFu) - 8) * su));
+                        const float xf = host_bf16_to_f32(host_f32_to_bf16(rin[t * Lg + c]));
+                        ag += static_cast<double>(qg) * static_cast<double>(xf);
+                        au += static_cast<double>(qu) * static_cast<double>(xf);
+                    }
+                    const double cg = fmin(ag, 10.0);
+                    const double cu = fmax(fmin(au, 10.0), -10.0);
+                    it[r] = host_bf16_to_f32(host_f32_to_bf16(static_cast<float>((cg / (1.0 + exp(-cg))) * cu)));
+                }
+                for (uint32_t r = 0u; r < Lg; ++r) {
+                    double ad = 0.0;
+                    for (uint32_t c = 0u; c < Ig; ++c) {
+                        const float sd = host_bf16_to_f32(dns[(e * Lg + r) * sI + (c / 128u)]);
+                        const uint32_t wd = dnp[(e * Lg + r) * pI + (c / 8u)];
+                        const float qd = host_bf16_to_f32(host_f32_to_bf16(static_cast<float>(static_cast<int>((wd >> (4u * (c & 7u))) & 0xFu) - 8) * sd));
+                        ad += static_cast<double>(qd) * static_cast<double>(it[c]);
+                    }
+                    ref_t[r] += wt * ad;
+                }
+            }
+            for (uint32_t d = 0u; d < Lg; ++d) {
+                double eabs = fabs(static_cast<double>(o2[t * Lg + d]) - ref_t[d]);
+                if (eabs > exact_err) exact_err = eabs;
+            }
+        }
+        HIP_FREE(dgup); HIP_FREE(dgus); HIP_FREE(ddnp); HIP_FREE(ddns); HIP_FREE(drin);
+        HIP_FREE(dids); HIP_FREE(dwts); HIP_FREE(dinter); HIP_FREE(dout1); HIP_FREE(dout2); HIP_FREE(dgs);
+        if (!(exact_err < 2e-3)) {
+            fprintf(stderr, "grouped multi-tile INT4 MoE exact_err=%.6e (max_rel=%.6e)\n", exact_err, max_rel);
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -929,6 +1085,333 @@ static int test_bf16_mrope_pool_q8_argmax(void)
         HIP_FREE(d_kvb); HIP_FREE(d_kvan); HIP_FREE(d_sink); HIP_FREE(d_kvc); HIP_FREE(d_pos);
         CHECK(max_abs_diff(got_v, ref_v) < 5e-4, "absorbed MLA vs unabsorbed full-head MLA mismatch");
     }
+
+    /* 7f. Fused BF16 SwiGLU (T=1 GEMV & T=11 WMMA) + INT4 cols=128 + Batched MLA WMMA (T=9)! */
+    {
+        /* Fused BF16 SwiGLU */
+        const uint32_t Ts[2] = { 1u, 11u };
+        const uint32_t R = 288u, C = 128u;
+        std::vector<uint16_t> wg(R * C), wu(R * C);
+        for (auto &x : wg) x = host_f32_to_bf16(randf(-0.3f, 0.3f));
+        for (auto &x : wu) x = host_f32_to_bf16(randf(-0.3f, 0.3f));
+        uint16_t *dwg = nullptr, *dwu = nullptr;
+        HIP_CHECK(hipMalloc(&dwg, wg.size() * 2u)); HIP_CHECK(hipMalloc(&dwu, wu.size() * 2u));
+        HIP_CHECK(hipMemcpy(dwg, wg.data(), wg.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dwu, wu.data(), wu.size() * 2u, hipMemcpyHostToDevice));
+        for (uint32_t T : Ts) {
+            std::vector<float> hin(T * C);
+            for (auto &x : hin) x = randf(-1.0f, 1.0f);
+            float *din = nullptr, *dout = nullptr, *dscr = nullptr, *dref_g = nullptr, *dref_u = nullptr;
+            HIP_CHECK(hipMalloc(&din, hin.size() * 4u)); HIP_CHECK(hipMalloc(&dout, T * R * 4u));
+            HIP_CHECK(hipMalloc(&dscr, T * R * 4u));     HIP_CHECK(hipMalloc(&dref_g, T * R * 4u));
+            HIP_CHECK(hipMalloc(&dref_u, T * R * 4u));
+            HIP_CHECK(hipMemcpy(din, hin.data(), hin.size() * 4u, hipMemcpyHostToDevice));
+            CHECK(hy41_rocm_bf16_swiglu_matmul_f32(dout, dscr, dwg, dwu, din, T, R, C, nullptr), "bf16_swiglu");
+            CHECK(hy41_rocm_bf16_matmul_f32(dref_g, dwg, nullptr, din, T, R, C, false, nullptr), "ref_g");
+            CHECK(hy41_rocm_bf16_matmul_f32(dref_u, dwu, nullptr, din, T, R, C, false, nullptr), "ref_u");
+            CHECK(hy41_rocm_swiglu_f32(dref_g, dref_g, dref_u, T * R, nullptr), "ref_swiglu");
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<float> got(T * R), rf(T * R);
+            HIP_CHECK(hipMemcpy(got.data(), dout, got.size() * 4u, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(rf.data(), dref_g, rf.size() * 4u, hipMemcpyDeviceToHost));
+            std::vector<double> rfd(rf.begin(), rf.end());
+            HIP_FREE(din); HIP_FREE(dout); HIP_FREE(dscr); HIP_FREE(dref_g); HIP_FREE(dref_u);
+            CHECK(max_abs_diff(got, rfd) < 1e-4, "bf16_swiglu mismatch");
+        }
+        HIP_FREE(dwg); HIP_FREE(dwu);
+
+        /* Batched MLA absorb_q & unabsorb_v WMMA (T=9, nh=2) vs single-token GEMV reference! */
+        const uint32_t Tm = 9u, nh = 2u;
+        const uint32_t head_rows = HY41_QK_NOPE_HEAD_DIM + HY41_V_HEAD_DIM;
+        std::vector<float> hq(Tm * nh * HY41_QK_HEAD_DIM), hlat(Tm * nh * HY41_KV_LORA_RANK);
+        std::vector<uint16_t> hkvb(nh * head_rows * HY41_KV_LORA_RANK);
+        for (auto &v : hq)   v = randf(-0.5f, 0.5f);
+        for (auto &v : hlat) v = randf(-0.5f, 0.5f);
+        for (auto &v : hkvb) v = host_f32_to_bf16(randf(-0.2f, 0.2f));
+        float *dq = nullptr, *dqa_w = nullptr, *dqa_g = nullptr, *dlat = nullptr, *dv_w = nullptr, *dv_g = nullptr;
+        uint16_t *dkvb = nullptr;
+        HIP_CHECK(hipMalloc(&dq, hq.size() * 4u));
+        HIP_CHECK(hipMalloc(&dqa_w, Tm * nh * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dqa_g, Tm * nh * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dlat, hlat.size() * 4u));
+        HIP_CHECK(hipMalloc(&dv_w, Tm * nh * HY41_V_HEAD_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dv_g, Tm * nh * HY41_V_HEAD_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dkvb, hkvb.size() * 2u));
+        HIP_CHECK(hipMemcpy(dq, hq.data(), hq.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dlat, hlat.data(), hlat.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dkvb, hkvb.data(), hkvb.size() * 2u, hipMemcpyHostToDevice));
+        CHECK(hy41_rocm_mla_absorb_q_f32(dqa_w, dq, dkvb, Tm, nh, nullptr), "absorb_q wmma");
+        CHECK(hy41_rocm_mla_unabsorb_v_f32(dv_w, dlat, dkvb, Tm, nh, nullptr), "unabsorb_v wmma");
+        for (uint32_t t = 0u; t < Tm; ++t) {
+            CHECK(hy41_rocm_mla_absorb_q_f32(dqa_g + t * nh * HY41_KV_CACHE_DIM, dq + t * nh * HY41_QK_HEAD_DIM, dkvb, 1u, nh, nullptr), "absorb_q gemv");
+            CHECK(hy41_rocm_mla_unabsorb_v_f32(dv_g + t * nh * HY41_V_HEAD_DIM, dlat + t * nh * HY41_KV_LORA_RANK, dkvb, 1u, nh, nullptr), "unabsorb_v gemv");
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> qa_w(Tm * nh * HY41_KV_CACHE_DIM), qa_g(Tm * nh * HY41_KV_CACHE_DIM);
+        std::vector<float> v_w(Tm * nh * HY41_V_HEAD_DIM), v_g(Tm * nh * HY41_V_HEAD_DIM);
+        HIP_CHECK(hipMemcpy(qa_w.data(), dqa_w, qa_w.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(qa_g.data(), dqa_g, qa_g.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(v_w.data(), dv_w, v_w.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(v_g.data(), dv_g, v_g.size() * 4u, hipMemcpyDeviceToHost));
+        std::vector<double> qa_gd(qa_g.begin(), qa_g.end()), v_gd(v_g.begin(), v_g.end());
+        HIP_FREE(dq); HIP_FREE(dqa_w); HIP_FREE(dqa_g); HIP_FREE(dlat); HIP_FREE(dv_w); HIP_FREE(dv_g); HIP_FREE(dkvb);
+        CHECK(max_abs_diff(qa_w, qa_gd) < 0.02, "mla_absorb_q WMMA vs GEMV mismatch");
+        CHECK(max_abs_diff(v_w, v_gd) < 0.03, "mla_unabsorb_v WMMA vs GEMV mismatch");
+    }
+    return 0;
+}
+
+/* ---- 8. DFly2.1 & Multimodal / Rewind Helper Kernels ---- */
+static int test_dfly_and_rewind_helpers(void)
+{
+    /* 8a. embed_lookup + ihc_init_from_embeds + dfly_fuse012_apply */
+    {
+        const uint32_t V = 16u, H = 64u, W = 5u;
+        std::vector<uint16_t> h_emb(V * H), h_g0(H), h_g1(H), h_g2(H);
+        std::vector<float> h_fused(H);
+        const uint32_t h_ids[5] = { 3u, 11u, 11u, 11u, 11u };
+        for (auto &x : h_emb) x = host_f32_to_bf16(randf(-1.0f, 1.0f));
+        for (auto &x : h_g0)  x = host_f32_to_bf16(randf(-0.5f, 0.5f));
+        for (auto &x : h_g1)  x = host_f32_to_bf16(randf(-0.5f, 0.5f));
+        for (auto &x : h_g2)  x = host_f32_to_bf16(randf(-0.5f, 0.5f));
+        for (auto &x : h_fused) x = randf(-1.0f, 1.0f);
+
+        std::vector<double> ref_h(W * H), ref_ihc(W * 4u * H);
+        for (uint32_t w = 0u; w < W; ++w) {
+            for (uint32_t d = 0u; d < H; ++d) {
+                double v = host_bf16_to_f32(h_emb[h_ids[w] * H + d]);
+                if (w == 0u) v += host_bf16_to_f32(h_g0[d]) * h_fused[d];
+                if (w == 1u) v += host_bf16_to_f32(h_g1[d]) * h_fused[d];
+                if (w == 2u) v += host_bf16_to_f32(h_g2[d]) * h_fused[d];
+                ref_h[w * H + d] = v;
+                for (uint32_t s = 0u; s < 4u; ++s) ref_ihc[(w * 4u + s) * H + d] = v;
+            }
+        }
+
+        uint16_t *d_emb = nullptr, *d_g0 = nullptr, *d_g1 = nullptr, *d_g2 = nullptr;
+        uint32_t *d_ids = nullptr;
+        float *d_h = nullptr, *d_f = nullptr, *d_ihc = nullptr;
+        HIP_CHECK(hipMalloc(&d_emb, h_emb.size() * 2u));
+        HIP_CHECK(hipMalloc(&d_g0, H * 2u)); HIP_CHECK(hipMalloc(&d_g1, H * 2u)); HIP_CHECK(hipMalloc(&d_g2, H * 2u));
+        HIP_CHECK(hipMalloc(&d_ids, sizeof h_ids));
+        HIP_CHECK(hipMalloc(&d_h, W * H * 4u)); HIP_CHECK(hipMalloc(&d_f, H * 4u));
+        HIP_CHECK(hipMalloc(&d_ihc, W * 4u * H * 4u));
+        HIP_CHECK(hipMemcpy(d_emb, h_emb.data(), h_emb.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_g0, h_g0.data(), H * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_g1, h_g1.data(), H * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_g2, h_g2.data(), H * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_ids, h_ids, sizeof h_ids, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_f, h_fused.data(), H * 4u, hipMemcpyHostToDevice));
+
+        CHECK(hy41_rocm_embed_lookup_f32(d_h, d_emb, d_ids, W, H, nullptr), "embed_lookup");
+        CHECK(hy41_rocm_dfly_fuse012_apply_f32(d_h, d_f, d_g0, d_g1, d_g2, W, H, nullptr), "fuse012");
+        CHECK(hy41_rocm_ihc_init_from_embeds_f32(d_ihc, d_h, W, H, nullptr), "ihc_init_from_embeds");
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> got_h(W * H), got_ihc(W * 4u * H);
+        HIP_CHECK(hipMemcpy(got_h.data(), d_h, got_h.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_ihc.data(), d_ihc, got_ihc.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_FREE(d_emb); HIP_FREE(d_g0); HIP_FREE(d_g1); HIP_FREE(d_g2);
+        HIP_FREE(d_ids); HIP_FREE(d_h); HIP_FREE(d_f); HIP_FREE(d_ihc);
+        CHECK(max_abs_diff(got_h, ref_h) < 1e-5, "embed_lookup + fuse012 mismatch");
+        CHECK(max_abs_diff(got_ihc, ref_ihc) < 1e-5, "ihc_init_from_embeds mismatch");
+    }
+
+    /* 8b. IndexPool tk_ring save + carry restore across speculative rewind! */
+    {
+        const uint32_t D = HY41_INDEX_HEAD_DIM;
+        std::vector<float> h_tk(10u * D);
+        for (uint32_t t = 0u; t < 10u; ++t) {
+            for (uint32_t d = 0u; d < D; ++d) h_tk[t * D + d] = static_cast<float>(t * 1000u + d);
+        }
+        float *d_ring = nullptr, *d_tk = nullptr, *d_carry = nullptr;
+        HIP_CHECK(hipMalloc(&d_ring, 16u * D * 4u));
+        HIP_CHECK(hipMalloc(&d_tk, h_tk.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_carry, 4u * D * 4u));
+        HIP_CHECK(hipMemset(d_ring, 0, 16u * D * 4u));
+        HIP_CHECK(hipMemcpy(d_tk, h_tk.data(), h_tk.size() * 4u, hipMemcpyHostToDevice));
+
+        /* Prefill 6 tokens at pos0=5 -> positions 5..10 saved; then verify 4 tokens at pos0=11 -> 11..14 saved.
+         * Rewind to new_seq_pos = 14 (tail = positions 12, 13 -> indices 7, 8 in h_tk, carry slots 2, 3 zero!). */
+        CHECK(hy41_rocm_indexpool_save_tk_ring_f32(d_ring, d_tk, 5u, 6u, nullptr), "save_tk_ring 1");
+        CHECK(hy41_rocm_indexpool_save_tk_ring_f32(d_ring, d_tk + 6u * D, 11u, 4u, nullptr), "save_tk_ring 2");
+        CHECK(hy41_rocm_indexpool_restore_carry_f32(d_carry, d_ring, 14u, nullptr), "restore_carry");
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> got_c(4u * D);
+        HIP_CHECK(hipMemcpy(got_c.data(), d_carry, got_c.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_FREE(d_ring); HIP_FREE(d_tk); HIP_FREE(d_carry);
+
+        for (uint32_t d = 0u; d < D; ++d) {
+            CHECK(got_c[0u * D + d] == h_tk[7u * D + d], "carry[0] mismatch");
+            CHECK(got_c[1u * D + d] == h_tk[8u * D + d], "carry[1] mismatch");
+            CHECK(got_c[2u * D + d] == 0.0f && got_c[3u * D + d] == 0.0f, "carry tail zero mismatch");
+        }
+    }
+
+    /* 8c. DFly build_draft_topk + lc_scale_and_conf + int4 cols=128 (out_proj fast path!) */
+    {
+        const uint32_t W = 5u, K = 16u, S = 24u;
+        std::vector<int32_t> h_tgt(HY41_DFLY_LAYER_COUNT * K, -1);
+        for (uint32_t l = 0u; l < HY41_DFLY_LAYER_COUNT; ++l) {
+            for (uint32_t i = 0u; i < 4u + l; ++i) h_tgt[l * K + i] = static_cast<int32_t>(i * 2u);
+        }
+        int32_t *d_tgt = nullptr, *d_out = nullptr;
+        HIP_CHECK(hipMalloc(&d_tgt, h_tgt.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_out, HY41_DFLY_LAYER_COUNT * W * S * 4u));
+        HIP_CHECK(hipMemcpy(d_tgt, h_tgt.data(), h_tgt.size() * 4u, hipMemcpyHostToDevice));
+        CHECK(hy41_rocm_dfly_build_draft_topk_i32(d_out, d_tgt, 100, W, K, S, nullptr), "build_draft_topk");
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<int32_t> got(HY41_DFLY_LAYER_COUNT * W * S);
+        HIP_CHECK(hipMemcpy(got.data(), d_out, got.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_FREE(d_tgt); HIP_FREE(d_out);
+        for (uint32_t l = 0u; l < HY41_DFLY_LAYER_COUNT; ++l) {
+            const uint32_t nv = 4u + l;
+            for (uint32_t j = 0u; j < W; ++j) {
+                const int32_t *row = got.data() + (l * W + j) * S;
+                for (uint32_t i = 0u; i < nv; ++i) CHECK(row[i] == static_cast<int32_t>(i * 2u), "draft_topk hist");
+                for (uint32_t q = 0u; q <= j; ++q) CHECK(row[nv + q] == static_cast<int32_t>(100u + q), "draft_topk causal");
+                CHECK(row[nv + j + 1u] == -1, "draft_topk pad");
+            }
+        }
+
+        /* lc_scale_and_conf */
+        const uint32_t H = 128u, R = 32u;
+        std::vector<float> h_low(R), h_hid(H);
+        std::vector<uint16_t> h_sc(7u), h_cw(H + R), h_cb(1u);
+        for (auto &x : h_low) x = randf(-1.0f, 1.0f);
+        for (auto &x : h_hid) x = randf(-1.0f, 1.0f);
+        for (auto &x : h_sc)  x = host_f32_to_bf16(randf(0.2f, 1.5f));
+        for (auto &x : h_cw)  x = host_f32_to_bf16(randf(-0.2f, 0.2f));
+        h_cb[0] = host_f32_to_bf16(0.35f);
+        const uint32_t sidx = 3u;
+        const float scf = host_bf16_to_f32(h_sc[sidx]);
+        double dot = host_bf16_to_f32(h_cb[0]);
+        for (uint32_t i = 0u; i < H; ++i) dot += h_hid[i] * host_bf16_to_f32(h_cw[i]);
+        for (uint32_t i = 0u; i < R; ++i) dot += (h_low[i] * scf) * host_bf16_to_f32(h_cw[H + i]);
+        const double ref_conf = 1.0 / (1.0 + exp(-dot));
+
+        float *d_low = nullptr, *d_hid = nullptr, *d_conf = nullptr;
+        uint16_t *d_sc = nullptr, *d_cw = nullptr, *d_cb = nullptr;
+        HIP_CHECK(hipMalloc(&d_low, R * 4u)); HIP_CHECK(hipMalloc(&d_hid, H * 4u)); HIP_CHECK(hipMalloc(&d_conf, 4u));
+        HIP_CHECK(hipMalloc(&d_sc, 7u * 2u)); HIP_CHECK(hipMalloc(&d_cw, (H + R) * 2u)); HIP_CHECK(hipMalloc(&d_cb, 2u));
+        HIP_CHECK(hipMemcpy(d_low, h_low.data(), R * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_hid, h_hid.data(), H * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_sc, h_sc.data(), 7u * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_cw, h_cw.data(), (H + R) * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_cb, h_cb.data(), 2u, hipMemcpyHostToDevice));
+        CHECK(hy41_rocm_dfly_lc_scale_and_conf_f32(d_low, d_conf, d_hid, d_sc, sidx, d_cw, d_cb, H, R, nullptr), "lc_scale_and_conf");
+        HIP_CHECK(hipDeviceSynchronize());
+        float got_conf = 0.0f;
+        std::vector<float> got_low(R);
+        HIP_CHECK(hipMemcpy(&got_conf, d_conf, 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_low.data(), d_low, R * 4u, hipMemcpyDeviceToHost));
+        HIP_FREE(d_low); HIP_FREE(d_hid); HIP_FREE(d_conf); HIP_FREE(d_sc); HIP_FREE(d_cw); HIP_FREE(d_cb);
+        CHECK(fabs(got_conf - ref_conf) < 1e-4, "confidence_head mismatch");
+        for (uint32_t i = 0u; i < R; ++i) CHECK(fabs(got_low[i] - h_low[i] * scf) < 1e-5, "slot_scale mismatch");
+    }
+
+    /* 8d. INT4 cols=128 fast path (out_proj) + T=6 register-tiled multi-token GEMV exact parity vs T=1! */
+    {
+        /* INT4 cols=128 (T=1, rows=193, cols=128) */
+        const uint32_t R = 193u, C = 128u;
+        std::vector<uint32_t> h_p(R * (C / 8u));
+        std::vector<uint16_t> h_s(R * 1u);
+        std::vector<float> h_in(C);
+        for (auto &x : h_p)    x = (static_cast<uint32_t>(randf(0.0f, 1e6f)) * 2654435761u);
+        for (auto &x : h_s)    x = host_f32_to_bf16(randf(0.01f, 0.2f));
+        for (auto &x : h_in)   x = randf(-1.0f, 1.0f);
+        std::vector<double> ref_c128(R, 0.0);
+        for (uint32_t r = 0u; r < R; ++r) {
+            double acc = 0.0;
+            const double sc = host_bf16_to_f32(h_s[r]);
+            for (uint32_t c = 0u; c < C; ++c) {
+                const uint32_t word = h_p[r * (C / 8u) + (c / 8u)];
+                const int q = static_cast<int>((word >> (4u * (c & 7u))) & 0xFu) - 8;
+                acc += static_cast<double>(q) * sc * h_in[c];
+            }
+            ref_c128[r] = acc;
+        }
+        uint32_t *dp = nullptr; uint16_t *ds = nullptr; float *din = nullptr, *dout = nullptr;
+        HIP_CHECK(hipMalloc(&dp, h_p.size() * 4u)); HIP_CHECK(hipMalloc(&ds, h_s.size() * 2u));
+        HIP_CHECK(hipMalloc(&din, h_in.size() * 4u)); HIP_CHECK(hipMalloc(&dout, R * 4u));
+        HIP_CHECK(hipMemcpy(dp, h_p.data(), h_p.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(ds, h_s.data(), h_s.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(din, h_in.data(), h_in.size() * 4u, hipMemcpyHostToDevice));
+        CHECK(hy41_rocm_int4_g128_matmul_f32(dout, dp, ds, din, 1u, R, C, nullptr), "int4 c128");
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> got_c128(R);
+        HIP_CHECK(hipMemcpy(got_c128.data(), dout, R * 4u, hipMemcpyDeviceToHost));
+        HIP_FREE(dp); HIP_FREE(ds); HIP_FREE(din); HIP_FREE(dout);
+        CHECK(max_abs_diff(got_c128, ref_c128) < 1e-4, "int4 cols=128 mismatch");
+
+        /* T=6 multi-token GEMV vs T=1 GEMV (exact-F32 parity for DFly verify!) */
+        const uint32_t T6 = 6u, Rm = 144u, Cm = 256u;
+        std::vector<uint16_t> h_bw(Rm * Cm), h_bw2(Rm * Cm), h_bb(Rm);
+        std::vector<uint8_t>  h_fw(Rm * Cm);
+        std::vector<uint16_t> h_fs(((Rm + 127u) / 128u) * ((Cm + 127u) / 128u));
+        std::vector<float>    h_x6(T6 * Cm), h_init(T6 * Rm);
+        for (auto &x : h_bw)   x = host_f32_to_bf16(randf(-0.4f, 0.4f));
+        for (auto &x : h_bw2)  x = host_f32_to_bf16(randf(-0.4f, 0.4f));
+        for (auto &x : h_bb)   x = host_f32_to_bf16(randf(-0.2f, 0.2f));
+        for (auto &x : h_fw)   { uint32_t r = static_cast<uint32_t>(randf(0.0f, 1e6f)) * 2654435761u; x = static_cast<uint8_t>((r & 0x80u) | (r & 0x3Fu)); }
+        for (auto &x : h_fs)   x = host_f32_to_bf16(randf(0.02f, 0.25f));
+        for (auto &x : h_x6)   x = randf(-1.0f, 1.0f);
+        for (auto &x : h_init) x = randf(-0.5f, 0.5f);
+
+        uint16_t *dbw = nullptr, *dbw2 = nullptr, *dbb = nullptr, *dfs = nullptr;
+        uint8_t  *dfw = nullptr;
+        float    *dx6 = nullptr, *do_mt = nullptr, *do_1 = nullptr, *dscr = nullptr;
+        HIP_CHECK(hipMalloc(&dbw, h_bw.size() * 2u));   HIP_CHECK(hipMalloc(&dbw2, h_bw2.size() * 2u));
+        HIP_CHECK(hipMalloc(&dbb, h_bb.size() * 2u));   HIP_CHECK(hipMalloc(&dfw, h_fw.size()));
+        HIP_CHECK(hipMalloc(&dfs, h_fs.size() * 2u));   HIP_CHECK(hipMalloc(&dx6, h_x6.size() * 4u));
+        HIP_CHECK(hipMalloc(&do_mt, T6 * Rm * 4u));     HIP_CHECK(hipMalloc(&do_1, T6 * Rm * 4u));
+        HIP_CHECK(hipMalloc(&dscr, T6 * Rm * 4u));
+        HIP_CHECK(hipMemcpy(dbw, h_bw.data(), h_bw.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dbw2, h_bw2.data(), h_bw2.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dbb, h_bb.data(), h_bb.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dfw, h_fw.data(), h_fw.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dfs, h_fs.data(), h_fs.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dx6, h_x6.data(), h_x6.size() * 4u, hipMemcpyHostToDevice));
+
+        /* BF16 matmul (bias + add_to_out) */
+        HIP_CHECK(hipMemcpy(do_mt, h_init.data(), T6 * Rm * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(do_1,  h_init.data(), T6 * Rm * 4u, hipMemcpyHostToDevice));
+        CHECK(hy41_rocm_bf16_matmul_f32(do_mt, dbw, dbb, dx6, T6, Rm, Cm, true, nullptr), "bf16 mt");
+        for (uint32_t t = 0u; t < T6; ++t) {
+            CHECK(hy41_rocm_bf16_matmul_f32(do_1 + t * Rm, dbw, dbb, dx6 + t * Cm, 1u, Rm, Cm, true, nullptr), "bf16 t1");
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> g_mt(T6 * Rm), g_1(T6 * Rm);
+        HIP_CHECK(hipMemcpy(g_mt.data(), do_mt, T6 * Rm * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(g_1.data(),  do_1,  T6 * Rm * 4u, hipMemcpyDeviceToHost));
+        std::vector<double> g_1d(g_1.begin(), g_1.end());
+        CHECK(max_abs_diff(g_mt, g_1d) < 1e-5, "T=6 bf16_matmul_mt != T=1");
+
+        /* BF16 fused SwiGLU */
+        CHECK(hy41_rocm_bf16_swiglu_matmul_f32(do_mt, dscr, dbw, dbw2, dx6, T6, Rm, Cm, nullptr), "bf16 swiglu mt");
+        for (uint32_t t = 0u; t < T6; ++t) {
+            CHECK(hy41_rocm_bf16_swiglu_matmul_f32(do_1 + t * Rm, dscr, dbw, dbw2, dx6 + t * Cm, 1u, Rm, Cm, nullptr), "bf16 swiglu t1");
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        HIP_CHECK(hipMemcpy(g_mt.data(), do_mt, T6 * Rm * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(g_1.data(),  do_1,  T6 * Rm * 4u, hipMemcpyDeviceToHost));
+        g_1d.assign(g_1.begin(), g_1.end());
+        CHECK(max_abs_diff(g_mt, g_1d) < 1e-5, "T=6 bf16_swiglu_mt != T=1");
+
+        /* FP8 block128 matmul */
+        CHECK(hy41_rocm_fp8_block128_matmul_f32(do_mt, dfw, dfs, dx6, T6, Rm, Cm, nullptr), "fp8 mt");
+        for (uint32_t t = 0u; t < T6; ++t) {
+            CHECK(hy41_rocm_fp8_block128_matmul_f32(do_1 + t * Rm, dfw, dfs, dx6 + t * Cm, 1u, Rm, Cm, nullptr), "fp8 t1");
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        HIP_CHECK(hipMemcpy(g_mt.data(), do_mt, T6 * Rm * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(g_1.data(),  do_1,  T6 * Rm * 4u, hipMemcpyDeviceToHost));
+        g_1d.assign(g_1.begin(), g_1.end());
+        CHECK(max_abs_diff(g_mt, g_1d) < 1e-5, "T=6 fp8_matmul_mt != T=1");
+
+        HIP_FREE(dbw); HIP_FREE(dbw2); HIP_FREE(dbb); HIP_FREE(dfw); HIP_FREE(dfs);
+        HIP_FREE(dx6); HIP_FREE(do_mt); HIP_FREE(do_1); HIP_FREE(dscr);
+    }
     return 0;
 }
 
@@ -950,6 +1433,7 @@ int main(void)
     if (test_indexpool_and_mla() != 0) return 1;
     if (test_latent_moe_and_router() != 0) return 1;
     if (test_bf16_mrope_pool_q8_argmax() != 0) return 1;
+    if (test_dfly_and_rewind_helpers() != 0) return 1;
 
     printf("test_hy41_rocm_ops: ALL PASS\n");
     return 0;
