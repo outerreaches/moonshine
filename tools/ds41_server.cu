@@ -54,6 +54,11 @@ constexpr uint32_t kDecodeRrSliceShortCtx         = 64u;
 constexpr uint32_t kDecodeRrSliceMedCtx           = 128u;
 constexpr uint32_t kDecodeRrSliceLongCtx          = 256u;
 constexpr uint32_t kMaxBypassesPerReq             = 8u;
+constexpr uint32_t kMaxDecodeTurnsBypassingWaiting = 8u;
+constexpr uint32_t kSoloWriterColdWaitMult        = 4u;
+constexpr uint32_t kPrefillRrChunksShortCtx       = 1u;
+constexpr uint32_t kPrefillRrChunksMedCtx         = 2u;
+constexpr uint32_t kPrefillRrChunksLongCtx        = 4u;
 constexpr uint64_t kLiveCkptCloneMinAvailBytes    = 4ull * 1024ull * 1024ull * 1024ull;
 constexpr double   kSseKeepaliveSec       = 5.0;
 constexpr size_t   kMaxHeaders            = 64u * 1024u;
@@ -198,6 +203,7 @@ struct Ds41PendingReq {
     uint32_t                           decode_preempt_count = 0u;
     uint32_t                           waiting_interruptions = 0u;
     uint32_t                           bypass_count = 0u;
+    uint32_t                           decode_turn_bypasses = 0u;
     uint64_t                           last_run_seq = 0u;
     double                             pf_accum_s = 0.0;
     ds41_step_stats                    pf_stats{};
@@ -281,6 +287,9 @@ struct ServerState {
     uint64_t                     decode_preemptions;
     uint64_t                     total_completion_tokens;
     uint64_t                     vision_images_encoded;
+    bool                         rlens_paused;
+    uint32_t                     cache_res_lower;
+    uint32_t                     cache_res_upper;
 };
 
 /* ---------------- Socket & HTTP I/O helpers ---------------- */
@@ -954,6 +963,9 @@ void update_slot_telemetry(ServerState *st, uint64_t add_sw, uint64_t add_ev)
     }
     const bool over_budget = (st->cfg.kv_park_dir && st->cfg.kv_park_dir[0]) &&
         (ram_bytes > (uint64_t)st->cfg.kv_park_ram_mib * 1024ull * 1024ull);
+    const bool rlens_paused = ds41_worker_is_rlens_paused(st->worker);
+    uint32_t res_lower = 0u, res_upper = 0u;
+    ds41_worker_get_yoco_residency(st->worker, &res_lower, &res_upper);
     pthread_mutex_lock(&st->mu);
     st->kv_slot_switches += add_sw;
     st->kv_slot_evictions += add_ev;
@@ -963,6 +975,9 @@ void update_slot_telemetry(ServerState *st, uint64_t add_sw, uint64_t add_ev)
     st->kv_disk_slots = disk_slots;
     st->kv_slots_used = used;
     st->kv_park_over_budget = over_budget;
+    st->rlens_paused = rlens_paused;
+    st->cache_res_lower = res_lower;
+    st->cache_res_upper = res_upper;
     pthread_mutex_unlock(&st->mu);
 }
 
@@ -1477,12 +1492,17 @@ void handle_health(int fd, ServerState *st)
     const uint64_t dec_pree = st->decode_preemptions;
     const uint64_t ctoks = st->total_completion_tokens;
     const uint64_t vimgs = st->vision_images_encoded;
+    const bool     rlens_paused = st->rlens_paused;
+    const uint32_t res_lower = st->cache_res_lower;
+    const uint32_t res_upper = st->cache_res_upper;
+    const char *status_str = ready ? "ok" : (st->quarantined ? "quarantined" : (st->stopping ? "stopping" : "loading"));
     pthread_mutex_unlock(&st->mu);
 
     char body[4096];
     const int n = snprintf(
         body, sizeof(body),
         "{"
+        "\"status\":\"%s\","
         "\"ready\":%s,"
         "\"phase\":\"%s\","
         "\"inflight\":%s,"
@@ -1501,6 +1521,10 @@ void handle_health(int fd, ServerState *st)
         "\"draft_max\":%u,"
         "\"draft_p_min\":%.2f,"
         "\"rlens\":\"%s\","
+        "\"rlens_adaptive\":%s,"
+        "\"rlens_paused\":%s,"
+        "\"cache_res_lower\":%u,"
+        "\"cache_res_upper\":%u,"
         "\"vision\":%s,"
         "\"vision_stream\":%s,"
         "\"prefix_reuse\":%s,"
@@ -1527,6 +1551,7 @@ void handle_health(int fd, ServerState *st)
         "\"vm_rss_gib\":%.3f,"
         "\"vm_swap_kib\":%llu"
         "}",
+        status_str,
         ready ? "true" : "false",
         phase,
         inflight ? "true" : "false",
@@ -1545,6 +1570,10 @@ void handle_health(int fd, ServerState *st)
         st->dspark ? st->cfg.draft_max : 0u,
         st->cfg.draft_p_min,
         rlens_mode_name(st->cfg.worker.rlens_mode),
+        ds41_worker_is_rlens_adaptive(st->worker) ? "true" : "false",
+        rlens_paused ? "true" : "false",
+        res_lower,
+        res_upper,
         st->vision ? "true" : "false",
         (st->vision && ds41_vision_is_streamed(st->vision)) ? "true" : "false",
         st->cfg.prefix_reuse ? "true" : "false",
@@ -1868,12 +1897,29 @@ bool has_decode_preempted_peer(const ServerState *st)
     return false;
 }
 
-/* True when either another paused decode OR a short/warm waiting request with a long-reply
- * generation cap (> kSmallDecodeRemaining) is queued to compete for decode turns. */
+bool has_rr_preempted_peer(const ServerState *st)
+{
+    for (const Ds41PendingReq *r : st->ready_queue) {
+        if (r->state == DS41_REQ_DECODE_PREEMPTED || r->state == DS41_REQ_PREEMPTED) return true;
+    }
+    return false;
+}
+
+bool has_long_waiting_request(ServerState *st)
+{
+    for (Ds41PendingReq *r : st->ready_queue) {
+        if (r->state != DS41_REQ_WAITING) continue;
+        if (estimate_request_work_tokens(st, r) > kShortPrefillThreshold) return true;
+    }
+    return false;
+}
+
+/* True when another paused decode, paused cold prefill, or short/warm waiting request with a
+ * long-reply generation cap (> kSmallDecodeRemaining) is queued to compete for turns. */
 bool has_decode_peer_competitor(ServerState *st)
 {
     for (Ds41PendingReq *w : st->ready_queue) {
-        if (w->state == DS41_REQ_DECODE_PREEMPTED) return true;
+        if (w->state == DS41_REQ_DECODE_PREEMPTED || w->state == DS41_REQ_PREEMPTED) return true;
         if (w->state == DS41_REQ_WAITING && w->max_gen > kSmallDecodeRemaining &&
             estimate_request_work_tokens(st, w) <= kShortPrefillThreshold) {
             return true;
@@ -1887,6 +1933,13 @@ uint32_t decode_rr_slice_tokens_for_pos(uint32_t seq_pos)
     if (seq_pos <= 32768u) return kDecodeRrSliceShortCtx;
     if (seq_pos <= 131072u) return kDecodeRrSliceMedCtx;
     return kDecodeRrSliceLongCtx;
+}
+
+uint32_t prefill_rr_chunks_for_pos(uint32_t seq_pos)
+{
+    if (seq_pos <= 32768u) return kPrefillRrChunksShortCtx;
+    if (seq_pos <= 131072u) return kPrefillRrChunksMedCtx;
+    return kPrefillRrChunksLongCtx;
 }
 
 void claim_active_slot_after_decode(ServerState *st, Ds41PendingReq *r)
@@ -1993,11 +2046,12 @@ Ds41PendingReq *pick_next_request(ServerState *st)
     sync_active_slot_metadata(st);
 
     /* 1. Strict anti-starvation for waiting, prefill-paused, and decode-paused requests: once a
-     *    request hits its preemption cap OR has been bypassed by younger short jobs
-     *    kMaxBypassesPerReq times, schedule the oldest such job unconditionally. When the oldest
-     *    due job is a bypassed (not interruption-capped) paused decode, break ties among bypassed
-     *    paused decodes by least-recently-run (last_run_seq, then req_seq) so concurrent lookup
-     *    bursts share turns evenly across paused writers instead of repeating the oldest writer. */
+     *    request hits its preemption cap, has been bypassed by younger short jobs kMaxBypassesPerReq
+     *    times, OR is a waiting prompt passed by kMaxDecodeTurnsBypassingWaiting ordinary decode
+     *    turns, schedule the oldest such job unconditionally. When the oldest due job is a bypassed
+     *    (not interruption-capped) paused decode, break ties among bypassed paused decodes by
+     *    least-recently-run (last_run_seq, then req_seq) so concurrent lookup bursts share turns
+     *    evenly across paused writers instead of repeating the oldest writer. */
     auto starved_it = st->ready_queue.end();
     for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
         Ds41PendingReq *cand = *it;
@@ -2005,7 +2059,10 @@ Ds41PendingReq *pick_next_request(ServerState *st)
                                 cand->preempt_count >= kMaxPreemptionsPerReq);
         const bool dec_capped = (cand->state == DS41_REQ_DECODE_PREEMPTED &&
                                  cand->waiting_interruptions >= kMaxDecodePreemptionsPerReq);
-        if (pf_capped || dec_capped || cand->bypass_count >= kMaxBypassesPerReq) {
+        const bool wait_rr_due = (st->cfg.preempt_enabled &&
+                                  cand->state == DS41_REQ_WAITING &&
+                                  cand->decode_turn_bypasses >= kMaxDecodeTurnsBypassingWaiting);
+        if (pf_capped || dec_capped || cand->bypass_count >= kMaxBypassesPerReq || wait_rr_due) {
             if (starved_it == st->ready_queue.end() || cand->req_seq < (*starved_it)->req_seq) {
                 starved_it = it;
             }
@@ -2029,6 +2086,7 @@ Ds41PendingReq *pick_next_request(ServerState *st)
         }
         Ds41PendingReq *r = *starved_it;
         r->bypass_count = 0u;
+        r->decode_turn_bypasses = 0u;
         st->ready_queue.erase(starved_it);
         return r;
     }
@@ -2052,6 +2110,7 @@ Ds41PendingReq *pick_next_request(ServerState *st)
                     other->bypass_count++;
                 }
             }
+            r->decode_turn_bypasses = 0u;
             st->ready_queue.erase(short_it);
             return r;
         }
@@ -2075,18 +2134,25 @@ Ds41PendingReq *pick_next_request(ServerState *st)
         if (small_dec_it != st->ready_queue.end()) {
             Ds41PendingReq *r = *small_dec_it;
             for (Ds41PendingReq *other : st->ready_queue) {
-                if (other != r && other->req_seq < r->req_seq) {
+                if (other == r) continue;
+                if (other->req_seq < r->req_seq) {
                     other->bypass_count++;
+                }
+                if (other->state == DS41_REQ_WAITING) {
+                    other->decode_turn_bypasses++;
                 }
             }
             r->bypass_count = 0u;
+            r->decode_turn_bypasses = 0u;
             st->ready_queue.erase(small_dec_it);
             return r;
         }
     }
 
     /* 3b. Resume least-recently-run paused request (round-robin across overlapping large-max_tokens
-     *     streams, tie-broken by oldest req_seq) before starting a brand-new long cold prefill. */
+     *     streams and interleaved cold prefills, tie-broken by oldest req_seq) before starting a
+     *     brand-new long cold prefill. Ordinary paused-decode turns count toward any waiting cold
+     *     prompt's bounded first-service budget so writers cannot starve waiting cold prompts. */
     auto pre_it = st->ready_queue.end();
     for (auto it = st->ready_queue.begin(); it != st->ready_queue.end(); ++it) {
         Ds41PendingReq *cand = *it;
@@ -2100,7 +2166,15 @@ Ds41PendingReq *pick_next_request(ServerState *st)
     }
     if (pre_it != st->ready_queue.end()) {
         Ds41PendingReq *r = *pre_it;
+        if (st->cfg.preempt_enabled && r->state == DS41_REQ_DECODE_PREEMPTED) {
+            for (Ds41PendingReq *other : st->ready_queue) {
+                if (other != r && other->state == DS41_REQ_WAITING) {
+                    other->decode_turn_bypasses++;
+                }
+            }
+        }
         r->bypass_count = 0u;
+        r->decode_turn_bypasses = 0u;
         st->ready_queue.erase(pre_it);
         return r;
     }
@@ -2112,6 +2186,7 @@ Ds41PendingReq *pick_next_request(ServerState *st)
     }
     Ds41PendingReq *r = *fifo_it;
     r->bypass_count = 0u;
+    r->decode_turn_bypasses = 0u;
     st->ready_queue.erase(fifo_it);
     return r;
 }
@@ -2490,6 +2565,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
         float first_logit = 0.0f;
         bool pf_done = false;
         bool pf_ok = true;
+        uint32_t pf_slice_chunks = 0u;
 
         while (!pf_done) {
             if (g_stop || client_disconnected(r->fd)) {
@@ -2513,6 +2589,7 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
             r->pf_accum_s += elapsed_s(tc0, tc1);
 
             if (!pf_ok) break;
+            pf_slice_chunks++;
 
             /* Keep queued SSE clients alive and drop disconnected waiters between every chunk! */
             service_queued_requests(st);
@@ -2533,12 +2610,16 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 }
             }
 
-            if (!pf_done && safe_to_preempt && st->cfg.preempt_enabled &&
+            const bool can_pf_yield = !pf_done && safe_to_preempt && st->cfg.preempt_enabled &&
                 !st->kv_disk_degraded && !st->kv_park_over_budget &&
                 r->pf_len > kShortPrefillThreshold &&
                 ds41_prefill_cursor_remaining_tokens(r->pf_cursor) > 256u &&
-                r->preempt_count < kMaxPreemptionsPerReq &&
-                has_short_waiting_request(st)) {
+                r->preempt_count < kMaxPreemptionsPerReq;
+            const bool pf_yield_short = can_pf_yield && has_short_waiting_request(st);
+            const bool pf_yield_rr = can_pf_yield && !pf_yield_short &&
+                (pf_slice_chunks >= prefill_rr_chunks_for_pos(ds41_worker_seq_pos(st->worker))) &&
+                has_decode_preempted_peer(st);
+            if (pf_yield_short || pf_yield_rr) {
                 ds41_worker_prefill_yield(st->worker);
                 char perr[256];
                 if (ds41_worker_save_snapshot(st->worker, 512u, &r->preempt_snap, perr, sizeof(perr))) {
@@ -2547,16 +2628,17 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                     r->active_inf_s += elapsed_s(t_slice0, t_yield);
                     r->t_last_ka = t_yield;
                     r->state = DS41_REQ_PREEMPTED;
-                    r->preempt_count++;
+                    if (pf_yield_short) r->preempt_count++;
                     r->bypass_count = 0u;
+                    r->decode_turn_bypasses = 0u;
                     r->last_run_seq = ++st->dispatch_seq;
                     st->ready_queue.push_back(r);
                     pthread_mutex_lock(&st->mu);
                     st->prefill_preemptions++;
                     pthread_mutex_unlock(&st->mu);
                     enforce_park_ram_budget(st);
-                    fprintf(stderr, "[PREEMPT %s] yielded at chunk %u/%u (rem=%zu tok, count=%u)\n",
-                            r->comp_id,
+                    fprintf(stderr, "[PREEMPT %s] yielded(%s) at chunk %u/%u (rem=%zu tok, count=%u)\n",
+                            r->comp_id, pf_yield_short ? "short" : "rr",
                             ds41_prefill_cursor_done_chunks(r->pf_cursor),
                             ds41_prefill_cursor_total_chunks(r->pf_cursor),
                             ds41_prefill_cursor_remaining_tokens(r->pf_cursor),
@@ -2864,8 +2946,12 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
         const bool yield_for_rr = can_yield_now && !yield_for_waiting &&
             (r->max_gen > kSmallDecodeRemaining) &&
             (slice_toks >= rr_slice) &&
-            has_decode_preempted_peer(st);
-        if (yield_for_waiting || yield_for_rr) {
+            has_rr_preempted_peer(st);
+        const bool yield_for_cold_wait = can_yield_now && !yield_for_waiting && !yield_for_rr &&
+            (r->max_gen > kSmallDecodeRemaining) &&
+            (slice_toks >= kSoloWriterColdWaitMult * rr_slice) &&
+            has_long_waiting_request(st);
+        if (yield_for_waiting || yield_for_rr || yield_for_cold_wait) {
             char perr[256];
             perr[0] = '\0';
             ds41_session_snapshot *wsnap = NULL;
@@ -2955,7 +3041,21 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 if (yield_for_waiting) {
                     r->waiting_interruptions = protect_turn ? 0u : (r->waiting_interruptions + 1u);
                 }
+                if (yield_for_cold_wait) {
+                    Ds41PendingReq *oldest_wait = NULL;
+                    for (Ds41PendingReq *w : st->ready_queue) {
+                        if (w->state == DS41_REQ_WAITING &&
+                            estimate_request_work_tokens(st, w) > kShortPrefillThreshold &&
+                            (!oldest_wait || w->req_seq < oldest_wait->req_seq)) {
+                            oldest_wait = w;
+                        }
+                    }
+                    if (oldest_wait && oldest_wait->decode_turn_bypasses < kMaxDecodeTurnsBypassingWaiting) {
+                        oldest_wait->decode_turn_bypasses = kMaxDecodeTurnsBypassingWaiting;
+                    }
+                }
                 r->bypass_count = 0u;
+                r->decode_turn_bypasses = 0u;
                 r->last_run_seq = ++st->dispatch_seq;
                 st->ready_queue.push_back(r);
                 pthread_mutex_lock(&st->mu);
@@ -2964,7 +3064,8 @@ Ds41RunResult run_or_resume_request(ServerState *st, Ds41PendingReq *r)
                 enforce_park_ram_budget(st);
                 update_slot_telemetry(st, 0u, 0u);
                 fprintf(stderr, "[PREEMPT-DEC %s] yielded(%s) at gen=%zu/%u seq_pos=%u (slice=%u tok, count=%u, wait_int=%u)\n",
-                        r->comp_id, yield_for_waiting ? "wait" : "rr",
+                        r->comp_id,
+                        yield_for_waiting ? "wait" : (yield_for_cold_wait ? "cold" : "rr"),
                         em.gen_count, r->max_gen,
                         ds41_worker_seq_pos(st->worker), slice_toks,
                         r->decode_preempt_count, r->waiting_interruptions);
@@ -3322,6 +3423,9 @@ void server_state_init(ServerState *st, const ServerConfig &cfg)
     st->decode_preemptions = 0u;
     st->total_completion_tokens = 0u;
     st->vision_images_encoded = 0u;
+    st->rlens_paused = false;
+    st->cache_res_lower = 0u;
+    st->cache_res_upper = 0u;
     pthread_mutex_init(&st->tok_mu, NULL);
     pthread_mutex_init(&st->mu, NULL);
     pthread_cond_init(&st->cv, NULL);

@@ -349,6 +349,11 @@ bool     ds41_worker_yoco_enabled(const ds41_worker *w);
 bool     ds41_worker_yoco_append_skip_enabled(const ds41_worker *w);
 bool     ds41_worker_yoco_tail_staircase_enabled(const ds41_worker *w);
 bool     ds41_worker_is_compact_kv(const ds41_worker *w);
+bool     ds41_worker_is_rlens_adaptive(const ds41_worker *w);
+bool     ds41_worker_is_rlens_paused(const ds41_worker *w);
+void     ds41_worker_get_yoco_residency(const ds41_worker *w,
+                                        uint32_t          *out_lower_res,
+                                        uint32_t          *out_upper_res);
 bool     ds41_worker_get_memory_stats(ds41_memory_stats *out);
 
 /* Runtime A/B controls (within allocated scratch_cap) + per-layer telemetry. */

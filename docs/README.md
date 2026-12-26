@@ -3,7 +3,7 @@
 Start with [getting-started.md](getting-started.md), then
 [architecture.md](architecture.md). The rest is grouped by what it is for.
 [The README's lane table](../README.md#which-model-are-you-running) decides which
-of these apply to the binary you are running — the six lanes do not share an
+of these apply to the binary you are running — the seven lanes do not share an
 entry point.
 
 ## Using it
@@ -35,6 +35,12 @@ documentation; where one disagrees with the code, the code is newer.
 | Doc | What it covers |
 |---|---|
 | [ergo.md](ergo.md) | Model contract, standalone MZG2-Ergo bundle, single-node serving, two-node Hybrid `TP=2 + EP=2`, paired disk KV checkpoints, and qualification gates |
+
+## DeepSeek V4.1-Flash-1214
+
+| Doc | What it covers |
+|---|---|
+| [moonshine-ds41.service.example](moonshine-ds41.service.example) | Example `systemd` user unit for single-node 192 GiB `gfx1151` (`512K` FP16 KV, 4 NVMe-tiered slots, DSpark + R-Lens, streamed vision, zero swap) |
 
 ## Mistral 5 Flash (`422B-A24B`) & Nano (`95B-A7B`)
 

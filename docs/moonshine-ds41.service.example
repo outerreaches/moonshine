@@ -1,0 +1,60 @@
+# Moonshine DeepSeek V4.1-Flash-1214 — Example systemd User Unit
+#
+# Install as ~/.config/systemd/user/moonshine-ds41-server.service (or /etc/systemd/system/),
+# adjust paths, model ID, and port, then run:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now moonshine-ds41-server.service
+#
+# Target profile: single-node 192 GiB unified-memory APU (gfx1151, 1x Gen4/Gen5 NVMe, VmSwap=0 KiB)
+#   - Context:  512K FP16 KV (raise to --ctx 1048576 for 1M; omit --fp16-kv for compact NVFP4+MXFP4 KV)
+#   - Slots:    4 RAM/NVMe-tiered sessions (--kv-park-dir + --kv-park-ram-mib 1024)
+#   - Decode:   DSpark 1214 (K=4, p=0.55) + adaptive cross-layer R-Lens prefetch
+#   - Vision:   layer-streamed deepseek41v --mmproj (0 B permanent VRAM)
+
+[Unit]
+Description=Moonshine DeepSeek V4.1-Flash-1214 OpenAI Server (Single-Node 512K MZG2 + DSpark)
+Wants=network-online.target
+After=network-online.target local-fs.target
+StartLimitIntervalSec=3600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=ROCM_PATH=/opt/rocm
+Environment=LD_LIBRARY_PATH=/opt/rocm/lib
+Environment=HSA_ENABLE_SDMA=0
+ExecStart=%h/Workspace/moonshine-ds41/tools/ds41_server \
+    --static-gguf /srv/modelstore/ds41-1214-moonshine/static/DeepSeek-V4.1-Flash-1214-Static-Q8_0.gguf \
+    --engram-gguf /srv/modelstore/ds41-1214-moonshine/engram-shard2.gguf \
+    --mzg2-dir /srv/modelstore/ds41-1214-moonshine/mzg2 \
+    --dspark-gguf /srv/modelstore/ds41-1214-moonshine/dspark-1214.gguf \
+    --mmproj /srv/modelstore/ds41-1214-moonshine/mmproj-1214.gguf \
+    --fp16-kv \
+    --slots 216 \
+    --ctx 524288 \
+    --prefill-chunk 1024 \
+    --yoco-tail-chunk 1408 \
+    --kv-slots 4 \
+    --kv-park-dir /srv/modelstore/ds41-slots \
+    --kv-park-ram-mib 1024 \
+    --max-queue 16 \
+    --model-id deepseek-v4.1-flash \
+    --host 0.0.0.0 \
+    --port 8133
+
+# Guardrails: zero swap, unlimited memlock for pinned HIP/io_uring buffers, clean SIGINT shutdown
+MemorySwapMax=0
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+OOMScoreAdjust=1000
+KillSignal=SIGINT
+TimeoutStartSec=180
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -431,6 +431,13 @@ bool ds41_worker_yoco_enabled(const ds41_worker *) { return g_w.yoco_on; }
 bool ds41_worker_yoco_append_skip_enabled(const ds41_worker *) { return false; }
 bool ds41_worker_yoco_tail_staircase_enabled(const ds41_worker *) { return false; }
 bool ds41_worker_is_compact_kv(const ds41_worker *) { return g_w.compact_kv; }
+bool ds41_worker_is_rlens_adaptive(const ds41_worker *) { return true; }
+bool ds41_worker_is_rlens_paused(const ds41_worker *) { return false; }
+void ds41_worker_get_yoco_residency(const ds41_worker *, uint32_t *out_lower_res, uint32_t *out_upper_res)
+{
+    if (out_lower_res) *out_lower_res = 2000u;
+    if (out_upper_res) *out_upper_res = 2100u;
+}
 bool ds41_worker_get_memory_stats(ds41_memory_stats *out)
 {
     g_w.mem_stats_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -3729,6 +3736,195 @@ int run_three_writers_long_wait_and_capped_decode_test()
     return 0;
 }
 
+/* Cold-Prompt Bounded First Service & Prefill-vs-Decode Interleaving (2026-12-25):
+ *   Part A: 3 long writers (A/B/C, 2,048 tok each) + 7 lookups + 4,096-tok (8-chunk) cold prompt W.
+ *           Verify W's first dispatch occurs within <= 8 ordinary decode turns (far before the 6,144
+ *           writer tokens), W cooperatively interleaves its prefill chunks with A/B/C (pf_yield_rr)
+ *           so writers advance between W's chunks, and 0 disk orphans remain.
+ *   Part B: Solo short writer (128 tok) vs solo long writer (512 tok) with waiting 4,096-tok cold
+ *           prompt W: short writer finishes uninterrupted; long writer yields at 256 tok (4*rr_slice)
+ *           to admit W and interleaves with W's remaining chunks.
+ *   Part C: /health exposes status, rlens_adaptive, rlens_paused, cache_res_lower, cache_res_upper. */
+int run_cold_prompt_bounded_wait_and_interleave_test()
+{
+    char park_dir[256];
+    snprintf(park_dir, sizeof(park_dir), "/tmp/test_ds41_coldrr_%ld", (long)getpid());
+    (void)mkdir(park_dir, 0700);
+    static int dummy_dspark_marker = 1;
+    ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
+
+    /* Part A: 3 long writers (2,048 tok each) + 7 lookups + 4,096-tok waiting cold prompt W */
+    {
+        g_w.reset_all();
+        g_w.chunk_cap = 512u;
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 24u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen) -> int {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+            HttpRequest h = make_chat_req(tag, len, false, gen, 0.0f, 1234u);
+            if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+            http_request_free(&h);
+            service_queued_requests(&st);
+            return sv[0];
+        };
+
+        int fw1 = admit(251u, 256u, 2048u);
+        Ds41PendingReq *rw1 = pick_next_request(&st);
+        int fw2 = admit(252u, 256u, 2048u);
+        int fw3 = admit(253u, 256u, 2048u);
+        int fwl = admit(254u, 4096u, 16u); /* 8-chunk waiting cold prompt */
+        std::vector<int> qfds;
+        bool burst_sent = false;
+        uint32_t w_turns[3] = { 0u, 0u, 0u };
+        uint32_t w_toks_before_wl = 0u;
+        uint32_t wl_dispatches = 0u;
+        uint32_t writer_turns_during_wl_pf = 0u;
+        bool wl_started = false;
+        bool wl_finished = false;
+
+        Ds41PendingReq *cur = rw1;
+        while (cur != NULL) {
+            if (!burst_sent && w_turns[0] >= 1u && w_turns[1] >= 1u && w_turns[2] >= 1u) {
+                for (uint32_t j = 0u; j < 7u; ++j) {
+                    qfds.push_back(admit(260u + j, 32u, 2u));
+                }
+                burst_sent = true;
+            }
+            const uint32_t tag0 = (cur->prompt.count > 0u) ? (cur->prompt.ids[0] / 100000u) : 0u;
+            const size_t gen_before = (cur->decode_em != NULL) ? cur->decode_em->gen_count : 0u;
+            Ds41RunResult res = run_or_resume_request(&st, cur);
+            CHECK(res != DS41_RUN_QUARANTINED, "Part A did not quarantine");
+            if (tag0 >= 251u && tag0 <= 253u) {
+                const size_t gen_after = (cur->decode_em != NULL) ? cur->decode_em->gen_count : gen_before;
+                w_turns[tag0 - 251u]++;
+                if (!wl_started && gen_after > gen_before) {
+                    w_toks_before_wl += (uint32_t)(gen_after - gen_before);
+                }
+                if (wl_started && !wl_finished) {
+                    writer_turns_during_wl_pf++;
+                }
+            }
+            if (tag0 == 254u) {
+                wl_started = true;
+                wl_dispatches++;
+                if (res == DS41_RUN_FINISHED) wl_finished = true;
+            }
+            if (res == DS41_RUN_FINISHED) {
+                pending_req_destroy(cur);
+                finish_in_flight_decrement(&st);
+                update_slot_telemetry(&st, 0u, 0u);
+            }
+            cur = pick_next_request(&st);
+        }
+
+        CHECK(burst_sent && wl_started && wl_finished, "Part A: burst and cold prompt W completed");
+        CHECK(w_toks_before_wl <= 900u,
+              "Part A: W started after <= 8 ordinary decode turns (not 6,144 writer tokens)");
+        CHECK(wl_dispatches >= 4u,
+              "Part A: long cold prompt W yielded between prefill chunks to interleave with writers");
+        CHECK(writer_turns_during_wl_pf >= 6u,
+              "Part A: writers made steady progress between W's prefill chunks");
+        CHECK(st.prefill_preemptions >= 3u, "Part A: prefill RR yields counted in telemetry");
+        CHECK(read_all_and_close(fw1).find("200 OK") != std::string::npos, "Part A W1 200 OK");
+        CHECK(read_all_and_close(fw2).find("200 OK") != std::string::npos, "Part A W2 200 OK");
+        CHECK(read_all_and_close(fw3).find("200 OK") != std::string::npos, "Part A W3 200 OK");
+        CHECK(read_all_and_close(fwl).find("200 OK") != std::string::npos, "Part A W_cold 200 OK");
+        for (int fd : qfds) CHECK(read_all_and_close(fd).find("200 OK") != std::string::npos, "Part A lookup 200 OK");
+
+        /* Part C: /health telemetry verification */
+        int svh[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, svh) == 0, "Part C health sp");
+        handle_health(svh[1], &st);
+        close(svh[1]);
+        const std::string htxt = read_all_and_close(svh[0]);
+        CHECK(htxt.find("\"status\":\"ok\"") != std::string::npos, "health exposes status:ok");
+        CHECK(htxt.find("\"rlens_adaptive\":true") != std::string::npos, "health exposes rlens_adaptive");
+        CHECK(htxt.find("\"rlens_paused\":false") != std::string::npos, "health exposes rlens_paused");
+        CHECK(htxt.find("\"cache_res_lower\":2000") != std::string::npos, "health exposes cache_res_lower");
+        CHECK(htxt.find("\"cache_res_upper\":2100") != std::string::npos, "health exposes cache_res_upper");
+
+        server_state_cleanup_slots_and_queues(&st);
+        CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after Part A");
+    }
+
+    /* Part B: Solo short (128 tok) vs solo long (512 tok) writer with waiting 4,096-tok cold prompt */
+    for (int long_case = 0; long_case < 2; ++long_case) {
+        g_w.reset_all();
+        g_w.chunk_cap = 512u;
+        g_w.mock_dspark_draft_n = 3u;
+        g_w.mock_stop_by_max_tokens = true;
+
+        ServerState st;
+        ServerConfig cfg = make_test_cfg(park_dir, 0u, 4u, 8u);
+        cfg.draft_max = 4u;
+        server_state_init(&st, cfg);
+        st.dspark = fake_dspark;
+        snprintf(st.system_fingerprint, sizeof(st.system_fingerprint), "test-fp");
+        st.ready = true;
+
+        auto admit = [&](uint32_t tag, uint32_t len, uint32_t gen) -> int {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+            HttpRequest h = make_chat_req(tag, len, false, gen, 0.0f, 1234u);
+            if (!admit_chat_completion(&st, sv[1], &h)) close(sv[1]);
+            http_request_free(&h);
+            service_queued_requests(&st);
+            return sv[0];
+        };
+
+        const uint32_t solo_gen = long_case ? 512u : 128u;
+        int fa = admit(271u, 256u, solo_gen);
+        Ds41PendingReq *ra = pick_next_request(&st);
+        int fw = admit(272u, 4096u, 16u);
+
+        uint32_t a_dispatches = 0u, w_dispatches = 0u;
+        bool a_finished_before_w = false;
+        Ds41PendingReq *cur = ra;
+        while (cur != NULL) {
+            const uint32_t tag0 = (cur->prompt.count > 0u) ? (cur->prompt.ids[0] / 100000u) : 0u;
+            Ds41RunResult res = run_or_resume_request(&st, cur);
+            CHECK(res != DS41_RUN_QUARANTINED, "Part B did not quarantine");
+            if (tag0 == 271u) {
+                a_dispatches++;
+                if (res == DS41_RUN_FINISHED && w_dispatches == 0u) a_finished_before_w = true;
+            } else if (tag0 == 272u) {
+                w_dispatches++;
+            }
+            if (res == DS41_RUN_FINISHED) {
+                pending_req_destroy(cur);
+                finish_in_flight_decrement(&st);
+                update_slot_telemetry(&st, 0u, 0u);
+            }
+            cur = pick_next_request(&st);
+        }
+
+        if (!long_case) {
+            CHECK(a_finished_before_w && a_dispatches == 1u && st.decode_preemptions == 0u,
+                  "Part B short solo writer (128 tok) finishes without unnecessary yield");
+        } else {
+            CHECK(!a_finished_before_w && a_dispatches >= 3u && w_dispatches >= 3u,
+                  "Part B long solo writer (512 tok) yields at 256 tok and interleaves with cold prompt");
+        }
+        CHECK(read_all_and_close(fa).find("200 OK") != std::string::npos, "Part B solo writer 200 OK");
+        CHECK(read_all_and_close(fw).find("200 OK") != std::string::npos, "Part B cold prompt 200 OK");
+        server_state_cleanup_slots_and_queues(&st);
+        CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after Part B");
+    }
+
+    (void)rmdir(park_dir);
+    return 0;
+}
+
 } /* namespace */
 
 int main(void)
@@ -3756,6 +3952,7 @@ int main(void)
     if (run_deferred_peer_scan_test() != 0) return 1;
     if (run_concurrent_lookup_burst_tiebreak_test() != 0) return 1;
     if (run_three_writers_long_wait_and_capped_decode_test() != 0) return 1;
-    printf("test_ds41_server: ALL PASS (23 suites: queue+429, prefill+decode preemption+RR>8+burst8-orders+simburst+3writer+deferred-scan+disk, restore & cancel reset fault isolation, alloc+sample_logits+emitter OOM fallback, duplicate+resumed live-yield ckpt clone, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap ckpt, target reservation, disk-fail RAM cap)\n");
+    if (run_cold_prompt_bounded_wait_and_interleave_test() != 0) return 1;
+    printf("test_ds41_server: ALL PASS (24 suites: queue+429, prefill+decode preemption+RR>8+burst8-orders+simburst+3writer+cold-rr-interleave+deferred-scan+disk, restore & cancel reset fault isolation, alloc+sample_logits+emitter OOM fallback, duplicate+resumed live-yield ckpt clone, quarantine drain+intake race, short-replenish fairness, 2K+partial-wrap ckpt, target reservation, disk-fail RAM cap)\n");
     return 0;
 }

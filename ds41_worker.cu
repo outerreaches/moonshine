@@ -4601,6 +4601,23 @@ extern "C" bool     ds41_worker_yoco_tail_staircase_enabled(const ds41_worker *w
     return w ? (w->enable_yoco_tail_skip && w->enable_yoco_tail_staircase) : false;
 }
 extern "C" bool     ds41_worker_is_compact_kv(const ds41_worker *w) { return w ? w->compact_kv : false; }
+extern "C" bool     ds41_worker_is_rlens_adaptive(const ds41_worker *w) { return w ? w->rlens_adaptive : false; }
+extern "C" bool     ds41_worker_is_rlens_paused(const ds41_worker *w) { return w ? w->rlens_paused : false; }
+extern "C" void     ds41_worker_get_yoco_residency(const ds41_worker *w,
+                                                   uint32_t          *out_lower_res,
+                                                   uint32_t          *out_upper_res)
+{
+    uint32_t lower = 0u, upper = 0u;
+    if (w && w->cache) {
+        for (uint32_t l = 0u; l < DS41_LAYER_COUNT; ++l) {
+            const uint32_t r = ergo_expert_cache_layer_resident_count(w->cache, l);
+            if (l < DS41_YOCO_TAIL_FIRST) lower += r;
+            else upper += r;
+        }
+    }
+    if (out_lower_res) *out_lower_res = lower;
+    if (out_upper_res) *out_upper_res = upper;
+}
 
 extern "C" bool ds41_worker_set_prefill_caps(ds41_worker *w, uint32_t prefix_cap, uint32_t tail_cap)
 {
