@@ -969,6 +969,17 @@ int run_preemption_and_disk_park_test()
     CHECK(st.kv_disk_reloads == reloads_before + 1u, "disk reload incremented on warm disk slot hit");
 
     /* 3. Verify /health JSON exposes all new fields including spill failures & over-budget. */
+    /* EOF can precede the worker's in-flight decrement and cv broadcast. */
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 4;
+    pthread_mutex_lock(&st.mu);
+    int wait_rc = 0;
+    while (st.in_flight_count != 0u && wait_rc == 0)
+        wait_rc = pthread_cond_timedwait(&st.cv, &st.mu, &deadline);
+    const bool drained = st.in_flight_count == 0u;
+    pthread_mutex_unlock(&st.mu);
+    CHECK(drained, "worker drained before /health");
     int svh[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, svh) == 0, "socketpair health");
     handle_health(svh[1], &st);
@@ -3361,7 +3372,7 @@ int run_deferred_peer_scan_test()
     static int dummy_dspark_marker = 1;
     ds41_dspark *fake_dspark = reinterpret_cast<ds41_dspark *>(&dummy_dspark_marker);
 
-    auto measure_mem_calls = [&](bool preempt_on, uint32_t queued_max_gen) -> uint32_t {
+    auto measure_mem_calls = [&](bool preempt_on, uint32_t queued_max_gen, uint32_t &scans) -> bool {
         g_w.reset_all();
         g_w.mock_dspark_draft_n = 3u;
         g_w.mock_stop_by_max_tokens = true;
@@ -3393,25 +3404,40 @@ int run_deferred_peer_scan_test()
             qfds.push_back(admit(181u + i, 2048u, queued_max_gen));
         }
 
-        /* Reset counter right before active decode runs (exclude the single end-of-req log stat). */
+        if (!ra || fa < 0 || st.ready_queue.size() != 8u) {
+            if (ra) pending_req_destroy(ra);
+            if (fa >= 0) close(fa);
+            for (int fd : qfds) if (fd >= 0) close(fd);
+            server_state_cleanup_slots_and_queues(&st);
+            return false;
+        }
+        /* Exclude admission. Count the final log read separately. */
         g_w.mem_stats_calls.store(0u);
         Ds41RunResult res = run_or_resume_request(&st, ra);
         const uint32_t calls = g_w.mem_stats_calls.load();
-        if (res == DS41_RUN_FINISHED) {
-            pending_req_destroy(ra);
-            finish_in_flight_decrement(&st);
-            update_slot_telemetry(&st, 0u, 0u);
+        if (res != DS41_RUN_FINISHED) {
+            /* No worker is running to resume a requeued request and close fa. */
+            close(fa);
+            for (int fd : qfds) close(fd);
+            server_state_cleanup_slots_and_queues(&st);
+            return false;
         }
-        (void)read_all_and_close(fa);
+        pending_req_destroy(ra);
+        finish_in_flight_decrement(&st);
+        update_slot_telemetry(&st, 0u, 0u);
+        const std::string response = read_all_and_close(fa);
         for (int fd : qfds) close(fd);
         server_state_cleanup_slots_and_queues(&st);
-        /* Subtract the 1 end-of-request [REQ ...] log memory stat call. */
-        return (calls > 0u) ? (calls - 1u) : 0u;
+        if (calls == 0u || response.find("200 OK") == std::string::npos ||
+            response.find("\"completion_tokens\":128") == std::string::npos) return false;
+        scans = calls - 1u;
+        return true;
     };
 
-    const uint32_t off_256 = measure_mem_calls(false, 256u);
-    const uint32_t on_128  = measure_mem_calls(true, 128u);
-    const uint32_t on_256  = measure_mem_calls(true, 256u);
+    uint32_t off_256 = 0u, on_128 = 0u, on_256 = 0u;
+    CHECK(measure_mem_calls(false, 256u, off_256), "no-preempt scan writer completed");
+    CHECK(measure_mem_calls(true, 128u, on_128), "128-cap scan writer completed");
+    CHECK(measure_mem_calls(true, 256u, on_256), "256-cap scan writer completed");
     CHECK(off_256 == 0u, "--no-preempt does ZERO decode-loop peer/memory-stat scans");
     CHECK(on_256 == on_128, "queued max_gen > 128 triggers ZERO extra decode-loop scans while wait_int < 7");
     return 0;
@@ -3563,7 +3589,7 @@ int run_concurrent_lookup_burst_tiebreak_test()
  * its promised turn without starvation! */
 int run_three_writers_long_wait_and_capped_decode_test()
 {
-    /* Part A: Direct Priority-1 selection order checks across 3 permutations. */
+    /* Part A: Direct Priority-1 selection order checks across 2 permutations. */
     {
         g_w.reset_all();
         ServerState st;
@@ -3660,6 +3686,8 @@ int run_three_writers_long_wait_and_capped_decode_test()
         bool burst_sent = false;
         uint32_t w_turns[3] = { 0u, 0u, 0u };
         bool wl_ran = false;
+        uint32_t finished_writers = 0u, finished_lookups = 0u;
+        bool timely_first_turn = false;
 
         Ds41PendingReq *cur = rw1;
         while (cur != NULL) {
@@ -3673,7 +3701,12 @@ int run_three_writers_long_wait_and_capped_decode_test()
             Ds41RunResult res = run_or_resume_request(&st, cur);
             CHECK(res != DS41_RUN_QUARANTINED, "3-writer run did not quarantine");
             if (tag0 >= 231u && tag0 <= 233u) w_turns[tag0 - 231u]++;
-            if (tag0 == 234u) wl_ran = true;
+            if (tag0 == 234u && !wl_ran) {
+                wl_ran = true;
+                timely_first_turn = finished_lookups == 8u && finished_writers == 0u;
+            }
+            if (res == DS41_RUN_FINISHED && tag0 >= 231u && tag0 <= 233u) ++finished_writers;
+            if (res == DS41_RUN_FINISHED && tag0 >= 240u && tag0 < 248u) ++finished_lookups;
             if (res == DS41_RUN_FINISHED) {
                 pending_req_destroy(cur);
                 finish_in_flight_decrement(&st);
@@ -3691,6 +3724,7 @@ int run_three_writers_long_wait_and_capped_decode_test()
         server_state_cleanup_slots_and_queues(&st);
         CHECK(count_files_in_dir(park_dir) == 0, "0 orphans after 3-writer test");
         (void)rmdir(park_dir);
+        CHECK(timely_first_turn, "cold prompt ran after eight lookups and before any writer finished");
     }
     return 0;
 }
