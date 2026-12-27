@@ -100,6 +100,18 @@ bool hy41_rocm_fp8_block128_matmul_f32(float          *out_TxR,
                                        uint32_t        cols,
                                        void           *stream);
 
+/* Fused in-place FP8 matmul + sigmoid gate multiply:
+ *   inout_TxR[i] = inout_TxR[i] * sigmoid((in_TxC @ w_fp8^T)[i]).
+ * Eliminates writing/reading the intermediate gate tensor during prefill (T >= 9). */
+bool hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(float          *inout_TxR,
+                                                   const uint8_t  *w_fp8_e4m3,
+                                                   const uint16_t *scale_bf16,
+                                                   const float    *in_TxC,
+                                                   uint32_t        T,
+                                                   uint32_t        rows,
+                                                   uint32_t        cols,
+                                                   void           *stream);
+
 /* Compressed-tensors symmetric group-128 INT4:
  *   w_packed: uint32_t [rows, cols / 8] (8 LSB-first nibbles, signed = nibble - 8)
  *   w_scale:  uint16_t BF16 [rows, cols / 128]

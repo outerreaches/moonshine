@@ -30,7 +30,7 @@ ExecStart=%h/Workspace/moonshine-hy41/tools/hy41_server \
     --bundle /srv/modelstore/hy41-flash-int4-moonshine \
     --max-ctx 131072 \
     --kv-slots 4 \
-    --chunk 512 \
+    --chunk 1024 \
     --dfly-k 7 \
     --dfly-conf 0.50 \
     --max-tokens 8192 \

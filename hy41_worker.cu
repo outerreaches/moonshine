@@ -1283,8 +1283,17 @@ static bool forward_chunk(hy41_worker    *w,
         }
         ptock(p_unabs);
         ptick(p_gate_o);
-        if (!linear_f32(w->attn_gate, lw.linear_gate, w->cur, T, nh * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s) ||
-            !hy41_rocm_sigmoid_mul_f32(w->attn_v, w->attn_v, w->attn_gate, static_cast<uint64_t>(T) * nh * HY41_V_HEAD_DIM, s) ||
+        bool gate_ok = false;
+        if (lw.linear_gate.is_fp8 && T >= 9u) {
+            gate_ok = hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(
+                w->attn_v, static_cast<const uint8_t *>(lw.linear_gate.weight),
+                lw.linear_gate.scale_bf16, w->cur, T, nh * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s);
+        } else {
+            gate_ok = linear_f32(w->attn_gate, lw.linear_gate, w->cur, T, nh * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s) &&
+                      hy41_rocm_sigmoid_mul_f32(w->attn_v, w->attn_v, w->attn_gate,
+                                                static_cast<uint64_t>(T) * nh * HY41_V_HEAD_DIM, s);
+        }
+        if (!gate_ok ||
             !linear_f32(w->attn_o, lw.o_proj, w->attn_v, T, HY41_HIDDEN_SIZE, nh * HY41_V_HEAD_DIM, s) ||
             !hy41_rocm_rmsnorm_f32(w->attn_o, w->attn_o, lw.post_proj_norm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s)) {
             return set_err(error, error_size, "MLA gate/out failed at layer %u", l);

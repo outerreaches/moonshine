@@ -1658,6 +1658,135 @@ static int test_indexpool_deterministic_topk(void)
     return 0;
 }
 
+/* ---------------- Test 11: FP16-WMMA FlashAttention-MLA & Fused FP8 Sigmoid-Mul Parity ---------------- */
+static int test_prefill_wmma_flash_mla_and_fused_gate(void)
+{
+    /* 11a. SWA (nh=64) and DSA (nh=32) WMMA FlashAttention-MLA (T=13) vs exact F32 T=1 split4! */
+    const uint32_t T = 13u;
+    const uint32_t kv_len = 80u;
+    const uint32_t ring_cap = 528u;
+    const float kq_scale = 1.0f / sqrtf(256.0f);
+
+    std::vector<uint16_t> h_kv(static_cast<size_t>(ring_cap) * HY41_KV_CACHE_DIM, 0u);
+    for (uint32_t p = 0u; p < kv_len; ++p) {
+        for (uint32_t d = 0u; d < HY41_KV_CACHE_DIM; ++d) {
+            h_kv[static_cast<size_t>(p) * HY41_KV_CACHE_DIM + d] = host_f32_to_f16(randf(-0.4f, 0.4f));
+        }
+    }
+    uint16_t *d_kv = nullptr;
+    HIP_CHECK(hipMalloc(&d_kv, h_kv.size() * 2u));
+    HIP_CHECK(hipMemcpy(d_kv, h_kv.data(), h_kv.size() * 2u, hipMemcpyHostToDevice));
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool is_dsa = (mode == 1);
+        const uint32_t nh = is_dsa ? 32u : 64u;
+        const uint32_t topk_len = is_dsa ? 40u : 0u;
+        std::vector<float> h_q(static_cast<size_t>(T) * nh * HY41_KV_CACHE_DIM);
+        std::vector<float> h_sinks(nh);
+        std::vector<int32_t> h_pos(T);
+        for (auto &x : h_q) x = randf(-0.5f, 0.5f);
+        for (auto &x : h_sinks) x = randf(-1.5f, 1.0f);
+        for (uint32_t t = 0u; t < T; ++t) h_pos[t] = static_cast<int32_t>(55u + t); /* 55..67 < kv_len=80 */
+
+        std::vector<int32_t> h_topk;
+        int32_t *d_topk = nullptr;
+        if (is_dsa) {
+            h_topk.assign(static_cast<size_t>(T) * topk_len, -1);
+            for (uint32_t t = 0u; t < T; ++t) {
+                /* Mix valid indices (33 entries, non-multiple of 16) + -1 tail! */
+                const uint32_t valid_n = 25u + (t % 11u); /* 25..35 */
+                for (uint32_t j = 0u; j < valid_n; ++j) {
+                    h_topk[static_cast<size_t>(t) * topk_len + j] = static_cast<int32_t>((j * 2u) % static_cast<uint32_t>(h_pos[t] + 1));
+                }
+            }
+            HIP_CHECK(hipMalloc(&d_topk, h_topk.size() * 4u));
+            HIP_CHECK(hipMemcpy(d_topk, h_topk.data(), h_topk.size() * 4u, hipMemcpyHostToDevice));
+        }
+
+        float *d_q = nullptr, *d_sinks = nullptr, *d_out_wmma = nullptr, *d_out_ref = nullptr;
+        int32_t *d_pos = nullptr;
+        HIP_CHECK(hipMalloc(&d_q,        h_q.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_sinks,    h_sinks.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_pos,      h_pos.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_out_wmma, static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK * 4u));
+        HIP_CHECK(hipMalloc(&d_out_ref,  static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK * 4u));
+        HIP_CHECK(hipMemcpy(d_q,     h_q.data(),     h_q.size()     * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_pos,   h_pos.data(),   h_pos.size()   * 4u, hipMemcpyHostToDevice));
+
+        CHECK(hy41_rocm_mla_attn_latent_f32(d_out_wmma, d_q, d_kv, d_sinks, d_pos, d_topk,
+                                            T, nh, ring_cap, topk_len, is_dsa ? 0u : HY41_SWA_WINDOW,
+                                            !is_dsa, kq_scale, nullptr), "wmma flash mla");
+        for (uint32_t t = 0u; t < T; ++t) {
+            CHECK(hy41_rocm_mla_attn_latent_f32(
+                      d_out_ref + static_cast<size_t>(t) * nh * HY41_KV_LORA_RANK,
+                      d_q       + static_cast<size_t>(t) * nh * HY41_KV_CACHE_DIM,
+                      d_kv, d_sinks, d_pos + t,
+                      is_dsa ? (d_topk + static_cast<size_t>(t) * topk_len) : nullptr,
+                      1u, nh, ring_cap, topk_len, is_dsa ? 0u : HY41_SWA_WINDOW,
+                      !is_dsa, kq_scale, nullptr), "ref split4 mla");
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> o_wmma(static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK);
+        std::vector<float> o_ref(static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK);
+        HIP_CHECK(hipMemcpy(o_wmma.data(), d_out_wmma, o_wmma.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(o_ref.data(),  d_out_ref,  o_ref.size()  * 4u, hipMemcpyDeviceToHost));
+        std::vector<double> o_refd(o_ref.begin(), o_ref.end());
+        const double diff = max_abs_diff(o_wmma, o_refd);
+        if (!(diff < 5e-3)) {
+            fprintf(stderr, "FP16-WMMA FlashMLA (%s) max_abs_diff=%.6e\n", is_dsa ? "DSA" : "SWA", diff);
+            return 1;
+        }
+
+        HIP_FREE(d_q); HIP_FREE(d_sinks); HIP_FREE(d_pos); HIP_FREE(d_out_wmma); HIP_FREE(d_out_ref);
+        if (d_topk) HIP_FREE(d_topk);
+    }
+    HIP_FREE(d_kv);
+
+    /* 11b. Fused FP8 128x128 LDS-LUT WMMA + sigmoid_mul epilogue vs unfused (non-multiple M=135, N=260!). */
+    {
+        const uint32_t Tf = 135u, Rf = 260u, Cf = 256u;
+        const uint32_t sr = (Rf + 127u) / 128u, sc = (Cf + 127u) / 128u;
+        std::vector<uint8_t>  hw(static_cast<size_t>(Rf) * Cf);
+        std::vector<uint16_t> hs(static_cast<size_t>(sr) * sc);
+        std::vector<float>    hx(static_cast<size_t>(Tf) * Cf), hv(static_cast<size_t>(Tf) * Rf);
+        for (size_t i = 0u; i < hw.size(); ++i) hw[i] = static_cast<uint8_t>(((i * 37u + 11u) & 0x3Fu) | ((i & 1u) ? 0x80u : 0x00u));
+        for (auto &x : hs) x = host_f32_to_bf16(randf(0.05f, 0.20f));
+        for (auto &x : hx) x = randf(-1.0f, 1.0f);
+        for (auto &x : hv) x = randf(-2.0f, 2.0f);
+
+        uint8_t *dw = nullptr; uint16_t *ds = nullptr;
+        float *dx = nullptr, *dv_fused = nullptr, *dv_ref = nullptr, *dg_ref = nullptr;
+        HIP_CHECK(hipMalloc(&dw, hw.size()));
+        HIP_CHECK(hipMalloc(&ds, hs.size() * 2u));
+        HIP_CHECK(hipMalloc(&dx, hx.size() * 4u));
+        HIP_CHECK(hipMalloc(&dv_fused, hv.size() * 4u));
+        HIP_CHECK(hipMalloc(&dv_ref,   hv.size() * 4u));
+        HIP_CHECK(hipMalloc(&dg_ref,   hv.size() * 4u));
+        HIP_CHECK(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(ds, hs.data(), hs.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dv_fused, hv.data(), hv.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dv_ref,   hv.data(), hv.size() * 4u, hipMemcpyHostToDevice));
+
+        CHECK(hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(dv_fused, dw, ds, dx, Tf, Rf, Cf, nullptr), "fused fp8 gate");
+        CHECK(hy41_rocm_fp8_block128_matmul_f32(dg_ref, dw, ds, dx, Tf, Rf, Cf, nullptr), "unfused fp8 gate");
+        CHECK(hy41_rocm_sigmoid_mul_f32(dv_ref, dv_ref, dg_ref, static_cast<uint64_t>(Tf) * Rf, nullptr), "unfused sigmoid");
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> of(hv.size()), orf(hv.size());
+        HIP_CHECK(hipMemcpy(of.data(),  dv_fused, hv.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(orf.data(), dv_ref,   hv.size() * 4u, hipMemcpyDeviceToHost));
+        std::vector<double> orfd(orf.begin(), orf.end());
+        CHECK(max_abs_diff(of, orfd) < 1e-5, "fused FP8 sigmoid_mul != unfused");
+
+        HIP_FREE(dw); HIP_FREE(ds); HIP_FREE(dx); HIP_FREE(dv_fused); HIP_FREE(dv_ref); HIP_FREE(dg_ref);
+    }
+    printf("  [11] FP16-WMMA FlashMLA (SWA/DSA) & Fused FP8 128x128 Sigmoid-Mul: OK\n");
+    return 0;
+}
+
 int main(void)
 {
     int ndev = 0;
@@ -1679,6 +1808,7 @@ int main(void)
     if (test_dfly_and_rewind_helpers() != 0) return 1;
     if (test_swa_ring_wrap_parity() != 0) return 1;
     if (test_indexpool_deterministic_topk() != 0) return 1;
+    if (test_prefill_wmma_flash_mla_and_fused_gate() != 0) return 1;
 
     printf("test_hy41_rocm_ops: ALL PASS\n");
     return 0;

@@ -15,6 +15,8 @@ namespace {
 
 typedef __bf16 hy41_bf16_t;
 typedef hy41_bf16_t hy41_bf16x16_t __attribute__((ext_vector_type(16)));
+typedef _Float16 hy41_f16_t;
+typedef hy41_f16_t hy41_f16x16_t __attribute__((ext_vector_type(16)));
 typedef float hy41_f32x8_t __attribute__((ext_vector_type(8)));
 
 static __device__ __forceinline__ float bf16_to_f32(uint16_t bits)
@@ -468,14 +470,24 @@ static bool hy41_device_has_gfx11_wmma(void)
     return cached == 1;
 }
 
-/* Cooperative LDS-tiled 32x64 (K_tile=32, 4 warps = 128 threads) RDNA 3.5 BF16 WMMA:
- *   smA[32][32] = BF16 inputs  (2 KiB)
- *   smB[64][32] = BF16 weights (4 KiB)
- *   Each warp computes 16 (M) x 32 (N) via 2 x wmma_f32_16x16x16_bf16 per K-step (kk=0, 16). */
+/* Cooperative LDS-tiled 128x64 (K_tile=32, 8 warps = 256 threads) RDNA 3.5 BF16 WMMA:
+ *   smA[128][32] = BF16 inputs  (8 KiB)
+ *   smB[64][32]  = BF16 weights (4 KiB)
+ *   Each warp computes 32 (M) x 32 (N) = 2x2 WMMA tiles (4x higher weight reuse vs 32x64!). */
 #ifdef HY41_HAVE_GFX11_WMMA
 static __device__ __forceinline__ hy41_bf16x16_t load_bf16x16_lds(const hy41_bf16_t *p)
 {
     hy41_bf16x16_t v;
+    const uint4 *src = reinterpret_cast<const uint4 *>(p);
+    uint4 *dst = reinterpret_cast<uint4 *>(&v);
+    dst[0] = src[0];
+    dst[1] = src[1];
+    return v;
+}
+
+static __device__ __forceinline__ hy41_f16x16_t load_f16x16_lds(const hy41_f16_t *p)
+{
+    hy41_f16x16_t v;
     const uint4 *src = reinterpret_cast<const uint4 *>(p);
     uint4 *dst = reinterpret_cast<uint4 *>(&v);
     dst[0] = src[0];
@@ -493,61 +505,60 @@ __global__ void k_bf16_wmma_f32(float          *out,
                                 uint32_t        cols)
 {
 #ifdef HY41_HAVE_GFX11_WMMA
-    __shared__ hy41_bf16_t smA[32][32];
+    __shared__ hy41_bf16_t smA[128][32];
     __shared__ hy41_bf16_t smB[64][32];
 
     const uint32_t tile_n = blockIdx.x * 64u;
-    const uint32_t tile_m = blockIdx.y * 32u;
-    const uint32_t tid    = threadIdx.x; /* 0..127 */
-    const uint32_t wid    = tid >> 5u;   /* 0..3 */
+    const uint32_t tile_m = blockIdx.y * 128u;
+    const uint32_t tid    = threadIdx.x; /* 0..255 */
+    const uint32_t wid    = tid >> 5u;   /* 0..7 */
     const uint32_t lane   = tid & 31u;
     const uint32_t sub    = lane & 15u;
     const uint32_t half_w = lane >> 4u;
-    const uint32_t wy     = wid >> 1u;   /* 0..1 (M 16-row half) */
-    const uint32_t wx     = wid & 1u;    /* 0..1 (N 32-row half) */
+    const uint32_t wy     = wid >> 1u;   /* 0..3 (4 M-slabs of 32 -> 128 M rows) */
+    const uint32_t wx     = wid & 1u;    /* 0..1 (2 N-slabs of 32 -> 64 N cols) */
 
-    /* Load coordinates: 128 threads -> 32x32 smA (8 elems/thread = 4 threads/row)
-     * and 64x32 smB (16 elems/thread = 2 threads/row). */
-    const uint32_t a_row = tid >> 2u;         /* 0..31 */
-    const uint32_t a_col = (tid & 3u) << 3u;  /* 0, 8, 16, 24 */
-    const uint32_t b_row = tid >> 1u;         /* 0..63 */
-    const uint32_t b_col = (tid & 1u) << 4u;  /* 0, 16 */
+    /* smA[128][32] = 4096 elems / 256 threads = 16 elems/thread (2 threads/row) */
+    const uint32_t a_row = tid >> 1u;         /* 0..127 */
+    const uint32_t a_col = (tid & 1u) << 4u;  /* 0, 16 */
+    /* smB[64][32] = 2048 elems / 256 threads = 8 elems/thread (4 threads/row = 1 uint4!) */
+    const uint32_t b_row = tid >> 2u;         /* 0..63 */
+    const uint32_t b_col = (tid & 3u) << 3u;  /* 0, 8, 16, 24 */
 
-    hy41_f32x8_t acc0 = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    hy41_f32x8_t acc1 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc00 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc01 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc10 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc11 = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
     const uint32_t gm_a = tile_m + a_row;
     const uint32_t gn_b = tile_n + b_row;
 
     #pragma nounroll
     for (uint32_t k0 = 0u; k0 < cols; k0 += 32u) {
-        if (gm_a < T && (k0 + a_col + 7u) < cols) {
-            const float4 x0 = *reinterpret_cast<const float4 *>(in + static_cast<size_t>(gm_a) * cols + k0 + a_col);
-            const float4 x1 = *reinterpret_cast<const float4 *>(in + static_cast<size_t>(gm_a) * cols + k0 + a_col + 4u);
-            smA[a_row][a_col + 0u] = f32_to_bf16_t(x0.x);
-            smA[a_row][a_col + 1u] = f32_to_bf16_t(x0.y);
-            smA[a_row][a_col + 2u] = f32_to_bf16_t(x0.z);
-            smA[a_row][a_col + 3u] = f32_to_bf16_t(x0.w);
-            smA[a_row][a_col + 4u] = f32_to_bf16_t(x1.x);
-            smA[a_row][a_col + 5u] = f32_to_bf16_t(x1.y);
-            smA[a_row][a_col + 6u] = f32_to_bf16_t(x1.z);
-            smA[a_row][a_col + 7u] = f32_to_bf16_t(x1.w);
+        if (gm_a < T && (k0 + a_col + 15u) < cols) {
+            const float *src = in + static_cast<size_t>(gm_a) * cols + k0 + a_col;
+            #pragma unroll
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                const float4 xf = *reinterpret_cast<const float4 *>(src + p * 4u);
+                smA[a_row][a_col + p * 4u + 0u] = f32_to_bf16_t(xf.x);
+                smA[a_row][a_col + p * 4u + 1u] = f32_to_bf16_t(xf.y);
+                smA[a_row][a_col + p * 4u + 2u] = f32_to_bf16_t(xf.z);
+                smA[a_row][a_col + p * 4u + 3u] = f32_to_bf16_t(xf.w);
+            }
         } else {
             #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
+            for (uint32_t j = 0u; j < 16u; ++j) {
                 const uint32_t c = k0 + a_col + j;
                 smA[a_row][a_col + j] = (gm_a < T && c < cols) ? f32_to_bf16_t(in[static_cast<size_t>(gm_a) * cols + c]) : f32_to_bf16_t(0.0f);
             }
         }
 
-        if (gn_b < rows && (k0 + b_col + 15u) < cols) {
-            const uint4 *src = reinterpret_cast<const uint4 *>(w + static_cast<size_t>(gn_b) * cols + k0 + b_col);
-            uint4 *dst = reinterpret_cast<uint4 *>(&smB[b_row][b_col]);
-            dst[0] = src[0];
-            dst[1] = src[1];
+        if (gn_b < rows && (k0 + b_col + 7u) < cols) {
+            *reinterpret_cast<uint4 *>(&smB[b_row][b_col]) =
+                *reinterpret_cast<const uint4 *>(w + static_cast<size_t>(gn_b) * cols + k0 + b_col);
         } else {
             #pragma unroll
-            for (uint32_t j = 0u; j < 16u; ++j) {
+            for (uint32_t j = 0u; j < 8u; ++j) {
                 const uint32_t c = k0 + b_col + j;
                 uint16_t wb = (gn_b < rows && c < cols) ? w[static_cast<size_t>(gn_b) * cols + c] : 0u;
                 hy41_bf16_t wv; memcpy(&wv, &wb, 2u);
@@ -558,25 +569,38 @@ __global__ void k_bf16_wmma_f32(float          *out,
 
         #pragma unroll
         for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
-            const hy41_bf16x16_t a0 = load_bf16x16_lds(&smA[wy * 16u + sub][kk]);
+            const hy41_bf16x16_t a0 = load_bf16x16_lds(&smA[wy * 32u + sub][kk]);
+            const hy41_bf16x16_t a1 = load_bf16x16_lds(&smA[wy * 32u + 16u + sub][kk]);
             const hy41_bf16x16_t b0 = load_bf16x16_lds(&smB[wx * 32u + sub][kk]);
             const hy41_bf16x16_t b1 = load_bf16x16_lds(&smB[wx * 32u + 16u + sub][kk]);
-            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc0);
-            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a0, acc1);
+            acc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc00);
+            acc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a0, acc01);
+            acc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a1, acc10);
+            acc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a1, acc11);
         }
         __syncthreads();
     }
 
-    const uint32_t m_idx = tile_m + wy * 16u + sub;
-    if (m_idx < T) {
-        const uint32_t n0_base = tile_n + wx * 32u;
-        const uint32_t n1_base = n0_base + 16u;
+    const uint32_t m0_idx  = tile_m + wy * 32u + sub;
+    const uint32_t m1_idx  = m0_idx + 16u;
+    const uint32_t n0_base = tile_n + wx * 32u;
+    const uint32_t n1_base = n0_base + 16u;
+    if (m0_idx < T) {
         #pragma unroll
         for (uint32_t r = 0u; r < 8u; ++r) {
             const uint32_t n0 = n0_base + r * 2u + half_w;
             const uint32_t n1 = n1_base + r * 2u + half_w;
-            if (n0 < rows) out[static_cast<size_t>(m_idx) * rows + n0] = acc0[r] + (bias ? bf16_to_f32(bias[n0]) : 0.0f);
-            if (n1 < rows) out[static_cast<size_t>(m_idx) * rows + n1] = acc1[r] + (bias ? bf16_to_f32(bias[n1]) : 0.0f);
+            if (n0 < rows) out[static_cast<size_t>(m0_idx) * rows + n0] = acc00[r] + (bias ? bf16_to_f32(bias[n0]) : 0.0f);
+            if (n1 < rows) out[static_cast<size_t>(m0_idx) * rows + n1] = acc01[r] + (bias ? bf16_to_f32(bias[n1]) : 0.0f);
+        }
+    }
+    if (m1_idx < T) {
+        #pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            const uint32_t n0 = n0_base + r * 2u + half_w;
+            const uint32_t n1 = n1_base + r * 2u + half_w;
+            if (n0 < rows) out[static_cast<size_t>(m1_idx) * rows + n0] = acc10[r] + (bias ? bf16_to_f32(bias[n0]) : 0.0f);
+            if (n1 < rows) out[static_cast<size_t>(m1_idx) * rows + n1] = acc11[r] + (bias ? bf16_to_f32(bias[n1]) : 0.0f);
         }
     }
 #else
@@ -722,6 +746,12 @@ __global__ void k_fp8_block128_gemv_mt_f32(float          *out,
 /* 128x64 (K_tile=32, 8 warps = 256 threads, 12 KiB LDS) RDNA 3.5 FP8 block-128x128 WMMA:
  *   - 4x M-reuse of every unpacked FP8 weight tile vs 32x64 (4x less FP8 DRAM traffic!)
  *   - 256 threads cooperate on 64x32 smB -> only 8 FP8 bytes unpacked per thread! */
+/* LDS-LUT 128x128 (K_tile=32, 8 warps = 256 threads, 17 KiB LDS) FP8 E4M3FN Block-128 WMMA:
+ *   - 256-entry LDS fp8_lut[256] (1 KiB) replaces 15-op software bit decode with 1 LDS lookup!
+ *   - 128x128 tile (2x4 WMMA/warp) halves global `in` traffic vs 128x64 and uses 128-bit uint4 FP8 loads.
+ *   - Hoisted group-128 scale reload (every 4 K-steps).
+ *   - Optional FUSE_SIGMOID_MUL epilogue: out[i] = out[i] * sigmoid(acc), eliminating intermediate gate DRAM! */
+template <bool FUSE_SIGMOID_MUL>
 __global__ void k_fp8_block128_wmma_f32(float          *out,
                                         const uint8_t  *w,
                                         const uint16_t *scale,
@@ -731,38 +761,49 @@ __global__ void k_fp8_block128_wmma_f32(float          *out,
                                         uint32_t        cols)
 {
 #ifdef HY41_HAVE_GFX11_WMMA
+    __shared__ float       fp8_lut[256];
     __shared__ hy41_bf16_t smA[128][32];
-    __shared__ hy41_bf16_t smB[64][32];
+    __shared__ hy41_bf16_t smB[128][32];
 
-    const uint32_t tile_n  = blockIdx.x * 64u;
+    const uint32_t tile_n  = blockIdx.x * 128u;
     const uint32_t tile_m  = blockIdx.y * 128u;
     const uint32_t tid     = threadIdx.x; /* 0..255 */
     const uint32_t wid     = tid >> 5u;   /* 0..7 */
     const uint32_t lane    = tid & 31u;
     const uint32_t sub     = lane & 15u;
     const uint32_t half_w  = lane >> 4u;
-    const uint32_t wy      = wid >> 1u;   /* 0..3 (4 M-slabs of 32 -> 128 M rows!) */
-    const uint32_t wx      = wid & 1u;    /* 0..1 (2 N-slabs of 32 -> 64 N cols!) */
+    const uint32_t wy      = wid >> 1u;   /* 0..3 (4 M-slabs of 32 -> 128 M rows) */
+    const uint32_t wx      = wid & 1u;    /* 0..1 (2 N-slabs of 64 -> 128 N cols) */
     const uint32_t sc_cols = (cols + 127u) >> 7u;
 
-    /* smA[128][32] = 4096 elems / 256 threads = 16 elems/thread (2 threads/row) */
+    fp8_lut[tid] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(tid));
+    __syncthreads();
+
+    /* Both smA[128][32] and smB[128][32] = 4096 elems / 256 threads = 16 elems/thread (2 threads/row) */
     const uint32_t a_row = tid >> 1u;         /* 0..127 */
     const uint32_t a_col = (tid & 1u) << 4u;  /* 0, 16 */
-    /* smB[64][32] = 2048 elems / 256 threads = 8 elems/thread (4 threads/row!) */
-    const uint32_t b_row = tid >> 2u;         /* 0..63 */
-    const uint32_t b_col = (tid & 3u) << 3u;  /* 0, 8, 16, 24 */
+    const uint32_t b_row = a_row;
+    const uint32_t b_col = a_col;
     const uint32_t gm_a  = tile_m + a_row;
     const uint32_t gn_b  = tile_n + b_row;
     const uint32_t sb_r  = gn_b >> 7u;
 
-    /* Each warp computes 32 (M) x 32 (N) = 2x2 WMMA tiles (only 32 float accumulators!). */
+    /* Each warp computes 32 (M) x 64 (N) = 2x4 WMMA tiles (64 float accumulators). */
     hy41_f32x8_t acc00 = { 0, 0, 0, 0, 0, 0, 0, 0 };
     hy41_f32x8_t acc01 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc02 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc03 = { 0, 0, 0, 0, 0, 0, 0, 0 };
     hy41_f32x8_t acc10 = { 0, 0, 0, 0, 0, 0, 0, 0 };
     hy41_f32x8_t acc11 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc12 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc13 = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
+    float sc = 0.0f;
     #pragma nounroll
     for (uint32_t k0 = 0u; k0 < cols; k0 += 32u) {
+        if ((k0 & 127u) == 0u) {
+            sc = (gn_b < rows) ? bf16_to_f32(scale[static_cast<size_t>(sb_r) * sc_cols + (k0 >> 7u)]) : 0.0f;
+        }
         if (gm_a < T && (k0 + a_col + 15u) < cols) {
             const float *src = in + static_cast<size_t>(gm_a) * cols + k0 + a_col;
             #pragma unroll
@@ -781,23 +822,22 @@ __global__ void k_fp8_block128_wmma_f32(float          *out,
             }
         }
 
-        const float sc = (gn_b < rows) ? bf16_to_f32(scale[static_cast<size_t>(sb_r) * sc_cols + (k0 >> 7u)]) : 0.0f;
-        if (gn_b < rows && (k0 + b_col + 7u) < cols) {
-            const uint2 w8 = *reinterpret_cast<const uint2 *>(w + static_cast<size_t>(gn_b) * cols + k0 + b_col);
-            const uint32_t words[2] = { w8.x, w8.y };
+        if (gn_b < rows && (k0 + b_col + 15u) < cols) {
+            const uint4 w16 = *reinterpret_cast<const uint4 *>(w + static_cast<size_t>(gn_b) * cols + k0 + b_col);
+            const uint32_t words[4] = { w16.x, w16.y, w16.z, w16.w };
             #pragma unroll
-            for (uint32_t p = 0u; p < 2u; ++p) {
+            for (uint32_t p = 0u; p < 4u; ++p) {
                 const uint32_t u = words[p];
-                smB[b_row][b_col + p * 4u + 0u] = f32_to_bf16_t(fp8_e4m3fn_to_f32(static_cast<uint8_t>(u & 0xFFu)) * sc);
-                smB[b_row][b_col + p * 4u + 1u] = f32_to_bf16_t(fp8_e4m3fn_to_f32(static_cast<uint8_t>((u >> 8u) & 0xFFu)) * sc);
-                smB[b_row][b_col + p * 4u + 2u] = f32_to_bf16_t(fp8_e4m3fn_to_f32(static_cast<uint8_t>((u >> 16u) & 0xFFu)) * sc);
-                smB[b_row][b_col + p * 4u + 3u] = f32_to_bf16_t(fp8_e4m3fn_to_f32(static_cast<uint8_t>((u >> 24u) & 0xFFu)) * sc);
+                smB[b_row][b_col + p * 4u + 0u] = f32_to_bf16_t(fp8_lut[u & 0xFFu] * sc);
+                smB[b_row][b_col + p * 4u + 1u] = f32_to_bf16_t(fp8_lut[(u >>  8u) & 0xFFu] * sc);
+                smB[b_row][b_col + p * 4u + 2u] = f32_to_bf16_t(fp8_lut[(u >> 16u) & 0xFFu] * sc);
+                smB[b_row][b_col + p * 4u + 3u] = f32_to_bf16_t(fp8_lut[(u >> 24u) & 0xFFu] * sc);
             }
         } else {
             #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
+            for (uint32_t j = 0u; j < 16u; ++j) {
                 const uint32_t c = k0 + b_col + j;
-                const float v = (gn_b < rows && c < cols) ? (fp8_e4m3fn_to_f32(w[static_cast<size_t>(gn_b) * cols + c]) * sc) : 0.0f;
+                const float v = (gn_b < rows && c < cols) ? (fp8_lut[w[static_cast<size_t>(gn_b) * cols + c]] * sc) : 0.0f;
                 smB[b_row][b_col + j] = f32_to_bf16_t(v);
             }
         }
@@ -807,36 +847,54 @@ __global__ void k_fp8_block128_wmma_f32(float          *out,
         for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
             const hy41_bf16x16_t a0 = load_bf16x16_lds(&smA[wy * 32u + sub][kk]);
             const hy41_bf16x16_t a1 = load_bf16x16_lds(&smA[wy * 32u + 16u + sub][kk]);
-            const hy41_bf16x16_t b0 = load_bf16x16_lds(&smB[wx * 32u + sub][kk]);
-            const hy41_bf16x16_t b1 = load_bf16x16_lds(&smB[wx * 32u + 16u + sub][kk]);
+            const uint32_t nb = wx * 64u + sub;
+            const hy41_bf16x16_t b0 = load_bf16x16_lds(&smB[nb +  0u][kk]);
+            const hy41_bf16x16_t b1 = load_bf16x16_lds(&smB[nb + 16u][kk]);
             acc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc00);
             acc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a0, acc01);
             acc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a1, acc10);
             acc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a1, acc11);
+            const hy41_bf16x16_t b2 = load_bf16x16_lds(&smB[nb + 32u][kk]);
+            const hy41_bf16x16_t b3 = load_bf16x16_lds(&smB[nb + 48u][kk]);
+            acc02 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b2, a0, acc02);
+            acc03 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b3, a0, acc03);
+            acc12 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b2, a1, acc12);
+            acc13 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b3, a1, acc13);
         }
         __syncthreads();
     }
 
     const uint32_t m0_idx  = tile_m + wy * 32u + sub;
     const uint32_t m1_idx  = m0_idx + 16u;
-    const uint32_t n0_base = tile_n + wx * 32u;
-    const uint32_t n1_base = n0_base + 16u;
+    const uint32_t n0_base = tile_n + wx * 64u;
+    auto write_elem = [&](uint32_t m_idx, uint32_t n_idx, float v) {
+        if (n_idx < rows) {
+            const size_t pos = static_cast<size_t>(m_idx) * rows + n_idx;
+            if constexpr (FUSE_SIGMOID_MUL) {
+                out[pos] *= fast_sigmoid(v);
+            } else {
+                out[pos] = v;
+            }
+        }
+    };
     if (m0_idx < T) {
         #pragma unroll
         for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t n0 = n0_base + r * 2u + half_w;
-            const uint32_t n1 = n1_base + r * 2u + half_w;
-            if (n0 < rows) out[static_cast<size_t>(m0_idx) * rows + n0] = acc00[r];
-            if (n1 < rows) out[static_cast<size_t>(m0_idx) * rows + n1] = acc01[r];
+            const uint32_t off = r * 2u + half_w;
+            write_elem(m0_idx, n0_base +  0u + off, acc00[r]);
+            write_elem(m0_idx, n0_base + 16u + off, acc01[r]);
+            write_elem(m0_idx, n0_base + 32u + off, acc02[r]);
+            write_elem(m0_idx, n0_base + 48u + off, acc03[r]);
         }
     }
     if (m1_idx < T) {
         #pragma unroll
         for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t n0 = n0_base + r * 2u + half_w;
-            const uint32_t n1 = n1_base + r * 2u + half_w;
-            if (n0 < rows) out[static_cast<size_t>(m1_idx) * rows + n0] = acc10[r];
-            if (n1 < rows) out[static_cast<size_t>(m1_idx) * rows + n1] = acc11[r];
+            const uint32_t off = r * 2u + half_w;
+            write_elem(m1_idx, n0_base +  0u + off, acc10[r]);
+            write_elem(m1_idx, n0_base + 16u + off, acc11[r]);
+            write_elem(m1_idx, n0_base + 32u + off, acc12[r]);
+            write_elem(m1_idx, n0_base + 48u + off, acc13[r]);
         }
     }
 #else
@@ -2535,6 +2593,226 @@ __global__ void k_mla_attn_latent_wave_f32(float          *out_latent,
     *reinterpret_cast<float4 *>(out + 256u + lane * 8u + 4u) = make_float4(ahi[4] * inv_l, ahi[5] * inv_l, ahi[6] * inv_l, ahi[7] * inv_l);
 }
 
+/* Head-Batched FP16-WMMA FlashAttention-MLA (prefill T >= 9, n_heads % 32 == 0):
+ *   - 1 block = 32 heads x 1 query token (256 threads = 8 Wave32 warps: wy=0..1 x wd=0..3).
+ *   - All 32 heads share ONE coalesced 16-key FP16 KV tile load into LDS (32x KV traffic cut!).
+ *   - Both Q*K^T (9 WMMAs/warp over 144-col K-slices) and P*V (8 WMMAs/warp over 128-col V-slices)
+ *     execute on native gfx1151 FP16 WMMA tensor cores with F32 accumulation and exact sinks.
+ *   - Softmax & P-matrix shuffle happen entirely in registers via 2-lane __shfl_xor(..., 16, 32)!
+ *   - Total LDS: smQ(36 KiB) + smKV(18.25 KiB, padded 584 stride) + smS(8 KiB) = 62.3 KiB < 64 KiB. */
+__global__ void k_mla_attn_latent_wmma_f16(float          *out_latent,
+                                           const float    *q_absorbed,
+                                           const uint16_t *kv_cache_f16,
+                                           const float    *sinks_f32,
+                                           const int32_t  *query_pos,
+                                           const int32_t  *topk_tokens,
+                                           uint32_t        T,
+                                           uint32_t        n_heads,
+                                           uint32_t        kv_cap,
+                                           uint32_t        topk_len,
+                                           uint32_t        swa_window,
+                                           bool            swa_is_ring,
+                                           float           kq_scale)
+{
+#ifdef HY41_HAVE_GFX11_WMMA
+    const uint32_t h0 = blockIdx.x * 32u;
+    const uint32_t t  = blockIdx.y;
+    if (t >= T || h0 >= n_heads) return;
+
+    const uint32_t tid    = threadIdx.x; /* 0..255 */
+    const uint32_t wid    = tid >> 5u;   /* 0..7 */
+    const uint32_t lane   = tid & 31u;
+    const uint32_t sub    = lane & 15u;  /* exact head index inside 16-head slab! */
+    const uint32_t half_w = lane >> 4u;  /* 0 = even cols/keys, 1 = odd cols/keys */
+    const uint32_t wy     = wid >> 2u;   /* 0..1 (2 x 16-head slabs = 32 heads) */
+    const uint32_t wd     = wid & 3u;    /* 0..3 (4 x 144 K-slices / 4 x 128 V-slices) */
+
+    __shared__ hy41_f16_t smQ[32][576];      /* 36,864 B */
+    __shared__ hy41_f16_t smKV[16][584];     /* 18,688 B (stride 584 avoids 32-bank V-transpose conflicts) */
+    __shared__ float      smS[2][4][256];    /*  8,192 B (partial Q*K^T across wd=0..3) */
+    __shared__ uint32_t   smSlot[16];
+    __shared__ uint8_t    smValid[16];
+    __shared__ uint32_t   smAnyValid;
+
+    /* 1. Cooperatively load Q[t, h0..h0+31, 0..575] (F32 -> FP16) into smQ ONCE per block. */
+    const float *q_base = q_absorbed + (static_cast<size_t>(t) * n_heads + h0) * HY41_KV_CACHE_DIM;
+    for (uint32_t idx = tid; idx < 32u * (HY41_KV_CACHE_DIM / 4u); idx += 256u) {
+        const uint32_t hr = idx / 144u;
+        const uint32_t c4 = (idx % 144u) * 4u;
+        const float4 qv = *reinterpret_cast<const float4 *>(q_base + static_cast<size_t>(hr) * HY41_KV_CACHE_DIM + c4);
+        smQ[hr][c4 + 0u] = static_cast<hy41_f16_t>(qv.x);
+        smQ[hr][c4 + 1u] = static_cast<hy41_f16_t>(qv.y);
+        smQ[hr][c4 + 2u] = static_cast<hy41_f16_t>(qv.z);
+        smQ[hr][c4 + 3u] = static_cast<hy41_f16_t>(qv.w);
+    }
+
+    const uint32_t my_head = h0 + wy * 16u + sub;
+    float m_max = sinks_f32[my_head];
+    float l_sum = 1.0f;
+    hy41_f32x8_t o_acc[8];
+    #pragma unroll
+    for (uint32_t dt = 0u; dt < 8u; ++dt) {
+        o_acc[dt] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    }
+
+    const int32_t qpos = query_pos[t];
+    uint32_t n_steps = 0u;
+    int32_t swa_start = 0;
+    if (topk_tokens) {
+        n_steps = topk_len;
+    } else {
+        swa_start = (qpos + 1 > static_cast<int32_t>(swa_window))
+                        ? (qpos + 1 - static_cast<int32_t>(swa_window)) : 0;
+        n_steps = (qpos >= swa_start) ? static_cast<uint32_t>(qpos - swa_start + 1) : 0u;
+    }
+    const int32_t *t_topk = topk_tokens ? (topk_tokens + static_cast<size_t>(t) * topk_len) : nullptr;
+    __syncthreads();
+
+    /* 2. Stream KV cache in 16-key tiles across all 32 heads simultaneously! */
+    for (uint32_t step0 = 0u; step0 < n_steps; step0 += 16u) {
+        if (tid == 0u) smAnyValid = 0u;
+        __syncthreads();
+        if (tid < 16u) {
+            const uint32_t st = step0 + tid;
+            uint8_t valid = 0u;
+            uint32_t slot = 0u;
+            if (st < n_steps) {
+                const int32_t kpos = t_topk ? t_topk[st] : (swa_start + static_cast<int32_t>(st));
+                if (kpos >= 0 && kpos <= qpos) {
+                    slot = swa_is_ring ? (static_cast<uint32_t>(kpos) % kv_cap)
+                                       : static_cast<uint32_t>(kpos);
+                    if (slot < kv_cap) valid = 1u;
+                }
+            }
+            smValid[tid] = valid;
+            smSlot[tid]  = slot;
+            if (valid) atomicOr(&smAnyValid, 1u);
+        }
+        __syncthreads();
+        if (smAnyValid == 0u) {
+            if (t_topk) break; /* DSA topk_tokens is contiguously valid then -1 padded */
+            continue;
+        }
+
+        /* Coalesced 128-bit FP16 copy of 16 KV rows (16 * 72 = 1152 uint4s / 256 threads = 4.5/thread). */
+        for (uint32_t idx = tid; idx < 16u * (HY41_KV_CACHE_DIM / 8u); idx += 256u) {
+            const uint32_t k  = idx / 72u;
+            const uint32_t c8 = (idx % 72u) * 8u;
+            if (smValid[k]) {
+                *reinterpret_cast<uint4 *>(&smKV[k][c8]) =
+                    *reinterpret_cast<const uint4 *>(kv_cache_f16 + static_cast<size_t>(smSlot[k]) * HY41_KV_CACHE_DIM + c8);
+            } else {
+                uint4 z = { 0u, 0u, 0u, 0u };
+                *reinterpret_cast<uint4 *>(&smKV[k][c8]) = z;
+            }
+        }
+        __syncthreads();
+
+        /* 2a. Q*K^T partial dot over this warp's 144-col slice (9 x 16 = 144, 4 warps = 576 exact!). */
+        hy41_f32x8_t s_part = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        const uint32_t k_off = wd * 144u;
+        const uint32_t q_row = wy * 16u + sub;
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 144u; kk += 16u) {
+            const hy41_f16x16_t aq = load_f16x16_lds(&smQ[q_row][k_off + kk]);
+            const hy41_f16x16_t bk = load_f16x16_lds(&smKV[sub][k_off + kk]);
+            s_part = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(bk, aq, s_part);
+        }
+        #pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            smS[wy][wd][lane * 8u + r] = s_part[r];
+        }
+        __syncthreads();
+
+        /* 2b. Sum across wd=0..3 + online softmax across 16 keys (2-lane __shfl_xor(..., 16, 32)!). */
+        float logits[8];
+        float local_max = -INFINITY;
+        #pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            const uint32_t k_idx = r * 2u + half_w;
+            if (smValid[k_idx]) {
+                const float tot = (smS[wy][0][lane * 8u + r] + smS[wy][1][lane * 8u + r]) +
+                                  (smS[wy][2][lane * 8u + r] + smS[wy][3][lane * 8u + r]);
+                logits[r] = tot * kq_scale;
+                local_max = fmaxf(local_max, logits[r]);
+            } else {
+                logits[r] = -INFINITY;
+            }
+        }
+        const float tile_max = fmaxf(local_max, __shfl_xor(local_max, 16, 32));
+        const float new_m    = fmaxf(m_max, tile_max);
+        const float alpha    = expf(m_max - new_m);
+
+        uint16_t p_u16[8];
+        float local_l = 0.0f;
+        #pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            const float w = (logits[r] > -INFINITY) ? expf(logits[r] - new_m) : 0.0f;
+            local_l += w;
+            p_u16[r] = f32_to_f16_bits(w);
+        }
+        const float tile_l = local_l + __shfl_xor(local_l, 16, 32);
+        l_sum = l_sum * alpha + tile_l;
+        m_max = new_m;
+
+        /* Rescale running O_acc[0..7] by alpha. */
+        #pragma unroll
+        for (uint32_t dt = 0u; dt < 8u; ++dt) {
+            #pragma unroll
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                o_acc[dt][r] *= alpha;
+            }
+        }
+
+        /* Assemble full 16-key P row [P[h, 0..15]] in FP16 via 4 partner shuffles (zero LDS!). */
+        uint16_t a_bits[16];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t pk    = static_cast<uint32_t>(p_u16[2u * j]) | (static_cast<uint32_t>(p_u16[2u * j + 1u]) << 16u);
+            const uint32_t other = __shfl_xor(pk, 16, 32);
+            const uint32_t ev    = (half_w == 0u) ? pk : other;
+            const uint32_t od    = (half_w == 0u) ? other : pk;
+            a_bits[4u * j + 0u] = static_cast<uint16_t>(ev & 0xFFFFu);
+            a_bits[4u * j + 1u] = static_cast<uint16_t>(od & 0xFFFFu);
+            a_bits[4u * j + 2u] = static_cast<uint16_t>(ev >> 16u);
+            a_bits[4u * j + 3u] = static_cast<uint16_t>(od >> 16u);
+        }
+        hy41_f16x16_t a_p;
+        memcpy(&a_p, a_bits, 32u);
+
+        /* 2c. P * V over this warp's 128 output dims (8 x 16 = 128, 4 warps = 512 exact!). */
+        const uint32_t d_off = wd * 128u;
+        #pragma unroll
+        for (uint32_t dt = 0u; dt < 8u; ++dt) {
+            const uint32_t col = d_off + dt * 16u + sub;
+            hy41_f16x16_t b_v;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                b_v[k] = smKV[k][col];
+            }
+            o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b_v, a_p, o_acc[dt]);
+        }
+        __syncthreads();
+    }
+
+    /* 3. Normalize by 1 / l_sum and store out_latent[t, my_head, wd*128 .. wd*128+127]. */
+    const float inv_l = 1.0f / l_sum;
+    float *dst = out_latent + (static_cast<size_t>(t) * n_heads + my_head) * HY41_KV_LORA_RANK + wd * 128u;
+    #pragma unroll
+    for (uint32_t dt = 0u; dt < 8u; ++dt) {
+        const uint32_t db = dt * 16u;
+        #pragma unroll
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            dst[db + r * 2u + half_w] = o_acc[dt][r] * inv_l;
+        }
+    }
+#else
+    (void)out_latent; (void)q_absorbed; (void)kv_cache_f16; (void)sinks_f32;
+    (void)query_pos; (void)topk_tokens; (void)T; (void)n_heads; (void)kv_cap;
+    (void)topk_len; (void)swa_window; (void)swa_is_ring; (void)kq_scale;
+#endif
+}
+
 /* ---------------- LatentMoE Top-16 Sigmoid+Bias Router & Stacked INT4 MoE ---------------- */
 
 __global__ void k_moe_topk_router_f32(int32_t     *out_ids,
@@ -2915,9 +3193,9 @@ static __device__ __forceinline__ void unpack_int4_u32_to_bf16(uint32_t u, float
 }
 #endif
 
-/* Grouped 32x64 (K_tile=32, 8 warps = 256 threads, 10 KiB LDS) INT4 WMMA fused gate+up+clamped-SwiGLU -> BF16!
- *   - 32-row M_tile fits 99% of active experts at T=512 in ONE tile (1.5x fewer weight reads!)
- *   - 256 threads unpack only 8 gate + 8 up nibbles/thread (4x less VALU/thread, low VGPRs!). */
+/* Grouped 32x128 (K_tile=32, 8 warps = 256 threads, 18 KiB LDS) INT4 WMMA fused gate+up+SwiGLU -> BF16!
+ *   - 32x128 N-tile halves grid blocks & smA reads vs 32x64 and uses 64-bit uint2 INT4 loads.
+ *   - Hoisted group-128 scale reload (every 4 K-steps) + skips idle wy=1 WMMA when m_len <= 16! */
 __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_inter_bf16,
                                                        const uint16_t *sorted_in_bf16,
                                                        const uint32_t *gate_up_packed,
@@ -2935,13 +3213,13 @@ __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_in
     if (mt >= d_num_tiles[0]) return;
 
     __shared__ hy41_bf16_t smA[32][32];
-    __shared__ hy41_bf16_t smBg[64][32];
-    __shared__ hy41_bf16_t smBu[64][32];
+    __shared__ hy41_bf16_t smBg[128][32];
+    __shared__ hy41_bf16_t smBu[128][32];
 
     const uint32_t exp    = tile_expert[mt];
     const uint32_t p0     = tile_start[mt];
     const uint32_t m_len  = tile_len[mt];
-    const uint32_t tile_n = blockIdx.x * 64u;
+    const uint32_t tile_n = blockIdx.x * 128u;
 
     const uint32_t tid    = threadIdx.x; /* 0..255 */
     const uint32_t wid    = tid >> 5u;   /* 0..7 */
@@ -2949,14 +3227,14 @@ __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_in
     const uint32_t sub    = lane & 15u;
     const uint32_t half_w = lane >> 4u;
     const uint32_t wy     = wid >> 2u;   /* 0..1 (2 M-halves of 16 -> 32 rows) */
-    const uint32_t wx     = wid & 3u;    /* 0..3 (4 N-quarters of 16 -> 64 cols) */
+    const uint32_t wx     = wid & 3u;    /* 0..3 (4 N-quarters of 32 -> 128 cols) */
 
     /* smA[32][32] = 1024 BF16 / 256 threads = 4 BF16 (uint2) per thread */
     const uint32_t a_row = tid >> 3u;         /* 0..31 */
     const uint32_t a_col = (tid & 7u) << 2u;  /* 0, 4, ..., 28 */
-    /* smB[64][32] = 2048 elems / 256 threads = 8 nibbles (1 uint32) per thread! */
-    const uint32_t b_row = tid >> 2u;         /* 0..63 */
-    const uint32_t b_col = (tid & 3u) << 3u;  /* 0, 8, 16, 24 */
+    /* smB[128][32] = 4096 elems / 256 threads = 16 nibbles (uint2!) per thread */
+    const uint32_t b_row = tid >> 1u;         /* 0..127 */
+    const uint32_t b_col = (tid & 1u) << 4u;  /* 0, 16 */
     const uint32_t gn    = tile_n + b_row;
 
     const uint32_t p_cols = latent_dim >> 3u;
@@ -2968,11 +3246,20 @@ __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_in
     const uint16_t *ws_g_base = gate_up_scale + exp_s_off;
     const uint16_t *ws_u_base = ws_g_base + static_cast<size_t>(inter_dim) * s_cols;
 
-    hy41_f32x8_t acc_g = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    hy41_f32x8_t acc_u = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc_g0 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc_g1 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc_u0 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc_u1 = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
+    float sc_g = 0.0f, sc_u = 0.0f;
+    const bool warp_active = (wy == 0u || m_len > 16u);
     #pragma nounroll
     for (uint32_t k0 = 0u; k0 < latent_dim; k0 += 32u) {
+        if ((k0 & 127u) == 0u && gn < inter_dim) {
+            const uint32_t gidx = k0 >> 7u;
+            sc_g = bf16_to_f32(ws_g_base[static_cast<size_t>(gn) * s_cols + gidx]);
+            sc_u = bf16_to_f32(ws_u_base[static_cast<size_t>(gn) * s_cols + gidx]);
+        }
         if (a_row < m_len) {
             *reinterpret_cast<uint2 *>(&smA[a_row][a_col]) = *reinterpret_cast<const uint2 *>(
                 sorted_in_bf16 + static_cast<size_t>(p0 + a_row) * latent_dim + k0 + a_col);
@@ -2982,26 +3269,36 @@ __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_in
         }
 
         if (gn < inter_dim) {
-            const uint32_t gidx = k0 >> 7u;
-            const float sc_g = bf16_to_f32(ws_g_base[static_cast<size_t>(gn) * s_cols + gidx]);
-            const float sc_u = bf16_to_f32(ws_u_base[static_cast<size_t>(gn) * s_cols + gidx]);
             const size_t woff = static_cast<size_t>(gn) * p_cols + ((k0 + b_col) >> 3u);
-            unpack_int4_u32_to_bf16(wp_g_base[woff], sc_g, &smBg[b_row][b_col]);
-            unpack_int4_u32_to_bf16(wp_u_base[woff], sc_u, &smBu[b_row][b_col]);
+            const uint2 wg = *reinterpret_cast<const uint2 *>(wp_g_base + woff);
+            const uint2 wu = *reinterpret_cast<const uint2 *>(wp_u_base + woff);
+            unpack_int4_u32_to_bf16(wg.x, sc_g, &smBg[b_row][b_col]);
+            unpack_int4_u32_to_bf16(wg.y, sc_g, &smBg[b_row][b_col + 8u]);
+            unpack_int4_u32_to_bf16(wu.x, sc_u, &smBu[b_row][b_col]);
+            unpack_int4_u32_to_bf16(wu.y, sc_u, &smBu[b_row][b_col + 8u]);
         } else {
             uint4 z = { 0u, 0u, 0u, 0u };
-            *reinterpret_cast<uint4 *>(&smBg[b_row][b_col]) = z;
-            *reinterpret_cast<uint4 *>(&smBu[b_row][b_col]) = z;
+            *reinterpret_cast<uint4 *>(&smBg[b_row][b_col])      = z;
+            *reinterpret_cast<uint4 *>(&smBg[b_row][b_col + 8u]) = z;
+            *reinterpret_cast<uint4 *>(&smBu[b_row][b_col])      = z;
+            *reinterpret_cast<uint4 *>(&smBu[b_row][b_col + 8u]) = z;
         }
         __syncthreads();
 
-        #pragma unroll
-        for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
-            const hy41_bf16x16_t a0 = load_bf16x16_lds(&smA[wy * 16u + sub][kk]);
-            const hy41_bf16x16_t bg = load_bf16x16_lds(&smBg[wx * 16u + sub][kk]);
-            const hy41_bf16x16_t bu = load_bf16x16_lds(&smBu[wx * 16u + sub][kk]);
-            acc_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(bg, a0, acc_g);
-            acc_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(bu, a0, acc_u);
+        if (warp_active) {
+            const uint32_t nb = wx * 32u + sub;
+            #pragma unroll
+            for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
+                const hy41_bf16x16_t a0  = load_bf16x16_lds(&smA[wy * 16u + sub][kk]);
+                const hy41_bf16x16_t bg0 = load_bf16x16_lds(&smBg[nb][kk]);
+                const hy41_bf16x16_t bu0 = load_bf16x16_lds(&smBu[nb][kk]);
+                acc_g0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(bg0, a0, acc_g0);
+                acc_u0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(bu0, a0, acc_u0);
+                const hy41_bf16x16_t bg1 = load_bf16x16_lds(&smBg[nb + 16u][kk]);
+                const hy41_bf16x16_t bu1 = load_bf16x16_lds(&smBu[nb + 16u][kk]);
+                acc_g1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(bg1, a0, acc_g1);
+                acc_u1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(bu1, a0, acc_u1);
+            }
         }
         __syncthreads();
     }
@@ -3009,13 +3306,14 @@ __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_in
     const uint32_t m_local = wy * 16u + sub;
     if (m_local < m_len) {
         uint16_t *dst = sorted_inter_bf16 + static_cast<size_t>(p0 + m_local) * inter_dim;
-        const uint32_t n_base = tile_n + wx * 16u;
+        const uint32_t n0_base = tile_n + wx * 32u;
+        const uint32_t n1_base = n0_base + 16u;
         #pragma unroll
         for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t n = n_base + r * 2u + half_w;
-            if (n < inter_dim) {
-                dst[n] = f32_to_bf16_rne(swiglu_clamp(acc_g[r], acc_u[r], swiglu_limit));
-            }
+            const uint32_t n0 = n0_base + r * 2u + half_w;
+            const uint32_t n1 = n1_base + r * 2u + half_w;
+            if (n0 < inter_dim) dst[n0] = f32_to_bf16_rne(swiglu_clamp(acc_g0[r], acc_u0[r], swiglu_limit));
+            if (n1 < inter_dim) dst[n1] = f32_to_bf16_rne(swiglu_clamp(acc_g1[r], acc_u1[r], swiglu_limit));
         }
     }
 #else
@@ -3025,7 +3323,7 @@ __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_in
 #endif
 }
 
-/* Grouped 32x64 (K_tile=32, 8 warps = 256 threads, 6 KiB LDS) INT4 WMMA down_proj -> F32! */
+/* Grouped 32x128 (K_tile=32, 8 warps = 256 threads, 10 KiB LDS) INT4 WMMA down_proj -> F32! */
 __global__ void k_int4_moe_grouped_down_wmma(float          *sorted_out_f32,
                                              const uint16_t *sorted_inter_bf16,
                                              const uint32_t *down_packed,
@@ -3042,25 +3340,25 @@ __global__ void k_int4_moe_grouped_down_wmma(float          *sorted_out_f32,
     if (mt >= d_num_tiles[0]) return;
 
     __shared__ hy41_bf16_t smA[32][32];
-    __shared__ hy41_bf16_t smB[64][32];
+    __shared__ hy41_bf16_t smB[128][32];
 
     const uint32_t exp    = tile_expert[mt];
     const uint32_t p0     = tile_start[mt];
     const uint32_t m_len  = tile_len[mt];
-    const uint32_t tile_n = blockIdx.x * 64u;
+    const uint32_t tile_n = blockIdx.x * 128u;
 
     const uint32_t tid    = threadIdx.x;
     const uint32_t wid    = tid >> 5u;
     const uint32_t lane   = tid & 31u;
     const uint32_t sub    = lane & 15u;
     const uint32_t half_w = lane >> 4u;
-    const uint32_t wy     = wid >> 2u;
-    const uint32_t wx     = wid & 3u;
+    const uint32_t wy     = wid >> 2u;   /* 0..1 (2 M-halves of 16 -> 32 rows) */
+    const uint32_t wx     = wid & 3u;    /* 0..3 (4 N-quarters of 32 -> 128 cols) */
 
     const uint32_t a_row = tid >> 3u;
     const uint32_t a_col = (tid & 7u) << 2u;
-    const uint32_t b_row = tid >> 2u;
-    const uint32_t b_col = (tid & 3u) << 3u;
+    const uint32_t b_row = tid >> 1u;
+    const uint32_t b_col = (tid & 1u) << 4u;
     const uint32_t gn    = tile_n + b_row;
 
     const uint32_t p_cols = inter_dim >> 3u;
@@ -3068,10 +3366,16 @@ __global__ void k_int4_moe_grouped_down_wmma(float          *sorted_out_f32,
     const uint32_t *wp_base = down_packed + static_cast<size_t>(exp) * latent_dim * p_cols;
     const uint16_t *ws_base = down_scale  + static_cast<size_t>(exp) * latent_dim * s_cols;
 
-    hy41_f32x8_t acc = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc0 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    hy41_f32x8_t acc1 = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
+    float sc = 0.0f;
+    const bool warp_active = (wy == 0u || m_len > 16u);
     #pragma nounroll
     for (uint32_t k0 = 0u; k0 < inter_dim; k0 += 32u) {
+        if ((k0 & 127u) == 0u && gn < latent_dim) {
+            sc = bf16_to_f32(ws_base[static_cast<size_t>(gn) * s_cols + (k0 >> 7u)]);
+        }
         if (a_row < m_len) {
             *reinterpret_cast<uint2 *>(&smA[a_row][a_col]) = *reinterpret_cast<const uint2 *>(
                 sorted_inter_bf16 + static_cast<size_t>(p0 + a_row) * inter_dim + k0 + a_col);
@@ -3081,20 +3385,27 @@ __global__ void k_int4_moe_grouped_down_wmma(float          *sorted_out_f32,
         }
 
         if (gn < latent_dim) {
-            const float sc = bf16_to_f32(ws_base[static_cast<size_t>(gn) * s_cols + (k0 >> 7u)]);
             const size_t woff = static_cast<size_t>(gn) * p_cols + ((k0 + b_col) >> 3u);
-            unpack_int4_u32_to_bf16(wp_base[woff], sc, &smB[b_row][b_col]);
+            const uint2 w2 = *reinterpret_cast<const uint2 *>(wp_base + woff);
+            unpack_int4_u32_to_bf16(w2.x, sc, &smB[b_row][b_col]);
+            unpack_int4_u32_to_bf16(w2.y, sc, &smB[b_row][b_col + 8u]);
         } else {
             uint4 z = { 0u, 0u, 0u, 0u };
-            *reinterpret_cast<uint4 *>(&smB[b_row][b_col]) = z;
+            *reinterpret_cast<uint4 *>(&smB[b_row][b_col])      = z;
+            *reinterpret_cast<uint4 *>(&smB[b_row][b_col + 8u]) = z;
         }
         __syncthreads();
 
-        #pragma unroll
-        for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
-            const hy41_bf16x16_t a0 = load_bf16x16_lds(&smA[wy * 16u + sub][kk]);
-            const hy41_bf16x16_t b0 = load_bf16x16_lds(&smB[wx * 16u + sub][kk]);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc);
+        if (warp_active) {
+            const uint32_t nb = wx * 32u + sub;
+            #pragma unroll
+            for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
+                const hy41_bf16x16_t a0 = load_bf16x16_lds(&smA[wy * 16u + sub][kk]);
+                const hy41_bf16x16_t b0 = load_bf16x16_lds(&smB[nb][kk]);
+                const hy41_bf16x16_t b1 = load_bf16x16_lds(&smB[nb + 16u][kk]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc0);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a0, acc1);
+            }
         }
         __syncthreads();
     }
@@ -3102,11 +3413,14 @@ __global__ void k_int4_moe_grouped_down_wmma(float          *sorted_out_f32,
     const uint32_t m_local = wy * 16u + sub;
     if (m_local < m_len) {
         float *dst = sorted_out_f32 + static_cast<size_t>(p0 + m_local) * latent_dim;
-        const uint32_t n_base = tile_n + wx * 16u;
+        const uint32_t n0_base = tile_n + wx * 32u;
+        const uint32_t n1_base = n0_base + 16u;
         #pragma unroll
         for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t n = n_base + r * 2u + half_w;
-            if (n < latent_dim) dst[n] = acc[r];
+            const uint32_t n0 = n0_base + r * 2u + half_w;
+            const uint32_t n1 = n1_base + r * 2u + half_w;
+            if (n0 < latent_dim) dst[n0] = acc0[r];
+            if (n1 < latent_dim) dst[n1] = acc1[r];
         }
     }
 #else
@@ -3554,8 +3868,8 @@ bool hy41_rocm_bf16_matmul_f32(float          *out_TxR,
         return hipGetLastError() == hipSuccess;
     }
     if (!force_exact_f32 && T >= 9u && (cols % 16u) == 0u && hy41_device_has_gfx11_wmma()) {
-        dim3 grid((rows + 63u) / 64u, (T + 31u) / 32u, 1u);
-        k_bf16_wmma_f32<<<grid, 128u, 0u, s>>>(out_TxR, w_bf16, bias_bf16_opt, in_TxC, T, rows, cols);
+        dim3 grid((rows + 63u) / 64u, (T + 127u) / 128u, 1u);
+        k_bf16_wmma_f32<<<grid, 256u, 0u, s>>>(out_TxR, w_bf16, bias_bf16_opt, in_TxC, T, rows, cols);
         return hipGetLastError() == hipSuccess;
     }
     if (rows >= 256u && (cols & 7u) == 0u) {
@@ -3596,9 +3910,9 @@ bool hy41_rocm_bf16_swiglu_matmul_f32(float          *out_TxR,
         return hipGetLastError() == hipSuccess;
     }
     if (T >= 9u && scratch_up_TxR && (cols % 16u) == 0u && hy41_device_has_gfx11_wmma()) {
-        dim3 grid((rows + 63u) / 64u, (T + 31u) / 32u, 1u);
-        k_bf16_wmma_f32<<<grid, 128u, 0u, s>>>(out_TxR,        w_gate_bf16, nullptr, in_TxC, T, rows, cols);
-        k_bf16_wmma_f32<<<grid, 128u, 0u, s>>>(scratch_up_TxR, w_up_bf16,   nullptr, in_TxC, T, rows, cols);
+        dim3 grid((rows + 63u) / 64u, (T + 127u) / 128u, 1u);
+        k_bf16_wmma_f32<<<grid, 256u, 0u, s>>>(out_TxR,        w_gate_bf16, nullptr, in_TxC, T, rows, cols);
+        k_bf16_wmma_f32<<<grid, 256u, 0u, s>>>(scratch_up_TxR, w_up_bf16,   nullptr, in_TxC, T, rows, cols);
         const uint64_t cnt = static_cast<uint64_t>(T) * rows;
         const uint32_t sg  = static_cast<uint32_t>((cnt + 255u) / 256u);
         k_swiglu_f32<<<sg, 256u, 0u, s>>>(out_TxR, out_TxR, scratch_up_TxR, cnt);
@@ -3637,13 +3951,34 @@ bool hy41_rocm_fp8_block128_matmul_f32(float          *out_TxR,
         return hipGetLastError() == hipSuccess;
     }
     if (T >= 9u && (cols % 32u) == 0u && hy41_device_has_gfx11_wmma()) {
-        dim3 grid((rows + 63u) / 64u, (T + 127u) / 128u, 1u);
-        k_fp8_block128_wmma_f32<<<grid, 256u, 0u, s>>>(out_TxR, w_fp8_e4m3, scale_bf16, in_TxC, T, rows, cols);
+        dim3 grid((rows + 127u) / 128u, (T + 127u) / 128u, 1u);
+        k_fp8_block128_wmma_f32<false><<<grid, 256u, 0u, s>>>(out_TxR, w_fp8_e4m3, scale_bf16, in_TxC, T, rows, cols);
         return hipGetLastError() == hipSuccess;
     }
     const uint64_t total_warps = static_cast<uint64_t>(T) * ((rows + 1u) >> 1u);
     const uint32_t grid = static_cast<uint32_t>((total_warps + 7u) / 8u);
     k_fp8_block128_gemv_f32<<<grid, 256u, 0u, s>>>(out_TxR, w_fp8_e4m3, scale_bf16, in_TxC, T, rows, cols);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(float          *inout_TxR,
+                                                   const uint8_t  *w_fp8_e4m3,
+                                                   const uint16_t *scale_bf16,
+                                                   const float    *in_TxC,
+                                                   uint32_t        T,
+                                                   uint32_t        rows,
+                                                   uint32_t        cols,
+                                                   void           *stream)
+{
+    if (!inout_TxR || !w_fp8_e4m3 || !scale_bf16 || !in_TxC || T == 0u || rows == 0u || cols == 0u) {
+        return false;
+    }
+    if (T < 9u || (cols % 32u) != 0u || !hy41_device_has_gfx11_wmma()) {
+        return false;
+    }
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    dim3 grid((rows + 127u) / 128u, (T + 127u) / 128u, 1u);
+    k_fp8_block128_wmma_f32<true><<<grid, 256u, 0u, s>>>(inout_TxR, w_fp8_e4m3, scale_bf16, in_TxC, T, rows, cols);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -4025,6 +4360,13 @@ bool hy41_rocm_mla_attn_latent_f32(float          *out_latent_TxHx512,
         return false;
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
+    if (T >= 9u && (n_heads % 32u) == 0u && hy41_device_has_gfx11_wmma()) {
+        dim3 grid(n_heads / 32u, T, 1u);
+        k_mla_attn_latent_wmma_f16<<<grid, 256u, 0u, s>>>(
+            out_latent_TxHx512, q_absorbed_TxHx576, kv_cache_f16, sinks_f32, query_pos_dev, topk_tokens_opt,
+            T, n_heads, kv_cap, topk_len, swa_window, swa_is_ring, kq_scale);
+        return hipGetLastError() == hipSuccess;
+    }
     if (T <= 4u) {
         dim3 grid(n_heads, T, 1u);
         k_mla_attn_latent_split4_f32<<<grid, 128u, 0u, s>>>(
@@ -4153,14 +4495,14 @@ bool hy41_rocm_int4_latent_moe_ex_f32(float          *out_latent_Tx1536,
                                                          M, top_k, latent_dim);
                 if (hipGetLastError() != hipSuccess) return false;
 
-                dim3 gu_grid((inter_dim + 63u) / 64u, L.max_m_tiles, 1u);
+                dim3 gu_grid((inter_dim + 127u) / 128u, L.max_m_tiles, 1u);
                 k_int4_moe_grouped_gate_up_swiglu_wmma<<<gu_grid, 256u, 0u, s>>>(
                     L.sorted_inter_bf16, L.sorted_in_bf16, gate_up_packed, gate_up_scale_bf16,
                     L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles,
                     latent_dim, inter_dim, swiglu_limit);
                 if (hipGetLastError() != hipSuccess) return false;
 
-                dim3 dn_grid((latent_dim + 63u) / 64u, L.max_m_tiles, 1u);
+                dim3 dn_grid((latent_dim + 127u) / 128u, L.max_m_tiles, 1u);
                 k_int4_moe_grouped_down_wmma<<<dn_grid, 256u, 0u, s>>>(
                     L.sorted_out_f32, L.sorted_inter_bf16, down_packed, down_scale_bf16,
                     L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles,
