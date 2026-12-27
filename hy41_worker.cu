@@ -27,8 +27,6 @@
 namespace {
 
 constexpr uint32_t kDefaultMaxContext    = 32768u;
-constexpr uint32_t kDefaultChunkSize     = 512u;
-constexpr uint32_t kMaxChunkSize         = 1024u;
 constexpr uint32_t kMaxKvSlots           = 8u;
 constexpr uint32_t kEngramIoMaxSlots     = 512u;
 constexpr size_t   kEngramIoSlotBytes    = 8192u; /* 2 x 4096 B handles any page-straddling row */
@@ -225,6 +223,7 @@ struct hy41_kv_slot_state {
     int32_t  *dfly_target_topk;                          /* [5, 2048] int32 */
 
     uint32_t  seq_pos;
+    uint32_t  high_water_pos; /* highest logical pos ever written to dsa_tk_ring/swa_kv_cache since reset */
     int32_t   mrope_delta;
     int32_t   mrope_ring[16][3];
     uint32_t  engram_prev[2];
@@ -962,6 +961,7 @@ static void reset_slot_state(hy41_worker *w, uint32_t sl)
 {
     hy41_kv_slot_state &ks = w->slots[sl];
     ks.seq_pos            = 0u;
+    ks.high_water_pos     = 0u;
     ks.mrope_delta        = 0;
     memset(ks.mrope_ring, 0, sizeof ks.mrope_ring);
     ks.engram_prev[0]     = w->engram_meta.pad_id;
@@ -1356,6 +1356,7 @@ static bool forward_chunk(hy41_worker    *w,
     }
 
     ks.seq_pos += T;
+    if (ks.seq_pos > ks.high_water_pos) ks.high_water_pos = ks.seq_pos;
     return true;
 }
 
@@ -1521,7 +1522,7 @@ void hy41_worker_config_init(hy41_worker_config *cfg)
     if (!cfg) return;
     memset(cfg, 0, sizeof *cfg);
     cfg->max_context      = kDefaultMaxContext;
-    cfg->chunk_size       = kDefaultChunkSize;
+    cfg->chunk_size       = HY41_DEFAULT_PREFILL_CHUNK;
     cfg->kv_slots         = 1u;
     cfg->engram_direct_io = true;
 }
@@ -1550,7 +1551,7 @@ bool hy41_worker_create(hy41_worker             **out,
     if (!w) return set_err(error, error_size, "OOM allocating hy41_worker");
     w->vocab_size       = HY41_VOCAB_SIZE;
     w->max_context      = (cfg->max_context > 0u && cfg->max_context <= HY41_MAX_CONTEXT) ? cfg->max_context : kDefaultMaxContext;
-    w->chunk_size       = (cfg->chunk_size > 0u && cfg->chunk_size <= kMaxChunkSize) ? cfg->chunk_size : kDefaultChunkSize;
+    w->chunk_size       = hy41_normalize_prefill_chunk(cfg->chunk_size);
     w->kv_slots         = (cfg->kv_slots > 0u && cfg->kv_slots <= kMaxKvSlots) ? cfg->kv_slots : 1u;
     w->active_slot      = 0u;
     w->engram_kq_eps    = cfg->engram_bf16_eps ? HY41_ENGRAM_BF16_EPS : HY41_ENGRAM_EPS;
@@ -1814,7 +1815,7 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     w->engram_kq_eps    = HY41_ENGRAM_EPS;
     w->vocab_size       = kSyntheticVocab;
     w->max_context      = max_context ? max_context : 2048u;
-    w->chunk_size       = (chunk_size > 0u && chunk_size <= kMaxChunkSize) ? chunk_size : 32u;
+    w->chunk_size       = (chunk_size > 0u) ? hy41_normalize_prefill_chunk(chunk_size) : 32u;
     w->kv_slots         = 2u; /* exercises multi-slot isolation too */
     w->active_slot      = 0u;
     if (hipStreamCreate(&w->stream) != hipSuccess) { free(w); return set_err(error, error_size, "hipStreamCreate failed"); }
@@ -2133,6 +2134,56 @@ void hy41_worker_reset(hy41_worker *w)
     reset_slot_state(w, w->active_slot);
 }
 
+bool hy41_worker_rewind(hy41_worker    *w,
+                        uint32_t        new_seq_pos,
+                        const uint32_t  prev_engram_tokens_opt[2],
+                        char           *error,
+                        size_t          error_size)
+{
+    if (!w) return set_err(error, error_size, "invalid worker for rewind");
+    hy41_kv_slot_state &ks = w->slots[w->active_slot];
+    if (new_seq_pos == ks.seq_pos) return true;
+    if (new_seq_pos > ks.seq_pos) {
+        return set_err(error, error_size, "cannot rewind forward (%u > %u)", new_seq_pos, ks.seq_pos);
+    }
+    if (new_seq_pos == 0u) {
+        reset_slot_state(w, w->active_slot);
+        return true;
+    }
+    if (ks.mrope_delta != 0) {
+        return set_err(error, error_size, "cannot rewind multimodal MRoPE slot");
+    }
+    if (w->engram_enabled && !prev_engram_tokens_opt) {
+        return set_err(error, error_size, "rewind requires prev_engram_tokens when Engram is enabled");
+    }
+    /* Verify 16-entry DSA token-key ring still holds all rows needed to restore IndexPool carry. */
+    const uint32_t carry_base = new_seq_pos & ~3u;
+    if ((new_seq_pos & 3u) != 0u && ks.high_water_pos > carry_base + 16u) {
+        return set_err(error, error_size, "cannot rewind to %u: DSA token-key ring overwritten (high_water=%u)",
+                       new_seq_pos, ks.high_water_pos);
+    }
+    /* Verify SWA ring still holds all [swa_min .. new_seq_pos-1] rows needed for next token. */
+    const uint32_t swa_min = (new_seq_pos >= HY41_SWA_WINDOW - 1u) ? (new_seq_pos - (HY41_SWA_WINDOW - 1u)) : 0u;
+    if (ks.high_water_pos > swa_min + w->swa_ring_cap) {
+        return set_err(error, error_size, "cannot rewind to %u: SWA ring overwritten (high_water=%u, cap=%u)",
+                       new_seq_pos, ks.high_water_pos, w->swa_ring_cap);
+    }
+
+    for (uint32_t ds = 0u; ds < HY41_DSA_LAYER_COUNT; ++ds) {
+        if (!hy41_rocm_indexpool_restore_carry_f32(ks.dsa_indexpool_carry[ds], ks.dsa_tk_ring[ds], new_seq_pos, w->stream)) {
+            return set_err(error, error_size, "indexpool carry restore failed during rewind at dsa slot %u", ds);
+        }
+    }
+    ks.seq_pos = new_seq_pos;
+    if (prev_engram_tokens_opt) {
+        ks.engram_prev[0] = (new_seq_pos >= 2u) ? prev_engram_tokens_opt[0] : w->engram_meta.pad_id;
+        ks.engram_prev[1] = prev_engram_tokens_opt[1];
+    }
+    ks.dfly_state_valid   = false;
+    ks.dfly_state_seq_pos = 0u;
+    return true;
+}
+
 void hy41_worker_get_info(const hy41_worker *w, hy41_worker_info *info)
 {
     if (!w || !info) return;
@@ -2269,9 +2320,9 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
     hy41_kv_slot_state &ks = w->slots[w->active_slot];
     const uint32_t anchor  = ks.seq_pos;
 
-    /* Fallback to plain 1-token forward when DFly is unavailable, unseeded, or near max_context. */
+    /* Fallback to plain 1-token forward when DFly is unavailable, unseeded, chunk=1, or near max_context. */
     if (!w->dfly_enabled || !ks.dfly_state_valid || ks.dfly_state_seq_pos != anchor ||
-        anchor == 0u || anchor + 2u > w->max_context) {
+        anchor == 0u || anchor + 2u > w->max_context || w->chunk_size <= 1u) {
         uint32_t next_id = 0u;
         hy41_forward_stats st;
         memset(&st, 0, sizeof st);
@@ -2305,7 +2356,8 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
     }
 
     uint32_t W = (dp.max_draft > 0u) ? dp.max_draft : kDefaultDflyMaxDraft;
-    if (W > HY41_DFLY_LC_NUM_SLOTS) W = HY41_DFLY_LC_NUM_SLOTS;
+    if (W > HY41_DFLY_LC_NUM_SLOTS)       W = HY41_DFLY_LC_NUM_SLOTS;
+    if (W > w->chunk_size - 1u)           W = w->chunk_size - 1u;
     if (anchor + 1u + W > w->max_context) W = w->max_context - anchor - 1u;
 
     /* 1. Propose W draft tokens with DFly2.1! */

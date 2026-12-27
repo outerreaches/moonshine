@@ -213,6 +213,15 @@ static int test_memory_budgets(void)
     const uint64_t gib = UINT64_C(1024) * 1024u * 1024u;
     hy41_memory_budget b;
 
+    /* Shared prefill chunk normalization must agree across worker and budget estimator. */
+    CHECK(hy41_normalize_prefill_chunk(0u)    == 512u,  "chunk=0 normalizes to 512");
+    CHECK(hy41_normalize_prefill_chunk(1u)    == 1u,    "chunk=1 preserved");
+    CHECK(hy41_normalize_prefill_chunk(7u)    == 7u,    "chunk=7 preserved");
+    CHECK(hy41_normalize_prefill_chunk(512u)  == 512u,  "chunk=512 preserved");
+    CHECK(hy41_normalize_prefill_chunk(1024u) == 1024u, "chunk=1024 preserved");
+    CHECK(hy41_normalize_prefill_chunk(1025u) == 512u,  "chunk>1024 normalizes to 512");
+    CHECK(hy41_normalize_prefill_chunk(2048u) == 512u,  "chunk=2048 normalizes to 512");
+
     /* SWA ring capacity must prevent overwrite across simultaneous chunk writes. */
     CHECK(hy41_swa_ring_capacity(0u)    == 1023u, "default chunk=512 -> 1023 SWA rows");
     CHECK(hy41_swa_ring_capacity(1u)    == 528u,  "chunk=1 keeps 528 SWA rows");
@@ -221,6 +230,8 @@ static int test_memory_budgets(void)
     CHECK(hy41_swa_ring_capacity(18u)   == 529u,  "chunk=18 needs 529 SWA rows");
     CHECK(hy41_swa_ring_capacity(512u)  == 1023u, "chunk=512 needs 1023 SWA rows");
     CHECK(hy41_swa_ring_capacity(1024u) == 1535u, "chunk=1024 needs 1535 SWA rows");
+    CHECK(hy41_swa_ring_capacity(1025u) == 1023u, "chunk>1024 uses normalized 512 -> 1023 SWA rows");
+    CHECK(hy41_swa_ring_capacity(2048u) == 1023u, "chunk=2048 matches worker normalized 1023 SWA rows");
 
     /* Hy4.1-flash-INT4 + DFly2.1 + 1M context on 128 GiB Strix Halo must fit! */
     CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, false, 1048576u, 1u, 0u,
@@ -231,16 +242,22 @@ static int test_memory_budgets(void)
           "default SWA cache bytes must match 1023 rows");
     CHECK(b.fits_target_ram, "INT4 + DFly + 1M KV must fit 128 GiB");
 
-    /* Chunk-size scaling in SWA cache estimate. */
-    hy41_memory_budget b_c16, b_c1024;
+    /* Chunk-size scaling & >1024 normalization in SWA cache estimate. */
+    hy41_memory_budget b_c16, b_c512, b_c1024, b_c2048;
     CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, false, 131072u, 4u, 16u,
                                       true, false, 192u * gib, &b_c16), "budget chunk=16");
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, false, 131072u, 4u, 512u,
+                                      true, false, 192u * gib, &b_c512), "budget chunk=512");
     CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, false, 131072u, 4u, 1024u,
                                       true, false, 192u * gib, &b_c1024), "budget chunk=1024");
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, false, 131072u, 4u, 2048u,
+                                      true, false, 192u * gib, &b_c2048), "budget chunk=2048");
     CHECK(b_c16.swa_cache_bytes   == UINT64_C(4) * 528u  * HY41_SWA_LAYER_COUNT * HY41_KV_CACHE_DIM * 2u,
           "chunk=16 SWA bytes");
     CHECK(b_c1024.swa_cache_bytes == UINT64_C(4) * 1535u * HY41_SWA_LAYER_COUNT * HY41_KV_CACHE_DIM * 2u,
           "chunk=1024 SWA bytes");
+    CHECK(b_c2048.swa_cache_bytes == b_c512.swa_cache_bytes,
+          "chunk=2048 must match worker fallback chunk=512 SWA bytes");
 
     /* Hy4.1-flash-INT4 + DFly2.1 + 4x 1M slots on 192 GiB Gorgon must fit! */
     CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT4_NATIVE, true, 1048576u, 4u, 512u,

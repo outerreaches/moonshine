@@ -1,5 +1,51 @@
+#include "ergo_openai.h"
+#include "nc5f_spec_sample.h"
+
+#include <stdio.h>
+
+/* Test-only fault injection hooks for sampling & SSE serialization error-path verification. */
+static int g_dist_call_count = 0;
+static int g_fail_dist_on    = 0; /* 1-based call index to fail, 0 = disabled */
+static int g_sse_call_count  = 0;
+static int g_fail_sse_on     = 0; /* 1-based call index to fail, 0 = disabled */
+
+static bool test_sparse_dist_from_dense(const float *logits, uint32_t vocab,
+                                        float temperature, uint32_t top_k, float top_p,
+                                        nc5f_sparse_dist *out)
+{
+    ++g_dist_call_count;
+    if (g_fail_dist_on > 0 && g_dist_call_count == g_fail_dist_on) return false;
+    return nc5f_sparse_dist_from_dense(logits, vocab, temperature, top_k, top_p, out);
+}
+
+static bool test_build_sse_chunk(const char *completion_id, time_t created, const char *model,
+                                 const char *system_fingerprint, bool include_role,
+                                 const char *reasoning_delta, size_t reasoning_delta_len,
+                                 const char *content_delta, size_t content_delta_len,
+                                 const char *finish_reason, bool include_usage,
+                                 uint32_t prompt_tokens, uint32_t cached_tokens,
+                                 uint32_t completion_tokens, char **out_frame, size_t *out_len,
+                                 char *error, size_t error_size)
+{
+    ++g_sse_call_count;
+    if (g_fail_sse_on > 0 && g_sse_call_count == g_fail_sse_on) {
+        if (error && error_size) snprintf(error, error_size, "injected SSE frame build failure #%d", g_sse_call_count);
+        return false;
+    }
+    return ergo_openai_build_sse_chunk(completion_id, created, model, system_fingerprint, include_role,
+                                       reasoning_delta, reasoning_delta_len, content_delta, content_delta_len,
+                                       finish_reason, include_usage, prompt_tokens, cached_tokens,
+                                       completion_tokens, out_frame, out_len, error, error_size);
+}
+
+#define nc5f_sparse_dist_from_dense test_sparse_dist_from_dense
+#define ergo_openai_build_sse_chunk test_build_sse_chunk
+
 #define HY41_SERVER_TESTING 1
 #include "tools/hy41_server.cu"
+
+#undef nc5f_sparse_dist_from_dense
+#undef ergo_openai_build_sse_chunk
 
 #include <atomic>
 #include <stdio.h>
@@ -29,9 +75,11 @@ struct hy41_worker {
     size_t                reply_cursor = 0u;
     bool                  fail_base_decode = false;
     bool                  fail_dfly_decode = false;
+    bool                  fail_rewind      = false;
     bool                  return_zero_emitted = false;
-    uint32_t              reset_calls = 0u;
-    uint32_t              spec_calls  = 0u;
+    uint32_t              reset_calls  = 0u;
+    uint32_t              rewind_calls = 0u;
+    uint32_t              spec_calls   = 0u;
     std::vector<uint32_t> seen_max_drafts;
     uint32_t              last_prefill_new_tokens = 0u;
 };
@@ -62,6 +110,23 @@ void hy41_worker_reset(hy41_worker *w)
     if (!w) return;
     w->slot_pos[w->active_slot] = 0u;
     w->reset_calls++;
+}
+
+bool hy41_worker_rewind(hy41_worker    *w,
+                        uint32_t        new_seq_pos,
+                        const uint32_t  prev_engram_tokens_opt[2],
+                        char           *error,
+                        size_t          error_size)
+{
+    (void)prev_engram_tokens_opt;
+    if (!w) return false;
+    w->rewind_calls++;
+    if (w->fail_rewind || new_seq_pos > w->slot_pos[w->active_slot]) {
+        if (error && error_size) snprintf(error, error_size, "mock rewind refused");
+        return false;
+    }
+    w->slot_pos[w->active_slot] = new_seq_pos;
+    return true;
 }
 
 void hy41_worker_get_info(const hy41_worker *w, hy41_worker_info *info)
@@ -244,6 +309,10 @@ static bool extract_json_body(const std::string &http_resp, std::string &out_bod
 
 static void reset_server(server_state &st, hy41_worker &w, bool dfly)
 {
+    g_dist_call_count = 0;
+    g_fail_dist_on    = 0;
+    g_sse_call_count  = 0;
+    g_fail_sse_on     = 0;
     w = hy41_worker{};
     w.dfly_enabled = dfly;
     st.dfly_active = dfly;
@@ -465,6 +534,191 @@ static int test_eot_stop_and_prefix_reuse(hy41_tokenizer *tok, uint32_t tok_a, u
     return 0;
 }
 
+static int test_sampling_and_sse_faults(hy41_tokenizer *tok, uint32_t tok_a, uint32_t tok_b, uint32_t tok_c)
+{
+    hy41_worker w;
+    server_state st;
+    st.worker             = &w;
+    st.vision             = nullptr;
+    st.tok                = tok;
+    st.model_id           = "hy4.1-flash-int4";
+    st.fingerprint        = "hy41-test";
+    st.max_context        = w.max_context;
+    st.default_max_tokens = 64u;
+    st.logits_buf.resize(HY41_VOCAB_SIZE);
+
+    const std::string req_samp_json =
+        "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":8,\"temperature\":0.7,\"seed\":1,"
+        "\"reasoning_effort\":\"no_think\",\"stream\":false,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
+    const std::string req_samp_sse =
+        "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":8,\"temperature\":0.7,\"seed\":1,"
+        "\"reasoning_effort\":\"no_think\",\"stream\":true,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
+    const std::string req_greedy_sse =
+        "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":8,\"temperature\":0,"
+        "\"reasoning_effort\":\"no_think\",\"stream\":true,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}";
+
+    /* 1. Initial sampling distribution failure (before SSE headers!) in base & DFly, JSON & SSE. */
+    for (int eng = 0; eng < 2; ++eng) {
+        const bool dfly = (eng == 1);
+        for (int sm = 0; sm < 2; ++sm) {
+            reset_server(st, w, dfly);
+            w.reply_tokens = { tok_a, tok_b, tok_c, HY41_TOKEN_END };
+            g_fail_dist_on = 1;
+            const std::string r = post_chat(st, sm ? req_samp_sse : req_samp_json);
+            CHECK(r.find("HTTP/1.1 500 Internal Server Error") == 0u,
+                  "initial sampling failure must return HTTP 500 before headers");
+            CHECK(r.find("\"sample_failed\"") != std::string::npos, "must report sample_failed");
+            CHECK(st.slots[0].tokens.empty() && w.reset_calls > 0u, "must reset worker & clear slot");
+        }
+    }
+
+    /* 2. Second sampling distribution failure in base decode (JSON & SSE). */
+    for (int sm = 0; sm < 2; ++sm) {
+        reset_server(st, w, false);
+        w.reply_tokens = { tok_a, tok_b, tok_c, HY41_TOKEN_END };
+        g_fail_dist_on = 2;
+        const std::string r = post_chat(st, sm ? req_samp_sse : req_samp_json);
+        if (!sm) {
+            CHECK(r.find("HTTP/1.1 500 Internal Server Error") == 0u, "2nd sample fail JSON must return HTTP 500");
+            CHECK(r.find("\"sample_failed\"") != std::string::npos, "2nd sample fail JSON must report sample_failed");
+        } else {
+            CHECK(r.find("data: {\"error\":") != std::string::npos, "2nd sample fail SSE must emit error");
+            CHECK(r.find("\"sample_failed\"") != std::string::npos, "2nd sample fail SSE must report sample_failed");
+            CHECK(r.find("data: [DONE]") != std::string::npos, "2nd sample fail SSE must end with [DONE]");
+            CHECK(r.find("\"finish_reason\":\"stop\"") == std::string::npos, "2nd sample fail SSE must suppress normal stop");
+        }
+        CHECK(st.slots[0].tokens.empty() && w.reset_calls > 0u, "2nd sample fail must clear slot & reset");
+    }
+
+    /* 3. SSE frame build failures: call #1 = role, call #3 = token B, call #5 = final finish frame. */
+    const int sse_fail_points[3] = { 1, 3, 5 };
+    for (int eng = 0; eng < 2; ++eng) {
+        const bool dfly = (eng == 1);
+        for (int fp : sse_fail_points) {
+            reset_server(st, w, dfly);
+            w.reply_tokens = { tok_a, tok_b, tok_c, HY41_TOKEN_END };
+            g_fail_sse_on = fp;
+            const std::string r = post_chat(st, req_greedy_sse);
+            CHECK(r.find("data: {\"error\":") != std::string::npos, "SSE serialize fail must emit error event");
+            CHECK(r.find("\"serialize_failed\"") != std::string::npos, "SSE serialize fail must report serialize_failed");
+            CHECK(r.find("data: [DONE]") != std::string::npos, "SSE serialize fail must end with [DONE]");
+            CHECK(r.find("\"finish_reason\":\"stop\"") == std::string::npos, "SSE serialize fail must suppress normal finish");
+            CHECK(st.slots[0].tokens.empty() && w.reset_calls > 0u, "SSE serialize fail must clear slot & reset");
+        }
+    }
+    return 0;
+}
+
+static int test_custom_stop_rewind(hy41_tokenizer *tok)
+{
+    hy41_worker w;
+    server_state st;
+    st.worker             = &w;
+    st.vision             = nullptr;
+    st.tok                = tok;
+    st.model_id           = "hy4.1-flash-int4";
+    st.fingerprint        = "hy41-test";
+    st.max_context        = w.max_context;
+    st.default_max_tokens = 64u;
+    st.logits_buf.resize(HY41_VOCAB_SIZE);
+
+    /* Encode "1,2,3,4," into individual byte tokens with the synthetic test tokenizer. */
+    ergo_token_buffer seq_tb = { nullptr, 0u, 0u };
+    char err[256];
+    const char *raw = "1,2,3,4,";
+    CHECK(hy41_tokenizer_encode(tok, raw, strlen(raw), &seq_tb, err, sizeof err), err);
+    CHECK(seq_tb.count == 8u, "expected 8 byte tokens for '1,2,3,4,'");
+    std::vector<uint32_t> seq(seq_tb.ids, seq_tb.ids + seq_tb.count);
+    ergo_token_buffer_free(&seq_tb);
+
+    struct stop_case {
+        bool        dfly;
+        const char *stop_json;
+        const char *want_visible;
+        uint32_t    want_reply_toks;
+    };
+    const stop_case cases[4] = {
+        { true,  "[\"3\"]",   "1,2,", 4u },
+        { false, "[\"3\"]",   "1,2,", 4u },
+        { true,  "[\",3,\"]", "1,2",  3u },
+        { false, "[\",3,\"]", "1,2",  3u },
+    };
+
+    for (const auto &tc : cases) {
+        reset_server(st, w, tc.dfly);
+        w.reply_tokens = seq;
+        char req1[512];
+        snprintf(req1, sizeof req1,
+                 "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":16,\"temperature\":0,"
+                 "\"reasoning_effort\":\"no_think\",\"stop\":%s,\"stream\":false,"
+                 "\"messages\":[{\"role\":\"user\",\"content\":\"nums\"}]}",
+                 tc.stop_json);
+        const std::string r1 = post_chat(st, req1);
+        CHECK(r1.find("HTTP/1.1 200 OK") == 0u, "stop turn 1 must return 200 OK");
+        CHECK(r1.find("\"finish_reason\":\"stop\"") != std::string::npos, "stop turn 1 must finish with stop");
+
+        const uint32_t p1 = w.last_prefill_new_tokens;
+        const uint32_t want_pos = p1 + tc.want_reply_toks;
+        CHECK(st.slots[0].tokens.size() == want_pos, "slot.tokens must rewind to exact pre-stop boundary");
+        CHECK(w.slot_pos[0] == want_pos, "worker seq_pos must match rewound slot.tokens");
+
+        w.reply_cursor = 0u;
+        w.reply_tokens = { seq[0], HY41_TOKEN_END };
+        char req2[512];
+        snprintf(req2, sizeof req2,
+                 "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":8,\"temperature\":0,"
+                 "\"reasoning_effort\":\"no_think\",\"stream\":false,"
+                 "\"messages\":[{\"role\":\"user\",\"content\":\"nums\"},"
+                 "{\"role\":\"assistant\",\"content\":\"%s\"},"
+                 "{\"role\":\"user\",\"content\":\"first?\"}]}",
+                 tc.want_visible);
+        const std::string r2 = post_chat(st, req2);
+        CHECK(r2.find("HTTP/1.1 200 OK") == 0u, "stop turn 2 must return 200 OK");
+        char want_cached[64];
+        snprintf(want_cached, sizeof want_cached, "\"cached_tokens\":%u", want_pos);
+        CHECK(r2.find(want_cached) != std::string::npos, "stop turn 2 must reuse full pre-stop prefix");
+    }
+
+    /* Partial-token stop ("the" merged into token 301, stop=["he"]) must NOT rewind past split token. */
+    {
+        ergo_token_buffer the_tb = { nullptr, 0u, 0u };
+        CHECK(hy41_tokenizer_encode(tok, "the", 3u, &the_tb, err, sizeof err), err);
+        CHECK(the_tb.count == 1u && the_tb.ids[0] == 301u, "expected merged 'the' -> 301");
+        const uint32_t tok_the = the_tb.ids[0];
+        ergo_token_buffer_free(&the_tb);
+
+        reset_server(st, w, true);
+        w.reply_tokens = { seq[0], tok_the, seq[1], seq[2], HY41_TOKEN_END };
+        const std::string req1 =
+            "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":16,\"temperature\":0,"
+            "\"reasoning_effort\":\"no_think\",\"stop\":[\"he\"],\"stream\":false,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"split\"}]}";
+        const std::string r1 = post_chat(st, req1);
+        CHECK(r1.find("HTTP/1.1 200 OK") == 0u, "split-token stop must succeed");
+        CHECK(w.rewind_calls == 0u, "split-token stop must keep replay fallback and skip rewind");
+        CHECK(st.slots[0].tokens.size() == w.slot_pos[0], "slot.tokens must stay synced with live worker pos");
+    }
+
+    /* Fail-closed rewind refusal must leave slot.tokens synced with live worker pos. */
+    {
+        reset_server(st, w, true);
+        w.fail_rewind = true;
+        w.reply_tokens = seq;
+        const std::string req1 =
+            "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":16,\"temperature\":0,"
+            "\"reasoning_effort\":\"no_think\",\"stop\":[\"3\"],\"stream\":false,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"refuse\"}]}";
+        const std::string r1 = post_chat(st, req1);
+        CHECK(r1.find("HTTP/1.1 200 OK") == 0u, "refused rewind must still return 200 OK");
+        CHECK(w.rewind_calls == 1u, "rewind should be attempted");
+        CHECK(st.slots[0].tokens.size() == w.slot_pos[0], "refused rewind must preserve slot.tokens == seq_pos");
+    }
+    return 0;
+}
+
 int main(void)
 {
     char err[256];
@@ -482,6 +736,8 @@ int main(void)
     if (test_decode_failure_paths(tok, tok_seq[0]) != 0) { hy41_tokenizer_destroy(tok); return 1; }
     if (test_dfly_budget_and_prefix_reuse(tok, tok_seq) != 0) { hy41_tokenizer_destroy(tok); return 1; }
     if (test_eot_stop_and_prefix_reuse(tok, tok_seq[0], tok_seq[1]) != 0) { hy41_tokenizer_destroy(tok); return 1; }
+    if (test_sampling_and_sse_faults(tok, tok_seq[0], tok_seq[1], tok_seq[2]) != 0) { hy41_tokenizer_destroy(tok); return 1; }
+    if (test_custom_stop_rewind(tok) != 0) { hy41_tokenizer_destroy(tok); return 1; }
 
     hy41_tokenizer_destroy(tok);
     printf("test_hy41_server: OK\n");

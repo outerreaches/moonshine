@@ -802,9 +802,15 @@ bool hy41_pack_validate_vision(const hy41_pack_file *pack,
     return true;
 }
 
+uint32_t hy41_normalize_prefill_chunk(uint32_t max_chunk_tokens)
+{
+    return (max_chunk_tokens > 0u && max_chunk_tokens <= HY41_MAX_PREFILL_CHUNK)
+               ? max_chunk_tokens : HY41_DEFAULT_PREFILL_CHUNK;
+}
+
 uint32_t hy41_swa_ring_capacity(uint32_t max_chunk_tokens)
 {
-    const uint32_t chunk     = (max_chunk_tokens > 0u) ? max_chunk_tokens : HY41_DEFAULT_PREFILL_CHUNK;
+    const uint32_t chunk     = hy41_normalize_prefill_chunk(max_chunk_tokens);
     const uint32_t max_write = (chunk > HY41_DFLY_BLOCK_SIZE) ? chunk : HY41_DFLY_BLOCK_SIZE;
     const uint32_t need      = (HY41_SWA_WINDOW - 1u) + max_write;
     const uint32_t min_cap   = HY41_SWA_WINDOW + HY41_SWA_RING_MIN_MARGIN;

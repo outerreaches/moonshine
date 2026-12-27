@@ -131,6 +131,7 @@ struct http_request {
     std::vector<char> body;
 };
 
+#ifndef HY41_SERVER_TESTING
 static bool read_http_request(int fd, http_request &out, size_t max_body_bytes)
 {
     std::vector<char> raw;
@@ -202,6 +203,7 @@ static bool read_http_request(int fd, http_request &out, size_t max_body_bytes)
     out.body.push_back('\0');
     return true;
 }
+#endif
 
 /* ---------------- Base64 + Fail-Closed Multimodal Extractor ---------------- */
 
@@ -429,19 +431,23 @@ struct server_state {
     std::vector<float>         logits_buf;
 };
 
-static uint32_t sample_next_token(const std::vector<float> &logits,
-                                  uint32_t                  vocab,
-                                  const ergo_openai_request &req,
-                                  uint64_t                 *rng_state)
+static bool sample_next_token(const std::vector<float>  &logits,
+                              uint32_t                   vocab,
+                              const ergo_openai_request &req,
+                              uint64_t                  *rng_state,
+                              uint32_t                  *out_tok,
+                              char                      *error,
+                              size_t                     error_size)
 {
     nc5f_sparse_dist dist;
     memset(&dist, 0, sizeof dist);
-    uint32_t tok_id = 0u;
-    if (nc5f_sparse_dist_from_dense(logits.data(), vocab, req.temperature, req.top_k, req.top_p, &dist)) {
-        tok_id = nc5f_sparse_dist_sample(&dist, rng_state, nullptr);
-        nc5f_sparse_dist_free(&dist);
+    if (!nc5f_sparse_dist_from_dense(logits.data(), vocab, req.temperature, req.top_k, req.top_p, &dist)) {
+        if (error && error_size) snprintf(error, error_size, "sampling distribution construction failed");
+        return false;
     }
-    return tok_id;
+    *out_tok = nc5f_sparse_dist_sample(&dist, rng_state, nullptr);
+    nc5f_sparse_dist_free(&dist);
+    return true;
 }
 
 static uint32_t select_kv_slot(server_state                &st,
@@ -648,18 +654,33 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
         slot.has_images = false;
         return;
     }
-    if (!greedy) next_id = sample_next_token(st.logits_buf, HY41_VOCAB_SIZE, req, &rng_state);
+    if (!greedy && !sample_next_token(st.logits_buf, HY41_VOCAB_SIZE, req, &rng_state, &next_id, err, sizeof err)) {
+        hy41_worker_reset(st.worker);
+        slot.tokens.clear();
+        slot.has_images = false;
+        send_http_error(cfd, 500, "Internal Server Error", "server_error", "sample_failed", err);
+        hy41_stream_parser_free(&sp);
+        ergo_token_buffer_free(&prompt_tb);
+        ergo_openai_request_free(&req);
+        return;
+    }
     slot.tokens.assign(prompt_tb.ids, prompt_tb.ids + prompt_tb.count);
     const double t_pf_end = now_sec();
 
     bool client_ok = true;
+    bool decode_failed = false;
+    const char *fail_code = "decode_failed";
+
     if (req.stream) {
         client_ok = send_sse_headers(cfd);
         if (client_ok) {
             char *frame = nullptr; size_t fsz = 0u;
-            if (ergo_openai_build_sse_chunk(comp_id, created, model_name, st.fingerprint,
-                                            true, nullptr, 0u, nullptr, 0u, nullptr,
-                                            false, 0u, 0u, 0u, &frame, &fsz, err, sizeof err)) {
+            if (!ergo_openai_build_sse_chunk(comp_id, created, model_name, st.fingerprint,
+                                             true, nullptr, 0u, nullptr, 0u, nullptr,
+                                             false, 0u, 0u, 0u, &frame, &fsz, err, sizeof err)) {
+                decode_failed = true;
+                fail_code = "serialize_failed";
+            } else {
                 client_ok = send_all(cfd, frame, fsz);
                 free(frame);
             }
@@ -667,25 +688,31 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
     }
 
     auto emit_sse_delta = [&](const hy41_stream_delta &d) {
-        if (!req.stream || !client_ok) return;
+        if (!req.stream || !client_ok || decode_failed) return;
         if (d.reasoning_delta_len > 0u || d.content_delta_len > 0u) {
             char *frame = nullptr; size_t fsz = 0u;
-            if (ergo_openai_build_sse_chunk(comp_id, created, model_name, st.fingerprint,
-                                            false, d.reasoning_delta, d.reasoning_delta_len,
-                                            d.content_delta, d.content_delta_len, nullptr,
-                                            false, 0u, 0u, 0u, &frame, &fsz, err, sizeof err)) {
-                client_ok = send_all(cfd, frame, fsz);
-                free(frame);
+            if (!ergo_openai_build_sse_chunk(comp_id, created, model_name, st.fingerprint,
+                                             false, d.reasoning_delta, d.reasoning_delta_len,
+                                             d.content_delta, d.content_delta_len, nullptr,
+                                             false, 0u, 0u, 0u, &frame, &fsz, err, sizeof err)) {
+                decode_failed = true;
+                fail_code = "serialize_failed";
+                return;
             }
+            client_ok = send_all(cfd, frame, fsz);
+            free(frame);
         }
-        for (size_t ti = 0u; ti < d.tool_calls_delta_count && client_ok; ++ti) {
+        for (size_t ti = 0u; ti < d.tool_calls_delta_count && client_ok && !decode_failed; ++ti) {
             const size_t idx = sp.tool_call_count - d.tool_calls_delta_count + ti;
             char *frame = nullptr; size_t fsz = 0u;
-            if (ergo_openai_build_sse_tool_call_chunk(comp_id, created, model_name, st.fingerprint,
-                                                      idx, d.tool_calls_delta[ti], &frame, &fsz, err, sizeof err)) {
-                client_ok = send_all(cfd, frame, fsz);
-                free(frame);
+            if (!ergo_openai_build_sse_tool_call_chunk(comp_id, created, model_name, st.fingerprint,
+                                                       idx, d.tool_calls_delta[ti], &frame, &fsz, err, sizeof err)) {
+                decode_failed = true;
+                fail_code = "serialize_failed";
+                return;
             }
+            client_ok = send_all(cfd, frame, fsz);
+            free(frame);
         }
     };
 
@@ -694,8 +721,6 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
     double dec_io_ms = 0.0;
     uint32_t dfly_steps = 0u;
     uint32_t dfly_emitted_tot = 0u;
-    bool decode_failed = false;
-    const char *fail_code = "decode_failed";
 
     auto push_emitted = [&](uint32_t tok_id) -> bool {
         gen_tokens++;
@@ -706,10 +731,10 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
             return false;
         }
         emit_sse_delta(d);
-        return (!sp.stopped && gen_tokens < max_gen && client_ok && !g_stop);
+        return (!decode_failed && !sp.stopped && gen_tokens < max_gen && client_ok && !g_stop);
     };
 
-    bool keep_going = push_emitted(next_id);
+    bool keep_going = (!decode_failed && client_ok) ? push_emitted(next_id) : false;
     if (st.dfly_active) {
         hy41_spec_params dp;
         hy41_spec_params_init(&dp);
@@ -768,7 +793,14 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
             }
             slot.tokens.push_back(fed_id);
             dec_io_ms += dst.engram_io_ms;
-            if (!greedy) next_id = sample_next_token(st.logits_buf, HY41_VOCAB_SIZE, req, &rng_state);
+            if (!greedy && !sample_next_token(st.logits_buf, HY41_VOCAB_SIZE, req, &rng_state, &next_id, err, sizeof err)) {
+                hy41_worker_reset(st.worker);
+                slot.tokens.clear();
+                slot.has_images = false;
+                decode_failed = true;
+                fail_code = "sample_failed";
+                break;
+            }
             keep_going = push_emitted(next_id);
         }
     }
@@ -788,8 +820,59 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
         }
     }
 
+    /* If a custom stop string truncated output on a verified token boundary, rewind worker KV
+     * and slot.tokens together so the next chat turn reuses the entire pre-stop prefix!
+     * Falls back cleanly to current state if the match split a token or exceeded ring safety. */
+    if (!decode_failed && sp.stopped_on_stop_seq && !has_images && !thinking_open &&
+        sp.tool_call_count == 0u && slot.tokens.size() > prompt_tb.count) {
+        const char  *visible = sp.content ? sp.content : "";
+        const size_t vis_len = sp.content_size;
+        size_t matched_bytes = 0u;
+        size_t target_pos    = prompt_tb.count;
+        bool   exact_bound   = (vis_len == 0u);
+        if (vis_len > 0u) {
+            for (size_t k = prompt_tb.count; k < slot.tokens.size(); ++k) {
+                const uint32_t tid = slot.tokens[k];
+                if (hy41_token_is_stop(tid) || tid == HY41_TOKEN_TOOLCALLS_BEGIN ||
+                    tid == HY41_TOKEN_THINK_BEGIN || tid == HY41_TOKEN_THINK_END) {
+                    break;
+                }
+                const uint8_t *piece = nullptr;
+                size_t plen = 0u;
+                bool is_added = false;
+                if (!hy41_tokenizer_piece(st.tok, tid, &piece, &plen, &is_added) || plen == 0u) {
+                    break;
+                }
+                if (matched_bytes + plen <= vis_len &&
+                    memcmp(visible + matched_bytes, piece, plen) == 0) {
+                    matched_bytes += plen;
+                    target_pos = k + 1u;
+                    if (matched_bytes == vis_len) {
+                        exact_bound = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if (exact_bound && target_pos < slot.tokens.size()) {
+            uint32_t prev2[2] = { HY41_ENGRAM_PAD_ID, HY41_ENGRAM_PAD_ID };
+            if (target_pos >= 2u) {
+                prev2[0] = slot.tokens[target_pos - 2u];
+                prev2[1] = slot.tokens[target_pos - 1u];
+            } else if (target_pos == 1u) {
+                prev2[1] = slot.tokens[0u];
+            }
+            char rw_err[128] = "";
+            if (hy41_worker_rewind(st.worker, static_cast<uint32_t>(target_pos), prev2, rw_err, sizeof rw_err)) {
+                slot.tokens.resize(target_pos);
+            }
+        }
+    }
+
     if (decode_failed) {
-        if (strcmp(fail_code, "decode_failed") != 0) {
+        if (strcmp(fail_code, "decode_failed") != 0 && strcmp(fail_code, "sample_failed") != 0) {
             hy41_worker_reset(st.worker);
             slot.tokens.clear();
             slot.has_images = false;
@@ -820,15 +903,37 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
 
     if (req.stream && client_ok) {
         char *frame = nullptr; size_t fsz = 0u;
-        if (ergo_openai_build_sse_chunk(comp_id, created, model_name, st.fingerprint,
-                                        false, nullptr, 0u, nullptr, 0u, sp.finish_reason,
-                                        true, static_cast<uint32_t>(prompt_tb.count), cached_prefix, gen_tokens,
-                                        &frame, &fsz, err, sizeof err)) {
+        if (!ergo_openai_build_sse_chunk(comp_id, created, model_name, st.fingerprint,
+                                         false, nullptr, 0u, nullptr, 0u, sp.finish_reason,
+                                         true, static_cast<uint32_t>(prompt_tb.count), cached_prefix, gen_tokens,
+                                         &frame, &fsz, err, sizeof err)) {
+            hy41_worker_reset(st.worker);
+            slot.tokens.clear();
+            slot.has_images = false;
+            const char *emsg = err[0] ? err : "failed to build final SSE chunk";
+            send_sse_error_and_done(cfd, "server_error", "serialize_failed", emsg);
+            const double t_end = now_sec();
+            const double pf_s  = t_pf_end - t_pf0;
+            const double dec_s = t_end - t_pf_end;
+            (void)t0;
+            fprintf(stderr,
+                    "[REQ %s] slot=%u stream=1 temp=%.2f effort=%s imgs=%zu(%.0fms) prompt=%zu(cached=%u,new=%u %.2fs %.1f t/s) "
+                    "gen=%u (%.2fs) ERROR=serialize_failed: %s\n",
+                    comp_id, slot_idx, req.temperature, effort,
+                    raw_images.size(), vis_ms,
+                    prompt_tb.count, cached_prefix, new_prompt, pf_s,
+                    pf_s > 1e-6 ? static_cast<double>(new_prompt) / pf_s : 0.0,
+                    gen_tokens, dec_s, emsg);
+            hy41_stream_parser_free(&sp);
+            ergo_token_buffer_free(&prompt_tb);
+            ergo_openai_request_free(&req);
+            return;
+        } else {
             (void)send_all(cfd, frame, fsz);
             free(frame);
+            const char *done_ev = "data: [DONE]\n\n";
+            (void)send_all(cfd, done_ev, strlen(done_ev));
         }
-        const char *done_ev = "data: [DONE]\n\n";
-        (void)send_all(cfd, done_ev, strlen(done_ev));
     } else if (!req.stream) {
         ergo_openai_completion comp;
         memset(&comp, 0, sizeof comp);

@@ -96,6 +96,18 @@ bool hy41_worker_select_slot(hy41_worker *w, uint32_t slot);
 /* Reset active slot's sequence position, KV/IndexPool carry, MRoPE delta, Engram & DFly state. */
 void hy41_worker_reset(hy41_worker *w);
 
+/* Safely rewind the active text-only slot from its current seq_pos back to `new_seq_pos`.
+ * Fails closed (returning false without mutating worker state) if `new_seq_pos > seq_pos`, if
+ * the slot holds multimodal MRoPE state, or if any ring entry needed for DSA IndexPool carry or
+ * SWA attention at `new_seq_pos` has been overwritten past the slot's high-water mark.
+ * `prev_engram_tokens_opt` provides `[tok[new_seq_pos-2], tok[new_seq_pos-1]]` (with `[0]`
+ * ignored when `new_seq_pos == 1`, and pointer optional when `new_seq_pos == 0`). */
+bool hy41_worker_rewind(hy41_worker    *w,
+                        uint32_t        new_seq_pos,
+                        const uint32_t  prev_engram_tokens_opt[2],
+                        char           *error,
+                        size_t          error_size);
+
 void hy41_worker_get_info(const hy41_worker *w, hy41_worker_info *info);
 
 /* Run forward pass over `token_count` contiguous text tokens starting at active slot's `seq_pos`. */
