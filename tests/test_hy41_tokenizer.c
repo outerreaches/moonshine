@@ -280,6 +280,120 @@ static int test_stream_and_batch_parser(const hy41_tokenizer *tok)
     CHECK(strcmp(resp.content, "hello world") == 0, resp.content);
     ergo_parsed_response_free(&resp);
     ergo_token_buffer_free(&s2);
+
+    /* Length-cutoff trailing incomplete UTF-8 drop (streaming + non-streaming + stop-prefix + reasoning). */
+    {
+        /* Build byte-split tokens for "A" + "\xE2" + "\x98" + "\x81" ("A☁"), guaranteed 1 byte/token. */
+        const char raw_bytes[4] = { 'A', (char)0xE2, (char)0x98, (char)0x81 };
+        ergo_token_buffer utf_seq = { NULL, 0u, 0u };
+        for (size_t i = 0u; i < 4u; ++i) {
+            CHECK(hy41_tokenizer_encode(tok, &raw_bytes[i], 1u, &utf_seq, err, sizeof err), err);
+        }
+        CHECK(utf_seq.count == 4u, "expected 4 byte tokens for A+cloud");
+
+        /* Truncated at 2 tokens ("A" + 0xE2) and 3 tokens ("A" + 0xE2 0x98): unfinished tail dropped. */
+        for (size_t n = 2u; n <= 3u; ++n) {
+            hy41_stream_parser spu;
+            CHECK(hy41_stream_parser_init(&spu, tok, false, false, NULL, 0u, NULL, 0u, err, sizeof err), err);
+            char streamed[64] = "";
+            for (size_t i = 0u; i < n; ++i) {
+                hy41_stream_delta d;
+                CHECK(hy41_stream_parser_push(&spu, utf_seq.ids[i], &d, err, sizeof err), err);
+                if (d.content_delta_len) strncat(streamed, d.content_delta, d.content_delta_len);
+            }
+            CHECK(spu.pending_answer_len == n - 1u, "expected incomplete UTF-8 held before finish");
+            hy41_stream_delta dfin;
+            CHECK(hy41_stream_parser_finish(&spu, &dfin, err, sizeof err), err);
+            CHECK(dfin.content_delta_len == 0u, "unfinished trailing UTF-8 must not flush on length cutoff");
+            CHECK(strcmp(spu.finish_reason, "length") == 0, spu.finish_reason);
+            CHECK(strcmp(spu.content, "A") == 0 && strcmp(streamed, "A") == 0, spu.content);
+            CHECK(spu.pending_answer_len == 0u, "pending buffer must be cleared after finish");
+            hy41_stream_parser_free(&spu);
+
+            ergo_parsed_response r_trunc;
+            CHECK(hy41_response_parse_filtered(tok, utf_seq.ids, n, false, false, NULL, 0u, NULL, 0u, &r_trunc, err, sizeof err), err);
+            CHECK(strcmp(r_trunc.content, "A") == 0, r_trunc.content);
+            ergo_parsed_response_free(&r_trunc);
+        }
+
+        /* Complete 4 tokens ("A☁") on length cutoff: full UTF-8 code point preserved intact. */
+        {
+            hy41_stream_parser spu;
+            CHECK(hy41_stream_parser_init(&spu, tok, false, false, NULL, 0u, NULL, 0u, err, sizeof err), err);
+            char streamed[64] = "";
+            for (size_t i = 0u; i < 4u; ++i) {
+                hy41_stream_delta d;
+                CHECK(hy41_stream_parser_push(&spu, utf_seq.ids[i], &d, err, sizeof err), err);
+                if (d.content_delta_len) strncat(streamed, d.content_delta, d.content_delta_len);
+            }
+            hy41_stream_delta dfin;
+            CHECK(hy41_stream_parser_finish(&spu, &dfin, err, sizeof err), err);
+            if (dfin.content_delta_len) strncat(streamed, dfin.content_delta, dfin.content_delta_len);
+            CHECK(strcmp(spu.finish_reason, "length") == 0, spu.finish_reason);
+            CHECK(strcmp(spu.content, "A\xE2\x98\x81") == 0 && strcmp(streamed, "A\xE2\x98\x81") == 0, spu.content);
+            hy41_stream_parser_free(&spu);
+
+            ergo_parsed_response r_full;
+            CHECK(hy41_response_parse_filtered(tok, utf_seq.ids, 4u, false, false, NULL, 0u, NULL, 0u, &r_full, err, sizeof err), err);
+            CHECK(strcmp(r_full.content, "A\xE2\x98\x81") == 0, r_full.content);
+            ergo_parsed_response_free(&r_full);
+        }
+
+        /* Held stop-sequence prefix + unfinished UTF-8 tail ("AST" + 0xE2 0x98, stop="STOP"):
+         * length cutoff must emit "AST" while dropping only the trailing incomplete UTF-8 bytes. */
+        {
+            const char *st[1] = { "STOP" };
+            ergo_token_buffer seq_st = { NULL, 0u, 0u };
+            CHECK(hy41_tokenizer_encode(tok, "AST", 3u, &seq_st, err, sizeof err), err);
+            CHECK(ergo_token_buffer_push(&seq_st, utf_seq.ids[1]), "push E2");
+            CHECK(ergo_token_buffer_push(&seq_st, utf_seq.ids[2]), "push 98");
+
+            hy41_stream_parser spu;
+            CHECK(hy41_stream_parser_init(&spu, tok, false, false, NULL, 0u, st, 1u, err, sizeof err), err);
+            char streamed[64] = "";
+            for (size_t i = 0u; i < seq_st.count; ++i) {
+                hy41_stream_delta d;
+                CHECK(hy41_stream_parser_push(&spu, seq_st.ids[i], &d, err, sizeof err), err);
+                if (d.content_delta_len) strncat(streamed, d.content_delta, d.content_delta_len);
+            }
+            hy41_stream_delta dfin;
+            CHECK(hy41_stream_parser_finish(&spu, &dfin, err, sizeof err), err);
+            if (dfin.content_delta_len) strncat(streamed, dfin.content_delta, dfin.content_delta_len);
+            CHECK(strcmp(spu.finish_reason, "length") == 0, spu.finish_reason);
+            CHECK(strcmp(spu.content, "AST") == 0 && strcmp(streamed, "AST") == 0, spu.content);
+            hy41_stream_parser_free(&spu);
+
+            ergo_parsed_response r_st;
+            CHECK(hy41_response_parse_filtered(tok, seq_st.ids, seq_st.count, false, false, NULL, 0u, st, 1u, &r_st, err, sizeof err), err);
+            CHECK(strcmp(r_st.content, "AST") == 0, r_st.content);
+            ergo_parsed_response_free(&r_st);
+            ergo_token_buffer_free(&seq_st);
+        }
+
+        /* Reasoning channel length-cutoff drops unfinished trailing UTF-8 too. */
+        {
+            ergo_parsed_response r_think;
+            CHECK(hy41_response_parse_filtered(tok, utf_seq.ids, 3u, true, false, NULL, 0u, NULL, 0u, &r_think, err, sizeof err), err);
+            CHECK(r_think.reasoning && strcmp(r_think.reasoning, "A") == 0, r_think.reasoning ? r_think.reasoning : "(null)");
+            CHECK(strcmp(r_think.content, "") == 0, r_think.content);
+            ergo_parsed_response_free(&r_think);
+        }
+
+        /* Explicit EOS does NOT drop trailing bytes (only length termination drops). */
+        {
+            hy41_stream_parser spe;
+            CHECK(hy41_stream_parser_init(&spe, tok, false, false, NULL, 0u, NULL, 0u, err, sizeof err), err);
+            hy41_stream_delta d;
+            CHECK(hy41_stream_parser_push(&spe, utf_seq.ids[0], &d, err, sizeof err), err);
+            CHECK(hy41_stream_parser_push(&spe, utf_seq.ids[1], &d, err, sizeof err), err);
+            CHECK(hy41_stream_parser_push(&spe, HY41_TOKEN_END, &d, err, sizeof err), err);
+            CHECK(spe.stopped_on_eos && strcmp(spe.finish_reason, "stop") == 0, spe.finish_reason);
+            CHECK(spe.content_size == 2u && (unsigned char)spe.content[1] == 0xE2u, "EOS should preserve raw bytes");
+            hy41_stream_parser_free(&spe);
+        }
+
+        ergo_token_buffer_free(&utf_seq);
+    }
     return 0;
 }
 

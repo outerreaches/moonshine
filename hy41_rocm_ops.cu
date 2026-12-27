@@ -5146,7 +5146,14 @@ bool hy41_rocm_int4_latent_moe_ex_f32(float          *out_latent_Tx1536,
             }
             if (T >= 9u && hy41_device_has_gfx11_wmma()) {
                 const uint32_t M = T * top_k;
-                if (T >= 64u) {
+                /* The standard Hy4.1 expert shape also benefits from the 64-row tile on short
+                 * prefill batches (T=9..63: +2.5%..+7.6%, bit-identical to 32-row WMMA). Keep
+                 * the T >= 64 cutoff for non-model shapes and unit parity tests. */
+                const bool model_shape = (n_experts == HY41_ROUTED_EXPERTS) &&
+                                         (top_k == HY41_EXPERTS_PER_TOK) &&
+                                         (latent_dim == HY41_ROUTED_LATENT_SIZE) &&
+                                         (inter_dim == HY41_MOE_INTERMEDIATE_SIZE);
+                if (T >= 64u || model_shape) {
                     const uint32_t max_wide = (M < (512u + (M + 63u) / 64u)) ? M : (512u + (M + 63u) / 64u);
                     k_moe_bucket_sort<64u><<<1u, 512u, 0u, s>>>(topk_ids_TxK, M, n_experts,
                                                                 L.sorted_pair_idx, L.inv_pair_pos,

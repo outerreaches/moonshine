@@ -90,6 +90,14 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
                                   char         *error,
                                   size_t        error_size);
 
+/* Create a synthetic worker with explicit prefill attention mode (fast FP16-WMMA vs exact F32). */
+bool hy41_worker_create_synthetic_ex(hy41_worker **out,
+                                     uint32_t      max_context,
+                                     uint32_t      chunk_size,
+                                     bool          fast_prefill_attn,
+                                     char         *error,
+                                     size_t        error_size);
+
 void hy41_worker_destroy(hy41_worker *w);
 
 /* Switch active GPU KV slot (0 .. kv_slots-1) in O(1) with zero data copy. */

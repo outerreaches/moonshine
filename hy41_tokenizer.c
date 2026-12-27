@@ -1586,6 +1586,7 @@ static bool flush_pending_channel(char            **pending,
                                   size_t            stop_count,
                                   size_t            max_stop_len,
                                   bool              final_flush,
+                                  bool              drop_incomplete_utf8,
                                   bool             *out_hit_stop)
 {
     *out_hit_stop = false;
@@ -1615,17 +1616,24 @@ static bool flush_pending_channel(char            **pending,
         }
     }
 
+    if (final_flush) {
+        const size_t drop = drop_incomplete_utf8 ? incomplete_utf8_tail(*pending, *pending_len) : 0u;
+        const size_t emit_len = *pending_len - drop;
+        if (emit_len > 0u && !append_raw_str(accum, accum_len, accum_cap, *pending, emit_len)) return false;
+        *pending_len = 0u;
+        (*pending)[0] = '\0';
+        return true;
+    }
+
     size_t hold = 0u;
-    if (!final_flush) {
-        if (max_stop_len > 1u) {
-            hold = max_stop_len - 1u;
-            if (hold > *pending_len) hold = *pending_len;
-        }
-        const size_t emit_cand = *pending_len - hold;
-        const size_t utf_hold = incomplete_utf8_tail(*pending, emit_cand);
-        hold += utf_hold;
+    if (max_stop_len > 1u) {
+        hold = max_stop_len - 1u;
         if (hold > *pending_len) hold = *pending_len;
     }
+    const size_t emit_cand = *pending_len - hold;
+    const size_t utf_hold = incomplete_utf8_tail(*pending, emit_cand);
+    hold += utf_hold;
+    if (hold > *pending_len) hold = *pending_len;
 
     const size_t emit_len = *pending_len - hold;
     if (emit_len > 0u) {
@@ -1900,7 +1908,7 @@ bool hy41_stream_parser_push(hy41_stream_parser *p,
             bool hit_stop = false;
             if (!flush_pending_channel(&p->pending_reason, &p->pending_reason_len,
                                        &p->reasoning, &p->reasoning_size, &p->reasoning_cap,
-                                       p->stop_seqs, p->stop_count, p->max_stop_len, true, &hit_stop)) {
+                                       p->stop_seqs, p->stop_count, p->max_stop_len, true, false, &hit_stop)) {
                 return fail(error, error_size, "OOM flushing reasoning");
             }
             if (hit_stop) {
@@ -1929,7 +1937,7 @@ bool hy41_stream_parser_push(hy41_stream_parser *p,
             bool hit_stop = false;
             if (!flush_pending_channel(&p->pending_reason, &p->pending_reason_len,
                                        &p->reasoning, &p->reasoning_size, &p->reasoning_cap,
-                                       p->stop_seqs, p->stop_count, p->max_stop_len, false, &hit_stop)) {
+                                       p->stop_seqs, p->stop_count, p->max_stop_len, false, false, &hit_stop)) {
                 return fail(error, error_size, "OOM flushing reasoning");
             }
             if (hit_stop) {
@@ -1948,7 +1956,7 @@ bool hy41_stream_parser_push(hy41_stream_parser *p,
             bool hit_stop = false;
             if (!flush_pending_channel(&p->pending_answer, &p->pending_answer_len,
                                        &p->content, &p->content_size, &p->content_cap,
-                                       p->stop_seqs, p->stop_count, p->max_stop_len, true, &hit_stop)) {
+                                       p->stop_seqs, p->stop_count, p->max_stop_len, true, false, &hit_stop)) {
                 return fail(error, error_size, "OOM flushing answer");
             }
             p->state = hit_stop ? HY41_PARSE_DONE : HY41_PARSE_THINK;
@@ -1964,7 +1972,7 @@ bool hy41_stream_parser_push(hy41_stream_parser *p,
             bool hit_stop = false;
             if (!flush_pending_channel(&p->pending_answer, &p->pending_answer_len,
                                        &p->content, &p->content_size, &p->content_cap,
-                                       p->stop_seqs, p->stop_count, p->max_stop_len, true, &hit_stop)) {
+                                       p->stop_seqs, p->stop_count, p->max_stop_len, true, false, &hit_stop)) {
                 return fail(error, error_size, "OOM flushing answer before tools");
             }
             if (hit_stop) {
@@ -1993,7 +2001,7 @@ bool hy41_stream_parser_push(hy41_stream_parser *p,
             bool hit_stop = false;
             if (!flush_pending_channel(&p->pending_answer, &p->pending_answer_len,
                                        &p->content, &p->content_size, &p->content_cap,
-                                       p->stop_seqs, p->stop_count, p->max_stop_len, false, &hit_stop)) {
+                                       p->stop_seqs, p->stop_count, p->max_stop_len, false, false, &hit_stop)) {
                 return fail(error, error_size, "OOM flushing answer");
             }
             if (hit_stop) {
@@ -2040,18 +2048,22 @@ bool hy41_stream_parser_finish(hy41_stream_parser *p,
     p->finalized = true;
 
     bool hit_stop = false;
+    /* On length termination (neither EOS/stop-seq nor tool_calls), drop any unfinished
+     * trailing UTF-8 code point so truncated replies never emit trailing U+FFFD bytes. */
     if (p->pending_reason_len > 0u) {
+        const bool drop_utf8 = (!p->stopped_on_eos && !p->stopped_on_stop_seq && p->tool_call_count == 0u);
         if (!flush_pending_channel(&p->pending_reason, &p->pending_reason_len,
                                    &p->reasoning, &p->reasoning_size, &p->reasoning_cap,
-                                   p->stop_seqs, p->stop_count, p->max_stop_len, true, &hit_stop)) {
+                                   p->stop_seqs, p->stop_count, p->max_stop_len, true, drop_utf8, &hit_stop)) {
             return fail(error, error_size, "OOM finalizing reasoning");
         }
         if (hit_stop) p->stopped_on_stop_seq = true;
     }
     if (p->pending_answer_len > 0u) {
+        const bool drop_utf8 = (!p->stopped_on_eos && !p->stopped_on_stop_seq && p->tool_call_count == 0u);
         if (!flush_pending_channel(&p->pending_answer, &p->pending_answer_len,
                                    &p->content, &p->content_size, &p->content_cap,
-                                   p->stop_seqs, p->stop_count, p->max_stop_len, true, &hit_stop)) {
+                                   p->stop_seqs, p->stop_count, p->max_stop_len, true, drop_utf8, &hit_stop)) {
             return fail(error, error_size, "OOM finalizing answer");
         }
         if (hit_stop) p->stopped_on_stop_seq = true;

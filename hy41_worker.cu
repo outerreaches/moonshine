@@ -1870,6 +1870,16 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
                                   char         *error,
                                   size_t        error_size)
 {
+    return hy41_worker_create_synthetic_ex(out, max_context, chunk_size, true, error, error_size);
+}
+
+bool hy41_worker_create_synthetic_ex(hy41_worker **out,
+                                     uint32_t      max_context,
+                                     uint32_t      chunk_size,
+                                     bool          fast_prefill_attn,
+                                     char         *error,
+                                     size_t        error_size)
+{
     if (!out) return set_err(error, error_size, "invalid synthetic args");
     *out = nullptr;
 
@@ -1878,7 +1888,7 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     w->synthetic        = true;
     w->variant          = HY41_VARIANT_INT4_NATIVE;
     w->fp8_attn         = true;
-    w->fast_prefill_attn = true;
+    w->fast_prefill_attn = fast_prefill_attn;
     w->engram_enabled   = true;
     w->engram_q8_0      = false;
     w->engram_row_bytes = HY41_ENGRAM_BF16_ROW_BYTES;

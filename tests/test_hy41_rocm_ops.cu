@@ -1812,10 +1812,10 @@ static int test_prefill_wmma_flash_mla_and_fused_gate(void)
     return 0;
 }
 
-/* ---------------- Test 12: Exact-F32 LDS MT8 Router, Full-N MLA WMMA, MoE 64x128 Wide, Dense IndexPool ---------------- */
+/* ---------------- Test 12: Exact-F32 MT16 Router, Full-N MLA WMMA, MoE 64x128 Wide, Dense IndexPool ---------------- */
 static int test_prefill_wide_wmma_and_exact_mt16(void)
 {
-    /* 12a. Exact-F32 4-row x 8-token LDS BF16 GEMM (T=36/37, rows=273 & 16, cols=200 & 256, bias/nobias)
+    /* 12a. Exact-F32 2-row x 16-token register-tiled BF16 GEMM (T=36/37, rows=273 & 16, cols=200 & 256, bias/nobias)
      *      must match T=1 GEMV BIT-FOR-BIT (0.0f max diff)! */
     const uint32_t t_cases[2]   = { 36u, 37u };
     const uint32_t row_cases[2] = { 273u, 16u };
@@ -1841,7 +1841,7 @@ static int test_prefill_wide_wmma_and_exact_mt16(void)
 
         for (uint32_t use_bias = 0u; use_bias < 2u; ++use_bias) {
             const uint16_t *bptr = use_bias ? db : nullptr;
-            CHECK(hy41_rocm_bf16_matmul_f32(do_mt, dw, bptr, dx, T, R, C, true, nullptr), "exact lds mt8 bf16");
+            CHECK(hy41_rocm_bf16_matmul_f32(do_mt, dw, bptr, dx, T, R, C, true, nullptr), "exact mt16 bf16");
             for (uint32_t t = 0u; t < T; ++t) {
                 CHECK(hy41_rocm_bf16_matmul_f32(do_1 + static_cast<size_t>(t) * R, dw, bptr,
                                                 dx + static_cast<size_t>(t) * C, 1u, R, C, true, nullptr), "exact t1 bf16");
@@ -1851,7 +1851,7 @@ static int test_prefill_wide_wmma_and_exact_mt16(void)
             HIP_CHECK(hipMemcpy(g_mt.data(), do_mt, g_mt.size() * 4u, hipMemcpyDeviceToHost));
             HIP_CHECK(hipMemcpy(g_1.data(),  do_1,  g_1.size()  * 4u, hipMemcpyDeviceToHost));
             std::vector<double> g_1d(g_1.begin(), g_1.end());
-            CHECK(max_abs_diff(g_mt, g_1d) == 0.0, "exact-F32 LDS MT8 must be bit-identical (0.0) to T=1");
+            CHECK(max_abs_diff(g_mt, g_1d) == 0.0, "exact-F32 MT16 must be bit-identical (0.0) to T=1");
         }
         HIP_FREE(dw); HIP_FREE(db); HIP_FREE(dx); HIP_FREE(do_mt); HIP_FREE(do_1);
     }
@@ -1979,6 +1979,20 @@ static int test_prefill_wide_wmma_and_exact_mt16(void)
         HIP_CHECK(hipMemcpy(ow.data(), do_w, ow.size() * 4u, hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(o1.data(), do_1, o1.size() * 4u, hipMemcpyDeviceToHost));
         std::vector<double> o1d(o1.begin(), o1.end());
+        /* Split the same inputs/routes into two T=36 calls on this non-model shape to force the
+         * 32-row WMMA kernels, and assert strict byte-for-byte parity (including expert 0's 2nd tile). */
+        for (uint32_t offset = 0u; offset < T; offset += T / 2u) {
+            CHECK(hy41_rocm_int4_latent_moe_ex_f32(do_1 + static_cast<size_t>(offset) * D,
+                                                   dscr, dgrp, grp_sz, dgup, dgus, ddnp, ddns,
+                                                   din + static_cast<size_t>(offset) * D,
+                                                   dids + static_cast<size_t>(offset) * K,
+                                                   dwt + static_cast<size_t>(offset) * K,
+                                                   T / 2u, E, K, D, I, 10.0f, nullptr), "moe wmma32 ref");
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        HIP_CHECK(hipMemcpy(o1.data(), do_1, o1.size() * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK(memcmp(ow.data(), o1.data(), ow.size() * sizeof(float)) == 0,
+              "64x128 wide MoE must match 32x128 WMMA byte for byte");
         HIP_FREE(dgup); HIP_FREE(dgus); HIP_FREE(ddnp); HIP_FREE(ddns);
         HIP_FREE(din); HIP_FREE(dids); HIP_FREE(dwt); HIP_FREE(dscr); HIP_FREE(dgrp); HIP_FREE(do_w); HIP_FREE(do_1);
         CHECK(max_abs_diff(ow, o1d) < 0.05, "64x128 wide MoE WMMA != T=1");

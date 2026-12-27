@@ -55,19 +55,26 @@ static bool parse_csv_tokens(const char *csv, std::vector<uint32_t> &out)
     return !out.empty();
 }
 
-static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_t n_gen)
+static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_t n_gen, bool fast_prefill_attn)
 {
     char err[256];
     hy41_worker *w = nullptr;
-    if (!hy41_worker_create_synthetic(&w, max_ctx, chunk_size, err, sizeof err)) {
-        fprintf(stderr, "hy41_worker_create_synthetic failed: %s\n", err);
+    if (!hy41_worker_create_synthetic_ex(&w, max_ctx, chunk_size, fast_prefill_attn, err, sizeof err)) {
+        fprintf(stderr, "hy41_worker_create_synthetic_ex failed: %s\n", err);
         return 1;
     }
     hy41_worker_info info;
     hy41_worker_get_info(w, &info);
-    printf("hy41_bench [synthetic]: 42 layers (12 DSA / 30 SWA / 4 Engram / L0 dense / 41 INT4 LatentMoE, %u KV slots)\n"
+    if (info.fast_prefill_attn != fast_prefill_attn) {
+        fprintf(stderr, "FAIL: synthetic worker fast_prefill_attn=%d != requested %d\n",
+                (int)info.fast_prefill_attn, (int)fast_prefill_attn);
+        hy41_worker_destroy(w);
+        return 1;
+    }
+    printf("hy41_bench [synthetic]: 42 layers (12 DSA / 30 SWA / 4 Engram / L0 dense / 41 INT4 LatentMoE, %u KV slots, attn=%s)\n"
            "  GPU static=%.2f MiB experts=%.2f MiB kv=%.2f MiB scratch=%.2f MiB\n",
            info.kv_slots,
+           info.fast_prefill_attn ? "fp16-wmma" : "f32",
            static_cast<double>(info.static_gpu_bytes) / (1024.0 * 1024.0),
            static_cast<double>(info.experts_gpu_bytes) / (1024.0 * 1024.0),
            static_cast<double>(info.kv_gpu_bytes) / (1024.0 * 1024.0),
@@ -366,7 +373,8 @@ int main(int argc, char **argv)
     if (synthetic) {
         return run_synthetic_selftest(cfg.max_context > 4096u ? 2048u : cfg.max_context,
                                       cfg.chunk_size > 32u ? 32u : cfg.chunk_size,
-                                      n_gen > 10u ? 10u : n_gen);
+                                      n_gen > 10u ? 10u : n_gen,
+                                      cfg.fast_prefill_attn);
     }
     if (!cfg.bundle_dir) {
         print_usage(argv[0]);
