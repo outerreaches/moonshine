@@ -1915,6 +1915,19 @@ static int test_prefill_wide_wmma_and_exact_mt16(void)
         CHECK(max_abs_diff(v_wp,  v_sd)  == 0.0, "mla_unabsorb_v full-N must be bit-identical to 32x64");
     }
 
+    /* Pin the wide-tile MoE dispatch predicate directly (both tiles produce identical bytes). */
+    CHECK(!hy41_rocm_moe_use_wide_tile(8u, 512u, 16u, 1536u, 1536u), "verify must stay on GEMV");
+    for (uint32_t rows = 9u; rows < 64u; ++rows) {
+        CHECK(hy41_rocm_moe_use_wide_tile(rows, 512u, 16u, 1536u, 1536u), "short production tile");
+        CHECK(!hy41_rocm_moe_use_wide_tile(rows, 256u, 16u, 1536u, 1536u), "expert count");
+        CHECK(!hy41_rocm_moe_use_wide_tile(rows, 512u, 8u, 1536u, 1536u), "router width");
+        CHECK(!hy41_rocm_moe_use_wide_tile(rows, 512u, 16u, 768u, 1536u), "latent dimension");
+        CHECK(!hy41_rocm_moe_use_wide_tile(rows, 512u, 16u, 1536u, 768u), "intermediate dimension");
+    }
+    CHECK(!hy41_rocm_moe_use_wide_tile(36u, 8u, 4u, 256u, 256u), "parity reference must use 32 rows");
+    CHECK(hy41_rocm_moe_use_wide_tile(64u, 8u, 4u, 256u, 256u), "generic wide boundary");
+    CHECK(hy41_rocm_moe_use_wide_tile(72u, 8u, 4u, 256u, 256u), "parity target must use 64 rows");
+
     /* 12c. Wide 64x128 Grouped INT4 MoE WMMA (T=72, exercises hot experts > 64 rows & cold < 16 rows) vs T=1! */
     {
         const uint32_t T = 72u, E = 8u, K = 4u, D = 256u, I = 256u;

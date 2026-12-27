@@ -407,6 +407,20 @@ bool hy41_rocm_moe_topk_router_f32(int32_t     *out_ids_TxK,
                                    float        routed_scaling_factor,
                                    void        *stream);
 
+/* Tile selection for grouped INT4 WMMA. The caller checks hardware and scratch. */
+static inline bool hy41_rocm_moe_use_wide_tile(uint32_t T,
+                                               uint32_t n_experts,
+                                               uint32_t top_k,
+                                               uint32_t latent_dim,
+                                               uint32_t inter_dim)
+{
+    const bool model_shape = (n_experts == HY41_ROUTED_EXPERTS) &&
+                             (top_k == HY41_EXPERTS_PER_TOK) &&
+                             (latent_dim == HY41_ROUTED_LATENT_SIZE) &&
+                             (inter_dim == HY41_MOE_INTERMEDIATE_SIZE);
+    return (T >= 64u) || (T >= 9u && model_shape);
+}
+
 /* Scratch bytes required by hy41_rocm_int4_latent_moe_grouped_f32 for up to max_T tokens. */
 size_t hy41_rocm_int4_moe_grouped_scratch_bytes(uint32_t max_T,
                                                 uint32_t top_k,

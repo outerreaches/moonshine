@@ -58,6 +58,10 @@ static bool parse_csv_tokens(const char *csv, std::vector<uint32_t> &out)
 static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_t n_gen, bool fast_prefill_attn)
 {
     char err[256];
+    if (max_ctx != 0u && max_ctx < 12u) {
+        fprintf(stderr, "synthetic self-test requires --max-ctx >= 12 for prompt and slot resume\n");
+        return 2;
+    }
     hy41_worker *w = nullptr;
     if (!hy41_worker_create_synthetic_ex(&w, max_ctx, chunk_size, fast_prefill_attn, err, sizeof err)) {
         fprintf(stderr, "hy41_worker_create_synthetic_ex failed: %s\n", err);
@@ -178,6 +182,12 @@ static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_
     }
 
     /* 2. Run greedy decode benchmark for n_gen tokens and check slot-0 resume parity on step 0. */
+    const uint32_t decode_room = info.max_context - static_cast<uint32_t>(sizeof(prompt) / sizeof(prompt[0]));
+    if (n_gen > decode_room) {
+        fprintf(stderr, "synthetic decode limited to %u of %u requested steps for context %u\n",
+                decode_room, n_gen, info.max_context);
+        n_gen = decode_room;
+    }
     uint32_t cur_tok = id_step;
     double dec_ms = 0.0;
     for (uint32_t g = 0u; g < n_gen; ++g) {
@@ -194,11 +204,17 @@ static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_
         }
         if (g >= 2u) dec_ms += st.total_ms;
     }
-    const uint32_t measured = (n_gen > 2u) ? (n_gen - 2u) : 1u;
-    const double tps = (dec_ms > 0.0) ? (1000.0 * static_cast<double>(measured) / dec_ms) : 0.0;
-    printf("  prefill: 11 tok in %.2f ms (%.2f tok/s) | decode(%u steady): %.2f ms/tok (%.2f tok/s) | multi-slot=OK\n",
-           st_pf.total_ms, 1000.0 * 11.0 / st_pf.total_ms,
-           measured, dec_ms / static_cast<double>(measured), tps);
+    printf("  prefill: 11 tok in %.2f ms (%.2f tok/s) | ",
+           st_pf.total_ms, 1000.0 * 11.0 / st_pf.total_ms);
+    if (n_gen > 2u) {
+        const uint32_t measured = n_gen - 2u;
+        const double tps = (dec_ms > 0.0) ? (1000.0 * static_cast<double>(measured) / dec_ms) : 0.0;
+        printf("decode(%u steady): %.2f ms/tok (%.2f tok/s)",
+               measured, dec_ms / static_cast<double>(measured), tps);
+    } else {
+        printf("decode(0 steady): n/a");
+    }
+    printf(" | multi-slot=OK\n");
     printf("hy41_bench [synthetic]: PASS\n");
     hy41_worker_destroy(w);
     return 0;
