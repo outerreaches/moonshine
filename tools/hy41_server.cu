@@ -1009,7 +1009,8 @@ static void print_usage(const char *prog)
             "  --max-ctx <N>        KV cache max context per slot (default 131072)\n"
             "  --kv-slots <1..8>    Multi-slot GPU KV cache slots (default 4)\n"
             "  --chunk <N>          Prefill chunk size (default 512)\n"
-            "  --fast-attn          Opt into FP16-WMMA FlashMLA prefill attention (default: exact F32)\n"
+            "  --exact-attn         Use exact F32 prefill attention instead of FP16-WMMA FlashMLA\n"
+            "  --fast-attn          Use FP16-WMMA FlashMLA prefill attention (default)\n"
             "  --max-tokens <N>     Default max_tokens (default 4096)\n"
             "  --no-engram          Disable SSD Engram\n"
             "  --engram-bf16-eps    Use bf16_eps for Engram Q/K RMSNorm\n"
@@ -1053,6 +1054,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc)     cfg.max_context = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc)    cfg.kv_slots = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc)       cfg.chunk_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--exact-attn") == 0)                  cfg.fast_prefill_attn = false;
         else if (strcmp(argv[i], "--fast-attn") == 0)                   cfg.fast_prefill_attn = true;
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc)  def_max = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--no-engram") == 0)                   cfg.disable_engram = true;

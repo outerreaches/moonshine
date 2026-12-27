@@ -25,7 +25,8 @@ static void print_usage(const char *prog)
             "  --tokens <csv>       Explicit comma-separated token IDs (e.g. 120000,42,99)\n"
             "  --max-ctx <N>        KV cache max context (default 32768)\n"
             "  --chunk <N>          Prefill chunk size (default 512)\n"
-            "  --fast-attn          Opt into FP16-WMMA FlashMLA prefill attention (default: exact F32)\n"
+            "  --exact-attn         Use exact F32 prefill attention instead of FP16-WMMA FlashMLA\n"
+            "  --fast-attn          Use FP16-WMMA FlashMLA prefill attention (default)\n"
             "  --gen <N>            Number of greedy decode tokens (default 32)\n"
             "  --no-think           Set reasoning_effort=no_think\n"
             "  --no-engram          Disable 4-layer SSD Engram (ablation / bring-up)\n"
@@ -347,6 +348,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc)      tokens_csv = argv[++i];
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc)     cfg.max_context = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc)       cfg.chunk_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--exact-attn") == 0)                  cfg.fast_prefill_attn = false;
         else if (strcmp(argv[i], "--fast-attn") == 0)                   cfg.fast_prefill_attn = true;
         else if (strcmp(argv[i], "--gen") == 0 && i + 1 < argc)         n_gen = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--no-think") == 0)                    no_think = true;

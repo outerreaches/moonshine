@@ -1581,7 +1581,7 @@ void hy41_worker_config_init(hy41_worker_config *cfg)
     cfg->chunk_size       = HY41_DEFAULT_PREFILL_CHUNK;
     cfg->kv_slots          = 1u;
     cfg->engram_direct_io  = true;
-    cfg->fast_prefill_attn = false;
+    cfg->fast_prefill_attn = true;
 }
 
 void hy41_spec_params_init(hy41_spec_params *p)
@@ -1868,6 +1868,7 @@ bool hy41_worker_create_synthetic(hy41_worker **out,
     w->synthetic        = true;
     w->variant          = HY41_VARIANT_INT4_NATIVE;
     w->fp8_attn         = true;
+    w->fast_prefill_attn = true;
     w->engram_enabled   = true;
     w->engram_q8_0      = false;
     w->engram_row_bytes = HY41_ENGRAM_BF16_ROW_BYTES;

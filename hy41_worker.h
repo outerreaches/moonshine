@@ -23,7 +23,7 @@ typedef struct {
     bool        disable_dfly;         /* Skip DFly2.1 speculative drafter (even if dfly.hy41 exists) */
     bool        engram_direct_io;     /* Prefer O_DIRECT + io_uring for SSD Engram (default true) */
     bool        engram_bf16_eps;      /* false = FLT_EPSILON (llama.cpp), true = bf16_eps (SGLang eager) */
-    bool        fast_prefill_attn;    /* false = exact F32 prefill attention (default), true = FP16-WMMA FlashMLA */
+    bool        fast_prefill_attn;    /* true = FP16-WMMA FlashMLA prefill attention (default), false = exact F32 */
     bool        verbose;              /* Print load/memory diagnostics to stderr */
 } hy41_worker_config;
 
