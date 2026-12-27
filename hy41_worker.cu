@@ -179,8 +179,10 @@ struct hy41_layer_weights {
     const uint16_t *moe_shared_down;
     const uint16_t *moe_combine_norm;
     const uint32_t *moe_exp_gate_up_packed;
+    const int8_t   *moe_exp_gate_up_i8;
     const uint16_t *moe_exp_gate_up_scale;
     const uint32_t *moe_exp_down_packed;
+    const int8_t   *moe_exp_down_i8;
     const uint16_t *moe_exp_down_scale;
 
     /* Engram spine (layers 1, 11, 21, 31) */
@@ -319,6 +321,9 @@ static bool load_manifest_json(const char       *manifest_path,
     } else if (var_tok >= 0 && k3_json_string_equal(&doc, var_tok, "hy41-flash-bf16")) {
         *out_variant = HY41_VARIANT_BF16_NATIVE;
         *out_fp8_attn = false;
+    } else if (var_tok >= 0 && k3_json_string_equal(&doc, var_tok, "hy41-flash-int8")) {
+        *out_variant = HY41_VARIANT_INT8_G128;
+        *out_fp8_attn = false;
     } else {
         k3_json_document_free(&doc); free(buf);
         return set_err(error, error_size, "unsupported variant in manifest.json");
@@ -392,6 +397,7 @@ struct hy41_worker {
     uint8_t           *static_arena;
     uint64_t           static_arena_bytes;
     uint8_t           *experts_arena;
+    uint8_t           *int8_expert_slab[HY41_MOE_LAYER_COUNT]; /* 41 x ~3.43 GiB per-layer slabs */
     uint64_t           experts_arena_bytes;
     uint8_t           *dfly_arena;
     uint64_t           dfly_arena_bytes;
@@ -1990,6 +1996,17 @@ static bool forward_chunk(hy41_worker    *w,
                 if (!bf16_moe_layer_forward(w, l, T, error, error_size)) {
                     return false;
                 }
+            } else if (w->variant == HY41_VARIANT_INT8_G128) {
+                if (!hy41_rocm_int8_g128_latent_moe_ex_f32(w->routed_lat, w->moe_inter,
+                                                           w->moe_grouped_scratch, w->moe_grouped_scratch_bytes,
+                                                           lw.moe_exp_gate_up_i8, lw.moe_exp_gate_up_scale,
+                                                           lw.moe_exp_down_i8, lw.moe_exp_down_scale,
+                                                           w->routed_in, w->topk_ids, w->topk_weights,
+                                                           T, HY41_ROUTED_EXPERTS, HY41_EXPERTS_PER_TOK,
+                                                           HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE,
+                                                           HY41_SWIGLU_LIMIT, s)) {
+                    return set_err(error, error_size, "LatentMoE int8 failed at layer %u", l);
+                }
             } else {
                 if (!hy41_rocm_int4_latent_moe_ex_f32(w->routed_lat, w->moe_inter,
                                                       w->moe_grouped_scratch, w->moe_grouped_scratch_bytes,
@@ -2298,9 +2315,11 @@ bool hy41_worker_create(hy41_worker             **out,
         hy41_worker_destroy(w);
         return false;
     }
-    if (w->variant != HY41_VARIANT_INT4_NATIVE && w->variant != HY41_VARIANT_BF16_NATIVE) {
+    if (w->variant != HY41_VARIANT_INT4_NATIVE &&
+        w->variant != HY41_VARIANT_BF16_NATIVE &&
+        w->variant != HY41_VARIANT_INT8_G128) {
         hy41_worker_destroy(w);
-        return set_err(error, error_size, "hy41_worker currently requires native INT4 or lossless BF16 bundle");
+        return set_err(error, error_size, "hy41_worker requires native INT4, symmetric INT8-g128, or lossless BF16 bundle");
     }
     w->engram_row_bytes = w->engram_q8_0 ? HY41_ENGRAM_Q8_0_ROW_BYTES : HY41_ENGRAM_BF16_ROW_BYTES;
 
@@ -2447,6 +2466,87 @@ bool hy41_worker_create(hy41_worker             **out,
         }
         hy41_pack_close(&exp_pack);
         w->bf16_slots_per_layer = HY41_ROUTED_EXPERTS;
+    } else if (w->variant == HY41_VARIANT_INT8_G128) {
+        /* Stream 140.54 GiB symmetric group-128 INT8 experts into 41 per-layer GPU slabs (~3.43 GiB each,
+         * avoiding any single >100 GiB KFD BO!). */
+        hy41_pack_file exp_pack;
+        snprintf(path, sizeof path, "%s/experts.hy41", cfg->bundle_dir);
+        if (!hy41_pack_open(&exp_pack, path, false, false, error, error_size) ||
+            !hy41_pack_validate_experts(&exp_pack, w->variant, error, error_size)) {
+            hy41_pack_close(&exp_pack);
+            hy41_worker_destroy(w);
+            return false;
+        }
+        constexpr size_t kBounce = 64u * 1024u * 1024u;
+        void *bounce = nullptr;
+        if (hipHostMalloc(&bounce, kBounce, hipHostMallocDefault) != hipSuccess) {
+            hy41_pack_close(&exp_pack);
+            hy41_worker_destroy(w);
+            return set_err(error, error_size, "hipHostMalloc INT8 expert bounce failed");
+        }
+        uint64_t total_slab_bytes = 0u;
+        bool ok = true;
+        for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT && ok; ++ml) {
+            const uint32_t l = HY41_DENSE_LAYER_COUNT + ml;
+            const char *fmts[4] = {
+                "model.layers.%u.mlp.experts.gate_up_proj",
+                "model.layers.%u.mlp.experts.gate_up_proj_scale",
+                "model.layers.%u.mlp.experts.down_proj",
+                "model.layers.%u.mlp.experts.down_proj_scale"
+            };
+            const hy41_pack_tensor *ts[4];
+            uint64_t loffs[4];
+            uint64_t cursor = 0u;
+            for (int k = 0; k < 4; ++k) {
+                char nm[HY41_PACK_NAME_MAX];
+                snprintf(nm, sizeof nm, fmts[k], l);
+                ts[k] = hy41_pack_find(&exp_pack, nm);
+                if (!ts[k]) {
+                    set_err(error, error_size, "INT8 experts.hy41 missing '%s'", nm);
+                    ok = false;
+                    break;
+                }
+                cursor = align_up_u64(cursor, 256u);
+                loffs[k] = cursor;
+                cursor += ts[k]->nbytes;
+            }
+            if (!ok) break;
+            hipError_t st = hipMalloc(reinterpret_cast<void **>(&w->int8_expert_slab[ml]), static_cast<size_t>(cursor));
+            if (st != hipSuccess) {
+                set_err(error, error_size, "hipMalloc INT8 expert slab %u/%u (%.2f GiB): %s",
+                        ml + 1u, HY41_MOE_LAYER_COUNT,
+                        static_cast<double>(cursor) / (1024.0 * 1024.0 * 1024.0), hipGetErrorString(st));
+                ok = false;
+                break;
+            }
+            total_slab_bytes += cursor;
+            for (int k = 0; k < 4 && ok; ++k) {
+                uint64_t done = 0u;
+                while (done < ts[k]->nbytes) {
+                    const size_t chunk = (ts[k]->nbytes - done > kBounce) ? kBounce : static_cast<size_t>(ts[k]->nbytes - done);
+                    if (!pread_exact(exp_pack.fd, bounce, chunk, ts[k]->offset + done) ||
+                        hipMemcpy(w->int8_expert_slab[ml] + loffs[k] + done, bounce, chunk, hipMemcpyHostToDevice) != hipSuccess) {
+                        set_err(error, error_size, "failed streaming INT8 tensor '%s' to GPU", ts[k]->name);
+                        ok = false;
+                        break;
+                    }
+                    done += chunk;
+                }
+                (void)posix_fadvise(exp_pack.fd, static_cast<off_t>(ts[k]->offset), static_cast<off_t>(ts[k]->nbytes), POSIX_FADV_DONTNEED);
+            }
+            w->layers[l].moe_exp_gate_up_i8    = reinterpret_cast<const int8_t   *>(w->int8_expert_slab[ml] + loffs[0]);
+            w->layers[l].moe_exp_gate_up_scale = reinterpret_cast<const uint16_t *>(w->int8_expert_slab[ml] + loffs[1]);
+            w->layers[l].moe_exp_down_i8       = reinterpret_cast<const int8_t   *>(w->int8_expert_slab[ml] + loffs[2]);
+            w->layers[l].moe_exp_down_scale    = reinterpret_cast<const uint16_t *>(w->int8_expert_slab[ml] + loffs[3]);
+        }
+        (void)hipHostFree(bounce);
+        hy41_pack_close(&exp_pack);
+        if (!ok) {
+            hy41_worker_destroy(w);
+            return false;
+        }
+        w->experts_arena_bytes  = total_slab_bytes;
+        w->bf16_slots_per_layer = HY41_ROUTED_EXPERTS;
     }
 
     /* 3. Optional DFly2.1 speculative drafter (auto-load dfly.hy41 if present & not disabled). */
@@ -2537,9 +2637,10 @@ bool hy41_worker_create(hy41_worker             **out,
                     (w->engram_ring && w->engram_pack.direct_fd >= 0) ? "O_DIRECT+io_uring" : "pread");
         } else {
             fprintf(stderr,
-                    "[hy41] loaded %s: static=%.2f GiB experts=%.2f GiB dfly=%.2f GiB(%s) "
+                    "[hy41] loaded %s%s: static=%.2f GiB experts=%.2f GiB dfly=%.2f GiB(%s) "
                     "kv=%.2f GiB(%ux%u) scratch=%.2f MiB attn=%s engram=%s(%s)\n",
                     cfg->bundle_dir,
+                    (w->variant == HY41_VARIANT_INT8_G128) ? " (INT8-g128)" : "",
                     static_cast<double>(w->static_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
                     static_cast<double>(w->experts_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
                     static_cast<double>(w->dfly_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
@@ -2910,7 +3011,10 @@ void hy41_worker_destroy(hy41_worker *w)
     dfree(w->verify_final_h); dfree(w->verify_topk); dfree(w->verify_logits_dev);
 
     dfree(w->bf16_sorted_in_bf16); dfree(w->bf16_sorted_out_f32);
-    for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT; ++ml) dfree(w->bf16_cache_slab[ml]);
+    for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT; ++ml) {
+        dfree(w->bf16_cache_slab[ml]);
+        dfree(w->int8_expert_slab[ml]);
+    }
     dfree(w->dfly_sinks_f32); dfree(w->dfly_arena);
     dfree(w->experts_arena); dfree(w->static_arena);
     if (w->stream) (void)hipStreamDestroy(w->stream);

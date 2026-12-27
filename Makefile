@@ -2163,8 +2163,11 @@ tools/hy41_bench: tools/hy41_bench.o hy41_worker.o $(HY41_VISION_OBJS) hy41_rocm
 tools/hy41_server: tools/hy41_server.o hy41_worker.o $(HY41_VISION_OBJS) hy41_rocm_ops.o hy41_architecture.o hy41_tokenizer.o ergo_openai.o ergo_tokenizer.o ergo_expert_cache.o k3_io_uring.o k3_json.o nc5f_spec_sample.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ $(ICU_LDLIBS) -lpthread -lm
 
+tools/hy41_quantize_int8: tools/hy41_quantize_int8.cpp hy41_architecture.o hy41_architecture.h
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -pthread -I. -o $@ tools/hy41_quantize_int8.cpp hy41_architecture.o -lm
+
 .PHONY: test-hy41-pack hy41-prep hy41
 test-hy41-pack:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tests/test_hy41_pack.py
-hy41-prep: tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_server test-hy41-pack
+hy41-prep: tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_server tools/hy41_quantize_int8 test-hy41-pack
 hy41: hy41-prep tests/test_hy41_rocm_ops tools/hy41_bench tools/hy41_server

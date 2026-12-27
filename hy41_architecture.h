@@ -118,6 +118,17 @@ extern "C" {
 #define HY41_INT4_LAYER_EXPERTS_BYTES         UINT64_C(1868562432) /* 512 * 3,649,536 */
 #define HY41_INT4_ALL_EXPERTS_BYTES           UINT64_C(76611059712) /* 41 layers = 71.3496 GiB */
 
+/* Symmetric group-128 INT8 expert layout (repacked from lossless BF16: 43.7 dB SQNR, 16-B aligned!). */
+#define HY41_INT8_GROUP_SIZE                  128u
+#define HY41_INT8_SCALE_COLS                   12u /* 1536 / 128 */
+#define HY41_INT8_EXPERT_GATE_UP_BYTES        UINT64_C(4718592)      /* 3072 * 1536 * 1 = 4.5 MiB */
+#define HY41_INT8_EXPERT_GATE_UP_SCALE_BYTES  UINT64_C(73728)        /* 3072 * 12 * 2   = 72 KiB */
+#define HY41_INT8_EXPERT_DOWN_BYTES           UINT64_C(2359296)      /* 1536 * 1536 * 1 = 2.25 MiB */
+#define HY41_INT8_EXPERT_DOWN_SCALE_BYTES     UINT64_C(36864)        /* 1536 * 12 * 2   = 36 KiB */
+#define HY41_INT8_EXPERT_TOTAL_BYTES          UINT64_C(7188480)      /* 6.85546875 MiB */
+#define HY41_INT8_LAYER_EXPERTS_BYTES         UINT64_C(3680501760)   /* 512 * 7,188,480 = 3.4277 GiB */
+#define HY41_INT8_ALL_EXPERTS_BYTES           UINT64_C(150900572160) /* 41 layers = 140.537 GiB */
+
 /* Lossless BF16 expert layout (native Hy4.1-flash; every tensor & expert is 4096-B aligned!). */
 #define HY41_BF16_EXPERT_GATE_UP_BYTES        UINT64_C(9437184)      /* 3072 * 1536 * 2 = 9.0 MiB */
 #define HY41_BF16_EXPERT_DOWN_BYTES           UINT64_C(4718592)      /* 1536 * 1536 * 2 = 4.5 MiB */
@@ -204,7 +215,8 @@ typedef enum {
     HY41_DTYPE_I32     = 4u,
     HY41_DTYPE_I64     = 5u,
     HY41_DTYPE_Q8_0    = 6u,
-    HY41_DTYPE_U8      = 7u
+    HY41_DTYPE_U8      = 7u,
+    HY41_DTYPE_I8      = 8u
 } hy41_dtype;
 
 enum {
@@ -212,14 +224,16 @@ enum {
     HY41_PACK_FLAG_FP8_ATTN     = 1u << 1,
     HY41_PACK_FLAG_ENGRAM_Q8_0  = 1u << 2,
     HY41_PACK_FLAG_FP8_EXPERTS  = 1u << 3,
-    HY41_PACK_FLAG_Q8_EXPERTS   = 1u << 4
+    HY41_PACK_FLAG_Q8_EXPERTS   = 1u << 4,
+    HY41_PACK_FLAG_INT8_EXPERTS = 1u << 5
 };
 
 typedef enum {
     HY41_VARIANT_INT4_NATIVE = 0u, /* native Hy4.1-flash-INT4 (INT4 MoE + FP8 attn/dfly) */
     HY41_VARIANT_BF16_NATIVE = 1u, /* lossless BF16 */
     HY41_VARIANT_FP8_PACKED  = 2u, /* BF16 repacked with FP8 block-128 experts + attn */
-    HY41_VARIANT_Q8_PACKED   = 3u  /* BF16 repacked with Q8_0 experts */
+    HY41_VARIANT_Q8_PACKED   = 3u, /* BF16 repacked with Q8_0 experts */
+    HY41_VARIANT_INT8_G128   = 4u  /* BF16 static/dfly + symmetric group-128 INT8 experts (140.54 GiB) */
 } hy41_variant;
 
 typedef struct {

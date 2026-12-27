@@ -272,6 +272,20 @@ static int test_memory_budgets(void)
     CHECK(hy41_estimate_memory_budget(HY41_VARIANT_FP8_PACKED, false, 524288u, 1u, 512u,
                                       true, false, 128u * gib, &b), "budget 128G FP8");
     CHECK(!b.fits_target_ram, "FP8 packed must NOT fit 128 GiB");
+
+    /* Hy4.1-flash symmetric INT8-g128 + BF16 static/dfly + 4x 128K slots fits 192 GiB Gorgon! */
+    {
+        const uint64_t sh[4] = { 512u, 3072u, 1536u, 0u };
+        CHECK(hy41_dtype_nbytes(HY41_DTYPE_I8, 3u, sh) == 512ULL * 3072ULL * 1536ULL, "I8 nbytes");
+        CHECK(strcmp(hy41_dtype_name(HY41_DTYPE_I8), "I8") == 0, "I8 name");
+    }
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT8_G128, false, 131072u, 4u, 1024u,
+                                      true, false, 192u * gib, &b), "budget 192G INT8-g128");
+    CHECK(b.experts_bytes == HY41_INT8_ALL_EXPERTS_BYTES, "INT8-g128 experts bytes exact");
+    CHECK(b.fits_target_ram, "INT8-g128 + BF16 static/dfly + 4x128K must fit 192 GiB");
+    CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT8_G128, false, 131072u, 4u, 1024u,
+                                      true, false, 128u * gib, &b), "budget 128G INT8-g128");
+    CHECK(!b.fits_target_ram, "INT8-g128 must NOT fit 128 GiB");
     return 0;
 }
 

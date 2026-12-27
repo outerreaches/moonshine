@@ -474,6 +474,32 @@ bool hy41_rocm_int4_latent_moe_f32(float          *out_latent_Tx1536,
                                    float           swiglu_limit,
                                    void           *stream);
 
+/* Stacked symmetric group-128 INT8 routed expert forward (gate_up + clamped SwiGLU + down + weighted sum):
+ *   gate_up_i8:     [n_experts, 2*inter_dim, latent_dim] int8 (16-byte aligned rows; first inter_dim = gate, second = up)
+ *   gate_up_scale:  [n_experts, 2*inter_dim, latent_dim / 128] BF16
+ *   down_i8:        [n_experts, latent_dim, inter_dim] int8 (16-byte aligned rows)
+ *   down_scale:     [n_experts, latent_dim, inter_dim / 128] BF16
+ *   grouped_scratch_opt: GPU buffer of size >= hy41_rocm_int4_moe_grouped_scratch_bytes(...)
+ *                        enabling exact-F32 grouped GEMV (T=2..8) and 64x128 BF16 WMMA (T>=9). */
+bool hy41_rocm_int8_g128_latent_moe_ex_f32(float          *out_latent_Tx1536,
+                                           float          *scratch_inter_TxKx1536,
+                                           void           *grouped_scratch_opt,
+                                           size_t          grouped_scratch_bytes,
+                                           const int8_t   *gate_up_i8,
+                                           const uint16_t *gate_up_scale_bf16,
+                                           const int8_t   *down_i8,
+                                           const uint16_t *down_scale_bf16,
+                                           const float    *routed_in_Tx1536,
+                                           const int32_t  *topk_ids_TxK,
+                                           const float    *topk_weights_TxK,
+                                           uint32_t        T,
+                                           uint32_t        n_experts,
+                                           uint32_t        top_k,
+                                           uint32_t        latent_dim,
+                                           uint32_t        inter_dim,
+                                           float           swiglu_limit,
+                                           void           *stream);
+
 /* Pointer-indexed lossless BF16 routed expert wave ops (supports per-layer GPU slabs,
  * 100%-resident pools, and zero-copy mapped NVMe staging pointers; each `tile_w_ptr[mt]` points
  * to a contiguous expert buffer: gate_up[2*inter_dim, latent_dim] followed by down[latent_dim, inter_dim]).

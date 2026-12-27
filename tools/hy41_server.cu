@@ -1143,7 +1143,9 @@ int main(int argc, char **argv)
     hy41_worker_info winfo;
     hy41_worker_get_info(worker, &winfo);
     if (!model_id) {
-        model_id = (winfo.variant == HY41_VARIANT_BF16_NATIVE) ? "hy4.1-flash-bf16" : "hy4.1-flash-int4";
+        if (winfo.variant == HY41_VARIANT_BF16_NATIVE)      model_id = "hy4.1-flash-bf16";
+        else if (winfo.variant == HY41_VARIANT_INT8_G128)   model_id = "hy4.1-flash-int8";
+        else                                                model_id = "hy4.1-flash-int4";
     }
 
     server_state st;
@@ -1153,7 +1155,9 @@ int main(int argc, char **argv)
     st.model_id           = model_id;
     st.fingerprint        = (winfo.variant == HY41_VARIANT_BF16_NATIVE)
                                 ? (HY41_FINGERPRINT_PREFIX "-bf16")
-                                : (HY41_FINGERPRINT_PREFIX "-int4");
+                                : ((winfo.variant == HY41_VARIANT_INT8_G128)
+                                       ? (HY41_FINGERPRINT_PREFIX "-int8")
+                                       : (HY41_FINGERPRINT_PREFIX "-int4"));
     st.max_context        = winfo.max_context;
     st.default_max_tokens = def_max;
     st.dfly_k             = dfly_k;

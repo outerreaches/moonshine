@@ -1,0 +1,420 @@
+/*
+ * Fast multi-threaded BF16 -> Symmetric Group-128 INT8 expert quantizer for Tencent Hy4.1-flash.
+ *
+ * Reads a verified lossless BF16 Moonshine bundle (<in>/experts.hy41, 276.75 GiB) one layer at a
+ * time (~10 GiB peak RAM, POSIX_FADV_DONTNEED after each layer so VmSwap stays 0), quantizes all
+ * 41 MoE layers to 16-byte-aligned symmetric group-128 INT8 + BF16 scales (140.54 GiB, ~43.7 dB
+ * SQNR), validates the written experts.hy41 via hy41_pack_validate_experts(), hardlinks lossless
+ * static/dfly/vision/engram/tokenizer files, and emits manifest.json with variant="hy41-flash-int8".
+ */
+
+#include "hy41_architecture.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+static inline uint64_t align_up_u64(uint64_t x, uint64_t a)
+{
+    return (x + a - 1u) & ~(a - 1u);
+}
+
+static inline float bf16_to_f32(uint16_t b)
+{
+    uint32_t u = static_cast<uint32_t>(b) << 16u;
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+static inline uint16_t f32_to_bf16_rne(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    const uint32_t lsb = (u >> 16u) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16u);
+}
+
+static bool pread_exact(int fd, void *buf, size_t nbytes, uint64_t off)
+{
+    uint8_t *p = static_cast<uint8_t *>(buf);
+    size_t done = 0u;
+    while (done < nbytes) {
+        const ssize_t r = pread(fd, p + done, nbytes - done, static_cast<off_t>(off + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+static bool pwrite_exact(int fd, const void *buf, size_t nbytes, uint64_t off)
+{
+    const uint8_t *p = static_cast<const uint8_t *>(buf);
+    size_t done = 0u;
+    while (done < nbytes) {
+        const ssize_t w = pwrite(fd, p + done, nbytes - done, static_cast<off_t>(off + done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        done += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+struct quant_stats {
+    double sum_sig_sq = 0.0;
+    double sum_err_sq = 0.0;
+    double max_abs_err = 0.0;
+};
+
+static void quantize_rows_i8_g128(const uint16_t *src_bf16,
+                                  int8_t         *dst_i8,
+                                  uint16_t       *dst_sc_bf16,
+                                  uint64_t        n_rows,
+                                  uint32_t        cols,
+                                  uint32_t        n_threads,
+                                  quant_stats    *out_stats)
+{
+    const uint32_t g_cols = cols / HY41_INT8_GROUP_SIZE;
+    std::vector<quant_stats> tstats(n_threads);
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+
+    for (uint32_t tid = 0u; tid < n_threads; ++tid) {
+        pool.emplace_back([&, tid]() {
+            const uint64_t r0 = (n_rows * tid) / n_threads;
+            const uint64_t r1 = (n_rows * (tid + 1u)) / n_threads;
+            double s_sig = 0.0, s_err = 0.0, m_err = 0.0;
+            float vals[HY41_INT8_GROUP_SIZE];
+
+            for (uint64_t r = r0; r < r1; ++r) {
+                const uint16_t *in_r  = src_bf16 + r * cols;
+                int8_t         *out_r = dst_i8 + r * cols;
+                uint16_t       *sc_r  = dst_sc_bf16 + r * g_cols;
+
+                for (uint32_t g = 0u; g < g_cols; ++g) {
+                    const uint32_t c0 = g * HY41_INT8_GROUP_SIZE;
+                    float amax = 0.0f;
+                    for (uint32_t i = 0u; i < HY41_INT8_GROUP_SIZE; ++i) {
+                        const float v = bf16_to_f32(in_r[c0 + i]);
+                        vals[i] = v;
+                        const float av = fabsf(v);
+                        if (av > amax) amax = av;
+                    }
+                    const uint16_t sc_bf = (amax > 0.0f) ? f32_to_bf16_rne(amax / 127.0f) : 0u;
+                    sc_r[g] = sc_bf;
+                    const float sc = bf16_to_f32(sc_bf);
+                    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+                    for (uint32_t i = 0u; i < HY41_INT8_GROUP_SIZE; ++i) {
+                        const float v = vals[i];
+                        int32_t qi = (inv_sc > 0.0f) ? static_cast<int32_t>(nearbyintf(v * inv_sc)) : 0;
+                        if (qi > 127)  qi = 127;
+                        if (qi < -127) qi = -127;
+                        out_r[c0 + i] = static_cast<int8_t>(qi);
+
+                        const double dq = static_cast<double>(qi) * static_cast<double>(sc);
+                        const double dv = static_cast<double>(v);
+                        const double de = dv - dq;
+                        s_sig += dv * dv;
+                        s_err += de * de;
+                        const double ae = fabs(de);
+                        if (ae > m_err) m_err = ae;
+                    }
+                }
+            }
+            tstats[tid].sum_sig_sq  = s_sig;
+            tstats[tid].sum_err_sq  = s_err;
+            tstats[tid].max_abs_err = m_err;
+        });
+    }
+    for (auto &th : pool) th.join();
+
+    for (const auto &st : tstats) {
+        out_stats->sum_sig_sq += st.sum_sig_sq;
+        out_stats->sum_err_sq += st.sum_err_sq;
+        if (st.max_abs_err > out_stats->max_abs_err) out_stats->max_abs_err = st.max_abs_err;
+    }
+}
+
+static bool hardlink_or_copy(const std::string &src, const std::string &dst)
+{
+    struct stat st;
+    if (stat(src.c_str(), &st) != 0) return true; /* optional file absent */
+    (void)unlink(dst.c_str());
+    if (link(src.c_str(), dst.c_str()) == 0) return true;
+
+    /* Fallback copy if cross-device */
+    std::ifstream ifs(src, std::ios::binary);
+    std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+    if (!ifs || !ofs) return false;
+    ofs << ifs.rdbuf();
+    return ofs.good();
+}
+
+static bool write_int8_manifest(const std::string &in_manifest,
+                                const std::string &out_manifest,
+                                uint64_t           experts_total_bytes)
+{
+    std::ifstream ifs(in_manifest);
+    if (!ifs) return false;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    std::string s = oss.str();
+
+    const std::string old_var = "\"hy41-flash-bf16\"";
+    const std::string new_var = "\"hy41-flash-int8\"";
+    size_t pos = s.find(old_var);
+    if (pos == std::string::npos) {
+        fprintf(stderr, "manifest %s does not contain %s\n", in_manifest.c_str(), old_var.c_str());
+        return false;
+    }
+    s.replace(pos, old_var.size(), new_var);
+
+    /* Update experts.hy41 byte size in manifest "files" if present. */
+    const std::string exp_key = "\"experts.hy41\":";
+    size_t ep = s.find(exp_key);
+    if (ep != std::string::npos) {
+        size_t num_s = ep + exp_key.size();
+        while (num_s < s.size() && (s[num_s] == ' ' || s[num_s] == '\t')) ++num_s;
+        size_t num_e = num_s;
+        while (num_e < s.size() && s[num_e] >= '0' && s[num_e] <= '9') ++num_e;
+        if (num_e > num_s) {
+            s.replace(num_s, num_e - num_s, std::to_string(experts_total_bytes));
+        }
+    }
+
+    std::ofstream ofs(out_manifest, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs << s;
+    return ofs.good();
+}
+
+} /* namespace */
+
+int main(int argc, char **argv)
+{
+    std::string in_dir, out_dir;
+    uint32_t n_threads = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--in") == 0 && i + 1 < argc)           in_dir    = argv[++i];
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc)     out_dir   = argv[++i];
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) n_threads = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else {
+            fprintf(stderr, "Usage: %s --in <bf16-bundle-dir> --out <int8-bundle-dir> [--threads N]\n", argv[0]);
+            return 2;
+        }
+    }
+    if (in_dir.empty() || out_dir.empty()) {
+        fprintf(stderr, "Usage: %s --in <bf16-bundle-dir> --out <int8-bundle-dir> [--threads N]\n", argv[0]);
+        return 2;
+    }
+    if (n_threads == 0u) n_threads = 1u;
+
+    if (mkdir(out_dir.c_str(), 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "mkdir(%s): %s\n", out_dir.c_str(), strerror(errno));
+        return 1;
+    }
+
+    char err[256];
+    hy41_pack_file in_pack;
+    const std::string in_exp_path = in_dir + "/experts.hy41";
+    if (!hy41_pack_open(&in_pack, in_exp_path.c_str(), false, false, err, sizeof err) ||
+        !hy41_pack_validate_experts(&in_pack, HY41_VARIANT_BF16_NATIVE, err, sizeof err)) {
+        fprintf(stderr, "input validation failed: %s\n", err);
+        hy41_pack_close(&in_pack);
+        return 1;
+    }
+
+    /* Plan output directory for 41 layers x 4 tensors = 164 tensors (all 4096-B aligned!). */
+    const uint32_t n_tensors = HY41_MOE_LAYER_COUNT * 4u;
+    std::vector<hy41_pack_tensor> out_tensors(n_tensors);
+    const uint64_t hdr_size   = sizeof(hy41_pack_header);
+    const uint64_t dir_size   = static_cast<uint64_t>(n_tensors) * sizeof(hy41_pack_tensor);
+    const uint64_t data_off   = align_up_u64(hdr_size + dir_size, HY41_PACK_ALIGN);
+    uint64_t cursor = data_off;
+
+    auto init_ent = [&](uint32_t idx, const char *name, uint32_t dt, uint64_t s0, uint64_t s1, uint64_t s2) {
+        hy41_pack_tensor &t = out_tensors[idx];
+        memset(&t, 0, sizeof t);
+        snprintf(t.name, sizeof t.name, "%s", name);
+        t.dtype    = dt;
+        t.ndim     = 3u;
+        t.shape[0] = s0;
+        t.shape[1] = s1;
+        t.shape[2] = s2;
+        t.offset   = cursor;
+        t.nbytes   = hy41_dtype_nbytes(dt, 3u, t.shape);
+        cursor     = align_up_u64(cursor + t.nbytes, HY41_PACK_ALIGN);
+    };
+
+    for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT; ++ml) {
+        const uint32_t l = HY41_DENSE_LAYER_COUNT + ml;
+        char nm[HY41_PACK_NAME_MAX];
+        snprintf(nm, sizeof nm, "model.layers.%u.mlp.experts.gate_up_proj", l);
+        init_ent(ml * 4u + 0u, nm, HY41_DTYPE_I8, HY41_ROUTED_EXPERTS, HY41_MOE_GATE_UP_ROWS, HY41_ROUTED_LATENT_SIZE);
+        snprintf(nm, sizeof nm, "model.layers.%u.mlp.experts.gate_up_proj_scale", l);
+        init_ent(ml * 4u + 1u, nm, HY41_DTYPE_BF16, HY41_ROUTED_EXPERTS, HY41_MOE_GATE_UP_ROWS, HY41_INT8_SCALE_COLS);
+        snprintf(nm, sizeof nm, "model.layers.%u.mlp.experts.down_proj", l);
+        init_ent(ml * 4u + 2u, nm, HY41_DTYPE_I8, HY41_ROUTED_EXPERTS, HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE);
+        snprintf(nm, sizeof nm, "model.layers.%u.mlp.experts.down_proj_scale", l);
+        init_ent(ml * 4u + 3u, nm, HY41_DTYPE_BF16, HY41_ROUTED_EXPERTS, HY41_ROUTED_LATENT_SIZE, HY41_INT8_SCALE_COLS);
+    }
+    const uint64_t total_bytes = cursor;
+
+    const std::string out_exp_path = out_dir + "/experts.hy41";
+    const int out_fd = open(out_exp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out_fd < 0) {
+        fprintf(stderr, "open(%s): %s\n", out_exp_path.c_str(), strerror(errno));
+        hy41_pack_close(&in_pack);
+        return 1;
+    }
+
+    /* Allocate reusable single-layer buffers (~7.2 GiB total, constant across all 41 layers!). */
+    const uint64_t gu_elems = static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * HY41_MOE_GATE_UP_ROWS * HY41_ROUTED_LATENT_SIZE;
+    const uint64_t gu_s_elems = static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * HY41_MOE_GATE_UP_ROWS * HY41_INT8_SCALE_COLS;
+    std::vector<uint16_t> bf16_buf(gu_elems);
+    std::vector<int8_t>   i8_buf(gu_elems);
+    std::vector<uint16_t> sc_buf(gu_s_elems);
+
+    quant_stats total_stats;
+    const auto t_start = std::chrono::steady_clock::now();
+    printf("Quantizing %s -> %s (41 layers, %.2f GiB -> %.2f GiB, %u threads)...\n",
+           in_exp_path.c_str(), out_exp_path.c_str(),
+           static_cast<double>(HY41_BF16_ALL_EXPERTS_BYTES) / (1024.0 * 1024.0 * 1024.0),
+           static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
+           n_threads);
+    fflush(stdout);
+
+    for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT; ++ml) {
+        const uint32_t l = HY41_DENSE_LAYER_COUNT + ml;
+        char nm[HY41_PACK_NAME_MAX];
+
+        /* 1. gate_up_proj */
+        snprintf(nm, sizeof nm, "model.layers.%u.mlp.experts.gate_up_proj", l);
+        const hy41_pack_tensor *tgu = hy41_pack_find(&in_pack, nm);
+        if (!tgu || !pread_exact(in_pack.fd, bf16_buf.data(), static_cast<size_t>(tgu->nbytes), tgu->offset)) {
+            fprintf(stderr, "pread failed for %s\n", nm);
+            close(out_fd); hy41_pack_close(&in_pack); return 1;
+        }
+        (void)posix_fadvise(in_pack.fd, static_cast<off_t>(tgu->offset), static_cast<off_t>(tgu->nbytes), POSIX_FADV_DONTNEED);
+        quantize_rows_i8_g128(bf16_buf.data(), i8_buf.data(), sc_buf.data(),
+                              static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * HY41_MOE_GATE_UP_ROWS,
+                              HY41_ROUTED_LATENT_SIZE, n_threads, &total_stats);
+        const hy41_pack_tensor &ogu = out_tensors[ml * 4u + 0u];
+        const hy41_pack_tensor &ogs = out_tensors[ml * 4u + 1u];
+        if (!pwrite_exact(out_fd, i8_buf.data(), static_cast<size_t>(ogu.nbytes), ogu.offset) ||
+            !pwrite_exact(out_fd, sc_buf.data(), static_cast<size_t>(ogs.nbytes), ogs.offset)) {
+            fprintf(stderr, "pwrite failed for layer %u gate_up\n", l);
+            close(out_fd); hy41_pack_close(&in_pack); return 1;
+        }
+        (void)posix_fadvise(out_fd, static_cast<off_t>(ogu.offset), static_cast<off_t>(ogu.nbytes + ogs.nbytes + 4096u), POSIX_FADV_DONTNEED);
+
+        /* 2. down_proj */
+        snprintf(nm, sizeof nm, "model.layers.%u.mlp.experts.down_proj", l);
+        const hy41_pack_tensor *tdn = hy41_pack_find(&in_pack, nm);
+        if (!tdn || !pread_exact(in_pack.fd, bf16_buf.data(), static_cast<size_t>(tdn->nbytes), tdn->offset)) {
+            fprintf(stderr, "pread failed for %s\n", nm);
+            close(out_fd); hy41_pack_close(&in_pack); return 1;
+        }
+        (void)posix_fadvise(in_pack.fd, static_cast<off_t>(tdn->offset), static_cast<off_t>(tdn->nbytes), POSIX_FADV_DONTNEED);
+        quantize_rows_i8_g128(bf16_buf.data(), i8_buf.data(), sc_buf.data(),
+                              static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * HY41_ROUTED_LATENT_SIZE,
+                              HY41_MOE_INTERMEDIATE_SIZE, n_threads, &total_stats);
+        const hy41_pack_tensor &odn = out_tensors[ml * 4u + 2u];
+        const hy41_pack_tensor &ods = out_tensors[ml * 4u + 3u];
+        if (!pwrite_exact(out_fd, i8_buf.data(), static_cast<size_t>(odn.nbytes), odn.offset) ||
+            !pwrite_exact(out_fd, sc_buf.data(), static_cast<size_t>(ods.nbytes), ods.offset)) {
+            fprintf(stderr, "pwrite failed for layer %u down\n", l);
+            close(out_fd); hy41_pack_close(&in_pack); return 1;
+        }
+        (void)posix_fadvise(out_fd, static_cast<off_t>(odn.offset), static_cast<off_t>(odn.nbytes + ods.nbytes + 4096u), POSIX_FADV_DONTNEED);
+
+        if (((ml + 1u) % 5u) == 0u || ml + 1u == HY41_MOE_LAYER_COUNT) {
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            const double rel_l2 = sqrt(total_stats.sum_err_sq / total_stats.sum_sig_sq);
+            const double sqnr_db = -20.0 * log10(rel_l2);
+            printf("  [%2u/%u] %.1fs | running SQNR=%.2f dB relL2=%.6f maxAbs=%.6f\n",
+                   ml + 1u, HY41_MOE_LAYER_COUNT, elapsed, sqnr_db, rel_l2, total_stats.max_abs_err);
+            fflush(stdout);
+        }
+    }
+
+    /* Pad file to exact total_bytes and write header + directory. */
+    if (ftruncate(out_fd, static_cast<off_t>(total_bytes)) != 0) {
+        fprintf(stderr, "ftruncate(%llu): %s\n", static_cast<unsigned long long>(total_bytes), strerror(errno));
+        close(out_fd); hy41_pack_close(&in_pack); return 1;
+    }
+    hy41_pack_header hdr;
+    memset(&hdr, 0, sizeof hdr);
+    memcpy(hdr.magic, HY41_PACK_MAGIC, 8u);
+    hdr.version      = HY41_PACK_VERSION;
+    hdr.role         = HY41_PACK_ROLE_EXPERTS;
+    hdr.tensor_count = n_tensors;
+    hdr.flags        = HY41_PACK_FLAG_INT8_EXPERTS;
+    hdr.data_offset  = data_off;
+    hdr.total_bytes  = total_bytes;
+    if (!pwrite_exact(out_fd, &hdr, sizeof hdr, 0u) ||
+        !pwrite_exact(out_fd, out_tensors.data(), static_cast<size_t>(dir_size), sizeof hdr)) {
+        fprintf(stderr, "header/directory write failed\n");
+        close(out_fd); hy41_pack_close(&in_pack); return 1;
+    }
+    (void)fsync(out_fd);
+    close(out_fd);
+    hy41_pack_close(&in_pack);
+
+    /* Self-validate written experts.hy41! */
+    hy41_pack_file verify_pack;
+    if (!hy41_pack_open(&verify_pack, out_exp_path.c_str(), false, false, err, sizeof err) ||
+        !hy41_pack_validate_experts(&verify_pack, HY41_VARIANT_INT8_G128, err, sizeof err)) {
+        fprintf(stderr, "SELF-VALIDATION FAILED: %s\n", err);
+        hy41_pack_close(&verify_pack);
+        return 1;
+    }
+    hy41_pack_close(&verify_pack);
+
+    /* Hardlink lossless companion packs & metadata + emit updated manifest.json! */
+    const char *companion_files[] = {
+        "static.hy41", "dfly.hy41", "vision.hy41", "engram.hy41",
+        "tokenizer.json", "config.json", "tokenizer_config.json", "chat_template.jinja"
+    };
+    for (const char *fn : companion_files) {
+        if (!hardlink_or_copy(in_dir + "/" + fn, out_dir + "/" + fn)) {
+            fprintf(stderr, "failed linking/copying %s\n", fn);
+            return 1;
+        }
+    }
+    if (!write_int8_manifest(in_dir + "/manifest.json", out_dir + "/manifest.json", total_bytes)) {
+        fprintf(stderr, "failed writing %s/manifest.json\n", out_dir.c_str());
+        return 1;
+    }
+
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    const double rel_l2 = sqrt(total_stats.sum_err_sq / total_stats.sum_sig_sq);
+    const double sqnr_db = -20.0 * log10(rel_l2);
+    printf("DONE in %.1fs | %s validated [PASS] | ALL 41 layers SQNR=%.2f dB relL2=%.6f maxAbs=%.6f\n",
+           elapsed, out_exp_path.c_str(), sqnr_db, rel_l2, total_stats.max_abs_err);
+    return 0;
+}

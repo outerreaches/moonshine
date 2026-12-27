@@ -144,6 +144,7 @@ const char *hy41_dtype_name(uint32_t dtype)
         case HY41_DTYPE_I64:     return "I64";
         case HY41_DTYPE_Q8_0:    return "Q8_0";
         case HY41_DTYPE_U8:      return "U8";
+        case HY41_DTYPE_I8:      return "I8";
         default:                 return "UNKNOWN";
     }
 }
@@ -170,7 +171,8 @@ uint64_t hy41_dtype_nbytes(uint32_t dtype, uint32_t ndim, const uint64_t shape[4
         case HY41_DTYPE_BF16:
         case HY41_DTYPE_F16:     elem_size = 2u; break;
         case HY41_DTYPE_F8_E4M3:
-        case HY41_DTYPE_U8:      elem_size = 1u; break;
+        case HY41_DTYPE_U8:
+        case HY41_DTYPE_I8:      elem_size = 1u; break;
         case HY41_DTYPE_I64:     elem_size = 8u; break;
         default:                 return 0u;
     }
@@ -659,6 +661,13 @@ bool hy41_pack_validate_experts(const hy41_pack_file *pack,
                 !expect_tensor_fmt(pack, HY41_DTYPE_Q8_0, 3u, HY41_ROUTED_EXPERTS, HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE, 0, error, error_size, "model.layers.%u.mlp.experts.down_proj", l)) {
                 return false;
             }
+        } else if (variant == HY41_VARIANT_INT8_G128) {
+            if (!expect_tensor_fmt(pack, HY41_DTYPE_I8, 3u, HY41_ROUTED_EXPERTS, HY41_MOE_GATE_UP_ROWS, HY41_ROUTED_LATENT_SIZE, 0, error, error_size, "model.layers.%u.mlp.experts.gate_up_proj", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 3u, HY41_ROUTED_EXPERTS, HY41_MOE_GATE_UP_ROWS, HY41_INT8_SCALE_COLS, 0, error, error_size, "model.layers.%u.mlp.experts.gate_up_proj_scale", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_I8, 3u, HY41_ROUTED_EXPERTS, HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE, 0, error, error_size, "model.layers.%u.mlp.experts.down_proj", l) ||
+                !expect_tensor_fmt(pack, HY41_DTYPE_BF16, 3u, HY41_ROUTED_EXPERTS, HY41_ROUTED_LATENT_SIZE, HY41_INT8_SCALE_COLS, 0, error, error_size, "model.layers.%u.mlp.experts.down_proj_scale", l)) {
+                return false;
+            }
         } else {
             return set_err(error, error_size, "experts pack: unknown variant %u", (unsigned)variant);
         }
@@ -861,6 +870,9 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
         case HY41_VARIANT_Q8_PACKED:
             /* 41 * 512 * (3072*1536 + 1536*1536) / 32 * 34 B */
             out->experts_bytes = UINT64_C(157851844608);
+            break;
+        case HY41_VARIANT_INT8_G128:
+            out->experts_bytes = HY41_INT8_ALL_EXPERTS_BYTES;
             break;
         default:
             return false;
