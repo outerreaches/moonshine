@@ -835,6 +835,64 @@ uint32_t hy41_swa_ring_capacity(uint32_t max_chunk_tokens)
 
 /* ---------------- Memory Budget Estimator ---------------- */
 
+uint64_t hy41_estimate_scratch_bytes(hy41_variant variant,
+                                     uint32_t     max_context,
+                                     uint32_t     max_chunk_tokens,
+                                     bool         with_dfly)
+{
+    if (max_context == 0u || max_context > HY41_MAX_CONTEXT) return 0u;
+    const uint64_t C = (uint64_t)hy41_normalize_prefill_chunk(max_chunk_tokens);
+    const uint64_t max_groups = ((uint64_t)max_context + HY41_INDEX_COMPRESS_RATIO - 1u) / HY41_INDEX_COMPRESS_RATIO;
+    const uint64_t max_emit_g = (C / 4u) + 2u;
+    const uint64_t max_M      = C * HY41_EXPERTS_PER_TOK;
+
+    /* Mapped host/device staging (tok_ids, pos, pos_xyz, idx_first_pos_xyz, 4x Engram slices). */
+    uint64_t mapped = C * (4u + 4u + 12u) + max_emit_g * 12u +
+                      HY41_ENGRAM_LAYER_COUNT * C * (HY41_ENGRAM_COLS_PER_LAYER * HY41_ENGRAM_BF16_ROW_BYTES +
+                                                     HY41_ENGRAM_COLS_PER_LAYER + 1u);
+
+    /* Per-chunk device activation scratch (exact match to alloc_caches_and_scratch in hy41_worker.cu). */
+    const uint64_t per_tok_f32 =
+        HY41_HC_DIM + HY41_HIDDEN_SIZE + HY41_HC_MULT + HY41_ENGRAM_FLAT_DIM + HY41_ENGRAM_KV_OUT_DIM +
+        HY41_Q_LORA_RANK + HY41_SWA_HEADS * HY41_QK_HEAD_DIM + HY41_SWA_HEADS * HY41_KV_CACHE_DIM +
+        HY41_KV_CACHE_DIM + HY41_SWA_HEADS * HY41_KV_LORA_RANK + 2u * HY41_SWA_HEADS * HY41_V_HEAD_DIM +
+        HY41_HIDDEN_SIZE +
+        HY41_INDEX_HEAD_DIM + HY41_INDEX_Q_DIM + HY41_INDEX_HEADS + max_groups + HY41_INDEX_TOP_K +
+        2u * HY41_DENSE_INTERMEDIATE_SIZE + HY41_ROUTED_EXPERTS + 2u * HY41_EXPERTS_PER_TOK +
+        HY41_ROUTED_LATENT_SIZE + HY41_EXPERTS_PER_TOK * HY41_MOE_INTERMEDIATE_SIZE +
+        HY41_ROUTED_LATENT_SIZE + 2u * HY41_HIDDEN_SIZE + 2u * HY41_MOE_INTERMEDIATE_SIZE;
+    uint64_t dev = C * per_tok_f32 * 4u + max_emit_g * (4u * HY41_INDEX_HEAD_DIM + 1u) * 4u;
+
+    /* MoE grouped/wave scratch + BF16 double-buffered staging buffers. */
+    if (variant == HY41_VARIANT_BF16_NATIVE) {
+        const uint64_t max_tiles = HY41_ROUTED_EXPERTS + (max_M + 7u) / 8u + 16u;
+        mapped += max_M * (4u + 4u + 4u) + max_tiles * (8u + 4u + 4u);
+        mapped += 16u * HY41_BF16_EXPERT_TOTAL_BYTES; /* 16 x 13.5 MiB mapped NVMe staging */
+        dev    += max_M * HY41_ROUTED_LATENT_SIZE * (2u + 4u);
+    } else {
+        const uint64_t max_tiles = (max_M < (512u + (max_M + 15u) / 16u)) ? max_M : (512u + (max_M + 15u) / 16u);
+        dev += max_M * (4u + 4u + HY41_ROUTED_LATENT_SIZE * 2u + HY41_MOE_INTERMEDIATE_SIZE * 2u +
+                        HY41_ROUTED_LATENT_SIZE * 4u) +
+               max_tiles * 12u + 2048u;
+    }
+
+    /* Fixed final head + atomic IndexPool rewind staging + logits/argmax. */
+    dev += (HY41_HIDDEN_SIZE + HY41_DSA_LAYER_COUNT * 4u * HY41_INDEX_HEAD_DIM + HY41_VOCAB_SIZE + 2u) * 4u;
+
+    if (with_dfly) {
+        const uint64_t dfly_topk_stride = HY41_INDEX_TOP_K + HY41_DFLY_BLOCK_SIZE;
+        dev += ((HY41_DFLY_LC_NUM_SLOTS + 3u) * HY41_HIDDEN_SIZE +
+                2u * HY41_DFLY_LC_NUM_SLOTS * HY41_DFLY_INTERMEDIATE_SIZE +
+                (HY41_DFLY_LC_NUM_SLOTS + 1u + HY41_DFLY_BLOCK_SIZE) * HY41_VOCAB_SIZE +
+                2u * HY41_DFLY_LC_INTERMEDIATE + HY41_DFLY_LC_RANK +
+                HY41_DFLY_LAYER_COUNT * HY41_DFLY_LC_NUM_SLOTS * dfly_topk_stride +
+                HY41_DFLY_BLOCK_SIZE * HY41_HIDDEN_SIZE +
+                HY41_DFLY_LAYER_COUNT * HY41_DFLY_BLOCK_SIZE * HY41_INDEX_TOP_K) * 4u;
+        mapped += 4u * HY41_DFLY_BLOCK_SIZE * 4u;
+    }
+    return dev + mapped;
+}
+
 bool hy41_estimate_memory_budget(hy41_variant        variant,
                                  bool                engram_q8_0,
                                  uint32_t            max_context,
@@ -890,8 +948,9 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
     /* 30 SWA layers: sliding ring buffer sized for simultaneous chunk writes without overwrite. */
     const uint64_t swa_ring = hy41_swa_ring_capacity(max_chunk_tokens);
     out->swa_cache_bytes = (uint64_t)n_slots * swa_ring * HY41_SWA_LAYER_COUNT * (HY41_KV_CACHE_DIM * 2u);
-    /* Scratch activations + HIP runtime overhead (~1.5 GiB). */
-    out->scratch_overhead_bytes = UINT64_C(1610612736);
+    /* Exact chunk/context device + mapped scratch + 512 MiB HIP/KFD runtime headroom. */
+    const uint64_t exact_scratch = hy41_estimate_scratch_bytes(variant, max_context, max_chunk_tokens, with_dfly);
+    out->scratch_overhead_bytes = exact_scratch + UINT64_C(536870912);
 
     out->total_ram_bytes = out->static_bytes + out->experts_bytes + out->dfly_bytes +
                            out->vision_bytes + out->kv_cache_bytes + out->indexpool_cache_bytes +

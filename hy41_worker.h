@@ -57,6 +57,14 @@ typedef struct {
     uint64_t     expert_cache_hits;
     uint64_t     expert_cache_misses;
     double       expert_io_ms;
+    uint64_t     expert_prefill_hits;
+    uint64_t     expert_prefill_misses;
+    double       expert_prefill_io_ms;
+    uint64_t     expert_decode_hits;
+    uint64_t     expert_decode_misses;
+    double       expert_decode_io_ms;
+    uint64_t     expert_admitted_copies;
+    double       expert_stage_wait_ms;
 } hy41_worker_info;
 
 typedef struct {

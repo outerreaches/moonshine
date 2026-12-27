@@ -76,6 +76,17 @@ bool hy41_rocm_bf16_matmul_f32(float          *out_TxR,
                                bool            force_exact_f32,
                                void           *stream);
 
+/* BF16 projection with temporary storage for T * cols BF16 values.
+ * Scratch must be 16-byte aligned and must not alias the inputs or output. */
+bool hy41_rocm_bf16_project_f32(float          *out,
+                                const uint16_t *weight,
+                                const float    *in,
+                                uint32_t        T,
+                                uint32_t        rows,
+                                uint32_t        cols,
+                                uint16_t       *scratch,
+                                void           *stream);
+
 /* Fused unclamped BF16 gate+up+SwiGLU:
  *   out[T, rows] = silu(in @ w_gate^T) * (in @ w_up^T).
  * On decode (T <= 4) reads `in` ONCE per warp; on prefill uses WMMA + scratch_up_opt. */

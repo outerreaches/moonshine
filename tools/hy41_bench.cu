@@ -639,11 +639,20 @@ int main(int argc, char **argv)
     hy41_worker_get_info(w, &wend);
     if (wend.variant == HY41_VARIANT_BF16_NATIVE && (wend.expert_cache_hits + wend.expert_cache_misses) > 0u) {
         const uint64_t tot = wend.expert_cache_hits + wend.expert_cache_misses;
+        const uint64_t ptot = wend.expert_prefill_hits + wend.expert_prefill_misses;
+        const uint64_t dtot = wend.expert_decode_hits + wend.expert_decode_misses;
         fprintf(stderr,
-                "[hy41 BF16 cache] slots=%u/512 hits=%" PRIu64 " misses=%" PRIu64 " (%.1f%% hit) expert_io=%.1f ms\n",
-                wend.expert_cache_slots_per_layer, wend.expert_cache_hits, wend.expert_cache_misses,
+                "[hy41 BF16 cache] slots=%u/512 total=%" PRIu64 "/%" PRIu64 " (%.1f%% hit, io=%.1f ms, admit=%" PRIu64 ", wait=%.1f ms)"
+                " | prefill=%" PRIu64 "/%" PRIu64 " (%.1f%%, io=%.1f ms) | decode=%" PRIu64 "/%" PRIu64 " (%.1f%%, io=%.1f ms)\n",
+                wend.expert_cache_slots_per_layer, wend.expert_cache_hits, tot,
                 100.0 * static_cast<double>(wend.expert_cache_hits) / static_cast<double>(tot),
-                wend.expert_io_ms);
+                wend.expert_io_ms, wend.expert_admitted_copies, wend.expert_stage_wait_ms,
+                wend.expert_prefill_hits, ptot,
+                ptot ? (100.0 * static_cast<double>(wend.expert_prefill_hits) / static_cast<double>(ptot)) : 0.0,
+                wend.expert_prefill_io_ms,
+                wend.expert_decode_hits, dtot,
+                dtot ? (100.0 * static_cast<double>(wend.expert_decode_hits) / static_cast<double>(dtot)) : 0.0,
+                wend.expert_decode_io_ms);
     }
 
     printf("Generated IDs (%zu):", generated.size());

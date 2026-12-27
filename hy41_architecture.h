@@ -380,6 +380,13 @@ bool hy41_pack_validate_vision(const hy41_pack_file *pack,
                                char                 *error,
                                size_t                error_size);
 
+/* Compute exact worker device + mapped scratch bytes for a given variant, context, chunk size,
+ * and DFly2.1 toggle (`max_chunk_tokens == 0` uses HY41_DEFAULT_PREFILL_CHUNK = 512). */
+uint64_t hy41_estimate_scratch_bytes(hy41_variant variant,
+                                     uint32_t     max_context,
+                                     uint32_t     max_chunk_tokens,
+                                     bool         with_dfly);
+
 /* Compute exact memory footprint for deployment planning (128 GiB / 192 GiB boxes).
  * `max_chunk_tokens == 0` uses HY41_DEFAULT_PREFILL_CHUNK (512). */
 bool hy41_estimate_memory_budget(hy41_variant        variant,

@@ -268,11 +268,16 @@ static bool linear_f32(float              *out,
                        uint32_t            T,
                        uint32_t            rows,
                        uint32_t            cols,
-                       hipStream_t         stream)
+                       hipStream_t         stream,
+                       float              *pack_scratch = nullptr)
 {
     if (mat.is_fp8) {
         return hy41_rocm_fp8_block128_matmul_f32(
             out, static_cast<const uint8_t *>(mat.weight), mat.scale_bf16, in, T, rows, cols, stream);
+    }
+    if (pack_scratch && T >= 9u) {
+        return hy41_rocm_bf16_project_f32(out, static_cast<const uint16_t *>(mat.weight), in, T, rows, cols,
+                                          reinterpret_cast<uint16_t *>(pack_scratch), stream);
     }
     return hy41_rocm_bf16_matmul_f32(
         out, static_cast<const uint16_t *>(mat.weight), nullptr, in, T, rows, cols, false, stream);
@@ -437,6 +442,14 @@ struct hy41_worker {
     uint64_t           bf16_expert_hits;
     uint64_t           bf16_expert_misses;
     double             bf16_expert_io_ms;
+    uint64_t           bf16_prefill_hits;
+    uint64_t           bf16_prefill_misses;
+    double             bf16_prefill_io_ms;
+    uint64_t           bf16_decode_hits;
+    uint64_t           bf16_decode_misses;
+    double             bf16_decode_io_ms;
+    uint64_t           bf16_admitted_copies;
+    double             bf16_stage_wait_ms;
 
     /* Global weights */
     const uint16_t    *embed_tokens;
@@ -1117,6 +1130,7 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
     };
 
     /* 3. Fast path: 100%-resident pool (zero cache overhead, single GPU wave). */
+    const bool is_prefill = (T >= 9u);
     if (w->bf16_all_resident) {
         uint32_t wave_max_len = 0u;
         for (uint16_t i = 0u; i < n_active; ++i) {
@@ -1124,6 +1138,8 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
             append_expert_tiles(e, bf16_cache_slot_ptr(w, ml * HY41_ROUTED_EXPERTS + e), wave_max_len);
         }
         w->bf16_expert_hits += n_active;
+        if (is_prefill) w->bf16_prefill_hits += n_active;
+        else            w->bf16_decode_hits  += n_active;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (use_wmma) {
             if (!hy41_rocm_bf16_moe_gather_in_bf16(w->bf16_sorted_in_bf16, w->routed_in,
@@ -1182,9 +1198,11 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
                 prot_mask[e] = 1u;
                 hit_tiles += append_expert_tiles(e, bf16_cache_slot_ptr(w, sl), hit_max_len);
                 w->bf16_expert_hits++;
+                w->bf16_prefill_hits++;
             } else {
                 miss_ids[n_misses++] = e; /* already ascending LBA order! */
                 w->bf16_expert_misses++;
+                w->bf16_prefill_misses++;
             }
         }
         if (!ergo_expert_cache_plan_prefill_warm(w->bf16_cache, static_cast<uint16_t>(ml),
@@ -1203,10 +1221,12 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
             if (accesses[i].hit) {
                 hit_tiles += append_expert_tiles(e, bf16_cache_slot_ptr(w, accesses[i].source_slot), hit_max_len);
                 w->bf16_expert_hits++;
+                w->bf16_decode_hits++;
             } else {
                 admit_slot[e] = accesses[i].admit ? accesses[i].destination_slot : ERGO_EXPERT_CACHE_NO_SLOT;
                 miss_ids[n_misses++] = e; /* already ascending LBA order! */
                 w->bf16_expert_misses++;
+                w->bf16_decode_misses++;
             }
         }
     }
@@ -1235,19 +1255,25 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
         if (use_uring) {
             k3_io_request reqs[kBf16WaveExperts * 2u];
             uint16_t nreq = 0u;
+            /* Order wave SQEs by ascending file offset: all gate_up_proj (9 MiB) reads first,
+             * then all down_proj (4.5 MiB) reads, preserving exact bi0/bi1 staging buffer IDs. */
             for (uint32_t j = 0u; j < cnt; ++j) {
                 const uint32_t e   = miss_ids[base_i + j];
                 const uint32_t st  = half * kBf16WaveExperts + j;
                 const uint16_t bi0 = static_cast<uint16_t>(st * 2u + 0u);
-                const uint16_t bi1 = static_cast<uint16_t>(st * 2u + 1u);
                 uint8_t *sbuf      = w->bf16_stage_host[st];
                 const uint64_t gu_off = w->bf16_exp_gu_off[ml] + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_GATE_UP_BYTES;
-                const uint64_t dn_off = w->bf16_exp_dn_off[ml] + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_DOWN_BYTES;
-
                 pending_reads[bi0] = { gu_off, static_cast<uint32_t>(HY41_BF16_EXPERT_GATE_UP_BYTES), sbuf };
-                pending_reads[bi1] = { dn_off, static_cast<uint32_t>(HY41_BF16_EXPERT_DOWN_BYTES),   sbuf + HY41_BF16_EXPERT_GATE_UP_BYTES };
                 reqs[nreq++] = { w->bf16_exp_pack.direct_fd, gu_off, static_cast<uint32_t>(HY41_BF16_EXPERT_GATE_UP_BYTES), bi0, bi0 };
-                reqs[nreq++] = { w->bf16_exp_pack.direct_fd, dn_off, static_cast<uint32_t>(HY41_BF16_EXPERT_DOWN_BYTES),   bi1, bi1 };
+            }
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                const uint32_t e   = miss_ids[base_i + j];
+                const uint32_t st  = half * kBf16WaveExperts + j;
+                const uint16_t bi1 = static_cast<uint16_t>(st * 2u + 1u);
+                uint8_t *sbuf      = w->bf16_stage_host[st];
+                const uint64_t dn_off = w->bf16_exp_dn_off[ml] + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_DOWN_BYTES;
+                pending_reads[bi1] = { dn_off, static_cast<uint32_t>(HY41_BF16_EXPERT_DOWN_BYTES), sbuf + HY41_BF16_EXPERT_GATE_UP_BYTES };
+                reqs[nreq++] = { w->bf16_exp_pack.direct_fd, dn_off, static_cast<uint32_t>(HY41_BF16_EXPERT_DOWN_BYTES), bi1, bi1 };
             }
             return k3_io_uring_submit(w->bf16_ring, reqs, nreq, error, error_size);
         }
@@ -1307,10 +1333,15 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
     /* 5. Submit Miss Wave 0 NVMe reads BEFORE launching Hit Wave so NVMe overlaps Hit Wave GPU compute! */
     const uint32_t n_waves = (n_misses + kBf16WaveExperts - 1u) / kBf16WaveExperts;
     double io_t0 = 0.0;
+    auto add_io_ms = [&](double dt) {
+        w->bf16_expert_io_ms += dt;
+        if (is_prefill) w->bf16_prefill_io_ms += dt;
+        else            w->bf16_decode_io_ms  += dt;
+    };
     if (n_waves > 0u && use_uring) {
         io_t0 = now_ms();
         if (!submit_wave_io(0u)) return abort_and_fail("submit_wave_io(0) failed");
-        w->bf16_expert_io_ms += (now_ms() - io_t0);
+        add_io_ms(now_ms() - io_t0);
     }
 
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1345,8 +1376,12 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
         if (use_uring) {
             if (!reap_wave_io(wi)) return abort_and_fail("reap_wave_io failed");
         } else {
-            if (wi >= 2u && hipEventSynchronize(w->bf16_stage_done_ev[half]) != hipSuccess) {
-                return abort_and_fail("hipEventSynchronize(stage_done_ev) failed");
+            if (wi >= 2u) {
+                const double wt0 = now_ms();
+                if (hipEventSynchronize(w->bf16_stage_done_ev[half]) != hipSuccess) {
+                    return abort_and_fail("hipEventSynchronize(stage_done_ev) failed");
+                }
+                w->bf16_stage_wait_ms += (now_ms() - wt0);
             }
             if (!submit_wave_io(wi)) return abort_and_fail("buffered wave read failed");
         }
@@ -1354,12 +1389,16 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
         /* Overlap next wave's NVMe reads into the opposite half while we H2D + compute wave `wi`! */
         if (use_uring && wi + 1u < n_waves) {
             const uint32_t next_half = (wi + 1u) & 1u;
-            if (wi + 1u >= 2u && hipEventSynchronize(w->bf16_stage_done_ev[next_half]) != hipSuccess) {
-                return abort_and_fail("hipEventSynchronize(stage_done_ev) failed");
+            if (wi + 1u >= 2u) {
+                const double wt0 = now_ms();
+                if (hipEventSynchronize(w->bf16_stage_done_ev[next_half]) != hipSuccess) {
+                    return abort_and_fail("hipEventSynchronize(stage_done_ev) failed");
+                }
+                w->bf16_stage_wait_ms += (now_ms() - wt0);
             }
             if (!submit_wave_io(wi + 1u)) return abort_and_fail("submit_wave_io(next) failed");
         }
-        w->bf16_expert_io_ms += (now_ms() - io_t0);
+        add_io_ms(now_ms() - io_t0);
 
         /* Enqueue H2D copies ONLY for admitted misses; unadmitted misses read zero-copy from stage_dev[st]! */
         const uint32_t wave_tile_off = tile_cursor;
@@ -1378,6 +1417,7 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
                 }
                 w_ptr = dst_ptr;
                 has_admit = true;
+                w->bf16_admitted_copies++;
             } else {
                 w_ptr = w->bf16_stage_dev[st];
             }
@@ -1846,10 +1886,12 @@ static bool forward_chunk(hy41_worker    *w,
         uint16_t *kv_cache = is_dsa ? ks.dsa_kv_cache[dsa_slot] : ks.swa_kv_cache[swa_slot];
         const uint32_t kv_cap = is_dsa ? w->max_context : w->swa_ring_cap;
 
+        /* Reuse attn_gate until gate projection, then q_full after Q absorption.
+         * Both hold C x 16384 floats, enough for any of these BF16 inputs. */
         ptick(p_qkv);
         if (!hy41_rocm_bf16_matmul_f32(w->qr, lw.q_a_proj, nullptr, w->cur, T, HY41_Q_LORA_RANK, HY41_HIDDEN_SIZE, false, s) ||
             !hy41_rocm_rmsnorm_f32(w->qr, w->qr, lw.q_a_layernorm, T, HY41_Q_LORA_RANK, HY41_RMS_NORM_EPS, s) ||
-            !linear_f32(w->q_full, lw.q_b_proj, w->qr, T, nh * HY41_QK_HEAD_DIM, HY41_Q_LORA_RANK, s) ||
+            !linear_f32(w->q_full, lw.q_b_proj, w->qr, T, nh * HY41_QK_HEAD_DIM, HY41_Q_LORA_RANK, s, w->attn_gate) ||
             !hy41_rocm_rope_interleaved_inplace_f32(w->q_full, w->pos_dev, pos_xyz_dev_use, static_cast<int32_t>(pos0),
                                                     T, nh, HY41_QK_HEAD_DIM, HY41_QK_ROPE_HEAD_DIM, theta, s) ||
             !hy41_rocm_bf16_matmul_f32(w->kv_raw, lw.kv_a_proj_with_mqa, nullptr, w->cur, T, HY41_KV_CACHE_DIM, HY41_HIDDEN_SIZE, false, s) ||
@@ -1953,12 +1995,12 @@ static bool forward_chunk(hy41_worker    *w,
                 w->attn_v, static_cast<const uint8_t *>(lw.linear_gate.weight),
                 lw.linear_gate.scale_bf16, w->cur, T, nh * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s);
         } else {
-            gate_ok = linear_f32(w->attn_gate, lw.linear_gate, w->cur, T, nh * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s) &&
+            gate_ok = linear_f32(w->attn_gate, lw.linear_gate, w->cur, T, nh * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s, w->q_full) &&
                       hy41_rocm_sigmoid_mul_f32(w->attn_v, w->attn_v, w->attn_gate,
                                                 static_cast<uint64_t>(T) * nh * HY41_V_HEAD_DIM, s);
         }
         if (!gate_ok ||
-            !linear_f32(w->attn_o, lw.o_proj, w->attn_v, T, HY41_HIDDEN_SIZE, nh * HY41_V_HEAD_DIM, s) ||
+            !linear_f32(w->attn_o, lw.o_proj, w->attn_v, T, HY41_HIDDEN_SIZE, nh * HY41_V_HEAD_DIM, s, w->q_full) ||
             !hy41_rocm_rmsnorm_f32(w->attn_o, w->attn_o, lw.post_proj_norm, T, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s)) {
             return set_err(error, error_size, "MLA gate/out failed at layer %u", l);
         }
@@ -2071,7 +2113,7 @@ static bool forward_chunk(hy41_worker    *w,
     }
     if (do_prof) {
         fprintf(stderr,
-                "[PROF T=%u pos0=%u] eng=%.1f ihc=%.1f qkv=%.1f abs=%.1f idx=%.1f attn=%.1f unabs=%.1f gate_o=%.1f dense=%.1f m_pre=%.1f m_int4=%.1f m_post=%.1f head=%.1f (sum=%.1f ms)\n",
+                "[PROF T=%u pos0=%u] eng=%.1f ihc=%.1f qkv=%.1f abs=%.1f idx=%.1f attn=%.1f unabs=%.1f gate_o=%.1f dense=%.1f m_pre=%.1f m_moe=%.1f m_post=%.1f head=%.1f (sum=%.1f ms)\n",
                 T, pos0, p_engram, p_ihc, p_qkv, p_absorb, p_idx, p_attn, p_unabs, p_gate_o,
                 p_dense, p_moe_pre, p_moe_int4, p_moe_post, p_head,
                 p_engram + p_ihc + p_qkv + p_absorb + p_idx + p_attn + p_unabs + p_gate_o +
@@ -2477,14 +2519,28 @@ bool hy41_worker_create(hy41_worker             **out,
             hy41_worker_destroy(w);
             return false;
         }
+        /* Double-buffered async H2D streaming: overlaps NVMe pread with GPU copies across 41 slabs. */
         constexpr size_t kBounce = 64u * 1024u * 1024u;
-        void *bounce = nullptr;
-        if (hipHostMalloc(&bounce, kBounce, hipHostMallocDefault) != hipSuccess) {
+        void *bounce[2] = { nullptr, nullptr };
+        hipStream_t load_stream = nullptr;
+        hipEvent_t  copy_ev[2]  = { nullptr, nullptr };
+        bool        ev_pending[2] = { false, false };
+        if (hipHostMalloc(&bounce[0], kBounce, hipHostMallocDefault) != hipSuccess ||
+            hipHostMalloc(&bounce[1], kBounce, hipHostMallocDefault) != hipSuccess ||
+            hipStreamCreateWithFlags(&load_stream, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreateWithFlags(&copy_ev[0], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&copy_ev[1], hipEventDisableTiming) != hipSuccess) {
+            if (copy_ev[0]) (void)hipEventDestroy(copy_ev[0]);
+            if (copy_ev[1]) (void)hipEventDestroy(copy_ev[1]);
+            if (load_stream) (void)hipStreamDestroy(load_stream);
+            if (bounce[0]) (void)hipHostFree(bounce[0]);
+            if (bounce[1]) (void)hipHostFree(bounce[1]);
             hy41_pack_close(&exp_pack);
             hy41_worker_destroy(w);
-            return set_err(error, error_size, "hipHostMalloc INT8 expert bounce failed");
+            return set_err(error, error_size, "INT8 async loader staging init failed");
         }
         uint64_t total_slab_bytes = 0u;
+        uint32_t bslot = 0u;
         bool ok = true;
         for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT && ok; ++ml) {
             const uint32_t l = HY41_DENSE_LAYER_COUNT + ml;
@@ -2524,12 +2580,22 @@ bool hy41_worker_create(hy41_worker             **out,
                 uint64_t done = 0u;
                 while (done < ts[k]->nbytes) {
                     const size_t chunk = (ts[k]->nbytes - done > kBounce) ? kBounce : static_cast<size_t>(ts[k]->nbytes - done);
-                    if (!pread_exact(exp_pack.fd, bounce, chunk, ts[k]->offset + done) ||
-                        hipMemcpy(w->int8_expert_slab[ml] + loffs[k] + done, bounce, chunk, hipMemcpyHostToDevice) != hipSuccess) {
-                        set_err(error, error_size, "failed streaming INT8 tensor '%s' to GPU", ts[k]->name);
+                    if (ev_pending[bslot] && hipEventSynchronize(copy_ev[bslot]) != hipSuccess) {
+                        set_err(error, error_size, "INT8 async H2D sync failed on '%s'", ts[k]->name);
                         ok = false;
                         break;
                     }
+                    ev_pending[bslot] = false;
+                    if (!pread_exact(exp_pack.fd, bounce[bslot], chunk, ts[k]->offset + done) ||
+                        hipMemcpyAsync(w->int8_expert_slab[ml] + loffs[k] + done, bounce[bslot], chunk,
+                                       hipMemcpyHostToDevice, load_stream) != hipSuccess ||
+                        hipEventRecord(copy_ev[bslot], load_stream) != hipSuccess) {
+                        set_err(error, error_size, "failed async streaming INT8 tensor '%s' to GPU", ts[k]->name);
+                        ok = false;
+                        break;
+                    }
+                    ev_pending[bslot] = true;
+                    bslot ^= 1u;
                     done += chunk;
                 }
                 (void)posix_fadvise(exp_pack.fd, static_cast<off_t>(ts[k]->offset), static_cast<off_t>(ts[k]->nbytes), POSIX_FADV_DONTNEED);
@@ -2539,7 +2605,15 @@ bool hy41_worker_create(hy41_worker             **out,
             w->layers[l].moe_exp_down_i8       = reinterpret_cast<const int8_t   *>(w->int8_expert_slab[ml] + loffs[2]);
             w->layers[l].moe_exp_down_scale    = reinterpret_cast<const uint16_t *>(w->int8_expert_slab[ml] + loffs[3]);
         }
-        (void)hipHostFree(bounce);
+        if (hipStreamSynchronize(load_stream) != hipSuccess && ok) {
+            set_err(error, error_size, "INT8 async loader final stream sync failed");
+            ok = false;
+        }
+        (void)hipEventDestroy(copy_ev[0]);
+        (void)hipEventDestroy(copy_ev[1]);
+        (void)hipStreamDestroy(load_stream);
+        (void)hipHostFree(bounce[0]);
+        (void)hipHostFree(bounce[1]);
         hy41_pack_close(&exp_pack);
         if (!ok) {
             hy41_worker_destroy(w);
@@ -3114,6 +3188,14 @@ void hy41_worker_get_info(const hy41_worker *w, hy41_worker_info *info)
     info->expert_cache_hits            = w->bf16_expert_hits;
     info->expert_cache_misses          = w->bf16_expert_misses;
     info->expert_io_ms                 = w->bf16_expert_io_ms;
+    info->expert_prefill_hits          = w->bf16_prefill_hits;
+    info->expert_prefill_misses        = w->bf16_prefill_misses;
+    info->expert_prefill_io_ms         = w->bf16_prefill_io_ms;
+    info->expert_decode_hits           = w->bf16_decode_hits;
+    info->expert_decode_misses         = w->bf16_decode_misses;
+    info->expert_decode_io_ms          = w->bf16_decode_io_ms;
+    info->expert_admitted_copies       = w->bf16_admitted_copies;
+    info->expert_stage_wait_ms         = w->bf16_stage_wait_ms;
 }
 
 bool hy41_worker_forward_multimodal(hy41_worker        *w,

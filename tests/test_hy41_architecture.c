@@ -286,6 +286,23 @@ static int test_memory_budgets(void)
     CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT8_G128, false, 131072u, 4u, 1024u,
                                       true, false, 128u * gib, &b), "budget 128G INT8-g128");
     CHECK(!b.fits_target_ram, "INT8-g128 must NOT fit 128 GiB");
+
+    /* Exact chunk/context scratch estimator must reflect ~673 MiB total growth at 4x131k (chunk 512 -> 1024). */
+    {
+        hy41_memory_budget b512, b1024;
+        CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT8_G128, false, 131072u, 4u, 512u,
+                                          true, false, 192u * gib, &b512), "budget 4x131k c512");
+        CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT8_G128, false, 131072u, 4u, 1024u,
+                                          true, false, 192u * gib, &b1024), "budget 4x131k c1024");
+        const uint64_t mib = 1024ULL * 1024ULL;
+        const uint64_t delta_total = b1024.total_ram_bytes - b512.total_ram_bytes;
+        CHECK(delta_total >= 660u * mib && delta_total <= 690u * mib,
+              "4x131k chunk 512->1024 delta must be ~673 MiB");
+        const uint64_t sc_1m_512  = hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 1048576u, 512u, true);
+        const uint64_t sc_1m_1024 = hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 1048576u, 1024u, true);
+        CHECK(sc_1m_1024 > sc_1m_512 + 1000u * mib, "1M ctx chunk 512->1024 scratch delta > 1 GiB");
+        CHECK(hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 0u, 512u, true) == 0u, "zero ctx rejected");
+    }
     return 0;
 }
 

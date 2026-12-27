@@ -859,6 +859,33 @@ static int test_bf16_mrope_pool_q8_argmax(void)
         CHECK(max_abs_diff(got, ref) < 1e-4, "bf16 wmma mismatch");
     }
 
+    /* Packed BF16 input must match the original projection byte for byte. */
+    {
+        constexpr uint32_t R = 256u, C = 3072u, max_T = 49u;
+        std::vector<float> x(max_T * C), baseline(max_T * R), packed(max_T * R);
+        std::vector<uint16_t> w(R * C);
+        for (auto &v : x) v = randf(-1.0f, 1.0f);
+        for (auto &v : w) v = host_f32_to_bf16(randf(-0.25f, 0.25f));
+        float *dx = nullptr, *dy = nullptr;
+        uint16_t *dw = nullptr, *tmp = nullptr;
+        HIP_CHECK(hipMalloc(&dx, x.size() * sizeof(float)));
+        HIP_CHECK(hipMalloc(&dy, baseline.size() * sizeof(float)));
+        HIP_CHECK(hipMalloc(&dw, w.size() * sizeof(uint16_t)));
+        HIP_CHECK(hipMalloc(&tmp, x.size() * sizeof(uint16_t)));
+        HIP_CHECK(hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dw, w.data(), w.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        for (uint32_t n : {8u, 9u, 32u, 48u, 49u}) {
+            const size_t bytes = n * R * sizeof(float);
+            CHECK(hy41_rocm_bf16_matmul_f32(dy, dw, nullptr, dx, n, R, C, false, nullptr), "unpacked reference");
+            HIP_CHECK(hipMemcpy(baseline.data(), dy, bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemset(dy, 0, bytes));
+            CHECK(hy41_rocm_bf16_project_f32(dy, dw, dx, n, R, C, tmp, nullptr), "packed BF16 projection");
+            HIP_CHECK(hipMemcpy(packed.data(), dy, bytes, hipMemcpyDeviceToHost));
+            CHECK(memcmp(baseline.data(), packed.data(), bytes) == 0, "packed projection mismatch");
+        }
+        HIP_FREE(dx); HIP_FREE(dy); HIP_FREE(dw); HIP_FREE(tmp);
+    }
+
     /* 7b. Interleaved 3D MRoPE [12, 10, 10] */
     {
         const uint32_t T = 2u, H = 2u, D = 128u, R = 64u;
@@ -1398,7 +1425,7 @@ static int test_dfly_and_rewind_helpers(void)
         g_1d.assign(g_1.begin(), g_1.end());
         CHECK(max_abs_diff(g_mt, g_1d) < 1e-5, "T=6 bf16_swiglu_mt != T=1");
 
-        /* FP8 block128 matmul */
+        /* FP8 block128 matmul: multi-token must match T=1 bit-for-bit! */
         CHECK(hy41_rocm_fp8_block128_matmul_f32(do_mt, dfw, dfs, dx6, T6, Rm, Cm, nullptr), "fp8 mt");
         for (uint32_t t = 0u; t < T6; ++t) {
             CHECK(hy41_rocm_fp8_block128_matmul_f32(do_1 + t * Rm, dfw, dfs, dx6 + t * Cm, 1u, Rm, Cm, nullptr), "fp8 t1");
@@ -1406,8 +1433,8 @@ static int test_dfly_and_rewind_helpers(void)
         HIP_CHECK(hipDeviceSynchronize());
         HIP_CHECK(hipMemcpy(g_mt.data(), do_mt, T6 * Rm * 4u, hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(g_1.data(),  do_1,  T6 * Rm * 4u, hipMemcpyDeviceToHost));
-        g_1d.assign(g_1.begin(), g_1.end());
-        CHECK(max_abs_diff(g_mt, g_1d) < 1e-5, "T=6 fp8_matmul_mt != T=1");
+        CHECK(memcmp(g_mt.data(), g_1.data(), T6 * Rm * sizeof(float)) == 0,
+              "T=6 fp8_matmul_mt must match T=1 bit for bit");
 
         HIP_FREE(dbw); HIP_FREE(dbw2); HIP_FREE(dbb); HIP_FREE(dfw); HIP_FREE(dfs);
         HIP_FREE(dx6); HIP_FREE(do_mt); HIP_FREE(do_1); HIP_FREE(dscr);
@@ -1815,13 +1842,15 @@ static int test_prefill_wmma_flash_mla_and_fused_gate(void)
 /* ---------------- Test 12: Exact-F32 MT16 Router, Full-N MLA WMMA, MoE 64x128 Wide, Dense IndexPool ---------------- */
 static int test_prefill_wide_wmma_and_exact_mt16(void)
 {
-    /* 12a. Exact-F32 2-row x 16-token register-tiled BF16 GEMM (T=36/37, rows=273 & 16, cols=200 & 256, bias/nobias)
-     *      must match T=1 GEMV BIT-FOR-BIT (0.0f max diff)! */
-    const uint32_t t_cases[2]   = { 36u, 37u };
-    const uint32_t row_cases[2] = { 273u, 16u };
-    const uint32_t col_cases[2] = { 200u, 256u };
-    for (uint32_t rc = 0u; rc < 2u; ++rc) {
-        const uint32_t T = t_cases[rc], R = row_cases[rc], C = col_cases[rc];
+    /* 12a. Match T=1 bit-for-bit for all verifier widths (cols spanning multiple dot8 groups)
+     *      and both exact MT16 cases, with and without bias. */
+    constexpr uint32_t shapes[][3] = {
+        {36u, 273u, 200u}, {37u, 16u, 256u},
+        {2u, 273u, 1536u}, {3u, 273u, 1536u}, {4u, 273u, 1536u}, {5u, 273u, 1536u},
+        {6u, 273u, 1536u}, {7u, 273u, 1536u}, {8u, 273u, 1536u}
+    };
+    for (const auto &shape : shapes) {
+        const uint32_t T = shape[0], R = shape[1], C = shape[2];
         std::vector<uint16_t> hw(static_cast<size_t>(R) * C), hb(R);
         std::vector<float> hx(static_cast<size_t>(T) * C);
         for (auto &v : hw) v = host_f32_to_bf16(randf(-0.3f, 0.3f));
@@ -1850,8 +1879,8 @@ static int test_prefill_wide_wmma_and_exact_mt16(void)
             std::vector<float> g_mt(static_cast<size_t>(T) * R), g_1(static_cast<size_t>(T) * R);
             HIP_CHECK(hipMemcpy(g_mt.data(), do_mt, g_mt.size() * 4u, hipMemcpyDeviceToHost));
             HIP_CHECK(hipMemcpy(g_1.data(),  do_1,  g_1.size()  * 4u, hipMemcpyDeviceToHost));
-            std::vector<double> g_1d(g_1.begin(), g_1.end());
-            CHECK(max_abs_diff(g_mt, g_1d) == 0.0, "exact-F32 MT16 must be bit-identical (0.0) to T=1");
+            CHECK(memcmp(g_mt.data(), g_1.data(), g_mt.size() * sizeof(float)) == 0,
+                  "exact BF16 GEMV/GEMM must match T=1 bit for bit");
         }
         HIP_FREE(dw); HIP_FREE(db); HIP_FREE(dx); HIP_FREE(do_mt); HIP_FREE(do_1);
     }
@@ -2317,8 +2346,8 @@ static int test_bf16_slot_moe_waves(void)
 
 static int test_int8_g128_latent_moe(void)
 {
-    const uint32_t E = 12u;
-    const uint32_t K = 4u;
+    const uint32_t E = 24u;
+    const uint32_t K = 16u;
     const uint32_t D = 256u;
     const uint32_t I = 256u;
     const uint32_t s_cols = D / 128u;
@@ -2382,10 +2411,8 @@ static int test_int8_g128_latent_moe(void)
     HIP_CHECK(hipMemcpy(d_dn,  h_dn.data(),  h_dn.size(),        hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_dns, h_dns.data(), h_dns.size() * 2u,  hipMemcpyHostToDevice));
 
-    /* A. Exact F32 parity across T=1 (decode), T=4 (grouped MAX_M=4), T=7 (grouped MAX_M=8) */
-    const uint32_t exact_Ts[3] = { 1u, 4u, 7u };
-    for (uint32_t ti = 0u; ti < 3u; ++ti) {
-        const uint32_t T = exact_Ts[ti];
+    /* A. Production top-16 reduction bit-exact vs T=1 across every verify width (T=1..8). */
+    for (uint32_t T = 1u; T <= 8u; ++T) {
         std::vector<float> h_in(static_cast<size_t>(T) * D);
         std::vector<int32_t> h_ids(static_cast<size_t>(T) * K);
         std::vector<float> h_wts(static_cast<size_t>(T) * K);
@@ -2393,7 +2420,7 @@ static int test_int8_g128_latent_moe(void)
         for (uint32_t t = 0u; t < T; ++t) {
             for (uint32_t k = 0u; k < K; ++k) {
                 /* Force multi-token reuse on expert 0 & 1 and single-token on others. */
-                h_ids[t * K + k] = static_cast<int32_t>((k < 2u) ? k : ((t + k) % E));
+                h_ids[t * K + k] = static_cast<int32_t>((k < 2u) ? k : (2u + (t + k - 2u) % (E - 2u)));
                 h_wts[t * K + k] = randf(0.25f, 0.75f);
             }
         }
@@ -2422,6 +2449,17 @@ static int test_int8_g128_latent_moe(void)
 
         std::vector<float> got(static_cast<size_t>(T) * D);
         HIP_CHECK(hipMemcpy(got.data(), d_out, got.size() * 4u, hipMemcpyDeviceToHost));
+        for (uint32_t t = 0u; t < T; ++t) {
+            CHECK(hy41_rocm_int8_g128_latent_moe_ex_f32(d_out + t * D, d_inter, nullptr, 0u,
+                                                        d_gu, d_gus, d_dn, d_dns,
+                                                        d_in + t * D, d_ids + t * K, d_wt + t * K,
+                                                        1u, E, K, D, I, swiglu_lim, nullptr),
+                  "int8 moe single-token reference");
+        }
+        std::vector<float> single(got.size());
+        HIP_CHECK(hipMemcpy(single.data(), d_out, single.size() * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK(memcmp(single.data(), got.data(), got.size() * sizeof(float)) == 0,
+              "INT8 grouped verify must match T=1 bit for bit");
         HIP_FREE(d_in); HIP_FREE(d_ids); HIP_FREE(d_wt); HIP_FREE(d_inter); HIP_FREE(d_out); HIP_FREE(d_sc);
 
         const double err = max_abs_diff(got, ref);
@@ -2432,16 +2470,17 @@ static int test_int8_g128_latent_moe(void)
         }
     }
 
-    /* B. Prefill T=72 with skewed routing spanning m_len in {1, 17, 35, 72} (hits active0 + active1 + split tiles!) */
-    {
-        const uint32_t T = 72u;
+    /* B. Prefill T=24 (16x128 sparse WMMA) and T=72 (64x128 wide WMMA) with skewed routing spanning m_len in {1, 17, 35, 72}! */
+    const uint32_t wmma_Ts[2] = { 24u, 72u };
+    for (uint32_t wi = 0u; wi < 2u; ++wi) {
+        const uint32_t T = wmma_Ts[wi], K = 4u;
         std::vector<float> h_in(static_cast<size_t>(T) * D);
         std::vector<int32_t> h_ids(static_cast<size_t>(T) * K);
         std::vector<float> h_wts(static_cast<size_t>(T) * K);
         for (auto &v : h_in) v = randf(-1.0f, 1.0f);
         for (uint32_t t = 0u; t < T; ++t) {
-            h_ids[t * K + 0u] = 0;                                  /* 72 rows -> 64 + 8 split tile */
-            h_ids[t * K + 1u] = (t < 35u) ? 1 : ((t < 52u) ? 2 : 3);/* 35, 17, 20 rows */
+            h_ids[t * K + 0u] = 0;                                  /* 24 or 72 rows -> split tiles! */
+            h_ids[t * K + 1u] = (t < 35u) ? 1 : ((t < 52u) ? 2 : 3);/* 24/35, 17, 20 rows */
             h_ids[t * K + 2u] = (t == 0u) ? 4 : static_cast<int32_t>(5u + (t % 5u));
             h_ids[t * K + 3u] = static_cast<int32_t>(10u + (t & 1u));
             for (uint32_t k = 0u; k < K; ++k) h_wts[t * K + k] = randf(0.25f, 0.75f);
@@ -2462,13 +2501,11 @@ static int test_int8_g128_latent_moe(void)
         HIP_CHECK(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * 4u, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_wt,  h_wts.data(), h_wts.size() * 4u, hipMemcpyHostToDevice));
 
-        /* WMMA grouped path (T=72) */
         CHECK(hy41_rocm_int8_g128_latent_moe_ex_f32(d_ow, d_inter, d_sc, sc_bytes,
                                                     d_gu, d_gus, d_dn, d_dns,
                                                     d_in, d_ids, d_wt,
                                                     T, E, K, D, I, swiglu_lim, nullptr),
-              "int8 moe wmma64 launch");
-        /* Exact F32 fallback reference (grouped_scratch_opt = nullptr -> k_int8_moe_gate_up_swiglu_f32/down_accum) */
+              "int8 moe wmma launch");
         CHECK(hy41_rocm_int8_g128_latent_moe_ex_f32(d_og, d_inter, nullptr, 0u,
                                                     d_gu, d_gus, d_dn, d_dns,
                                                     d_in, d_ids, d_wt,
@@ -2484,14 +2521,14 @@ static int test_int8_g128_latent_moe(void)
 
         const double werr = max_abs_diff(ow, ogd);
         if (werr >= 0.05) {
-            fprintf(stderr, "int8 moe wmma64(T=72) err=%.6e >= 0.05\n", werr);
+            fprintf(stderr, "int8 moe wmma(T=%u) err=%.6e >= 0.05\n", T, werr);
             HIP_FREE(d_gu); HIP_FREE(d_gus); HIP_FREE(d_dn); HIP_FREE(d_dns);
             return 1;
         }
     }
 
     HIP_FREE(d_gu); HIP_FREE(d_gus); HIP_FREE(d_dn); HIP_FREE(d_dns);
-    printf("  [14] Symmetric Group-128 INT8 MoE Kernels (T=1 Decode, T=4/7 Exact GEMV, T=72 64x128 WMMA): OK\n");
+    printf("  [14] Symmetric Group-128 INT8 MoE Kernels (T=1 Decode, T=2..8 Bit-Exact GEMV, T=24 16x128 & T=72 64x128 WMMA): OK\n");
     return 0;
 }
 
