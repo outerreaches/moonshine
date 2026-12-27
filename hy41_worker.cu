@@ -1231,14 +1231,24 @@ static bool forward_chunk(hy41_worker    *w,
                     return set_err(error, error_size, "IndexPool pool_groups failed at layer %u", l);
                 }
             }
-            if (!hy41_rocm_bf16_matmul_f32(w->idx_iq, lw.idx_query_proj, nullptr, w->qr, T, HY41_INDEX_Q_DIM, HY41_Q_LORA_RANK, false, s) ||
-                !hy41_rocm_rope_interleaved_inplace_f32(w->idx_iq, w->pos_dev, pos_xyz_dev_use, static_cast<int32_t>(pos0),
-                                                        T, HY41_INDEX_HEADS, HY41_INDEX_HEAD_DIM, HY41_INDEX_ROPE_DIM, theta, s) ||
-                !hy41_rocm_bf16_matmul_f32(w->idx_hw, lw.idx_head_weight_proj, nullptr, w->cur, T, HY41_INDEX_HEADS, HY41_HIDDEN_SIZE, true, s) ||
-                !hy41_rocm_indexpool_select_f32(w->idx_topk, w->idx_scores, w->idx_iq, w->idx_hw,
-                                                ks.dsa_indexpool_cache[dsa_slot], w->pos_dev,
-                                                T, end_groups, HY41_INDEX_TOP_K, s)) {
-                return set_err(error, error_size, "DSA IndexPool failed at layer %u", l);
+            if (pos0 + T <= HY41_INDEX_TOP_K) {
+                /* Bit-exact dense fast path: all causal tokens [0..qpos] fit inside top-2048,
+                 * so IndexPool scores are unused; fill w->idx_topk once for all 12 DSA layers! */
+                if (dsa_slot == 0) {
+                    if (!hy41_rocm_indexpool_fill_dense_topk_i32(w->idx_topk, w->pos_dev, T, HY41_INDEX_TOP_K, s)) {
+                        return set_err(error, error_size, "DSA dense IndexPool fill failed at layer %u", l);
+                    }
+                }
+            } else {
+                if (!hy41_rocm_bf16_matmul_f32(w->idx_iq, lw.idx_query_proj, nullptr, w->qr, T, HY41_INDEX_Q_DIM, HY41_Q_LORA_RANK, false, s) ||
+                    !hy41_rocm_rope_interleaved_inplace_f32(w->idx_iq, w->pos_dev, pos_xyz_dev_use, static_cast<int32_t>(pos0),
+                                                            T, HY41_INDEX_HEADS, HY41_INDEX_HEAD_DIM, HY41_INDEX_ROPE_DIM, theta, s) ||
+                    !hy41_rocm_bf16_matmul_f32(w->idx_hw, lw.idx_head_weight_proj, nullptr, w->cur, T, HY41_INDEX_HEADS, HY41_HIDDEN_SIZE, true, s) ||
+                    !hy41_rocm_indexpool_select_f32(w->idx_topk, w->idx_scores, w->idx_iq, w->idx_hw,
+                                                    ks.dsa_indexpool_cache[dsa_slot], w->pos_dev,
+                                                    T, end_groups, HY41_INDEX_TOP_K, s)) {
+                    return set_err(error, error_size, "DSA IndexPool failed at layer %u", l);
+                }
             }
             /* Capture IndexPool top-k for DFly2.1 target layers {25, 29, 33, 37, 41}. */
             if (w->dfly_enabled && (compute_all_logits || compute_last_logits)) {

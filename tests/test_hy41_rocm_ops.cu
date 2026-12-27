@@ -1812,6 +1812,211 @@ static int test_prefill_wmma_flash_mla_and_fused_gate(void)
     return 0;
 }
 
+/* ---------------- Test 12: Exact-F32 LDS MT8 Router, Full-N MLA WMMA, MoE 64x128 Wide, Dense IndexPool ---------------- */
+static int test_prefill_wide_wmma_and_exact_mt16(void)
+{
+    /* 12a. Exact-F32 4-row x 8-token LDS BF16 GEMM (T=36/37, rows=273 & 16, cols=200 & 256, bias/nobias)
+     *      must match T=1 GEMV BIT-FOR-BIT (0.0f max diff)! */
+    const uint32_t t_cases[2]   = { 36u, 37u };
+    const uint32_t row_cases[2] = { 273u, 16u };
+    const uint32_t col_cases[2] = { 200u, 256u };
+    for (uint32_t rc = 0u; rc < 2u; ++rc) {
+        const uint32_t T = t_cases[rc], R = row_cases[rc], C = col_cases[rc];
+        std::vector<uint16_t> hw(static_cast<size_t>(R) * C), hb(R);
+        std::vector<float> hx(static_cast<size_t>(T) * C);
+        for (auto &v : hw) v = host_f32_to_bf16(randf(-0.3f, 0.3f));
+        for (auto &v : hb) v = host_f32_to_bf16(randf(-0.2f, 0.2f));
+        for (auto &v : hx) v = randf(-1.0f, 1.0f);
+
+        uint16_t *dw = nullptr, *db = nullptr;
+        float *dx = nullptr, *do_mt = nullptr, *do_1 = nullptr;
+        HIP_CHECK(hipMalloc(&dw, hw.size() * 2u));
+        HIP_CHECK(hipMalloc(&db, hb.size() * 2u));
+        HIP_CHECK(hipMalloc(&dx, hx.size() * 4u));
+        HIP_CHECK(hipMalloc(&do_mt, static_cast<size_t>(T) * R * 4u));
+        HIP_CHECK(hipMalloc(&do_1,  static_cast<size_t>(T) * R * 4u));
+        HIP_CHECK(hipMemcpy(dw, hw.data(), hw.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(db, hb.data(), hb.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4u, hipMemcpyHostToDevice));
+
+        for (uint32_t use_bias = 0u; use_bias < 2u; ++use_bias) {
+            const uint16_t *bptr = use_bias ? db : nullptr;
+            CHECK(hy41_rocm_bf16_matmul_f32(do_mt, dw, bptr, dx, T, R, C, true, nullptr), "exact lds mt8 bf16");
+            for (uint32_t t = 0u; t < T; ++t) {
+                CHECK(hy41_rocm_bf16_matmul_f32(do_1 + static_cast<size_t>(t) * R, dw, bptr,
+                                                dx + static_cast<size_t>(t) * C, 1u, R, C, true, nullptr), "exact t1 bf16");
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<float> g_mt(static_cast<size_t>(T) * R), g_1(static_cast<size_t>(T) * R);
+            HIP_CHECK(hipMemcpy(g_mt.data(), do_mt, g_mt.size() * 4u, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(g_1.data(),  do_1,  g_1.size()  * 4u, hipMemcpyDeviceToHost));
+            std::vector<double> g_1d(g_1.begin(), g_1.end());
+            CHECK(max_abs_diff(g_mt, g_1d) == 0.0, "exact-F32 LDS MT8 must be bit-identical (0.0) to T=1");
+        }
+        HIP_FREE(dw); HIP_FREE(db); HIP_FREE(dx); HIP_FREE(do_mt); HIP_FREE(do_1);
+    }
+
+    /* 12b. Full-N MLA absorb_q & unabsorb_v WMMA (T=73 >= 65, nh=2) vs T=1 GEMV & bit-exact vs T=32 32x64! */
+    {
+        const uint32_t Tm = 73u, Ts = 32u, nh = 2u;
+        const uint32_t head_rows = HY41_QK_NOPE_HEAD_DIM + HY41_V_HEAD_DIM;
+        std::vector<float> hq(static_cast<size_t>(Tm) * nh * HY41_QK_HEAD_DIM);
+        std::vector<float> hlat(static_cast<size_t>(Tm) * nh * HY41_KV_LORA_RANK);
+        std::vector<uint16_t> hkvb(static_cast<size_t>(nh) * head_rows * HY41_KV_LORA_RANK);
+        for (auto &v : hq)   v = randf(-0.5f, 0.5f);
+        for (auto &v : hlat) v = randf(-0.5f, 0.5f);
+        for (auto &v : hkvb) v = host_f32_to_bf16(randf(-0.2f, 0.2f));
+        float *dq = nullptr, *dqa_w = nullptr, *dqa_s = nullptr, *dqa_g = nullptr;
+        float *dlat = nullptr, *dv_w = nullptr, *dv_s = nullptr, *dv_g = nullptr;
+        uint16_t *dkvb = nullptr;
+        HIP_CHECK(hipMalloc(&dq,    hq.size() * 4u));
+        HIP_CHECK(hipMalloc(&dqa_w, static_cast<size_t>(Tm) * nh * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dqa_s, static_cast<size_t>(Ts) * nh * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dqa_g, static_cast<size_t>(Tm) * nh * HY41_KV_CACHE_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dlat,  hlat.size() * 4u));
+        HIP_CHECK(hipMalloc(&dv_w,  static_cast<size_t>(Tm) * nh * HY41_V_HEAD_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dv_s,  static_cast<size_t>(Ts) * nh * HY41_V_HEAD_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dv_g,  static_cast<size_t>(Tm) * nh * HY41_V_HEAD_DIM * 4u));
+        HIP_CHECK(hipMalloc(&dkvb,  hkvb.size() * 2u));
+        HIP_CHECK(hipMemcpy(dq,   hq.data(),   hq.size()   * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dlat, hlat.data(), hlat.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dkvb, hkvb.data(), hkvb.size() * 2u, hipMemcpyHostToDevice));
+        CHECK(hy41_rocm_mla_absorb_q_f32(dqa_w, dq, dkvb, Tm, nh, nullptr), "absorb_q fulln");
+        CHECK(hy41_rocm_mla_unabsorb_v_f32(dv_w, dlat, dkvb, Tm, nh, nullptr), "unabsorb_v fulln");
+        CHECK(hy41_rocm_mla_absorb_q_f32(dqa_s, dq, dkvb, Ts, nh, nullptr), "absorb_q 32x64");
+        CHECK(hy41_rocm_mla_unabsorb_v_f32(dv_s, dlat, dkvb, Ts, nh, nullptr), "unabsorb_v 32x64");
+        for (uint32_t t = 0u; t < Tm; ++t) {
+            CHECK(hy41_rocm_mla_absorb_q_f32(dqa_g + static_cast<size_t>(t) * nh * HY41_KV_CACHE_DIM,
+                                             dq + static_cast<size_t>(t) * nh * HY41_QK_HEAD_DIM, dkvb, 1u, nh, nullptr), "absorb_q ref");
+            CHECK(hy41_rocm_mla_unabsorb_v_f32(dv_g + static_cast<size_t>(t) * nh * HY41_V_HEAD_DIM,
+                                               dlat + static_cast<size_t>(t) * nh * HY41_KV_LORA_RANK, dkvb, 1u, nh, nullptr), "unabsorb_v ref");
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> qa_w(static_cast<size_t>(Tm) * nh * HY41_KV_CACHE_DIM), qa_g(static_cast<size_t>(Tm) * nh * HY41_KV_CACHE_DIM);
+        std::vector<float> qa_s(static_cast<size_t>(Ts) * nh * HY41_KV_CACHE_DIM);
+        std::vector<float> v_w(static_cast<size_t>(Tm) * nh * HY41_V_HEAD_DIM), v_g(static_cast<size_t>(Tm) * nh * HY41_V_HEAD_DIM);
+        std::vector<float> v_s(static_cast<size_t>(Ts) * nh * HY41_V_HEAD_DIM);
+        HIP_CHECK(hipMemcpy(qa_w.data(), dqa_w, qa_w.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(qa_s.data(), dqa_s, qa_s.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(qa_g.data(), dqa_g, qa_g.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(v_w.data(),  dv_w,  v_w.size()  * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(v_s.data(),  dv_s,  v_s.size()  * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(v_g.data(),  dv_g,  v_g.size()  * 4u, hipMemcpyDeviceToHost));
+        std::vector<double> qa_gd(qa_g.begin(), qa_g.end()), v_gd(v_g.begin(), v_g.end());
+        std::vector<float>  qa_wp(qa_w.begin(), qa_w.begin() + qa_s.size());
+        std::vector<double> qa_sd(qa_s.begin(), qa_s.end());
+        std::vector<float>  v_wp(v_w.begin(), v_w.begin() + v_s.size());
+        std::vector<double> v_sd(v_s.begin(), v_s.end());
+        HIP_FREE(dq); HIP_FREE(dqa_w); HIP_FREE(dqa_s); HIP_FREE(dqa_g);
+        HIP_FREE(dlat); HIP_FREE(dv_w); HIP_FREE(dv_s); HIP_FREE(dv_g); HIP_FREE(dkvb);
+        CHECK(max_abs_diff(qa_w, qa_gd) < 0.02, "mla_absorb_q full-N WMMA mismatch");
+        CHECK(max_abs_diff(v_w,  v_gd)  < 0.03, "mla_unabsorb_v full-N WMMA mismatch");
+        CHECK(max_abs_diff(qa_wp, qa_sd) == 0.0, "mla_absorb_q full-N must be bit-identical to 32x64");
+        CHECK(max_abs_diff(v_wp,  v_sd)  == 0.0, "mla_unabsorb_v full-N must be bit-identical to 32x64");
+    }
+
+    /* 12c. Wide 64x128 Grouped INT4 MoE WMMA (T=72, exercises hot experts > 64 rows & cold < 16 rows) vs T=1! */
+    {
+        const uint32_t T = 72u, E = 8u, K = 4u, D = 256u, I = 256u;
+        std::vector<uint32_t> h_gup(static_cast<size_t>(E) * 2u * I * (D / 8u));
+        std::vector<uint16_t> h_gus(static_cast<size_t>(E) * 2u * I * (D / 128u));
+        std::vector<uint32_t> h_dnp(static_cast<size_t>(E) * D * (I / 8u));
+        std::vector<uint16_t> h_dns(static_cast<size_t>(E) * D * (I / 128u));
+        std::vector<float> h_in(static_cast<size_t>(T) * D), h_wt(static_cast<size_t>(T) * K);
+        std::vector<int32_t> h_ids(static_cast<size_t>(T) * K);
+        for (size_t i = 0u; i < h_gup.size(); ++i) h_gup[i] = static_cast<uint32_t>(i * 2654435761u + 0x13579BDFu);
+        for (size_t i = 0u; i < h_dnp.size(); ++i) h_dnp[i] = static_cast<uint32_t>(i * 2246822519u + 0x2468ACE0u);
+        for (auto &v : h_gus) v = host_f32_to_bf16(randf(0.01f, 0.05f));
+        for (auto &v : h_dns) v = host_f32_to_bf16(randf(0.01f, 0.05f));
+        for (auto &v : h_in)  v = randf(-0.4f, 0.4f);
+        for (uint32_t t = 0u; t < T; ++t) {
+            /* Skewed routing: expert 0 gets 72 rows (>64), expert 1 gets 50 rows (33..64),
+             * expert 2 gets 24 rows (17..32), expert 3..7 get 5..40 rows! */
+            h_ids[t * K + 0u] = 0;
+            h_ids[t * K + 1u] = (t < 50u) ? 1 : 4;
+            h_ids[t * K + 2u] = (t < 24u) ? 2 : 5;
+            h_ids[t * K + 3u] = (t < 10u) ? 3 : ((t % 2u) ? 6 : 7);
+            for (uint32_t k = 0u; k < K; ++k) h_wt[t * K + k] = 0.25f * (1.0f + 0.1f * k);
+        }
+
+        uint32_t *dgup = nullptr, *ddnp = nullptr;
+        uint16_t *dgus = nullptr, *ddns = nullptr;
+        int32_t  *dids = nullptr;
+        float    *din = nullptr, *dwt = nullptr, *dscr = nullptr, *do_w = nullptr, *do_1 = nullptr;
+        void     *dgrp = nullptr;
+        const size_t grp_sz = hy41_rocm_int4_moe_grouped_scratch_bytes(T, K, D, I);
+        HIP_CHECK(hipMalloc(&dgup, h_gup.size() * 4u));
+        HIP_CHECK(hipMalloc(&dgus, h_gus.size() * 2u));
+        HIP_CHECK(hipMalloc(&ddnp, h_dnp.size() * 4u));
+        HIP_CHECK(hipMalloc(&ddns, h_dns.size() * 2u));
+        HIP_CHECK(hipMalloc(&din,  h_in.size()  * 4u));
+        HIP_CHECK(hipMalloc(&dids, h_ids.size() * 4u));
+        HIP_CHECK(hipMalloc(&dwt,  h_wt.size()  * 4u));
+        HIP_CHECK(hipMalloc(&dscr, static_cast<size_t>(T) * K * I * 4u));
+        HIP_CHECK(hipMalloc(&dgrp, grp_sz));
+        HIP_CHECK(hipMalloc(&do_w, static_cast<size_t>(T) * D * 4u));
+        HIP_CHECK(hipMalloc(&do_1, static_cast<size_t>(T) * D * 4u));
+        HIP_CHECK(hipMemcpy(dgup, h_gup.data(), h_gup.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dgus, h_gus.data(), h_gus.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(ddnp, h_dnp.data(), h_dnp.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(ddns, h_dns.data(), h_dns.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(din,  h_in.data(),  h_in.size()  * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dids, h_ids.data(), h_ids.size() * 4u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dwt,  h_wt.data(),  h_wt.size()  * 4u, hipMemcpyHostToDevice));
+
+        CHECK(hy41_rocm_int4_latent_moe_ex_f32(do_w, dscr, dgrp, grp_sz, dgup, dgus, ddnp, ddns,
+                                               din, dids, dwt, T, E, K, D, I, 10.0f, nullptr), "moe wmma64");
+        for (uint32_t t = 0u; t < T; ++t) {
+            CHECK(hy41_rocm_int4_latent_moe_ex_f32(do_1 + static_cast<size_t>(t) * D, dscr, nullptr, 0u,
+                                                   dgup, dgus, ddnp, ddns,
+                                                   din + static_cast<size_t>(t) * D,
+                                                   dids + static_cast<size_t>(t) * K,
+                                                   dwt + static_cast<size_t>(t) * K,
+                                                   1u, E, K, D, I, 10.0f, nullptr), "moe t1 ref");
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> ow(static_cast<size_t>(T) * D), o1(static_cast<size_t>(T) * D);
+        HIP_CHECK(hipMemcpy(ow.data(), do_w, ow.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(o1.data(), do_1, o1.size() * 4u, hipMemcpyDeviceToHost));
+        std::vector<double> o1d(o1.begin(), o1.end());
+        HIP_FREE(dgup); HIP_FREE(dgus); HIP_FREE(ddnp); HIP_FREE(ddns);
+        HIP_FREE(din); HIP_FREE(dids); HIP_FREE(dwt); HIP_FREE(dscr); HIP_FREE(dgrp); HIP_FREE(do_w); HIP_FREE(do_1);
+        CHECK(max_abs_diff(ow, o1d) < 0.05, "64x128 wide MoE WMMA != T=1");
+    }
+
+    /* 12d. Dense IndexPool fast-path fill (pos 2040..2047) bit-exact match vs select_f32! */
+    {
+        const uint32_t T = 8u, topk = HY41_INDEX_TOP_K, total_g = 512u;
+        const int32_t h_pos[8] = { 0, 1, 3, 4, 15, 2044, 2046, 2047 };
+        int32_t *d_pos = nullptr, *d_a = nullptr, *d_b = nullptr;
+        float *d_iq = nullptr, *d_hw = nullptr, *d_sc = nullptr;
+        uint16_t *d_pk = nullptr;
+        HIP_CHECK(hipMalloc(&d_pos, sizeof h_pos));
+        HIP_CHECK(hipMalloc(&d_a,   static_cast<size_t>(T) * topk * 4u));
+        HIP_CHECK(hipMalloc(&d_b,   static_cast<size_t>(T) * topk * 4u));
+        HIP_CHECK(hipMalloc(&d_iq,  static_cast<size_t>(T) * HY41_INDEX_Q_DIM * 4u));
+        HIP_CHECK(hipMalloc(&d_hw,  static_cast<size_t>(T) * HY41_INDEX_HEADS * 4u));
+        HIP_CHECK(hipMalloc(&d_sc,  static_cast<size_t>(T) * total_g * 4u));
+        HIP_CHECK(hipMalloc(&d_pk,  static_cast<size_t>(total_g) * HY41_INDEX_HEAD_DIM * 2u));
+        HIP_CHECK(hipMemset(d_iq, 0, static_cast<size_t>(T) * HY41_INDEX_Q_DIM * 4u));
+        HIP_CHECK(hipMemset(d_hw, 0, static_cast<size_t>(T) * HY41_INDEX_HEADS * 4u));
+        HIP_CHECK(hipMemset(d_pk, 0, static_cast<size_t>(total_g) * HY41_INDEX_HEAD_DIM * 2u));
+        HIP_CHECK(hipMemcpy(d_pos, h_pos, sizeof h_pos, hipMemcpyHostToDevice));
+
+        CHECK(hy41_rocm_indexpool_fill_dense_topk_i32(d_a, d_pos, T, topk, nullptr), "fill_dense_topk");
+        CHECK(hy41_rocm_indexpool_select_f32(d_b, d_sc, d_iq, d_hw, d_pk, d_pos, T, total_g, topk, nullptr), "select_f32 dense");
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<int32_t> oa(static_cast<size_t>(T) * topk), ob(static_cast<size_t>(T) * topk);
+        HIP_CHECK(hipMemcpy(oa.data(), d_a, oa.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(ob.data(), d_b, ob.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_FREE(d_pos); HIP_FREE(d_a); HIP_FREE(d_b); HIP_FREE(d_iq); HIP_FREE(d_hw); HIP_FREE(d_sc); HIP_FREE(d_pk);
+        CHECK(oa == ob, "dense IndexPool fill != select_f32");
+    }
+
+    printf("  [12] Exact-F32 MT16 Router, Full-N MLA WMMA, MoE 64x128 Wide, Dense IndexPool: OK\n");
+    return 0;
+}
+
 int main(void)
 {
     int ndev = 0;
@@ -1834,6 +2039,7 @@ int main(void)
     if (test_swa_ring_wrap_parity() != 0) return 1;
     if (test_indexpool_deterministic_topk() != 0) return 1;
     if (test_prefill_wmma_flash_mla_and_fused_gate() != 0) return 1;
+    if (test_prefill_wide_wmma_and_exact_mt16() != 0) return 1;
 
     printf("test_hy41_rocm_ops: ALL PASS\n");
     return 0;

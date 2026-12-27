@@ -288,6 +288,14 @@ bool hy41_rocm_indexpool_select_f32(int32_t        *out_topk_tokens,
                                     uint32_t        topk_tokens,
                                     void           *stream);
 
+/* Exact dense IndexPool fast-path fill when every query satisfies 0 <= qpos < topk_tokens
+ * (i.e., pos0 + T <= HY41_INDEX_TOP_K = 2048): writes dst[t, i] = (i <= qpos) ? i : -1. */
+bool hy41_rocm_indexpool_fill_dense_topk_i32(int32_t       *out_topk_tokens,
+                                             const int32_t *query_pos_dev,
+                                             uint32_t       T,
+                                             uint32_t       topk_tokens,
+                                             void          *stream);
+
 /* Fused MLA KV cache write:
  *   kv_raw[T, 576] = [kv_cmpr_raw(512), k_pe_raw(64)]
  *   1) RMSNorm(kv_cmpr_raw, kv_a_norm_bf16, rms_eps) -> [0..511]
