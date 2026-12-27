@@ -103,22 +103,27 @@ static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_
         return 1;
     }
 
-    /* 1c. Verify hy41_worker_rewind across IndexPool 4-token group boundary (16 -> 11) matches! */
-    const uint32_t extra[4] = { 101u, 202u, 303u, 404u };
-    uint32_t id_dummy = 0u;
-    if (!hy41_worker_forward(w, extra, 4u, nullptr, &id_dummy, nullptr, nullptr, err, sizeof err)) {
-        fprintf(stderr, "synthetic extra forward failed: %s\n", err);
-        hy41_worker_destroy(w);
-        return 1;
+    /* 1c. Verify hy41_worker_rewind across an IndexPool 4-token group boundary matches! */
+    const uint32_t room    = (info.max_context > 12u) ? (info.max_context - 12u) : 0u;
+    const uint32_t extra_n = (room < 4u) ? room : 4u;
+    if (extra_n > 0u) {
+        const uint32_t extra[4] = { 101u, 202u, 303u, 404u };
+        uint32_t id_dummy = 0u;
+        if (!hy41_worker_forward(w, extra, extra_n, nullptr, &id_dummy, nullptr, nullptr, err, sizeof err)) {
+            fprintf(stderr, "synthetic extra forward failed: %s\n", err);
+            hy41_worker_destroy(w);
+            return 1;
+        }
     }
+    const uint32_t cur_pos = 12u + extra_n;
     const uint32_t prev2_11[2] = { prompt[9], prompt[10] };
-    if (hy41_worker_rewind(w, 17u, prev2_11, err, sizeof err)) {
-        fprintf(stderr, "FAIL: forward rewind 17 > 16 must fail closed\n");
+    if (hy41_worker_rewind(w, cur_pos + 1u, prev2_11, err, sizeof err)) {
+        fprintf(stderr, "FAIL: forward rewind %u > %u must fail closed\n", cur_pos + 1u, cur_pos);
         hy41_worker_destroy(w);
         return 1;
     }
     if (!hy41_worker_rewind(w, 11u, prev2_11, err, sizeof err)) {
-        fprintf(stderr, "synthetic rewind 16 -> 11 failed: %s\n", err);
+        fprintf(stderr, "synthetic rewind %u -> 11 failed: %s\n", cur_pos, err);
         hy41_worker_destroy(w);
         return 1;
     }

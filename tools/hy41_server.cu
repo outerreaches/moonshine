@@ -857,16 +857,28 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
             }
         }
         if (exact_bound && target_pos < slot.tokens.size()) {
-            uint32_t prev2[2] = { HY41_ENGRAM_PAD_ID, HY41_ENGRAM_PAD_ID };
-            if (target_pos >= 2u) {
-                prev2[0] = slot.tokens[target_pos - 2u];
-                prev2[1] = slot.tokens[target_pos - 1u];
-            } else if (target_pos == 1u) {
-                prev2[1] = slot.tokens[0u];
-            }
-            char rw_err[128] = "";
-            if (hy41_worker_rewind(st.worker, static_cast<uint32_t>(target_pos), prev2, rw_err, sizeof rw_err)) {
-                slot.tokens.resize(target_pos);
+            auto try_rewind = [&](size_t pos) -> bool {
+                uint32_t prev2[2] = { HY41_ENGRAM_PAD_ID, HY41_ENGRAM_PAD_ID };
+                if (pos >= 2u) {
+                    prev2[0] = slot.tokens[pos - 2u];
+                    prev2[1] = slot.tokens[pos - 1u];
+                } else if (pos == 1u) {
+                    prev2[1] = slot.tokens[0u];
+                }
+                char rw_err[128] = "";
+                if (hy41_worker_rewind(st.worker, static_cast<uint32_t>(pos), prev2, rw_err, sizeof rw_err)) {
+                    slot.tokens.resize(pos);
+                    return true;
+                }
+                return false;
+            };
+            if (!try_rewind(target_pos)) {
+                /* If unaligned DSA token-key rows were overwritten by a long stop match,
+                 * an earlier complete 4-token IndexPool group boundary needs zero carry rows. */
+                const size_t aligned_pos = target_pos & ~static_cast<size_t>(3u);
+                if (aligned_pos < target_pos && aligned_pos > 0u) {
+                    (void)try_rewind(aligned_pos);
+                }
             }
         }
     }

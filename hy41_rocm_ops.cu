@@ -1758,17 +1758,20 @@ __global__ void k_indexpool_topk_expand_f32(int32_t       *out_topk_tokens,
     }
 
     /* General path (avail_groups > group_budget, works up to 1M context = 262,144 groups):
-     * Binary search for exact K-th score threshold (exact IEEE float monotonic bit key!)
-     * in O(32 * avail_groups / blockDim.x), then compact strictly-greater + ties! */
+     * 100% deterministic selection (zero atomics): binary search exact K-th score threshold,
+     * then compact strictly-greater + earliest tied groups (lower group index wins ties) in
+     * strictly ascending group-index order using warp ballot + block prefix sums! */
     const float *srow = scores + static_cast<size_t>(t) * total_groups;
-    __shared__ uint32_t s_count;
-    __shared__ uint32_t s_eq_take;
-    __shared__ uint32_t s_write_gt;
-    __shared__ uint32_t s_write_eq;
+    const uint32_t wid  = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lane_mask_lt = (1u << lane) - 1u;
+    __shared__ uint32_t s_wgt[2][8];
+    __shared__ uint32_t s_weq[8];
     __shared__ int32_t  s_picked[512];
 
     auto f32_to_ordered_u32 = [](float v) -> uint32_t {
         uint32_t u = __float_as_uint(v);
+        if (u == 0x80000000u) u = 0u; /* canonicalize -0.0f to +0.0f */
         return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
     };
 
@@ -1776,16 +1779,17 @@ __global__ void k_indexpool_topk_expand_f32(int32_t       *out_topk_tokens,
     for (int iter = 0; iter < 32; ++iter) {
         const uint32_t mid = lo + ((hi - lo) >> 1u);
         uint32_t local_cnt = 0u;
-        for (uint32_t g = tid; g < avail_groups; g += blockDim.x) {
+        for (uint32_t g = tid; g < avail_groups; g += 256u) {
             if (f32_to_ordered_u32(srow[g]) > mid) local_cnt++;
         }
-        /* Warp + block sum */
         for (int d = 16; d > 0; d >>= 1) local_cnt += __shfl_xor(local_cnt, d, 32);
-        if (tid == 0u) s_count = 0u;
+        const int slot = iter & 1;
+        if (lane == 0u) s_wgt[slot][wid] = local_cnt;
         __syncthreads();
-        if ((tid & 31u) == 0u) atomicAdd(&s_count, local_cnt);
-        __syncthreads();
-        if (s_count >= group_budget) {
+        uint32_t cnt = 0u;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) cnt += s_wgt[slot][w];
+        if (cnt >= group_budget) {
             lo = mid + 1u;
         } else {
             hi = mid;
@@ -1793,40 +1797,67 @@ __global__ void k_indexpool_topk_expand_f32(int32_t       *out_topk_tokens,
     }
     const uint32_t thresh = lo; /* count(> thresh) < group_budget <= count(>= thresh) */
 
-    /* Count strictly greater than thresh so we know how many ties at == thresh to take. */
+    /* Count strictly greater than thresh so we know exact tie budget eq_need. */
     uint32_t gt_cnt = 0u;
-    for (uint32_t g = tid; g < avail_groups; g += blockDim.x) {
+    for (uint32_t g = tid; g < avail_groups; g += 256u) {
         if (f32_to_ordered_u32(srow[g]) > thresh) gt_cnt++;
     }
     for (int d = 16; d > 0; d >>= 1) gt_cnt += __shfl_xor(gt_cnt, d, 32);
-    if (tid == 0u) {
-        s_count = 0u;
-        s_write_gt = 0u;
-        s_write_eq = 0u;
-    }
+    if (lane == 0u) s_wgt[0][wid] = gt_cnt;
     __syncthreads();
-    if ((tid & 31u) == 0u) atomicAdd(&s_count, gt_cnt);
-    __syncthreads();
-    if (tid == 0u) {
-        s_eq_take = (group_budget > s_count) ? (group_budget - s_count) : 0u;
-    }
+    uint32_t gt_total = 0u;
+    #pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) gt_total += s_wgt[0][w];
+    const uint32_t eq_need = (group_budget > gt_total) ? (group_budget - gt_total) : 0u;
     __syncthreads();
 
-    const uint32_t gt_total = s_count;
-    const uint32_t eq_need  = s_eq_take;
-    for (uint32_t g = tid; g < avail_groups; g += blockDim.x) {
-        const uint32_t k = f32_to_ordered_u32(srow[g]);
-        if (k > thresh) {
-            const uint32_t slot = atomicAdd(&s_write_gt, 1u);
-            if (slot < group_budget) s_picked[slot] = static_cast<int32_t>(g);
-        } else if (k == thresh && eq_need > 0u) {
-            const uint32_t eq_slot = atomicAdd(&s_write_eq, 1u);
-            if (eq_slot < eq_need && (gt_total + eq_slot) < group_budget) {
-                s_picked[gt_total + eq_slot] = static_cast<int32_t>(g);
-            }
+    /* Deterministic ascending compaction over 256-group tiles: lower group index wins ties,
+     * and s_picked[0..group_budget-1] is strictly sorted by ascending group index! */
+    uint32_t out_base = 0u;
+    uint32_t eq_base  = 0u;
+    for (uint32_t base = 0u; base < avail_groups && out_base < group_budget; base += 256u) {
+        const uint32_t g = base + tid;
+        const bool in_b = (g < avail_groups);
+        const uint32_t k = in_b ? f32_to_ordered_u32(srow[g]) : 0u;
+        const bool is_gt = in_b && (k > thresh);
+        const bool is_eq = in_b && (k == thresh) && (eq_need > eq_base);
+
+        const uint32_t m_gt = static_cast<uint32_t>(__ballot(is_gt));
+        const uint32_t m_eq = static_cast<uint32_t>(__ballot(is_eq));
+        const uint32_t gt_in_warp = __popc(m_gt & lane_mask_lt);
+        const uint32_t eq_in_warp = __popc(m_eq & lane_mask_lt);
+        if (lane == 0u) {
+            s_wgt[0][wid] = __popc(m_gt);
+            s_weq[wid]    = __popc(m_eq);
         }
+        __syncthreads();
+
+        uint32_t w_gt_off = 0u, w_eq_off = 0u;
+        uint32_t tile_gt  = 0u, tile_eq  = 0u;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < wid) {
+                w_gt_off += s_wgt[0][w];
+                w_eq_off += s_weq[w];
+            }
+            tile_gt += s_wgt[0][w];
+            tile_eq += s_weq[w];
+        }
+
+        const uint32_t rem_eq    = (eq_need > eq_base) ? (eq_need - eq_base) : 0u;
+        const uint32_t gt_before = w_gt_off + gt_in_warp;
+        const uint32_t eq_before = w_eq_off + eq_in_warp;
+        if (is_gt || (is_eq && eq_before < rem_eq)) {
+            const uint32_t eq_taken_before = (eq_before < rem_eq) ? eq_before : rem_eq;
+            const uint32_t slot = out_base + gt_before + eq_taken_before;
+            if (slot < group_budget) s_picked[slot] = static_cast<int32_t>(g);
+        }
+
+        const uint32_t tile_eq_taken = (tile_eq < rem_eq) ? tile_eq : rem_eq;
+        out_base += tile_gt + tile_eq_taken;
+        eq_base  += tile_eq_taken;
+        __syncthreads();
     }
-    __syncthreads();
 
     /* Expand picked groups (4 tokens each) + append query's own group. */
     const uint32_t own_start = q_group << 2u;

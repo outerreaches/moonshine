@@ -1554,6 +1554,110 @@ static int test_swa_ring_wrap_parity(void)
     return 0;
 }
 
+/* ---------------- Test 10: Deterministic IndexPool top-k selection (>511 groups, ties & repeatability) ---------------- */
+static int test_indexpool_deterministic_topk(void)
+{
+    /* Verify hy41_rocm_indexpool_select_f32 at 768 prior groups (pos=3075, >511 budget):
+     *   - Repeatability across 16 back-to-back launches (zero ordering or tie drift)
+     *   - Strictly ascending group index order with lower group index winning ties! */
+    const uint32_t T = 4u;
+    const uint32_t total_groups = 768u;
+    const uint32_t topk = HY41_INDEX_TOP_K; /* 2048 -> 511 prior groups + own group */
+    const uint32_t budget = topk / 4u - 1u; /* 511 */
+    const int32_t  qpos_val = static_cast<int32_t>(total_groups * 4u + 3u); /* 3075 */
+
+    /* Construct pooled_k + iq + head_weights so we get:
+     *   q0: distinct scores (each group has unique norm)
+     *   q1: ALL 768 groups tied equally (tests all-tie lower-index selection)
+     *   q2: 3-level tie boundary (200 strictly high, 400 tied at threshold, 168 low)
+     *   q3: all-zero scores (0.0f tie across all 768 groups) */
+    std::vector<uint16_t> h_pk(static_cast<size_t>(total_groups) * HY41_INDEX_HEAD_DIM, host_f32_to_f16(0.0f));
+    for (uint32_t g = 0u; g < total_groups; ++g) {
+        /* Dim 0: unique decreasing/scrambled value for q0 */
+        const float v0 = static_cast<float>(((g * 257u + 13u) % total_groups) + 1u) * 0.01f;
+        /* Dim 1: constant 1.0f for q1 (all tied!) */
+        const float v1 = 1.0f;
+        /* Dim 2: 3-tier scores for q2 (200 high, 400 mid, 168 low scattered non-contiguously) */
+        const uint32_t bucket = (g * 7u + 3u) % total_groups;
+        const float v2 = (bucket < 200u) ? 2.0f : ((bucket < 600u) ? 1.0f : 0.25f);
+        h_pk[static_cast<size_t>(g) * HY41_INDEX_HEAD_DIM + 0u] = host_f32_to_f16(v0);
+        h_pk[static_cast<size_t>(g) * HY41_INDEX_HEAD_DIM + 1u] = host_f32_to_f16(v1);
+        h_pk[static_cast<size_t>(g) * HY41_INDEX_HEAD_DIM + 2u] = host_f32_to_f16(v2);
+    }
+
+    std::vector<float> h_iq(static_cast<size_t>(T) * HY41_INDEX_Q_DIM, 0.0f);
+    std::vector<float> h_hw(static_cast<size_t>(T) * HY41_INDEX_HEADS, 0.0f);
+    for (uint32_t t = 0u; t < 3u; ++t) {
+        /* Head 0 reads dim `t` of pooled_k cleanly! */
+        h_iq[static_cast<size_t>(t) * HY41_INDEX_Q_DIM + t] = 1.0f;
+        h_hw[static_cast<size_t>(t) * HY41_INDEX_HEADS + 0u] = 1.0f;
+    }
+    /* t = 3 leaves iq/hw all zeros -> all 768 group scores are exactly +0.0f. */
+    std::vector<int32_t> h_pos(T, qpos_val);
+
+    uint16_t *d_pk = nullptr;
+    float *d_iq = nullptr, *d_hw = nullptr, *d_scores = nullptr;
+    int32_t *d_pos = nullptr, *d_topk = nullptr;
+    HIP_CHECK(hipMalloc(&d_pk,     h_pk.size() * 2u));
+    HIP_CHECK(hipMalloc(&d_iq,     h_iq.size() * 4u));
+    HIP_CHECK(hipMalloc(&d_hw,     h_hw.size() * 4u));
+    HIP_CHECK(hipMalloc(&d_scores, static_cast<size_t>(T) * total_groups * 4u));
+    HIP_CHECK(hipMalloc(&d_pos,    T * 4u));
+    HIP_CHECK(hipMalloc(&d_topk,   static_cast<size_t>(T) * topk * 4u));
+    HIP_CHECK(hipMemcpy(d_pk,  h_pk.data(),  h_pk.size()  * 2u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_iq,  h_iq.data(),  h_iq.size()  * 4u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_hw,  h_hw.data(),  h_hw.size()  * 4u, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_pos, h_pos.data(), h_pos.size() * 4u, hipMemcpyHostToDevice));
+
+    /* Compute exact CPU reference from the actual GPU-computed scores so float rounding is identical. */
+    std::vector<int32_t> first_out(static_cast<size_t>(T) * topk);
+    std::vector<float>   h_scores(static_cast<size_t>(T) * total_groups);
+    for (int rep = 0; rep < 16; ++rep) {
+        CHECK(hy41_rocm_indexpool_select_f32(d_topk, d_scores, d_iq, d_hw, d_pk, d_pos,
+                                             T, total_groups, topk, nullptr), "indexpool select 768");
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<int32_t> cur_out(static_cast<size_t>(T) * topk);
+        HIP_CHECK(hipMemcpy(cur_out.data(), d_topk, cur_out.size() * 4u, hipMemcpyDeviceToHost));
+        if (rep == 0) {
+            first_out = cur_out;
+            HIP_CHECK(hipMemcpy(h_scores.data(), d_scores, h_scores.size() * 4u, hipMemcpyDeviceToHost));
+        } else {
+            CHECK(cur_out == first_out, "IndexPool 768-group selection varied across repeated runs!");
+        }
+    }
+
+    /* Validate first_out against exact CPU convention: top 511 by (score desc, group asc),
+     * emitted in strictly ascending group order, followed by own group [3072..3075]. */
+    for (uint32_t t = 0u; t < T; ++t) {
+        std::vector<uint32_t> idx(total_groups);
+        for (uint32_t g = 0u; g < total_groups; ++g) idx[g] = g;
+        std::stable_sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
+            const float sa = h_scores[static_cast<size_t>(t) * total_groups + a];
+            const float sb = h_scores[static_cast<size_t>(t) * total_groups + b];
+            if (sa != sb) return sa > sb;
+            return a < b;
+        });
+        idx.resize(budget);
+        std::sort(idx.begin(), idx.end()); /* strictly ascending group order */
+        for (uint32_t i = 0u; i < budget; ++i) {
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                const int32_t want = static_cast<int32_t>(idx[i] * 4u + m);
+                const int32_t got  = first_out[static_cast<size_t>(t) * topk + i * 4u + m];
+                CHECK(got == want, "IndexPool 768-group deterministic selection diverged from CPU reference");
+            }
+        }
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            const int32_t want = static_cast<int32_t>(total_groups * 4u + m);
+            const int32_t got  = first_out[static_cast<size_t>(t) * topk + budget * 4u + m];
+            CHECK(got == want, "IndexPool own-group tail mismatch");
+        }
+    }
+
+    HIP_FREE(d_pk); HIP_FREE(d_iq); HIP_FREE(d_hw); HIP_FREE(d_scores); HIP_FREE(d_pos); HIP_FREE(d_topk);
+    printf("  [10] Deterministic IndexPool top-k (768 groups, ties & 16x repeatability): OK\n");
+    return 0;
+}
+
 int main(void)
 {
     int ndev = 0;
@@ -1574,6 +1678,7 @@ int main(void)
     if (test_bf16_mrope_pool_q8_argmax() != 0) return 1;
     if (test_dfly_and_rewind_helpers() != 0) return 1;
     if (test_swa_ring_wrap_parity() != 0) return 1;
+    if (test_indexpool_deterministic_topk() != 0) return 1;
 
     printf("test_hy41_rocm_ops: ALL PASS\n");
     return 0;

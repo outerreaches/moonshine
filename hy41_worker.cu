@@ -223,7 +223,8 @@ struct hy41_kv_slot_state {
     int32_t  *dfly_target_topk;                          /* [5, 2048] int32 */
 
     uint32_t  seq_pos;
-    uint32_t  high_water_pos; /* highest logical pos ever written to dsa_tk_ring/swa_kv_cache since reset */
+    uint32_t  tk_ring_pos[16]; /* exact logical pos stored in dsa_tk_ring[slot], or UINT32_MAX */
+    uint32_t *swa_ring_pos;    /* [swa_ring_cap] exact logical pos in swa_kv_cache[slot], or UINT32_MAX */
     int32_t   mrope_delta;
     int32_t   mrope_ring[16][3];
     uint32_t  engram_prev[2];
@@ -447,6 +448,7 @@ struct hy41_worker {
     float             *shared_out;       /* [C, 3072] */
 
     float             *final_h;          /* [1, 3072] */
+    float             *rewind_carry_stage[HY41_DSA_LAYER_COUNT]; /* 12 x [4, 128] = 24 KiB atomic rewind staging */
     float             *logits_dev;       /* [1, vocab_size] */
     uint32_t          *argmax_id_dev;    /* [1] */
     float             *argmax_val_dev;   /* [1] */
@@ -511,6 +513,10 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
             if (!dalloc(&ks.swa_kv_cache[s], static_cast<size_t>(w->swa_ring_cap) * HY41_KV_CACHE_DIM * 2u, &kv_bytes)) {
                 return set_err(error, error_size, "hipMalloc SWA KV cache failed (kv_slot=%u swa=%u)", sl, s);
             }
+        }
+        ks.swa_ring_pos = static_cast<uint32_t *>(malloc(static_cast<size_t>(w->swa_ring_cap) * sizeof(uint32_t)));
+        if (!ks.swa_ring_pos) {
+            return set_err(error, error_size, "OOM allocating SWA ring position table (kv_slot=%u)", sl);
         }
         if (w->dfly_enabled) {
             if (!dalloc(&ks.dfly_target_hidden, static_cast<size_t>(HY41_HIDDEN_SIZE) * sizeof(float), &kv_bytes) ||
@@ -577,6 +583,9 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
     ok = ok && dalloc(&w->shared_out,     static_cast<size_t>(C) * HY41_HIDDEN_SIZE * sizeof(float), &sc_bytes);
 
     ok = ok && dalloc(&w->final_h,        static_cast<size_t>(HY41_HIDDEN_SIZE) * sizeof(float), &sc_bytes);
+    for (uint32_t ds = 0u; ds < HY41_DSA_LAYER_COUNT; ++ds) {
+        ok = ok && dalloc(&w->rewind_carry_stage[ds], 4u * HY41_INDEX_HEAD_DIM * sizeof(float), &sc_bytes);
+    }
     ok = ok && dalloc(&w->logits_dev,     static_cast<size_t>(w->vocab_size) * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->argmax_id_dev,  sizeof(uint32_t), &sc_bytes);
     ok = ok && dalloc(&w->argmax_val_dev, sizeof(float), &sc_bytes);
@@ -961,7 +970,10 @@ static void reset_slot_state(hy41_worker *w, uint32_t sl)
 {
     hy41_kv_slot_state &ks = w->slots[sl];
     ks.seq_pos            = 0u;
-    ks.high_water_pos     = 0u;
+    for (uint32_t i = 0u; i < 16u; ++i) ks.tk_ring_pos[i] = UINT32_MAX;
+    if (ks.swa_ring_pos) {
+        for (uint32_t i = 0u; i < w->swa_ring_cap; ++i) ks.swa_ring_pos[i] = UINT32_MAX;
+    }
     ks.mrope_delta        = 0;
     memset(ks.mrope_ring, 0, sizeof ks.mrope_ring);
     ks.engram_prev[0]     = w->engram_meta.pad_id;
@@ -976,6 +988,27 @@ static void reset_slot_state(hy41_worker *w, uint32_t sl)
             (void)hipMemsetAsync(ks.dsa_tk_ring[s], 0, 16u * HY41_INDEX_HEAD_DIM * sizeof(float), w->stream);
         }
     }
+}
+
+static bool restore_indexpool_carries_atomic(hy41_worker        *w,
+                                             hy41_kv_slot_state &ks,
+                                             uint32_t            new_seq_pos,
+                                             char               *error,
+                                             size_t              error_size)
+{
+    /* Stage all 12 DSA IndexPool carry restores into dedicated staging buffers first so a failure
+     * on any layer leaves every live carry buffer completely untouched! */
+    for (uint32_t ds = 0u; ds < HY41_DSA_LAYER_COUNT; ++ds) {
+        if (!hy41_rocm_indexpool_restore_carry_f32(w->rewind_carry_stage[ds], ks.dsa_tk_ring[ds], new_seq_pos, w->stream)) {
+            return set_err(error, error_size, "indexpool carry restore failed at dsa slot %u", ds);
+        }
+    }
+    for (uint32_t ds = 0u; ds < HY41_DSA_LAYER_COUNT; ++ds) {
+        float *tmp = ks.dsa_indexpool_carry[ds];
+        ks.dsa_indexpool_carry[ds] = w->rewind_carry_stage[ds];
+        w->rewind_carry_stage[ds]  = tmp;
+    }
+    return true;
 }
 
 /* Forward a single chunk of T tokens (1 <= T <= chunk_size) on active slot.
@@ -1355,8 +1388,18 @@ static bool forward_chunk(hy41_worker    *w,
                 p_dense + p_moe_pre + p_moe_int4 + p_moe_post + p_head);
     }
 
-    ks.seq_pos += T;
-    if (ks.seq_pos > ks.high_water_pos) ks.high_water_pos = ks.seq_pos;
+    const uint32_t end_pos = pos0 + T;
+    const uint32_t tk_start = (T > 16u) ? (end_pos - 16u) : pos0;
+    for (uint32_t p = tk_start; p < end_pos; ++p) {
+        ks.tk_ring_pos[p & 15u] = p;
+    }
+    if (ks.swa_ring_pos) {
+        const uint32_t swa_start = (T > w->swa_ring_cap) ? (end_pos - w->swa_ring_cap) : pos0;
+        for (uint32_t p = swa_start; p < end_pos; ++p) {
+            ks.swa_ring_pos[p % w->swa_ring_cap] = p;
+        }
+    }
+    ks.seq_pos = end_pos;
     return true;
 }
 
@@ -2095,6 +2138,8 @@ void hy41_worker_destroy(hy41_worker *w)
             dfree(ks.dsa_indexpool_carry[s]); dfree(ks.dsa_tk_ring[s]);
         }
         for (uint32_t s = 0u; s < HY41_SWA_LAYER_COUNT; ++s) dfree(ks.swa_kv_cache[s]);
+        free(ks.swa_ring_pos);
+        ks.swa_ring_pos = nullptr;
         dfree(ks.dfly_target_hidden); dfree(ks.dfly_target_topk);
     }
 
@@ -2107,7 +2152,9 @@ void hy41_worker_destroy(hy41_worker *w)
     dfree(w->topk_ids); dfree(w->topk_weights); dfree(w->routed_in); dfree(w->moe_inter);
     dfree(w->moe_grouped_scratch);
     dfree(w->routed_lat); dfree(w->routed_out); dfree(w->shared_g); dfree(w->shared_u); dfree(w->shared_out);
-    dfree(w->final_h); dfree(w->logits_dev); dfree(w->argmax_id_dev); dfree(w->argmax_val_dev);
+    dfree(w->final_h);
+    for (uint32_t ds = 0u; ds < HY41_DSA_LAYER_COUNT; ++ds) dfree(w->rewind_carry_stage[ds]);
+    dfree(w->logits_dev); dfree(w->argmax_id_dev); dfree(w->argmax_val_dev);
 
     dfree(w->dfly_hidden); dfree(w->dfly_fused); dfree(w->dfly_concat);
     dfree(w->dfly_mlp_g); dfree(w->dfly_mlp_u); dfree(w->dfly_base_logits);
@@ -2156,23 +2203,27 @@ bool hy41_worker_rewind(hy41_worker    *w,
     if (w->engram_enabled && !prev_engram_tokens_opt) {
         return set_err(error, error_size, "rewind requires prev_engram_tokens when Engram is enabled");
     }
-    /* Verify 16-entry DSA token-key ring still holds all rows needed to restore IndexPool carry. */
+    /* Verify every unaligned DSA token-key row in [carry_base .. new_seq_pos-1] is intact in dsa_tk_ring. */
     const uint32_t carry_base = new_seq_pos & ~3u;
-    if ((new_seq_pos & 3u) != 0u && ks.high_water_pos > carry_base + 16u) {
-        return set_err(error, error_size, "cannot rewind to %u: DSA token-key ring overwritten (high_water=%u)",
-                       new_seq_pos, ks.high_water_pos);
+    for (uint32_t p = carry_base; p < new_seq_pos; ++p) {
+        if (ks.tk_ring_pos[p & 15u] != p) {
+            return set_err(error, error_size, "cannot rewind to %u: DSA token-key row at pos %u overwritten",
+                           new_seq_pos, p);
+        }
     }
-    /* Verify SWA ring still holds all [swa_min .. new_seq_pos-1] rows needed for next token. */
+    /* Verify every SWA KV row in [swa_min .. new_seq_pos-1] needed for the next token is physically intact. */
     const uint32_t swa_min = (new_seq_pos >= HY41_SWA_WINDOW - 1u) ? (new_seq_pos - (HY41_SWA_WINDOW - 1u)) : 0u;
-    if (ks.high_water_pos > swa_min + w->swa_ring_cap) {
-        return set_err(error, error_size, "cannot rewind to %u: SWA ring overwritten (high_water=%u, cap=%u)",
-                       new_seq_pos, ks.high_water_pos, w->swa_ring_cap);
+    if (ks.swa_ring_pos) {
+        for (uint32_t p = swa_min; p < new_seq_pos; ++p) {
+            if (ks.swa_ring_pos[p % w->swa_ring_cap] != p) {
+                return set_err(error, error_size, "cannot rewind to %u: SWA KV row at pos %u overwritten (cap=%u)",
+                               new_seq_pos, p, w->swa_ring_cap);
+            }
+        }
     }
 
-    for (uint32_t ds = 0u; ds < HY41_DSA_LAYER_COUNT; ++ds) {
-        if (!hy41_rocm_indexpool_restore_carry_f32(ks.dsa_indexpool_carry[ds], ks.dsa_tk_ring[ds], new_seq_pos, w->stream)) {
-            return set_err(error, error_size, "indexpool carry restore failed during rewind at dsa slot %u", ds);
-        }
+    if (!restore_indexpool_carries_atomic(w, ks, new_seq_pos, error, error_size)) {
+        return false;
     }
     ks.seq_pos = new_seq_pos;
     if (prev_engram_tokens_opt) {
@@ -2477,10 +2528,8 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
 
     hipStream_t s = w->stream;
     if (accepted < K) {
-        for (uint32_t ds = 0u; ds < HY41_DSA_LAYER_COUNT; ++ds) {
-            if (!hy41_rocm_indexpool_restore_carry_f32(ks.dsa_indexpool_carry[ds], ks.dsa_tk_ring[ds], new_seq_pos, s)) {
-                return set_err(error, error_size, "indexpool carry rewind failed at dsa slot %u", ds);
-            }
+        if (!restore_indexpool_carries_atomic(w, ks, new_seq_pos, error, error_size)) {
+            return false;
         }
     }
     if (hipMemcpyAsync(ks.dfly_target_hidden,

@@ -76,6 +76,7 @@ struct hy41_worker {
     bool                  fail_base_decode = false;
     bool                  fail_dfly_decode = false;
     bool                  fail_rewind      = false;
+    bool                  fail_unaligned_rewind = false;
     bool                  return_zero_emitted = false;
     uint32_t              reset_calls  = 0u;
     uint32_t              rewind_calls = 0u;
@@ -121,7 +122,8 @@ bool hy41_worker_rewind(hy41_worker    *w,
     (void)prev_engram_tokens_opt;
     if (!w) return false;
     w->rewind_calls++;
-    if (w->fail_rewind || new_seq_pos > w->slot_pos[w->active_slot]) {
+    if (w->fail_rewind || (w->fail_unaligned_rewind && (new_seq_pos & 3u) != 0u) ||
+        new_seq_pos > w->slot_pos[w->active_slot]) {
         if (error && error_size) snprintf(error, error_size, "mock rewind refused");
         return false;
     }
@@ -713,8 +715,43 @@ static int test_custom_stop_rewind(hy41_tokenizer *tok)
             "\"messages\":[{\"role\":\"user\",\"content\":\"refuse\"}]}";
         const std::string r1 = post_chat(st, req1);
         CHECK(r1.find("HTTP/1.1 200 OK") == 0u, "refused rewind must still return 200 OK");
-        CHECK(w.rewind_calls == 1u, "rewind should be attempted");
+        CHECK(w.rewind_calls >= 1u, "rewind should be attempted");
         CHECK(st.slots[0].tokens.size() == w.slot_pos[0], "refused rewind must preserve slot.tokens == seq_pos");
+    }
+
+    /* Aligned 4-token group fallback: when unaligned target_pos is refused (overwritten tk_ring),
+     * server falls back to target_pos & ~3u and preserves almost the entire cached prefix! */
+    {
+        reset_server(st, w, true);
+        w.fail_unaligned_rewind = true;
+        w.reply_tokens = seq;
+        const std::string req1 =
+            "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":16,\"temperature\":0,"
+            "\"reasoning_effort\":\"no_think\",\"stop\":[\"3\"],\"stream\":false,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"nums\"}]}";
+        const std::string r1 = post_chat(st, req1);
+        CHECK(r1.find("HTTP/1.1 200 OK") == 0u, "aligned fallback turn 1 must return 200 OK");
+        const uint32_t p1 = w.last_prefill_new_tokens;
+        const uint32_t unaligned = p1 + 4u; /* 58 + 4 = 62 (62 & 3 == 2) */
+        const uint32_t aligned   = unaligned & ~3u; /* 60 */
+        CHECK((unaligned & 3u) != 0u, "test prompt must produce unaligned target_pos");
+        CHECK(w.rewind_calls == 2u, "must attempt exact rewind then 4-aligned fallback");
+        CHECK(w.slot_pos[0] == aligned && st.slots[0].tokens.size() == aligned,
+              "slot must fall back cleanly to complete 4-token group boundary");
+
+        w.reply_cursor = 0u;
+        w.reply_tokens = { seq[0], HY41_TOKEN_END };
+        const std::string req2 =
+            "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":8,\"temperature\":0,"
+            "\"reasoning_effort\":\"no_think\",\"stream\":false,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"nums\"},"
+            "{\"role\":\"assistant\",\"content\":\"1,2,\"},"
+            "{\"role\":\"user\",\"content\":\"first?\"}]}";
+        const std::string r2 = post_chat(st, req2);
+        CHECK(r2.find("HTTP/1.1 200 OK") == 0u, "aligned fallback turn 2 must return 200 OK");
+        char want_cached[64];
+        snprintf(want_cached, sizeof want_cached, "\"cached_tokens\":%u", aligned);
+        CHECK(r2.find(want_cached) != std::string::npos, "turn 2 must reuse 4-aligned prefix");
     }
     return 0;
 }
