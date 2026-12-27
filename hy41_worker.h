@@ -19,6 +19,7 @@ typedef struct {
     uint32_t    max_context;          /* Maximum sequence length (default 32768, up to 1048576) */
     uint32_t    chunk_size;           /* Max prefill chunk tokens (default 512) */
     uint32_t    kv_slots;             /* Independent GPU KV cache slots (1..8, default 1) */
+    uint32_t    expert_cache_gib;     /* BF16 expert GPU cache budget in GiB (0 = auto from MemAvailable) */
     bool        disable_engram;       /* Skip 4-layer SSD Engram (for bring-up / ablation) */
     bool        disable_dfly;         /* Skip DFly2.1 speculative drafter (even if dfly.hy41 exists) */
     bool        engram_direct_io;     /* Prefer O_DIRECT + io_uring for SSD Engram (default true) */
@@ -52,6 +53,10 @@ typedef struct {
     uint64_t     dfly_gpu_bytes;
     uint64_t     kv_gpu_bytes;
     uint64_t     scratch_gpu_bytes;
+    uint32_t     expert_cache_slots_per_layer; /* 512 if 100% resident, else DLFU slots/layer */
+    uint64_t     expert_cache_hits;
+    uint64_t     expert_cache_misses;
+    double       expert_io_ms;
 } hy41_worker_info;
 
 typedef struct {

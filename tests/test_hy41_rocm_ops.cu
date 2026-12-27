@@ -2044,6 +2044,275 @@ static int test_prefill_wide_wmma_and_exact_mt16(void)
     return 0;
 }
 
+/* ---------------- Test 13: Slot-Indexed Lossless BF16 MoE Wave Kernels (Exact GEMV + 64x128 WMMA) ---------------- */
+static int test_bf16_slot_moe_waves(void)
+{
+    /* 13a. Exact-F32 BF16 slot-indexed MoE wave GEMV (T=1 & T=4, arbitrary shuffled slot mapping)
+     *      must match CPU exact F32 reference AND single-wave == split 2-wave BYTE-FOR-BYTE! */
+    {
+        const uint32_t T = 4u, E = 6u, K = 3u, D = 128u, I = 128u;
+        const uint32_t M = T * K;
+        const size_t slot_elems = static_cast<size_t>(2u * I + D) * D;
+        const uint32_t num_slots = 10u; /* sparse slot table with non-trivial permutation */
+        const uint32_t exp_to_slot[6] = { 7u, 2u, 9u, 0u, 5u, 4u };
+
+        std::vector<uint16_t> h_pool(static_cast<size_t>(num_slots) * slot_elems, 0u);
+        for (uint32_t e = 0u; e < E; ++e) {
+            uint16_t *sp = h_pool.data() + static_cast<size_t>(exp_to_slot[e]) * slot_elems;
+            for (size_t i = 0u; i < slot_elems; ++i) sp[i] = host_f32_to_bf16(randf(-0.25f, 0.25f));
+        }
+        std::vector<float> h_in(static_cast<size_t>(T) * D), h_wt(static_cast<size_t>(M));
+        std::vector<int32_t> h_ids(M);
+        for (auto &v : h_in) v = randf(-0.8f, 0.8f);
+        /* Token routing with shared experts across tokens (max 4 tokens on expert 0, 2 on expert 1, 1 on others). */
+        const int32_t routes[12] = { 0, 1, 2,  0, 1, 3,  0, 4, 5,  0, 2, 4 };
+        for (uint32_t i = 0u; i < M; ++i) {
+            h_ids[i] = routes[i];
+            h_wt[i]  = 0.3f + 0.1f * static_cast<float>(i % K);
+        }
+
+        /* Exact double-precision CPU reference. */
+        std::vector<double> ref(static_cast<size_t>(T) * D, 0.0);
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                const uint32_t e = static_cast<uint32_t>(h_ids[t * K + k]);
+                const uint16_t *sp = h_pool.data() + static_cast<size_t>(exp_to_slot[e]) * slot_elems;
+                const uint16_t *wg = sp;
+                const uint16_t *wu = sp + static_cast<size_t>(I) * D;
+                const uint16_t *wd = sp + static_cast<size_t>(2u * I) * D;
+                std::vector<double> inter(I, 0.0);
+                for (uint32_t r = 0u; r < I; ++r) {
+                    double dg = 0.0, du = 0.0;
+                    for (uint32_t c = 0u; c < D; ++c) {
+                        const double x = h_in[t * D + c];
+                        dg += static_cast<double>(host_bf16_to_f32(wg[r * D + c])) * x;
+                        du += static_cast<double>(host_bf16_to_f32(wu[r * D + c])) * x;
+                    }
+                    double g = dg > 10.0 ? 10.0 : (dg < -10.0 ? -10.0 : dg);
+                    double u = du > 10.0 ? 10.0 : (du < -10.0 ? -10.0 : du);
+                    inter[r] = (g / (1.0 + exp(-g))) * u;
+                }
+                for (uint32_t r = 0u; r < D; ++r) {
+                    double s = 0.0;
+                    for (uint32_t c = 0u; c < I; ++c) {
+                        s += static_cast<double>(host_bf16_to_f32(wd[r * I + c])) * inter[c];
+                    }
+                    ref[t * D + r] += static_cast<double>(h_wt[t * K + k]) * s;
+                }
+            }
+        }
+
+        /* Bucket sort by expert -> build 1-wave and 2-wave (even/odd experts) schedules. */
+        std::vector<uint32_t> spair(M), ipos(M), t_slot, t_start, t_len;
+        uint32_t pos = 0u;
+        for (uint32_t e = 0u; e < E; ++e) {
+            const uint32_t p0 = pos;
+            for (uint32_t idx = 0u; idx < M; ++idx) {
+                if (static_cast<uint32_t>(h_ids[idx]) == e) {
+                    spair[pos] = idx;
+                    ipos[idx]  = pos;
+                    pos++;
+                }
+            }
+            if (pos > p0) {
+                t_slot.push_back(exp_to_slot[e]);
+                t_start.push_back(p0);
+                t_len.push_back(pos - p0);
+            }
+        }
+        const uint32_t nt = static_cast<uint32_t>(t_slot.size());
+        const uint32_t nt0 = nt / 2u;
+        const uint32_t nt1 = nt - nt0;
+
+        uint16_t *d_pool = nullptr;
+        float    *d_in = nullptr, *d_wt = nullptr, *d_inter = nullptr, *d_sout = nullptr, *d_o1 = nullptr, *d_o2 = nullptr;
+        const uint16_t **d_tptr = nullptr;
+        uint32_t *d_sp = nullptr, *d_ip = nullptr, *d_tst = nullptr, *d_tln = nullptr;
+        HIP_CHECK(hipMalloc(&d_pool,  h_pool.size() * 2u));
+        HIP_CHECK(hipMalloc(&d_in,    h_in.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_wt,    h_wt.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_inter, static_cast<size_t>(M) * I * 4u));
+        HIP_CHECK(hipMalloc(&d_sout,  static_cast<size_t>(M) * D * 4u));
+        HIP_CHECK(hipMalloc(&d_o1,    static_cast<size_t>(T) * D * 4u));
+        HIP_CHECK(hipMalloc(&d_o2,    static_cast<size_t>(T) * D * 4u));
+        HIP_CHECK(hipMalloc(&d_sp,    M * 4u));
+        HIP_CHECK(hipMalloc(&d_ip,    M * 4u));
+        HIP_CHECK(hipMalloc(&d_tptr,  nt * sizeof(const uint16_t *)));
+        HIP_CHECK(hipMalloc(&d_tst,   nt * 4u));
+        HIP_CHECK(hipMalloc(&d_tln,   nt * 4u));
+        std::vector<const uint16_t *> t_ptr(nt);
+        for (uint32_t i = 0u; i < nt; ++i) t_ptr[i] = d_pool + static_cast<size_t>(t_slot[i]) * slot_elems;
+        HIP_CHECK(hipMemcpy(d_pool, h_pool.data(), h_pool.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_in,   h_in.data(),   h_in.size() * 4u,   hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_wt,   h_wt.data(),   h_wt.size() * 4u,   hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_sp,   spair.data(),  M * 4u,             hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_ip,   ipos.data(),   M * 4u,             hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_tptr, t_ptr.data(),  nt * sizeof(const uint16_t *), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_tst,  t_start.data(),nt * 4u,            hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_tln,  t_len.data(),  nt * 4u,            hipMemcpyHostToDevice));
+
+        /* Single wave (all tiles) */
+        CHECK(hy41_rocm_bf16_moe_wave_f32(d_sout, d_inter, nullptr, d_in, d_sp,
+                                          d_tptr, d_tst, d_tln, nt, 4u, K, D, I, 10.0f, false, nullptr), "bf16 gemv 1-wave");
+        CHECK(hy41_rocm_moe_weighted_reduce_f32(d_o1, d_sout, d_ip, d_wt, T, K, D, nullptr), "bf16 reduce 1");
+
+        /* Split 2 waves (cache hit wave + miss wave with same per-expert max_len=4) -> must match BYTE-EXACT! */
+        HIP_CHECK(hipMemset(d_sout, 0, static_cast<size_t>(M) * D * 4u));
+        CHECK(hy41_rocm_bf16_moe_wave_f32(d_sout, d_inter, nullptr, d_in, d_sp,
+                                          d_tptr, d_tst, d_tln, nt0, 4u, K, D, I, 10.0f, false, nullptr), "bf16 gemv wave 0");
+        CHECK(hy41_rocm_bf16_moe_wave_f32(d_sout, d_inter, nullptr, d_in, d_sp,
+                                          d_tptr + nt0, d_tst + nt0, d_tln + nt0, nt1, 4u, K, D, I, 10.0f, false, nullptr), "bf16 gemv wave 1");
+        CHECK(hy41_rocm_moe_weighted_reduce_f32(d_o2, d_sout, d_ip, d_wt, T, K, D, nullptr), "bf16 reduce 2");
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> o1(static_cast<size_t>(T) * D), o2(static_cast<size_t>(T) * D);
+        HIP_CHECK(hipMemcpy(o1.data(), d_o1, o1.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(o2.data(), d_o2, o2.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_FREE(d_pool); HIP_FREE(d_in); HIP_FREE(d_wt); HIP_FREE(d_inter); HIP_FREE(d_sout);
+        HIP_FREE(d_o1); HIP_FREE(d_o2); HIP_FREE(d_sp); HIP_FREE(d_ip);
+        HIP_FREE(d_tptr); HIP_FREE(d_tst); HIP_FREE(d_tln);
+
+        CHECK(max_abs_diff(o1, ref) < 1e-4, "bf16 slot GEMV != CPU F32 ref");
+        CHECK(memcmp(o1.data(), o2.data(), o1.size() * sizeof(float)) == 0,
+              "bf16 slot GEMV 1-wave vs 2-wave split must be byte-exact");
+    }
+
+    /* 13b. Grouped 64x128 BF16 WMMA wave (T=72 skewed routing: >64, 33..64, 17..32, <16 rows)
+     *      vs exact-F32 T=1 GEMV AND 1-wave vs split 2-wave BYTE-FOR-BYTE! */
+    {
+        const uint32_t T = 72u, E = 8u, K = 4u, D = 256u, I = 256u;
+        const uint32_t M = T * K;
+        const size_t slot_elems = static_cast<size_t>(2u * I + D) * D;
+        const uint32_t num_slots = 12u;
+        const uint32_t exp_to_slot[8] = { 11u, 3u, 8u, 1u, 6u, 0u, 9u, 4u };
+
+        std::vector<uint16_t> h_pool(static_cast<size_t>(num_slots) * slot_elems, 0u);
+        for (uint32_t e = 0u; e < E; ++e) {
+            uint16_t *sp = h_pool.data() + static_cast<size_t>(exp_to_slot[e]) * slot_elems;
+            for (size_t i = 0u; i < slot_elems; ++i) sp[i] = host_f32_to_bf16(randf(-0.15f, 0.15f));
+        }
+        std::vector<float> h_in(static_cast<size_t>(T) * D), h_wt(M);
+        std::vector<int32_t> h_ids(M);
+        for (auto &v : h_in) v = randf(-0.4f, 0.4f);
+        for (uint32_t t = 0u; t < T; ++t) {
+            h_ids[t * K + 0u] = 0; /* 72 rows -> 2 tiles (64 + 8) */
+            h_ids[t * K + 1u] = (t < 50u) ? 1 : 4;
+            h_ids[t * K + 2u] = (t < 24u) ? 2 : 5;
+            h_ids[t * K + 3u] = (t < 10u) ? 3 : ((t % 2u) ? 6 : 7);
+            for (uint32_t k = 0u; k < K; ++k) h_wt[t * K + k] = 0.25f * (1.0f + 0.1f * static_cast<float>(k));
+        }
+
+        std::vector<uint32_t> spair(M), ipos(M), t_slot, t_start, t_len;
+        uint32_t pos = 0u;
+        for (uint32_t e = 0u; e < E; ++e) {
+            const uint32_t p0 = pos;
+            for (uint32_t idx = 0u; idx < M; ++idx) {
+                if (static_cast<uint32_t>(h_ids[idx]) == e) {
+                    spair[pos] = idx;
+                    ipos[idx]  = pos;
+                    pos++;
+                }
+            }
+            const uint32_t cnt = pos - p0;
+            for (uint32_t off = 0u; off < cnt; off += 64u) {
+                t_slot.push_back(exp_to_slot[e]);
+                t_start.push_back(p0 + off);
+                t_len.push_back((cnt - off < 64u) ? (cnt - off) : 64u);
+            }
+        }
+        const uint32_t nt = static_cast<uint32_t>(t_slot.size());
+        const uint32_t nt0 = nt / 2u;
+        const uint32_t nt1 = nt - nt0;
+
+        /* Also build exact-F32 8-row-tiled schedule for the same inputs to verify numerical accuracy! */
+        std::vector<uint32_t> g_slot, g_start, g_len;
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            for (uint32_t off = 0u; off < t_len[ti]; off += 8u) {
+                g_slot.push_back(t_slot[ti]);
+                g_start.push_back(t_start[ti] + off);
+                g_len.push_back((t_len[ti] - off < 8u) ? (t_len[ti] - off) : 8u);
+            }
+        }
+        const uint32_t ngt = static_cast<uint32_t>(g_slot.size());
+
+        uint16_t *d_pool = nullptr, *d_sin = nullptr, *d_inter_bf = nullptr;
+        float    *d_in = nullptr, *d_wt = nullptr, *d_inter_f = nullptr, *d_sout = nullptr;
+        float    *d_ow1 = nullptr, *d_ow2 = nullptr, *d_og = nullptr;
+        const uint16_t **d_tptr = nullptr, **d_gptr = nullptr;
+        uint32_t *d_sp = nullptr, *d_ip = nullptr, *d_tst = nullptr, *d_tln = nullptr;
+        uint32_t *d_gst = nullptr, *d_gln = nullptr;
+        HIP_CHECK(hipMalloc(&d_pool,     h_pool.size() * 2u));
+        HIP_CHECK(hipMalloc(&d_sin,      static_cast<size_t>(M) * D * 2u));
+        HIP_CHECK(hipMalloc(&d_inter_bf, static_cast<size_t>(M) * I * 2u));
+        HIP_CHECK(hipMalloc(&d_in,       h_in.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_wt,       h_wt.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_inter_f,  static_cast<size_t>(M) * I * 4u));
+        HIP_CHECK(hipMalloc(&d_sout,     static_cast<size_t>(M) * D * 4u));
+        HIP_CHECK(hipMalloc(&d_ow1,      static_cast<size_t>(T) * D * 4u));
+        HIP_CHECK(hipMalloc(&d_ow2,      static_cast<size_t>(T) * D * 4u));
+        HIP_CHECK(hipMalloc(&d_og,       static_cast<size_t>(T) * D * 4u));
+        HIP_CHECK(hipMalloc(&d_sp,       M * 4u));
+        HIP_CHECK(hipMalloc(&d_ip,       M * 4u));
+        HIP_CHECK(hipMalloc(&d_tptr,     nt * sizeof(const uint16_t *)));
+        HIP_CHECK(hipMalloc(&d_tst,      nt * 4u));
+        HIP_CHECK(hipMalloc(&d_tln,      nt * 4u));
+        HIP_CHECK(hipMalloc(&d_gptr,     ngt * sizeof(const uint16_t *)));
+        HIP_CHECK(hipMalloc(&d_gst,      ngt * 4u));
+        HIP_CHECK(hipMalloc(&d_gln,      ngt * 4u));
+        std::vector<const uint16_t *> t_ptr(nt), g_ptr(ngt);
+        for (uint32_t i = 0u; i < nt;  ++i) t_ptr[i] = d_pool + static_cast<size_t>(t_slot[i]) * slot_elems;
+        for (uint32_t i = 0u; i < ngt; ++i) g_ptr[i] = d_pool + static_cast<size_t>(g_slot[i]) * slot_elems;
+        HIP_CHECK(hipMemcpy(d_pool, h_pool.data(),  h_pool.size() * 2u, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_in,   h_in.data(),    h_in.size() * 4u,   hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_wt,   h_wt.data(),    h_wt.size() * 4u,   hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_sp,   spair.data(),   M * 4u,             hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_ip,   ipos.data(),    M * 4u,             hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_tptr, t_ptr.data(),   nt * sizeof(const uint16_t *),  hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_tst,  t_start.data(), nt * 4u,            hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_tln,  t_len.data(),   nt * 4u,            hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_gptr, g_ptr.data(),   ngt * sizeof(const uint16_t *), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_gst,  g_start.data(), ngt * 4u,           hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_gln,  g_len.data(),   ngt * 4u,           hipMemcpyHostToDevice));
+
+        CHECK(hy41_rocm_bf16_moe_gather_in_bf16(d_sin, d_in, d_sp, M, K, D, nullptr), "bf16 gather_in");
+        /* Single WMMA wave */
+        CHECK(hy41_rocm_bf16_moe_wave_f32(d_sout, d_inter_bf, d_sin, d_in, d_sp,
+                                          d_tptr, d_tst, d_tln, nt, 64u, K, D, I, 10.0f, true, nullptr), "bf16 wmma 1-wave");
+        CHECK(hy41_rocm_moe_weighted_reduce_f32(d_ow1, d_sout, d_ip, d_wt, T, K, D, nullptr), "bf16 wmma reduce 1");
+
+        /* Split 2 WMMA waves -> must match single wave BYTE-FOR-BYTE (cache-size invariance)! */
+        HIP_CHECK(hipMemset(d_sout, 0, static_cast<size_t>(M) * D * 4u));
+        CHECK(hy41_rocm_bf16_moe_wave_f32(d_sout, d_inter_bf, d_sin, d_in, d_sp,
+                                          d_tptr, d_tst, d_tln, nt0, 64u, K, D, I, 10.0f, true, nullptr), "bf16 wmma wave 0");
+        CHECK(hy41_rocm_bf16_moe_wave_f32(d_sout, d_inter_bf, d_sin, d_in, d_sp,
+                                          d_tptr + nt0, d_tst + nt0, d_tln + nt0, nt1, 64u, K, D, I, 10.0f, true, nullptr), "bf16 wmma wave 1");
+        CHECK(hy41_rocm_moe_weighted_reduce_f32(d_ow2, d_sout, d_ip, d_wt, T, K, D, nullptr), "bf16 wmma reduce 2");
+
+        /* Exact-F32 reference wave */
+        CHECK(hy41_rocm_bf16_moe_wave_f32(d_sout, d_inter_f, nullptr, d_in, d_sp,
+                                          d_gptr, d_gst, d_gln, ngt, 8u, K, D, I, 10.0f, false, nullptr), "bf16 exact ref");
+        CHECK(hy41_rocm_moe_weighted_reduce_f32(d_og, d_sout, d_ip, d_wt, T, K, D, nullptr), "bf16 exact reduce");
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> ow1(static_cast<size_t>(T) * D), ow2(static_cast<size_t>(T) * D), og(static_cast<size_t>(T) * D);
+        HIP_CHECK(hipMemcpy(ow1.data(), d_ow1, ow1.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(ow2.data(), d_ow2, ow2.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(og.data(),  d_og,  og.size()  * 4u, hipMemcpyDeviceToHost));
+        std::vector<double> ogd(og.begin(), og.end());
+        HIP_FREE(d_pool); HIP_FREE(d_sin); HIP_FREE(d_inter_bf); HIP_FREE(d_in); HIP_FREE(d_wt);
+        HIP_FREE(d_inter_f); HIP_FREE(d_sout); HIP_FREE(d_ow1); HIP_FREE(d_ow2); HIP_FREE(d_og);
+        HIP_FREE(d_sp); HIP_FREE(d_ip); HIP_FREE(d_tptr); HIP_FREE(d_tst); HIP_FREE(d_tln);
+        HIP_FREE(d_gptr); HIP_FREE(d_gst); HIP_FREE(d_gln);
+
+        CHECK(memcmp(ow1.data(), ow2.data(), ow1.size() * sizeof(float)) == 0,
+              "bf16 64x128 WMMA 1-wave vs 2-wave split must be byte-exact");
+        CHECK(max_abs_diff(ow1, ogd) < 0.05, "bf16 64x128 WMMA != exact-F32 GEMV");
+    }
+
+    printf("  [13] Slot-Indexed Lossless BF16 MoE Wave Kernels (Exact GEMV + 64x128 WMMA, Wave-Split Byte-Exact): OK\n");
+    return 0;
+}
+
 int main(void)
 {
     int ndev = 0;
@@ -2067,6 +2336,7 @@ int main(void)
     if (test_indexpool_deterministic_topk() != 0) return 1;
     if (test_prefill_wmma_flash_mla_and_fused_gate() != 0) return 1;
     if (test_prefill_wide_wmma_and_exact_mt16() != 0) return 1;
+    if (test_bf16_slot_moe_waves() != 0) return 1;
 
     printf("test_hy41_rocm_ops: ALL PASS\n");
     return 0;

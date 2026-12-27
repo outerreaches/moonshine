@@ -474,6 +474,51 @@ bool hy41_rocm_int4_latent_moe_f32(float          *out_latent_Tx1536,
                                    float           swiglu_limit,
                                    void           *stream);
 
+/* Pointer-indexed lossless BF16 routed expert wave ops (supports per-layer GPU slabs,
+ * 100%-resident pools, and zero-copy mapped NVMe staging pointers; each `tile_w_ptr[mt]` points
+ * to a contiguous expert buffer: gate_up[2*inter_dim, latent_dim] followed by down[latent_dim, inter_dim]).
+ *
+ * Usage:
+ *   - For WMMA wave (T >= 9 on gfx11): call hy41_rocm_bf16_moe_gather_in_bf16() once, then
+ *     hy41_rocm_bf16_moe_wave_f32(..., use_wmma=true) per hit/miss wave, then
+ *     hy41_rocm_moe_weighted_reduce_f32() once.
+ *   - For exact F32 decode/verify wave (T <= 8 or non-WMMA): call
+ *     hy41_rocm_bf16_moe_wave_f32(..., use_wmma=false, max_tile_len <= 8) per wave, then
+ *     hy41_rocm_moe_weighted_reduce_f32() once. */
+bool hy41_rocm_bf16_moe_gather_in_bf16(uint16_t       *sorted_in_bf16,
+                                       const float    *routed_in_TxD,
+                                       const uint32_t *sorted_pair_idx,
+                                       uint32_t        M,
+                                       uint32_t        top_k,
+                                       uint32_t        latent_dim,
+                                       void           *stream);
+
+bool hy41_rocm_bf16_moe_wave_f32(float                  *sorted_out_f32,
+                                 void                   *sorted_inter_buf, /* uint16_t* if use_wmma, float* if !use_wmma */
+                                 const uint16_t         *sorted_in_bf16_opt, /* required if use_wmma */
+                                 const float            *routed_in_TxD_opt,  /* required if !use_wmma */
+                                 const uint32_t         *sorted_pair_idx_opt,/* required if !use_wmma */
+                                 const uint16_t *const  *tile_w_ptr,
+                                 const uint32_t         *tile_start,
+                                 const uint32_t         *tile_len,
+                                 uint32_t                num_tiles,
+                                 uint32_t                max_tile_len,
+                                 uint32_t                top_k,
+                                 uint32_t                latent_dim,
+                                 uint32_t                inter_dim,
+                                 float                   swiglu_limit,
+                                 bool                    use_wmma,
+                                 void                   *stream);
+
+bool hy41_rocm_moe_weighted_reduce_f32(float          *out_latent_TxD,
+                                       const float    *sorted_out_f32,
+                                       const uint32_t *inv_pair_pos,
+                                       const float    *topk_weights_TxK,
+                                       uint32_t        T,
+                                       uint32_t        top_k,
+                                       uint32_t        latent_dim,
+                                       void           *stream);
+
 /* ---- DFly2.1 Speculative Drafter & Multimodal / Rewind Helpers ---- */
 
 /* Plain BF16 embedding lookup: out[T, H] = embed_table[token_ids[t]]. */

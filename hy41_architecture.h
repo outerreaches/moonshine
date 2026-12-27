@@ -118,6 +118,13 @@ extern "C" {
 #define HY41_INT4_LAYER_EXPERTS_BYTES         UINT64_C(1868562432) /* 512 * 3,649,536 */
 #define HY41_INT4_ALL_EXPERTS_BYTES           UINT64_C(76611059712) /* 41 layers = 71.3496 GiB */
 
+/* Lossless BF16 expert layout (native Hy4.1-flash; every tensor & expert is 4096-B aligned!). */
+#define HY41_BF16_EXPERT_GATE_UP_BYTES        UINT64_C(9437184)      /* 3072 * 1536 * 2 = 9.0 MiB */
+#define HY41_BF16_EXPERT_DOWN_BYTES           UINT64_C(4718592)      /* 1536 * 1536 * 2 = 4.5 MiB */
+#define HY41_BF16_EXPERT_TOTAL_BYTES          UINT64_C(14155776)     /* 13.5 MiB */
+#define HY41_BF16_LAYER_EXPERTS_BYTES         UINT64_C(7247757312)   /* 512 * 13.5 MiB = 6.75 GiB */
+#define HY41_BF16_ALL_EXPERTS_BYTES           UINT64_C(297158049792) /* 41 layers = 276.75 GiB */
+
 /* 4-layer SSD Engram (0-based {1, 11, 21, 31}; 1-based {2, 12, 22, 32}). */
 #define HY41_ENGRAM_LAYER_COUNT          4u
 #define HY41_ENGRAM_MAX_NGRAM            3u

@@ -757,6 +757,13 @@ bool hy41_pack_validate_dfly(const hy41_pack_file *pack,
             !expect_tensor(pack, "model.dfly_layers.logit_correction.out_proj.weight_scale",   HY41_DTYPE_BF16, 2u, HY41_VOCAB_SIZE, HY41_DFLY_LC_RANK / 128u, 0, 0, error, error_size)) {
             return false;
         }
+    } else {
+        if (!expect_tensor(pack, "model.dfly_layers.logit_correction.gate_proj.weight", HY41_DTYPE_BF16, 2u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.up_proj.weight",   HY41_DTYPE_BF16, 2u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.down_proj.weight", HY41_DTYPE_BF16, 2u, HY41_DFLY_LC_RANK, HY41_DFLY_LC_INTERMEDIATE, 0, 0, error, error_size) ||
+            !expect_tensor(pack, "model.dfly_layers.logit_correction.out_proj.weight",  HY41_DTYPE_BF16, 2u, HY41_VOCAB_SIZE, HY41_DFLY_LC_RANK, 0, 0, error, error_size)) {
+            return false;
+        }
     }
     return true;
 }

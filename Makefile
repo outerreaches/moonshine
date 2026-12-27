@@ -2132,7 +2132,7 @@ hy41_tokenizer.o: hy41_tokenizer.c hy41_tokenizer.h hy41_architecture.h ergo_tok
 	$(CC) $(HY41_CFLAGS) -c $< -o $@
 hy41_rocm_ops.o: hy41_rocm_ops.cu hy41_rocm_ops.h hy41_architecture.h
 	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
-hy41_worker.o: hy41_worker.cu hy41_worker.h hy41_rocm_ops.h hy41_architecture.h hy41_tokenizer.h k3_io_uring.h k3_json.h nc5f_spec_sample.h
+hy41_worker.o: hy41_worker.cu hy41_worker.h hy41_rocm_ops.h hy41_architecture.h hy41_tokenizer.h ergo_expert_cache.h k3_io_uring.h k3_json.h nc5f_spec_sample.h
 	$(HIPCC) $(HY41_HIPFLAGS) -c $< -o $@
 hy41_vision.o: hy41_vision.cu hy41_vision.h hy41_rocm_ops.h hy41_architecture.h vendor/wuffs/wuffs-image.h
 	$(HIPCC) $(HY41_HIPFLAGS) -Wno-unused-function -c $< -o $@
@@ -2157,10 +2157,10 @@ tests/test_hy41_rocm_ops: tests/test_hy41_rocm_ops.o hy41_rocm_ops.o hy41_archit
 
 HY41_VISION_OBJS := hy41_vision.o vendor/wuffs/wuffs-image.o vendor/wuffs/wuffs-v0.4-impl.o
 
-tools/hy41_bench: tools/hy41_bench.o hy41_worker.o $(HY41_VISION_OBJS) hy41_rocm_ops.o hy41_architecture.o hy41_tokenizer.o ergo_tokenizer.o k3_io_uring.o k3_json.o nc5f_spec_sample.o
+tools/hy41_bench: tools/hy41_bench.o hy41_worker.o $(HY41_VISION_OBJS) hy41_rocm_ops.o hy41_architecture.o hy41_tokenizer.o ergo_tokenizer.o ergo_expert_cache.o k3_io_uring.o k3_json.o nc5f_spec_sample.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ $(ICU_LDLIBS) -lpthread -lm
 
-tools/hy41_server: tools/hy41_server.o hy41_worker.o $(HY41_VISION_OBJS) hy41_rocm_ops.o hy41_architecture.o hy41_tokenizer.o ergo_openai.o ergo_tokenizer.o k3_io_uring.o k3_json.o nc5f_spec_sample.o
+tools/hy41_server: tools/hy41_server.o hy41_worker.o $(HY41_VISION_OBJS) hy41_rocm_ops.o hy41_architecture.o hy41_tokenizer.o ergo_openai.o ergo_tokenizer.o ergo_expert_cache.o k3_io_uring.o k3_json.o nc5f_spec_sample.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ $(ICU_LDLIBS) -lpthread -lm
 
 .PHONY: test-hy41-pack hy41-prep hy41

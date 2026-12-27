@@ -3,6 +3,7 @@
 #endif
 #include "hy41_worker.h"
 
+#include "ergo_expert_cache.h"
 #include "hy41_rocm_ops.h"
 #include "hy41_tokenizer.h"
 #include "k3_io_uring.h"
@@ -11,6 +12,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -32,8 +34,13 @@ constexpr uint32_t kEngramIoMaxSlots     = 512u;
 constexpr size_t   kEngramIoSlotBytes    = 8192u; /* 2 x 4096 B handles any page-straddling row */
 constexpr uint32_t kSyntheticVocab       = 1024u;
 constexpr uint32_t kSyntheticEngRows     = 256u;
-constexpr uint32_t kDflyDraftTopkStride  = HY41_INDEX_TOP_K + HY41_DFLY_BLOCK_SIZE; /* 2056 */
-constexpr uint32_t kDefaultDflyMaxDraft  = 7u;
+constexpr uint32_t kDflyDraftTopkStride   = HY41_INDEX_TOP_K + HY41_DFLY_BLOCK_SIZE; /* 2056 */
+constexpr uint32_t kDefaultDflyMaxDraft   = 7u;
+constexpr uint32_t kBf16WaveExperts       = 8u; /* 8 experts/wave x 2 halves = 16 double-buffered slots */
+constexpr uint32_t kBf16StageSlots        = kBf16WaveExperts * 2u; /* 16 x 13.5 MiB = 216 MiB */
+constexpr uint32_t kBf16IoUringBuffers    = kBf16StageSlots * 2u;  /* 2 iovs/slot: gate_up(9M) + down(4.5M) */
+constexpr uint64_t kBf16SafetyMarginBytes = UINT64_C(22) * 1024u * 1024u * 1024u;
+constexpr double   kBf16CacheHalfLife     = 16.0;
 
 static bool set_err(char *error, size_t size, const char *fmt, ...)
 {
@@ -56,6 +63,22 @@ static double now_ms(void)
 static uint64_t align_up_u64(uint64_t x, uint64_t a)
 {
     return (x + a - 1u) & ~(a - 1u);
+}
+
+static uint64_t read_proc_mem_available_bytes(void)
+{
+    FILE *fp = fopen("/proc/meminfo", "rb");
+    if (!fp) return 0u;
+    char line[256];
+    uint64_t avail_kb = 0u;
+    while (fgets(line, sizeof line, fp)) {
+        if (strncmp(line, "MemAvailable:", 13u) == 0) {
+            (void)sscanf(line + 13u, " %" SCNu64, &avail_kb);
+            break;
+        }
+    }
+    fclose(fp);
+    return avail_kb * 1024u;
 }
 
 static bool pread_exact(int fd, void *buf, size_t nbytes, uint64_t off)
@@ -211,6 +234,11 @@ struct hy41_dfly_weights {
     const uint16_t *lc_down_scale;
     const uint32_t *lc_out_packed;
     const uint16_t *lc_out_scale;
+    bool            lc_is_bf16;
+    const uint16_t *lc_gate_bf16;
+    const uint16_t *lc_up_bf16;
+    const uint16_t *lc_down_bf16;
+    const uint16_t *lc_out_bf16;
 };
 
 struct hy41_kv_slot_state {
@@ -368,6 +396,41 @@ struct hy41_worker {
     uint8_t           *dfly_arena;
     uint64_t           dfly_arena_bytes;
     float             *dfly_sinks_f32; /* [5, 32] F32 converted from BF16 */
+
+    /* Lossless BF16 experts: 41 per-layer GPU slabs (<= 6.75 GiB each) + Global DLFU + zero-copy mapped NVMe streaming */
+    bool               bf16_all_resident;
+    bool               bf16_has_wmma;
+    bool               bf16_exp_pack_open;
+    uint32_t           bf16_slots_per_layer; /* 512 if resident, else DLFU slots/layer */
+    uint32_t           bf16_cache_slots;     /* 41 * bf16_slots_per_layer */
+    uint32_t           bf16_max_tiles;
+    hy41_pack_file     bf16_exp_pack;
+    uint64_t           bf16_exp_gu_off[HY41_MOE_LAYER_COUNT];
+    uint64_t           bf16_exp_dn_off[HY41_MOE_LAYER_COUNT];
+    uint16_t          *bf16_cache_slab[HY41_MOE_LAYER_COUNT]; /* 41 x (bf16_slots_per_layer x 13.5 MiB) */
+    ergo_expert_cache *bf16_cache;
+    hipStream_t        bf16_copy_stream;
+    hipEvent_t         bf16_copy_ev[2];       /* H2D admitted copies done for half 0/1 */
+    hipEvent_t         bf16_stage_done_ev[2]; /* GPU wave + H2D finished using stage_host/dev for half 0/1 */
+    uint8_t           *bf16_stage_host[kBf16StageSlots]; /* 16 x 13.5 MiB 4096-B aligned mapped buffers */
+    uint16_t          *bf16_stage_dev[kBf16StageSlots];  /* GPU device pointers for zero-copy unadmitted misses */
+    k3_io_uring       *bf16_ring;
+    int32_t           *bf16_topk_ids_host;   /* pinned [C * 16] */
+    uint32_t          *bf16_sorted_pair_idx_h; /* mapped [C * 16] */
+    uint32_t          *bf16_sorted_pair_idx_d;
+    uint32_t          *bf16_inv_pair_pos_h;    /* mapped [C * 16] */
+    uint32_t          *bf16_inv_pair_pos_d;
+    const uint16_t   **bf16_tile_ptr_h;        /* mapped [bf16_max_tiles] */
+    const uint16_t   **bf16_tile_ptr_d;
+    uint32_t          *bf16_tile_start_h;      /* mapped [bf16_max_tiles] */
+    uint32_t          *bf16_tile_start_d;
+    uint32_t          *bf16_tile_len_h;        /* mapped [bf16_max_tiles] */
+    uint32_t          *bf16_tile_len_d;
+    uint16_t          *bf16_sorted_in_bf16;    /* [C * 16, 1536] BF16 */
+    float             *bf16_sorted_out_f32;    /* [C * 16, 1536] F32 */
+    uint64_t           bf16_expert_hits;
+    uint64_t           bf16_expert_misses;
+    double             bf16_expert_io_ms;
 
     /* Global weights */
     const uint16_t    *embed_tokens;
@@ -573,9 +636,23 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
     ok = ok && dalloc(&w->topk_weights,   static_cast<size_t>(C) * HY41_EXPERTS_PER_TOK * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->routed_in,      static_cast<size_t>(C) * HY41_ROUTED_LATENT_SIZE * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->moe_inter,      static_cast<size_t>(C) * HY41_EXPERTS_PER_TOK * HY41_MOE_INTERMEDIATE_SIZE * sizeof(float), &sc_bytes);
-    w->moe_grouped_scratch_bytes = hy41_rocm_int4_moe_grouped_scratch_bytes(C, HY41_EXPERTS_PER_TOK, HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE);
-    if (w->moe_grouped_scratch_bytes > 0u) {
-        ok = ok && dalloc(&w->moe_grouped_scratch, w->moe_grouped_scratch_bytes, &sc_bytes);
+    if (w->variant == HY41_VARIANT_BF16_NATIVE) {
+        const uint32_t max_M = C * HY41_EXPERTS_PER_TOK;
+        w->bf16_max_tiles = HY41_ROUTED_EXPERTS + (max_M + 7u) / 8u + 16u;
+        ok = ok && (hipHostMalloc(reinterpret_cast<void **>(&w->bf16_topk_ids_host),
+                                  static_cast<size_t>(max_M) * sizeof(int32_t), hipHostMallocDefault) == hipSuccess);
+        ok = ok && malloc_mapped(&w->bf16_sorted_pair_idx_h, &w->bf16_sorted_pair_idx_d, static_cast<size_t>(max_M) * sizeof(uint32_t));
+        ok = ok && malloc_mapped(&w->bf16_inv_pair_pos_h,    &w->bf16_inv_pair_pos_d,    static_cast<size_t>(max_M) * sizeof(uint32_t));
+        ok = ok && malloc_mapped(&w->bf16_tile_ptr_h,        &w->bf16_tile_ptr_d,        static_cast<size_t>(w->bf16_max_tiles) * sizeof(const uint16_t *));
+        ok = ok && malloc_mapped(&w->bf16_tile_start_h,      &w->bf16_tile_start_d,      static_cast<size_t>(w->bf16_max_tiles) * sizeof(uint32_t));
+        ok = ok && malloc_mapped(&w->bf16_tile_len_h,        &w->bf16_tile_len_d,        static_cast<size_t>(w->bf16_max_tiles) * sizeof(uint32_t));
+        ok = ok && dalloc(&w->bf16_sorted_in_bf16, static_cast<size_t>(max_M) * HY41_ROUTED_LATENT_SIZE * sizeof(uint16_t), &sc_bytes);
+        ok = ok && dalloc(&w->bf16_sorted_out_f32, static_cast<size_t>(max_M) * HY41_ROUTED_LATENT_SIZE * sizeof(float), &sc_bytes);
+    } else {
+        w->moe_grouped_scratch_bytes = hy41_rocm_int4_moe_grouped_scratch_bytes(C, HY41_EXPERTS_PER_TOK, HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE);
+        if (w->moe_grouped_scratch_bytes > 0u) {
+            ok = ok && dalloc(&w->moe_grouped_scratch, w->moe_grouped_scratch_bytes, &sc_bytes);
+        }
     }
     ok = ok && dalloc(&w->routed_lat,     static_cast<size_t>(C) * HY41_ROUTED_LATENT_SIZE * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->routed_out,     static_cast<size_t>(C) * HY41_HIDDEN_SIZE * sizeof(float), &sc_bytes);
@@ -675,8 +752,12 @@ static bool load_pack_into_gpu_arena(const hy41_pack_file  *pack,
 static bool load_dfly_pack(hy41_worker *w, const char *dfly_path, char *error, size_t error_size)
 {
     hy41_pack_file pack;
-    if (!hy41_pack_open(&pack, dfly_path, false, false, error, error_size) ||
-        !hy41_pack_validate_dfly(&pack, true, error, error_size)) {
+    if (!hy41_pack_open(&pack, dfly_path, false, false, error, error_size)) {
+        hy41_pack_close(&pack);
+        return false;
+    }
+    const bool quant = (hy41_pack_find(&pack, "model.dfly_layers.0.self_attn.q_b_proj.weight_scale") != nullptr);
+    if (!hy41_pack_validate_dfly(&pack, quant, error, error_size)) {
         hy41_pack_close(&pack);
         return false;
     }
@@ -728,26 +809,31 @@ static bool load_dfly_pack(hy41_worker *w, const char *dfly_path, char *error, s
         dl.q_a_proj                 = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.q_a_proj.weight", l));
         dl.q_a_layernorm            = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.q_a_layernorm.weight", l));
         dl.q_b_proj                 = { resolve_fmt("model.dfly_layers.%u.self_attn.q_b_proj.weight", l),
-                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.q_b_proj.weight_scale", l)), true };
+                                        quant ? static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.q_b_proj.weight_scale", l)) : nullptr, quant };
         dl.kv_a_proj_with_mqa       = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.kv_a_proj_with_mqa.weight", l));
         dl.kv_a_layernorm           = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.kv_a_layernorm.weight", l));
         dl.kv_b_proj                = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.kv_b_proj.weight", l));
         dl.learnable_sink_f32       = w->dfly_sinks_f32 + l * HY41_DFLY_HEADS;
         dl.linear_gate              = { resolve_fmt("model.dfly_layers.%u.self_attn.linear_gate.weight", l),
-                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.linear_gate.weight_scale", l)), true };
+                                        quant ? static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.linear_gate.weight_scale", l)) : nullptr, quant };
         dl.o_proj                   = { resolve_fmt("model.dfly_layers.%u.self_attn.o_proj.weight", l),
-                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.o_proj.weight_scale", l)), true };
+                                        quant ? static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.o_proj.weight_scale", l)) : nullptr, quant };
         dl.post_proj_norm           = static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.self_attn.post_proj_norm.weight", l));
         dl.mlp_gate_proj            = { resolve_fmt("model.dfly_layers.%u.mlp.gate_proj.weight", l),
-                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.mlp.gate_proj.weight_scale", l)), true };
+                                        quant ? static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.mlp.gate_proj.weight_scale", l)) : nullptr, quant };
         dl.mlp_up_proj              = { resolve_fmt("model.dfly_layers.%u.mlp.up_proj.weight", l),
-                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.mlp.up_proj.weight_scale", l)), true };
+                                        quant ? static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.mlp.up_proj.weight_scale", l)) : nullptr, quant };
         dl.mlp_down_proj            = { resolve_fmt("model.dfly_layers.%u.mlp.down_proj.weight", l),
-                                        static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.mlp.down_proj.weight_scale", l)), true };
+                                        quant ? static_cast<const uint16_t *>(resolve_fmt("model.dfly_layers.%u.mlp.down_proj.weight_scale", l)) : nullptr, quant };
     }
     df.final_norm     = static_cast<const uint16_t *>(resolve("model.dfly_layers.final_norm.weight"));
-    df.lm_head        = { resolve("model.dfly_layers.lm_head.weight"),
+    if (quant) {
+        df.lm_head    = { resolve("model.dfly_layers.lm_head.weight"),
                           static_cast<const uint16_t *>(resolve("model.dfly_layers.lm_head.weight_scale")), true };
+    } else {
+        const void *own_lm = resolve("model.dfly_layers.lm_head.weight");
+        df.lm_head    = { own_lm ? own_lm : static_cast<const void *>(w->lm_head), nullptr, false };
+    }
     df.mtp_eh_proj    = static_cast<const uint16_t *>(resolve("model.dfly_layers.mtp_fusion.eh_proj.weight"));
     df.mtp_enorm      = static_cast<const uint16_t *>(resolve("model.dfly_layers.mtp_fusion.enorm.weight"));
     df.mtp_hnorm      = static_cast<const uint16_t *>(resolve("model.dfly_layers.mtp_fusion.hnorm.weight"));
@@ -759,17 +845,572 @@ static bool load_dfly_pack(hy41_worker *w, const char *dfly_path, char *error, s
     df.lc_hidden_norm = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.hidden_norm.weight"));
     df.lc_embed_norm  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.embed_norm.weight"));
     df.lc_slot_scale  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.slot_scale"));
-    df.lc_gate_packed = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.gate_proj.weight_packed"));
-    df.lc_gate_scale  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.gate_proj.weight_scale"));
-    df.lc_up_packed   = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.up_proj.weight_packed"));
-    df.lc_up_scale    = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.up_proj.weight_scale"));
-    df.lc_down_packed = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.down_proj.weight_packed"));
-    df.lc_down_scale  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.down_proj.weight_scale"));
-    df.lc_out_packed  = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.out_proj.weight_packed"));
-    df.lc_out_scale   = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.out_proj.weight_scale"));
+    df.lc_is_bf16     = !quant;
+    if (quant) {
+        df.lc_gate_packed = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.gate_proj.weight_packed"));
+        df.lc_gate_scale  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.gate_proj.weight_scale"));
+        df.lc_up_packed   = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.up_proj.weight_packed"));
+        df.lc_up_scale    = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.up_proj.weight_scale"));
+        df.lc_down_packed = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.down_proj.weight_packed"));
+        df.lc_down_scale  = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.down_proj.weight_scale"));
+        df.lc_out_packed  = static_cast<const uint32_t *>(resolve("model.dfly_layers.logit_correction.out_proj.weight_packed"));
+        df.lc_out_scale   = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.out_proj.weight_scale"));
+    } else {
+        df.lc_gate_bf16   = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.gate_proj.weight"));
+        df.lc_up_bf16     = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.up_proj.weight"));
+        df.lc_down_bf16   = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.down_proj.weight"));
+        df.lc_out_bf16    = static_cast<const uint16_t *>(resolve("model.dfly_layers.logit_correction.out_proj.weight"));
+    }
 
     hy41_pack_close(&pack);
     w->dfly_enabled = true;
+    return true;
+}
+
+static inline uint16_t *bf16_cache_slot_ptr(const hy41_worker *w, uint32_t slot)
+{
+    const uint32_t slab  = slot / w->bf16_slots_per_layer;
+    const uint32_t local = slot % w->bf16_slots_per_layer;
+    return w->bf16_cache_slab[slab] +
+           static_cast<size_t>(local) * (HY41_BF16_EXPERT_TOTAL_BYTES / sizeof(uint16_t));
+}
+
+static bool init_bf16_experts(hy41_worker *w,
+                              const char  *bundle_dir,
+                              uint32_t     expert_cache_gib,
+                              bool         use_direct_io,
+                              char        *error,
+                              size_t       error_size)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/experts.hy41", bundle_dir);
+    if (!hy41_pack_open(&w->bf16_exp_pack, path, false, use_direct_io, error, error_size) ||
+        !hy41_pack_validate_experts(&w->bf16_exp_pack, HY41_VARIANT_BF16_NATIVE, error, error_size)) {
+        hy41_pack_close(&w->bf16_exp_pack);
+        return false;
+    }
+    w->bf16_exp_pack_open = true;
+
+    for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT; ++ml) {
+        const uint32_t l = HY41_DENSE_LAYER_COUNT + ml;
+        char nm[HY41_PACK_NAME_MAX];
+        snprintf(nm, sizeof nm, "model.layers.%u.mlp.experts.gate_up_proj", l);
+        const hy41_pack_tensor *tgu = hy41_pack_find(&w->bf16_exp_pack, nm);
+        snprintf(nm, sizeof nm, "model.layers.%u.mlp.experts.down_proj", l);
+        const hy41_pack_tensor *tdn = hy41_pack_find(&w->bf16_exp_pack, nm);
+        if (!tgu || !tdn) {
+            return set_err(error, error_size, "BF16 experts.hy41 missing layer %u tensors", l);
+        }
+        w->bf16_exp_gu_off[ml] = tgu->offset;
+        w->bf16_exp_dn_off[ml] = tdn->offset;
+    }
+
+    hipDeviceProp_t prop;
+    w->bf16_has_wmma = (hipGetDeviceProperties(&prop, 0) == hipSuccess && prop.major == 11);
+
+    const uint64_t per_layer_slot_bytes = static_cast<uint64_t>(HY41_MOE_LAYER_COUNT) * HY41_BF16_EXPERT_TOTAL_BYTES;
+    const uint64_t streaming_fixed_bytes = static_cast<uint64_t>(kBf16StageSlots) * HY41_BF16_EXPERT_TOTAL_BYTES;
+    uint64_t spl = 0u;
+    if (expert_cache_gib > 0u) {
+        const uint64_t budget = static_cast<uint64_t>(expert_cache_gib) * (UINT64_C(1024) * 1024u * 1024u);
+        spl = budget / per_layer_slot_bytes;
+        if (spl < 1u) spl = 1u;
+    } else {
+        const uint64_t avail = read_proc_mem_available_bytes();
+        const uint64_t reserve = kBf16SafetyMarginBytes + streaming_fixed_bytes;
+        if (avail <= reserve + per_layer_slot_bytes) {
+            return set_err(error, error_size,
+                           "insufficient MemAvailable (%.2f GiB) for BF16 expert cache; specify --expert-cache-gib explicitly",
+                           static_cast<double>(avail) / (1024.0 * 1024.0 * 1024.0));
+        }
+        spl = (avail - reserve) / per_layer_slot_bytes;
+        if (spl < 16u) spl = 16u;
+    }
+    if (spl > HY41_ROUTED_EXPERTS) spl = HY41_ROUTED_EXPERTS;
+
+    w->bf16_slots_per_layer = static_cast<uint32_t>(spl);
+    w->bf16_cache_slots     = HY41_MOE_LAYER_COUNT * w->bf16_slots_per_layer;
+    w->bf16_all_resident    = (w->bf16_slots_per_layer == HY41_ROUTED_EXPERTS);
+
+    /* Allocate 41 per-layer GPU slabs (<= 6.75 GiB each) to avoid single >100 GiB KFD BOs! */
+    const uint64_t slab_bytes = static_cast<uint64_t>(w->bf16_slots_per_layer) * HY41_BF16_EXPERT_TOTAL_BYTES;
+    for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT; ++ml) {
+        hipError_t st = hipMalloc(reinterpret_cast<void **>(&w->bf16_cache_slab[ml]), static_cast<size_t>(slab_bytes));
+        if (st != hipSuccess) {
+            return set_err(error, error_size,
+                           "hipMalloc BF16 expert slab %u/%u (%.2f GiB, %u/512 slots/layer): %s",
+                           ml + 1u, HY41_MOE_LAYER_COUNT,
+                           static_cast<double>(slab_bytes) / (1024.0 * 1024.0 * 1024.0),
+                           w->bf16_slots_per_layer, hipGetErrorString(st));
+        }
+    }
+    w->experts_arena_bytes = static_cast<uint64_t>(HY41_MOE_LAYER_COUNT) * slab_bytes;
+
+    if (w->bf16_all_resident) {
+        /* 100%-resident fast path: pack gate_up(9M)+down(4.5M) contiguously per (ml, e) slot into GPU! */
+        void *bounce = nullptr;
+        if (hipHostMalloc(&bounce, static_cast<size_t>(HY41_BF16_EXPERT_TOTAL_BYTES), hipHostMallocDefault) != hipSuccess) {
+            return set_err(error, error_size, "hipHostMalloc BF16 resident bounce failed");
+        }
+        uint8_t *bp = static_cast<uint8_t *>(bounce);
+        for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT; ++ml) {
+            uint8_t *slab_u8 = reinterpret_cast<uint8_t *>(w->bf16_cache_slab[ml]);
+            for (uint32_t e = 0u; e < HY41_ROUTED_EXPERTS; ++e) {
+                const uint64_t gu_off = w->bf16_exp_gu_off[ml] + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_GATE_UP_BYTES;
+                const uint64_t dn_off = w->bf16_exp_dn_off[ml] + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_DOWN_BYTES;
+                if (!pread_exact(w->bf16_exp_pack.fd, bp, static_cast<size_t>(HY41_BF16_EXPERT_GATE_UP_BYTES), gu_off) ||
+                    !pread_exact(w->bf16_exp_pack.fd, bp + HY41_BF16_EXPERT_GATE_UP_BYTES,
+                                 static_cast<size_t>(HY41_BF16_EXPERT_DOWN_BYTES), dn_off) ||
+                    hipMemcpy(slab_u8 + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_TOTAL_BYTES, bp,
+                              static_cast<size_t>(HY41_BF16_EXPERT_TOTAL_BYTES), hipMemcpyHostToDevice) != hipSuccess) {
+                    (void)hipHostFree(bounce);
+                    return set_err(error, error_size, "failed loading resident BF16 expert (layer=%u e=%u)",
+                                   ml + HY41_DENSE_LAYER_COUNT, e);
+                }
+            }
+            (void)posix_fadvise(w->bf16_exp_pack.fd, static_cast<off_t>(w->bf16_exp_gu_off[ml]),
+                                static_cast<off_t>(HY41_ROUTED_EXPERTS * HY41_BF16_EXPERT_GATE_UP_BYTES), POSIX_FADV_DONTNEED);
+            (void)posix_fadvise(w->bf16_exp_pack.fd, static_cast<off_t>(w->bf16_exp_dn_off[ml]),
+                                static_cast<off_t>(HY41_ROUTED_EXPERTS * HY41_BF16_EXPERT_DOWN_BYTES), POSIX_FADV_DONTNEED);
+        }
+        (void)hipHostFree(bounce);
+        hy41_pack_close(&w->bf16_exp_pack);
+        w->bf16_exp_pack_open = false;
+        return true;
+    }
+
+    /* Cached + pipelined NVMe streaming path (Global DLFU + O_DIRECT + io_uring + zero-copy mapped staging). */
+    if (!ergo_expert_cache_create(&w->bf16_cache,
+                                  static_cast<uint16_t>(HY41_MOE_LAYER_COUNT),
+                                  static_cast<uint16_t>(HY41_ROUTED_EXPERTS),
+                                  static_cast<uint16_t>(w->bf16_slots_per_layer),
+                                  ERGO_CACHE_POLICY_GLOBAL_DLFU,
+                                  kBf16CacheHalfLife,
+                                  true,
+                                  error,
+                                  error_size)) {
+        return false;
+    }
+
+    if (hipStreamCreateWithFlags(&w->bf16_copy_stream, hipStreamNonBlocking) != hipSuccess) {
+        return set_err(error, error_size, "hipStreamCreateWithFlags(bf16_copy_stream) failed");
+    }
+    for (int h = 0; h < 2; ++h) {
+        if (hipEventCreateWithFlags(&w->bf16_copy_ev[h], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&w->bf16_stage_done_ev[h], hipEventDisableTiming) != hipSuccess) {
+            return set_err(error, error_size, "hipEventCreateWithFlags(bf16) failed");
+        }
+    }
+
+    /* 16 x 13.5 MiB 4096-B aligned HIP-mapped staging buffers (zero-copy GPU access for unadmitted misses!). */
+    struct iovec iovs[kBf16IoUringBuffers];
+    for (uint32_t st = 0u; st < kBf16StageSlots; ++st) {
+        if (hipHostMalloc(reinterpret_cast<void **>(&w->bf16_stage_host[st]),
+                          static_cast<size_t>(HY41_BF16_EXPERT_TOTAL_BYTES), hipHostMallocMapped) != hipSuccess ||
+            hipHostGetDevicePointer(reinterpret_cast<void **>(&w->bf16_stage_dev[st]),
+                                    w->bf16_stage_host[st], 0) != hipSuccess ||
+            (reinterpret_cast<uintptr_t>(w->bf16_stage_host[st]) & 4095u) != 0u) {
+            return set_err(error, error_size, "hipHostMallocMapped BF16 staging buffer %u failed", st);
+        }
+        iovs[st * 2u + 0u] = { w->bf16_stage_host[st], static_cast<size_t>(HY41_BF16_EXPERT_GATE_UP_BYTES) };
+        iovs[st * 2u + 1u] = { w->bf16_stage_host[st] + HY41_BF16_EXPERT_GATE_UP_BYTES,
+                               static_cast<size_t>(HY41_BF16_EXPERT_DOWN_BYTES) };
+    }
+
+    if (use_direct_io && w->bf16_exp_pack.direct_fd >= 0) {
+        char ring_err[128];
+        if (!k3_io_uring_create(&w->bf16_ring, iovs, static_cast<uint16_t>(kBf16IoUringBuffers), ring_err, sizeof ring_err)) {
+            w->bf16_ring = nullptr;
+        }
+    }
+    return true;
+}
+
+static void drain_bf16_ring_best_effort(hy41_worker *w)
+{
+    if (!w || !w->bf16_ring) return;
+    k3_io_completion comps[kBf16IoUringBuffers];
+    char dummy[64];
+    while (k3_io_uring_outstanding(w->bf16_ring) > 0u) {
+        uint16_t got = 0u;
+        if (!k3_io_uring_wait(w->bf16_ring, comps, static_cast<uint16_t>(kBf16IoUringBuffers), &got, dummy, sizeof dummy)) {
+            break;
+        }
+    }
+}
+
+static bool bf16_moe_layer_forward(hy41_worker *w,
+                                   uint32_t     layer,
+                                   uint32_t     T,
+                                   char        *error,
+                                   size_t       error_size)
+{
+    const uint32_t ml = layer - HY41_DENSE_LAYER_COUNT;
+    const uint32_t M  = T * HY41_EXPERTS_PER_TOK;
+    hipStream_t s     = w->stream;
+
+    /* 1. D2H topk_ids and sync w->stream: guarantees all prior layers and this layer's router/routed_down
+     *    are 100% finished on GPU, so any evicted cache slot selected below is strictly idle on GPU! */
+    if (hipMemcpyAsync(w->bf16_topk_ids_host, w->topk_ids, static_cast<size_t>(M) * sizeof(int32_t),
+                       hipMemcpyDeviceToHost, s) != hipSuccess ||
+        hipStreamSynchronize(s) != hipSuccess) {
+        return set_err(error, error_size, "BF16 MoE topk_ids D2H sync failed at layer %u", layer);
+    }
+
+    /* 2. Deterministic CPU bucket sort by expert ID [0..511]. */
+    uint32_t exp_cnt[HY41_ROUTED_EXPERTS];
+    uint32_t exp_off[HY41_ROUTED_EXPERTS];
+    uint32_t exp_cur[HY41_ROUTED_EXPERTS];
+    memset(exp_cnt, 0, sizeof exp_cnt);
+    for (uint32_t idx = 0u; idx < M; ++idx) {
+        const int32_t e = w->bf16_topk_ids_host[idx];
+        if (e >= 0 && static_cast<uint32_t>(e) < HY41_ROUTED_EXPERTS) {
+            exp_cnt[e]++;
+        }
+    }
+    uint32_t run_off = 0u;
+    uint16_t active_ids[HY41_ROUTED_EXPERTS];
+    uint16_t n_active = 0u;
+    for (uint32_t e = 0u; e < HY41_ROUTED_EXPERTS; ++e) {
+        exp_off[e] = run_off;
+        exp_cur[e] = run_off;
+        run_off += exp_cnt[e];
+        if (exp_cnt[e] > 0u) active_ids[n_active++] = static_cast<uint16_t>(e);
+    }
+    if (n_active == 0u) {
+        return set_err(error, error_size, "BF16 MoE: zero active experts routed at layer %u", layer);
+    }
+    for (uint32_t idx = 0u; idx < M; ++idx) {
+        const int32_t e = w->bf16_topk_ids_host[idx];
+        if (e >= 0 && static_cast<uint32_t>(e) < HY41_ROUTED_EXPERTS) {
+            const uint32_t pos = exp_cur[e]++;
+            w->bf16_sorted_pair_idx_h[pos] = idx;
+            w->bf16_inv_pair_pos_h[idx]    = pos;
+        }
+    }
+
+    const bool use_wmma = (T >= 9u) && w->bf16_has_wmma;
+    const uint32_t tile_m = use_wmma ? 64u : 8u;
+    void *sorted_inter_buf = static_cast<void *>(w->moe_inter);
+
+    uint32_t tile_cursor = 0u;
+    auto append_expert_tiles = [&](uint32_t e, const uint16_t *w_ptr, uint32_t &wave_max_len) -> uint32_t {
+        uint32_t added = 0u;
+        const uint32_t cnt = exp_cnt[e];
+        const uint32_t p0  = exp_off[e];
+        for (uint32_t off = 0u; off < cnt; off += tile_m) {
+            const uint32_t len = (cnt - off < tile_m) ? (cnt - off) : tile_m;
+            const uint32_t ti = tile_cursor++;
+            w->bf16_tile_ptr_h[ti]   = w_ptr;
+            w->bf16_tile_start_h[ti] = p0 + off;
+            w->bf16_tile_len_h[ti]   = len;
+            if (len > wave_max_len) wave_max_len = len;
+            added++;
+        }
+        return added;
+    };
+
+    /* 3. Fast path: 100%-resident pool (zero cache overhead, single GPU wave). */
+    if (w->bf16_all_resident) {
+        uint32_t wave_max_len = 0u;
+        for (uint16_t i = 0u; i < n_active; ++i) {
+            const uint32_t e = active_ids[i];
+            append_expert_tiles(e, bf16_cache_slot_ptr(w, ml * HY41_ROUTED_EXPERTS + e), wave_max_len);
+        }
+        w->bf16_expert_hits += n_active;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (use_wmma) {
+            if (!hy41_rocm_bf16_moe_gather_in_bf16(w->bf16_sorted_in_bf16, w->routed_in,
+                                                   w->bf16_sorted_pair_idx_d, M, HY41_EXPERTS_PER_TOK,
+                                                   HY41_ROUTED_LATENT_SIZE, s)) {
+                return set_err(error, error_size, "BF16 MoE gather_in_bf16 failed at layer %u", layer);
+            }
+        }
+        if (!hy41_rocm_bf16_moe_wave_f32(w->bf16_sorted_out_f32, sorted_inter_buf,
+                                         use_wmma ? w->bf16_sorted_in_bf16 : nullptr,
+                                         w->routed_in, w->bf16_sorted_pair_idx_d,
+                                         w->bf16_tile_ptr_d, w->bf16_tile_start_d, w->bf16_tile_len_d,
+                                         tile_cursor, wave_max_len, HY41_EXPERTS_PER_TOK,
+                                         HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE,
+                                         HY41_SWIGLU_LIMIT, use_wmma, s) ||
+            !hy41_rocm_moe_weighted_reduce_f32(w->routed_lat, w->bf16_sorted_out_f32,
+                                               w->bf16_inv_pair_pos_d, w->topk_weights,
+                                               T, HY41_EXPERTS_PER_TOK, HY41_ROUTED_LATENT_SIZE, s)) {
+            return set_err(error, error_size, "BF16 MoE resident wave/reduce failed at layer %u", layer);
+        }
+        return true;
+    }
+
+    /* 4. Cached + pipelined NVMe streaming path: plan Global DLFU hits & admissions! */
+    uint32_t admit_slot[HY41_ROUTED_EXPERTS];
+    uint16_t miss_ids[HY41_ROUTED_EXPERTS];
+    uint16_t n_misses = 0u;
+    uint32_t hit_tiles = 0u;
+    uint32_t hit_max_len = 0u;
+
+    if (T >= 9u) {
+        double exp_scores[HY41_ROUTED_EXPERTS];
+        uint8_t prot_mask[HY41_ROUTED_EXPERTS];
+        memset(exp_scores, 0, sizeof exp_scores);
+        memset(prot_mask, 0, sizeof prot_mask);
+
+        const double decay_step = pow(2.0, -1.0 / kBf16CacheHalfLife);
+        double tok_w[HY41_MAX_PREFILL_CHUNK];
+        tok_w[T - 1u] = 1.0;
+        for (int32_t t = static_cast<int32_t>(T) - 2; t >= 0; --t) {
+            tok_w[t] = tok_w[t + 1] * decay_step;
+        }
+        for (uint32_t t = 0u; t < T; ++t) {
+            const double tw = tok_w[t];
+            for (uint32_t k = 0u; k < HY41_EXPERTS_PER_TOK; ++k) {
+                const int32_t e = w->bf16_topk_ids_host[t * HY41_EXPERTS_PER_TOK + k];
+                if (e >= 0 && static_cast<uint32_t>(e) < HY41_ROUTED_EXPERTS) {
+                    exp_scores[e] += tw;
+                }
+            }
+        }
+        for (uint16_t i = 0u; i < n_active; ++i) {
+            const uint16_t e = active_ids[i];
+            const uint32_t sl = ergo_expert_cache_lookup(w->bf16_cache, static_cast<uint16_t>(ml), e);
+            if (sl != ERGO_EXPERT_CACHE_NO_SLOT) {
+                prot_mask[e] = 1u;
+                hit_tiles += append_expert_tiles(e, bf16_cache_slot_ptr(w, sl), hit_max_len);
+                w->bf16_expert_hits++;
+            } else {
+                miss_ids[n_misses++] = e; /* already ascending LBA order! */
+                w->bf16_expert_misses++;
+            }
+        }
+        if (!ergo_expert_cache_plan_prefill_warm(w->bf16_cache, static_cast<uint16_t>(ml),
+                                                 exp_scores, static_cast<uint16_t>(HY41_ROUTED_EXPERTS),
+                                                 prot_mask, admit_slot, error, error_size)) {
+            return false;
+        }
+    } else {
+        ergo_expert_cache_access accesses[HY41_ROUTED_EXPERTS];
+        if (!ergo_expert_cache_plan(w->bf16_cache, static_cast<uint16_t>(ml),
+                                    active_ids, n_active, accesses, error, error_size)) {
+            return false;
+        }
+        for (uint16_t i = 0u; i < n_active; ++i) {
+            const uint16_t e = active_ids[i];
+            if (accesses[i].hit) {
+                hit_tiles += append_expert_tiles(e, bf16_cache_slot_ptr(w, accesses[i].source_slot), hit_max_len);
+                w->bf16_expert_hits++;
+            } else {
+                admit_slot[e] = accesses[i].admit ? accesses[i].destination_slot : ERGO_EXPERT_CACHE_NO_SLOT;
+                miss_ids[n_misses++] = e; /* already ascending LBA order! */
+                w->bf16_expert_misses++;
+            }
+        }
+    }
+
+    auto abort_and_fail = [&](const char *msg) -> bool {
+        drain_bf16_ring_best_effort(w);
+        if (w->bf16_copy_stream) (void)hipStreamSynchronize(w->bf16_copy_stream);
+        (void)hipStreamSynchronize(s);
+        ergo_expert_cache_abort(w->bf16_cache);
+        if (error && error_size && !error[0]) snprintf(error, error_size, "%s", msg);
+        return false;
+    };
+
+    const bool use_uring = (w->bf16_ring != nullptr && w->bf16_exp_pack.direct_fd >= 0);
+    struct bf16_pending_read {
+        uint64_t foff;
+        uint32_t expected;
+        uint8_t *dst;
+    };
+    bf16_pending_read pending_reads[kBf16IoUringBuffers];
+
+    auto submit_wave_io = [&](uint32_t wave_idx) -> bool {
+        const uint32_t base_i = wave_idx * kBf16WaveExperts;
+        const uint32_t cnt    = (n_misses - base_i < kBf16WaveExperts) ? (n_misses - base_i) : kBf16WaveExperts;
+        const uint32_t half   = wave_idx & 1u;
+        if (use_uring) {
+            k3_io_request reqs[kBf16WaveExperts * 2u];
+            uint16_t nreq = 0u;
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                const uint32_t e   = miss_ids[base_i + j];
+                const uint32_t st  = half * kBf16WaveExperts + j;
+                const uint16_t bi0 = static_cast<uint16_t>(st * 2u + 0u);
+                const uint16_t bi1 = static_cast<uint16_t>(st * 2u + 1u);
+                uint8_t *sbuf      = w->bf16_stage_host[st];
+                const uint64_t gu_off = w->bf16_exp_gu_off[ml] + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_GATE_UP_BYTES;
+                const uint64_t dn_off = w->bf16_exp_dn_off[ml] + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_DOWN_BYTES;
+
+                pending_reads[bi0] = { gu_off, static_cast<uint32_t>(HY41_BF16_EXPERT_GATE_UP_BYTES), sbuf };
+                pending_reads[bi1] = { dn_off, static_cast<uint32_t>(HY41_BF16_EXPERT_DOWN_BYTES),   sbuf + HY41_BF16_EXPERT_GATE_UP_BYTES };
+                reqs[nreq++] = { w->bf16_exp_pack.direct_fd, gu_off, static_cast<uint32_t>(HY41_BF16_EXPERT_GATE_UP_BYTES), bi0, bi0 };
+                reqs[nreq++] = { w->bf16_exp_pack.direct_fd, dn_off, static_cast<uint32_t>(HY41_BF16_EXPERT_DOWN_BYTES),   bi1, bi1 };
+            }
+            return k3_io_uring_submit(w->bf16_ring, reqs, nreq, error, error_size);
+        }
+        /* Buffered pread fallback (synchronous for this wave). */
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            const uint32_t e  = miss_ids[base_i + j];
+            const uint32_t st = half * kBf16WaveExperts + j;
+            uint8_t *sbuf     = w->bf16_stage_host[st];
+            const uint64_t gu_off = w->bf16_exp_gu_off[ml] + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_GATE_UP_BYTES;
+            const uint64_t dn_off = w->bf16_exp_dn_off[ml] + static_cast<uint64_t>(e) * HY41_BF16_EXPERT_DOWN_BYTES;
+            if (!pread_exact(w->bf16_exp_pack.fd, sbuf, static_cast<size_t>(HY41_BF16_EXPERT_GATE_UP_BYTES), gu_off) ||
+                !pread_exact(w->bf16_exp_pack.fd, sbuf + HY41_BF16_EXPERT_GATE_UP_BYTES,
+                             static_cast<size_t>(HY41_BF16_EXPERT_DOWN_BYTES), dn_off)) {
+                return set_err(error, error_size, "BF16 expert pread failed at layer %u expert %u", layer, e);
+            }
+        }
+        return true;
+    };
+
+    auto reap_wave_io = [&](uint32_t wave_idx) -> bool {
+        if (!use_uring) return true;
+        const uint32_t base_i = wave_idx * kBf16WaveExperts;
+        const uint32_t cnt    = (n_misses - base_i < kBf16WaveExperts) ? (n_misses - base_i) : kBf16WaveExperts;
+        const uint32_t half   = wave_idx & 1u;
+        const uint16_t lo_bi  = static_cast<uint16_t>(half * kBf16WaveExperts * 2u);
+        const uint16_t hi_bi  = static_cast<uint16_t>(lo_bi + cnt * 2u);
+        uint32_t need         = cnt * 2u;
+        k3_io_completion comps[kBf16IoUringBuffers];
+        while (need > 0u) {
+            uint16_t got = 0u;
+            if (!k3_io_uring_wait(w->bf16_ring, comps, static_cast<uint16_t>(kBf16IoUringBuffers), &got, error, error_size)) {
+                return false;
+            }
+            for (uint16_t c = 0u; c < got; ++c) {
+                const uint16_t bi = comps[c].buffer_index;
+                if (bi < lo_bi || bi >= hi_bi) {
+                    return set_err(error, error_size, "BF16 expert io_uring unexpected buffer_index %u (expected [%u,%u))",
+                                   bi, lo_bi, hi_bi);
+                }
+                if (comps[c].result < 0) {
+                    return set_err(error, error_size, "BF16 expert io_uring read failed (%d) at layer %u",
+                                   comps[c].result, layer);
+                }
+                const bf16_pending_read &pr = pending_reads[bi];
+                if (static_cast<uint32_t>(comps[c].result) < pr.expected) {
+                    const uint32_t done = static_cast<uint32_t>(comps[c].result);
+                    if (!pread_exact(w->bf16_exp_pack.fd, pr.dst + done, pr.expected - done, pr.foff + done)) {
+                        return set_err(error, error_size, "BF16 expert short-read tail failed at layer %u", layer);
+                    }
+                }
+                need--;
+            }
+        }
+        return true;
+    };
+
+    /* 5. Submit Miss Wave 0 NVMe reads BEFORE launching Hit Wave so NVMe overlaps Hit Wave GPU compute! */
+    const uint32_t n_waves = (n_misses + kBf16WaveExperts - 1u) / kBf16WaveExperts;
+    double io_t0 = 0.0;
+    if (n_waves > 0u && use_uring) {
+        io_t0 = now_ms();
+        if (!submit_wave_io(0u)) return abort_and_fail("submit_wave_io(0) failed");
+        w->bf16_expert_io_ms += (now_ms() - io_t0);
+    }
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (use_wmma) {
+        if (!hy41_rocm_bf16_moe_gather_in_bf16(w->bf16_sorted_in_bf16, w->routed_in,
+                                               w->bf16_sorted_pair_idx_d, M, HY41_EXPERTS_PER_TOK,
+                                               HY41_ROUTED_LATENT_SIZE, s)) {
+            return abort_and_fail("BF16 MoE gather_in_bf16 failed");
+        }
+    }
+    if (hit_tiles > 0u) {
+        if (!hy41_rocm_bf16_moe_wave_f32(w->bf16_sorted_out_f32, sorted_inter_buf,
+                                         use_wmma ? w->bf16_sorted_in_bf16 : nullptr,
+                                         w->routed_in, w->bf16_sorted_pair_idx_d,
+                                         w->bf16_tile_ptr_d, w->bf16_tile_start_d, w->bf16_tile_len_d,
+                                         hit_tiles, hit_max_len, HY41_EXPERTS_PER_TOK,
+                                         HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE,
+                                         HY41_SWIGLU_LIMIT, use_wmma, s)) {
+            return abort_and_fail("BF16 MoE hit wave failed");
+        }
+    }
+
+    /* 6. Double-buffered pipelined Miss Waves (NVMe[wi+1] || H2D[wi] || GPU[wi-1])!
+     *    Admitted misses copy asynchronously into their permanent GPU cache slab;
+     *    unadmitted misses compute zero-copy directly from mapped bf16_stage_dev[st]! */
+    for (uint32_t wi = 0u; wi < n_waves; ++wi) {
+        const uint32_t base_i = wi * kBf16WaveExperts;
+        const uint32_t cnt    = (n_misses - base_i < kBf16WaveExperts) ? (n_misses - base_i) : kBf16WaveExperts;
+        const uint32_t half   = wi & 1u;
+
+        io_t0 = now_ms();
+        if (use_uring) {
+            if (!reap_wave_io(wi)) return abort_and_fail("reap_wave_io failed");
+        } else {
+            if (wi >= 2u && hipEventSynchronize(w->bf16_stage_done_ev[half]) != hipSuccess) {
+                return abort_and_fail("hipEventSynchronize(stage_done_ev) failed");
+            }
+            if (!submit_wave_io(wi)) return abort_and_fail("buffered wave read failed");
+        }
+
+        /* Overlap next wave's NVMe reads into the opposite half while we H2D + compute wave `wi`! */
+        if (use_uring && wi + 1u < n_waves) {
+            const uint32_t next_half = (wi + 1u) & 1u;
+            if (wi + 1u >= 2u && hipEventSynchronize(w->bf16_stage_done_ev[next_half]) != hipSuccess) {
+                return abort_and_fail("hipEventSynchronize(stage_done_ev) failed");
+            }
+            if (!submit_wave_io(wi + 1u)) return abort_and_fail("submit_wave_io(next) failed");
+        }
+        w->bf16_expert_io_ms += (now_ms() - io_t0);
+
+        /* Enqueue H2D copies ONLY for admitted misses; unadmitted misses read zero-copy from stage_dev[st]! */
+        const uint32_t wave_tile_off = tile_cursor;
+        uint32_t wave_max_len = 0u;
+        bool has_admit = false;
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            const uint32_t e  = miss_ids[base_i + j];
+            const uint32_t st = half * kBf16WaveExperts + j;
+            const uint16_t *w_ptr = nullptr;
+            if (admit_slot[e] != ERGO_EXPERT_CACHE_NO_SLOT) {
+                uint16_t *dst_ptr = bf16_cache_slot_ptr(w, admit_slot[e]);
+                if (hipMemcpyAsync(dst_ptr, w->bf16_stage_host[st],
+                                   static_cast<size_t>(HY41_BF16_EXPERT_TOTAL_BYTES),
+                                   hipMemcpyHostToDevice, w->bf16_copy_stream) != hipSuccess) {
+                    return abort_and_fail("hipMemcpyAsync(BF16 expert H2D) failed");
+                }
+                w_ptr = dst_ptr;
+                has_admit = true;
+            } else {
+                w_ptr = w->bf16_stage_dev[st];
+            }
+            append_expert_tiles(e, w_ptr, wave_max_len);
+        }
+        const uint32_t wave_tiles = tile_cursor - wave_tile_off;
+
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (has_admit) {
+            if (hipEventRecord(w->bf16_copy_ev[half], w->bf16_copy_stream) != hipSuccess ||
+                hipStreamWaitEvent(s, w->bf16_copy_ev[half], 0) != hipSuccess) {
+                return abort_and_fail("hipEventRecord/StreamWaitEvent(copy_ev) failed");
+            }
+        }
+        if (!hy41_rocm_bf16_moe_wave_f32(w->bf16_sorted_out_f32, sorted_inter_buf,
+                                         use_wmma ? w->bf16_sorted_in_bf16 : nullptr,
+                                         w->routed_in, w->bf16_sorted_pair_idx_d,
+                                         w->bf16_tile_ptr_d + wave_tile_off,
+                                         w->bf16_tile_start_d + wave_tile_off,
+                                         w->bf16_tile_len_d + wave_tile_off,
+                                         wave_tiles, wave_max_len, HY41_EXPERTS_PER_TOK,
+                                         HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE,
+                                         HY41_SWIGLU_LIMIT, use_wmma, s)) {
+            return abort_and_fail("BF16 MoE miss wave failed");
+        }
+        /* Record stage_done_ev[half] on w->stream AFTER compute (transitively covers both H2D & zero-copy GPU reads). */
+        if (hipEventRecord(w->bf16_stage_done_ev[half], s) != hipSuccess) {
+            return abort_and_fail("hipEventRecord(stage_done_ev) failed");
+        }
+    }
+
+    if (!ergo_expert_cache_commit(w->bf16_cache, error, error_size)) {
+        return abort_and_fail("ergo_expert_cache_commit failed");
+    }
+    if (!hy41_rocm_moe_weighted_reduce_f32(w->routed_lat, w->bf16_sorted_out_f32,
+                                           w->bf16_inv_pair_pos_d, w->topk_weights,
+                                           T, HY41_EXPERTS_PER_TOK, HY41_ROUTED_LATENT_SIZE, s)) {
+        return set_err(error, error_size, "BF16 MoE weighted reduce failed at layer %u", layer);
+    }
     return true;
 }
 
@@ -1146,6 +1787,9 @@ static bool forward_chunk(hy41_worker    *w,
         acc += now_ms();
     };
     const float kq_scale = 1.0f / sqrtf(static_cast<float>(HY41_QK_HEAD_DIM));
+    if (w->bf16_cache != nullptr && T >= 9u) {
+        ergo_expert_cache_advance_prefill_epoch(w->bf16_cache, T);
+    }
 
     for (uint32_t l = 0u; l < HY41_LAYER_COUNT; ++l) {
         const hy41_layer_weights &lw = w->layers[l];
@@ -1342,15 +1986,21 @@ static bool forward_chunk(hy41_worker    *w,
             }
             ptock(p_moe_pre);
             ptick(p_moe_int4);
-            if (!hy41_rocm_int4_latent_moe_ex_f32(w->routed_lat, w->moe_inter,
-                                                  w->moe_grouped_scratch, w->moe_grouped_scratch_bytes,
-                                                  lw.moe_exp_gate_up_packed, lw.moe_exp_gate_up_scale,
-                                                  lw.moe_exp_down_packed, lw.moe_exp_down_scale,
-                                                  w->routed_in, w->topk_ids, w->topk_weights,
-                                                  T, HY41_ROUTED_EXPERTS, HY41_EXPERTS_PER_TOK,
-                                                  HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE,
-                                                  HY41_SWIGLU_LIMIT, s)) {
-                return set_err(error, error_size, "LatentMoE int4 failed at layer %u", l);
+            if (w->variant == HY41_VARIANT_BF16_NATIVE) {
+                if (!bf16_moe_layer_forward(w, l, T, error, error_size)) {
+                    return false;
+                }
+            } else {
+                if (!hy41_rocm_int4_latent_moe_ex_f32(w->routed_lat, w->moe_inter,
+                                                      w->moe_grouped_scratch, w->moe_grouped_scratch_bytes,
+                                                      lw.moe_exp_gate_up_packed, lw.moe_exp_gate_up_scale,
+                                                      lw.moe_exp_down_packed, lw.moe_exp_down_scale,
+                                                      w->routed_in, w->topk_ids, w->topk_weights,
+                                                      T, HY41_ROUTED_EXPERTS, HY41_EXPERTS_PER_TOK,
+                                                      HY41_ROUTED_LATENT_SIZE, HY41_MOE_INTERMEDIATE_SIZE,
+                                                      HY41_SWIGLU_LIMIT, s)) {
+                    return set_err(error, error_size, "LatentMoE int4 failed at layer %u", l);
+                }
             }
             ptock(p_moe_int4);
             ptick(p_moe_post);
@@ -1536,14 +2186,27 @@ static bool dfly_propose(hy41_worker             *w,
 
         if (!hy41_rocm_rmsnorm_f32(w->dfly_concat, slot_h, df.lc_hidden_norm, 1u, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
             !hy41_rocm_embed_lookup_f32(w->dfly_fused, w->embed_tokens, prev_dev, 1u, HY41_HIDDEN_SIZE, s) ||
-            !hy41_rocm_rmsnorm_f32(w->dfly_concat + HY41_HIDDEN_SIZE, w->dfly_fused, df.lc_embed_norm, 1u, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s) ||
-            !hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_g, df.lc_gate_packed, df.lc_gate_scale, w->dfly_concat, 1u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, s) ||
-            !hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_u, df.lc_up_packed, df.lc_up_scale, w->dfly_concat, 1u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, s) ||
-            !hy41_rocm_swiglu_f32(w->dfly_lc_g, w->dfly_lc_g, w->dfly_lc_u, HY41_DFLY_LC_INTERMEDIATE, s) ||
-            !hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_low, df.lc_down_packed, df.lc_down_scale, w->dfly_lc_g, 1u, HY41_DFLY_LC_RANK, HY41_DFLY_LC_INTERMEDIATE, s) ||
-            !hy41_rocm_dfly_lc_scale_and_conf_f32(w->dfly_lc_low, w->dfly_confs_dev + step, slot_h, df.lc_slot_scale, step,
-                                                  df.conf_w, df.conf_b, HY41_HIDDEN_SIZE, HY41_DFLY_LC_RANK, s) ||
-            !hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_delta, df.lc_out_packed, df.lc_out_scale, w->dfly_lc_low, 1u, w->vocab_size, HY41_DFLY_LC_RANK, s) ||
+            !hy41_rocm_rmsnorm_f32(w->dfly_concat + HY41_HIDDEN_SIZE, w->dfly_fused, df.lc_embed_norm, 1u, HY41_HIDDEN_SIZE, HY41_RMS_NORM_EPS, s)) {
+            return set_err(error, error_size, "dfly logit_correction prep failed at step %u", step);
+        }
+
+        const bool lc_proj_ok = df.lc_is_bf16
+            ? (hy41_rocm_bf16_matmul_f32(w->dfly_lc_g, df.lc_gate_bf16, nullptr, w->dfly_concat, 1u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, true, s) &&
+               hy41_rocm_bf16_matmul_f32(w->dfly_lc_u, df.lc_up_bf16, nullptr, w->dfly_concat, 1u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, true, s) &&
+               hy41_rocm_swiglu_f32(w->dfly_lc_g, w->dfly_lc_g, w->dfly_lc_u, HY41_DFLY_LC_INTERMEDIATE, s) &&
+               hy41_rocm_bf16_matmul_f32(w->dfly_lc_low, df.lc_down_bf16, nullptr, w->dfly_lc_g, 1u, HY41_DFLY_LC_RANK, HY41_DFLY_LC_INTERMEDIATE, true, s) &&
+               hy41_rocm_dfly_lc_scale_and_conf_f32(w->dfly_lc_low, w->dfly_confs_dev + step, slot_h, df.lc_slot_scale, step,
+                                                    df.conf_w, df.conf_b, HY41_HIDDEN_SIZE, HY41_DFLY_LC_RANK, s) &&
+               hy41_rocm_bf16_matmul_f32(w->dfly_lc_delta, df.lc_out_bf16, nullptr, w->dfly_lc_low, 1u, w->vocab_size, HY41_DFLY_LC_RANK, true, s))
+            : (hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_g, df.lc_gate_packed, df.lc_gate_scale, w->dfly_concat, 1u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, s) &&
+               hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_u, df.lc_up_packed, df.lc_up_scale, w->dfly_concat, 1u, HY41_DFLY_LC_INTERMEDIATE, 2u * HY41_HIDDEN_SIZE, s) &&
+               hy41_rocm_swiglu_f32(w->dfly_lc_g, w->dfly_lc_g, w->dfly_lc_u, HY41_DFLY_LC_INTERMEDIATE, s) &&
+               hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_low, df.lc_down_packed, df.lc_down_scale, w->dfly_lc_g, 1u, HY41_DFLY_LC_RANK, HY41_DFLY_LC_INTERMEDIATE, s) &&
+               hy41_rocm_dfly_lc_scale_and_conf_f32(w->dfly_lc_low, w->dfly_confs_dev + step, slot_h, df.lc_slot_scale, step,
+                                                    df.conf_w, df.conf_b, HY41_HIDDEN_SIZE, HY41_DFLY_LC_RANK, s) &&
+               hy41_rocm_int4_g128_matmul_f32(w->dfly_lc_delta, df.lc_out_packed, df.lc_out_scale, w->dfly_lc_low, 1u, w->vocab_size, HY41_DFLY_LC_RANK, s));
+
+        if (!lc_proj_ok ||
             !hy41_rocm_add_inplace_f32(step_lg, w->dfly_lc_delta, w->vocab_size, s)) {
             return set_err(error, error_size, "dfly logit_correction failed at step %u", step);
         }
@@ -1635,9 +2298,9 @@ bool hy41_worker_create(hy41_worker             **out,
         hy41_worker_destroy(w);
         return false;
     }
-    if (w->variant != HY41_VARIANT_INT4_NATIVE) {
+    if (w->variant != HY41_VARIANT_INT4_NATIVE && w->variant != HY41_VARIANT_BF16_NATIVE) {
         hy41_worker_destroy(w);
-        return set_err(error, error_size, "hy41_worker currently requires native INT4 expert pack (Hy4.1-flash-INT4)");
+        return set_err(error, error_size, "hy41_worker currently requires native INT4 or lossless BF16 bundle");
     }
     w->engram_row_bytes = w->engram_q8_0 ? HY41_ENGRAM_Q8_0_ROW_BYTES : HY41_ENGRAM_BF16_ROW_BYTES;
 
@@ -1751,36 +2414,40 @@ bool hy41_worker_create(hy41_worker             **out,
     }
     hy41_pack_close(&static_pack);
 
-    /* 2. Open, validate, and stream 71.35 GiB experts.hy41 to GPU arena (100% resident). */
-    hy41_pack_file exp_pack;
-    snprintf(path, sizeof path, "%s/experts.hy41", cfg->bundle_dir);
-    if (!hy41_pack_open(&exp_pack, path, false, false, error, error_size) ||
-        !hy41_pack_validate_experts(&exp_pack, w->variant, error, error_size)) {
-        hy41_pack_close(&exp_pack);
-        hy41_worker_destroy(w);
-        return false;
-    }
-    std::vector<uint64_t> exp_offs;
-    if (!load_pack_into_gpu_arena(&exp_pack, &w->experts_arena, &w->experts_arena_bytes, exp_offs, error, error_size)) {
-        hy41_pack_close(&exp_pack);
-        hy41_worker_destroy(w);
-        return false;
-    }
-    auto resolve_e = [&](const char *fmt, uint32_t l) -> const void * {
-        char nm[HY41_PACK_NAME_MAX];
-        snprintf(nm, sizeof nm, fmt, l);
-        for (uint32_t i = 0u; i < exp_pack.header.tensor_count; ++i) {
-            if (strcmp(exp_pack.tensors[i].name, nm) == 0) return w->experts_arena + exp_offs[i];
+    /* 2. For INT4: stream 71.35 GiB experts.hy41 to GPU arena (100% resident).
+     *    For BF16: defer expert pool allocation until after dfly + KV + scratch so MemAvailable auto-sizing is exact! */
+    if (w->variant == HY41_VARIANT_INT4_NATIVE) {
+        hy41_pack_file exp_pack;
+        snprintf(path, sizeof path, "%s/experts.hy41", cfg->bundle_dir);
+        if (!hy41_pack_open(&exp_pack, path, false, false, error, error_size) ||
+            !hy41_pack_validate_experts(&exp_pack, w->variant, error, error_size)) {
+            hy41_pack_close(&exp_pack);
+            hy41_worker_destroy(w);
+            return false;
         }
-        return nullptr;
-    };
-    for (uint32_t l = HY41_DENSE_LAYER_COUNT; l < HY41_LAYER_COUNT; ++l) {
-        w->layers[l].moe_exp_gate_up_packed = static_cast<const uint32_t *>(resolve_e("model.layers.%u.mlp.experts.gate_up_proj_packed", l));
-        w->layers[l].moe_exp_gate_up_scale  = static_cast<const uint16_t *>(resolve_e("model.layers.%u.mlp.experts.gate_up_proj_scale", l));
-        w->layers[l].moe_exp_down_packed    = static_cast<const uint32_t *>(resolve_e("model.layers.%u.mlp.experts.down_proj_packed", l));
-        w->layers[l].moe_exp_down_scale     = static_cast<const uint16_t *>(resolve_e("model.layers.%u.mlp.experts.down_proj_scale", l));
+        std::vector<uint64_t> exp_offs;
+        if (!load_pack_into_gpu_arena(&exp_pack, &w->experts_arena, &w->experts_arena_bytes, exp_offs, error, error_size)) {
+            hy41_pack_close(&exp_pack);
+            hy41_worker_destroy(w);
+            return false;
+        }
+        auto resolve_e = [&](const char *fmt, uint32_t l) -> const void * {
+            char nm[HY41_PACK_NAME_MAX];
+            snprintf(nm, sizeof nm, fmt, l);
+            for (uint32_t i = 0u; i < exp_pack.header.tensor_count; ++i) {
+                if (strcmp(exp_pack.tensors[i].name, nm) == 0) return w->experts_arena + exp_offs[i];
+            }
+            return nullptr;
+        };
+        for (uint32_t l = HY41_DENSE_LAYER_COUNT; l < HY41_LAYER_COUNT; ++l) {
+            w->layers[l].moe_exp_gate_up_packed = static_cast<const uint32_t *>(resolve_e("model.layers.%u.mlp.experts.gate_up_proj_packed", l));
+            w->layers[l].moe_exp_gate_up_scale  = static_cast<const uint16_t *>(resolve_e("model.layers.%u.mlp.experts.gate_up_proj_scale", l));
+            w->layers[l].moe_exp_down_packed    = static_cast<const uint32_t *>(resolve_e("model.layers.%u.mlp.experts.down_proj_packed", l));
+            w->layers[l].moe_exp_down_scale     = static_cast<const uint16_t *>(resolve_e("model.layers.%u.mlp.experts.down_proj_scale", l));
+        }
+        hy41_pack_close(&exp_pack);
+        w->bf16_slots_per_layer = HY41_ROUTED_EXPERTS;
     }
-    hy41_pack_close(&exp_pack);
 
     /* 3. Optional DFly2.1 speculative drafter (auto-load dfly.hy41 if present & not disabled). */
     if (!cfg->disable_dfly) {
@@ -1841,23 +2508,49 @@ bool hy41_worker_create(hy41_worker             **out,
         hy41_worker_destroy(w);
         return false;
     }
+    if (w->variant == HY41_VARIANT_BF16_NATIVE) {
+        if (!init_bf16_experts(w, cfg->bundle_dir, cfg->expert_cache_gib, cfg->engram_direct_io, error, error_size)) {
+            hy41_worker_destroy(w);
+            return false;
+        }
+    }
 
     for (uint32_t sl = 0u; sl < w->kv_slots; ++sl) reset_slot_state(w, sl);
     if (cfg->verbose) {
-        fprintf(stderr,
-                "[hy41] loaded %s: static=%.2f GiB experts=%.2f GiB dfly=%.2f GiB(%s) "
-                "kv=%.2f GiB(%ux%u) scratch=%.2f MiB attn=%s engram=%s(%s)\n",
-                cfg->bundle_dir,
-                static_cast<double>(w->static_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
-                static_cast<double>(w->experts_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
-                static_cast<double>(w->dfly_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
-                w->dfly_enabled ? "on" : "off",
-                static_cast<double>(w->kv_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
-                w->kv_slots, w->max_context,
-                static_cast<double>(w->scratch_gpu_bytes) / (1024.0 * 1024.0),
-                w->fast_prefill_attn ? "fp16-wmma" : "f32",
-                w->engram_enabled ? (w->engram_q8_0 ? "q8_0" : "bf16") : "disabled",
-                (w->engram_ring && w->engram_pack.direct_fd >= 0) ? "O_DIRECT+io_uring" : "pread");
+        if (w->variant == HY41_VARIANT_BF16_NATIVE) {
+            fprintf(stderr,
+                    "[hy41] loaded %s (BF16): static=%.2f GiB experts=%.2f GiB(%u/512 %s, %s) dfly=%.2f GiB(%s) "
+                    "kv=%.2f GiB(%ux%u) scratch=%.2f MiB attn=%s engram=%s(%s)\n",
+                    cfg->bundle_dir,
+                    static_cast<double>(w->static_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(w->experts_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    w->bf16_slots_per_layer,
+                    w->bf16_all_resident ? "resident" : "DLFU",
+                    w->bf16_all_resident ? "VRAM" : ((w->bf16_ring && w->bf16_exp_pack.direct_fd >= 0) ? "O_DIRECT+io_uring" : "pread"),
+                    static_cast<double>(w->dfly_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    w->dfly_enabled ? "on" : "off",
+                    static_cast<double>(w->kv_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    w->kv_slots, w->max_context,
+                    static_cast<double>(w->scratch_gpu_bytes) / (1024.0 * 1024.0),
+                    w->fast_prefill_attn ? "fp16-wmma" : "f32",
+                    w->engram_enabled ? (w->engram_q8_0 ? "q8_0" : "bf16") : "disabled",
+                    (w->engram_ring && w->engram_pack.direct_fd >= 0) ? "O_DIRECT+io_uring" : "pread");
+        } else {
+            fprintf(stderr,
+                    "[hy41] loaded %s: static=%.2f GiB experts=%.2f GiB dfly=%.2f GiB(%s) "
+                    "kv=%.2f GiB(%ux%u) scratch=%.2f MiB attn=%s engram=%s(%s)\n",
+                    cfg->bundle_dir,
+                    static_cast<double>(w->static_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(w->experts_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(w->dfly_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    w->dfly_enabled ? "on" : "off",
+                    static_cast<double>(w->kv_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    w->kv_slots, w->max_context,
+                    static_cast<double>(w->scratch_gpu_bytes) / (1024.0 * 1024.0),
+                    w->fast_prefill_attn ? "fp16-wmma" : "f32",
+                    w->engram_enabled ? (w->engram_q8_0 ? "q8_0" : "bf16") : "disabled",
+                    (w->engram_ring && w->engram_pack.direct_fd >= 0) ? "O_DIRECT+io_uring" : "pread");
+        }
     }
 
     *out = w;
@@ -2149,6 +2842,20 @@ void hy41_worker_destroy(hy41_worker *w)
 {
     if (!w) return;
     if (w->stream) (void)hipStreamSynchronize(w->stream);
+    if (w->bf16_copy_stream) (void)hipStreamSynchronize(w->bf16_copy_stream);
+    drain_bf16_ring_best_effort(w);
+    if (w->bf16_ring) k3_io_uring_destroy(w->bf16_ring);
+    for (uint32_t st = 0u; st < kBf16StageSlots; ++st) {
+        if (w->bf16_stage_host[st]) (void)hipHostFree(w->bf16_stage_host[st]);
+    }
+    for (int h = 0; h < 2; ++h) {
+        if (w->bf16_copy_ev[h])       (void)hipEventDestroy(w->bf16_copy_ev[h]);
+        if (w->bf16_stage_done_ev[h]) (void)hipEventDestroy(w->bf16_stage_done_ev[h]);
+    }
+    if (w->bf16_copy_stream) (void)hipStreamDestroy(w->bf16_copy_stream);
+    if (w->bf16_cache) ergo_expert_cache_destroy(w->bf16_cache);
+    if (w->bf16_exp_pack_open) hy41_pack_close(&w->bf16_exp_pack);
+
     if (w->engram_ring) k3_io_uring_destroy(w->engram_ring);
     free(w->engram_io_buf);
     if (w->engram_pack_open) hy41_pack_close(&w->engram_pack);
@@ -2159,6 +2866,9 @@ void hy41_worker_destroy(hy41_worker *w)
     auto hfree = [](void *p) { if (p) (void)hipHostFree(p); };
     auto dfree = [](void *p) { if (p) (void)hipFree(p); };
 
+    hfree(w->bf16_topk_ids_host);
+    hfree(w->bf16_sorted_pair_idx_h); hfree(w->bf16_inv_pair_pos_h);
+    hfree(w->bf16_tile_ptr_h); hfree(w->bf16_tile_start_h); hfree(w->bf16_tile_len_h);
     hfree(w->tok_ids_host); hfree(w->pos_host); hfree(w->pos_xyz_host); hfree(w->idx_first_pos_xyz_host);
     hfree(w->dfly_draft_ids_host); hfree(w->dfly_confs_host);
     hfree(w->verify_argmax_id_host); hfree(w->verify_argmax_val_host);
@@ -2199,6 +2909,8 @@ void hy41_worker_destroy(hy41_worker *w)
     dfree(w->dfly_draft_topk);
     dfree(w->verify_final_h); dfree(w->verify_topk); dfree(w->verify_logits_dev);
 
+    dfree(w->bf16_sorted_in_bf16); dfree(w->bf16_sorted_out_f32);
+    for (uint32_t ml = 0u; ml < HY41_MOE_LAYER_COUNT; ++ml) dfree(w->bf16_cache_slab[ml]);
     dfree(w->dfly_sinks_f32); dfree(w->dfly_arena);
     dfree(w->experts_arena); dfree(w->static_arena);
     if (w->stream) (void)hipStreamDestroy(w->stream);
@@ -2292,8 +3004,12 @@ void hy41_worker_get_info(const hy41_worker *w, hy41_worker_info *info)
     info->static_gpu_bytes       = w->static_arena_bytes;
     info->experts_gpu_bytes      = w->experts_arena_bytes;
     info->dfly_gpu_bytes         = w->dfly_arena_bytes;
-    info->kv_gpu_bytes           = w->kv_gpu_bytes;
-    info->scratch_gpu_bytes      = w->scratch_gpu_bytes;
+    info->kv_gpu_bytes                 = w->kv_gpu_bytes;
+    info->scratch_gpu_bytes            = w->scratch_gpu_bytes;
+    info->expert_cache_slots_per_layer = w->bf16_slots_per_layer;
+    info->expert_cache_hits            = w->bf16_expert_hits;
+    info->expert_cache_misses          = w->bf16_expert_misses;
+    info->expert_io_ms                 = w->bf16_expert_io_ms;
 }
 
 bool hy41_worker_forward_multimodal(hy41_worker        *w,

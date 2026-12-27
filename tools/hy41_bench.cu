@@ -25,6 +25,7 @@ static void print_usage(const char *prog)
             "  --tokens <csv>       Explicit comma-separated token IDs (e.g. 120000,42,99)\n"
             "  --max-ctx <N>        KV cache max context (default 32768)\n"
             "  --chunk <N>          Prefill chunk size (default 512)\n"
+            "  --expert-cache-gib N BF16 expert GPU cache budget in GiB (0 = auto)\n"
             "  --exact-attn         Use exact F32 prefill attention instead of FP16-WMMA FlashMLA\n"
             "  --fast-attn          Use FP16-WMMA FlashMLA prefill attention (default)\n"
             "  --gen <N>            Number of greedy decode tokens (default 32)\n"
@@ -371,6 +372,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc)      tokens_csv = argv[++i];
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc)     cfg.max_context = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc)       cfg.chunk_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--expert-cache-gib") == 0 && i + 1 < argc) cfg.expert_cache_gib = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--exact-attn") == 0)                  cfg.fast_prefill_attn = false;
         else if (strcmp(argv[i], "--fast-attn") == 0)                   cfg.fast_prefill_attn = true;
         else if (strcmp(argv[i], "--gen") == 0 && i + 1 < argc)         n_gen = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
@@ -631,6 +633,17 @@ int main(int argc, char **argv)
                     dec_steps, dec_b, 1000.0 * dec_steps / dec_b,
                     dec_b / dec_steps, io_b / dec_steps, rows_b);
         }
+    }
+
+    hy41_worker_info wend;
+    hy41_worker_get_info(w, &wend);
+    if (wend.variant == HY41_VARIANT_BF16_NATIVE && (wend.expert_cache_hits + wend.expert_cache_misses) > 0u) {
+        const uint64_t tot = wend.expert_cache_hits + wend.expert_cache_misses;
+        fprintf(stderr,
+                "[hy41 BF16 cache] slots=%u/512 hits=%" PRIu64 " misses=%" PRIu64 " (%.1f%% hit) expert_io=%.1f ms\n",
+                wend.expert_cache_slots_per_layer, wend.expert_cache_hits, wend.expert_cache_misses,
+                100.0 * static_cast<double>(wend.expert_cache_hits) / static_cast<double>(tot),
+                wend.expert_io_ms);
     }
 
     printf("Generated IDs (%zu):", generated.size());

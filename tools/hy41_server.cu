@@ -1009,6 +1009,7 @@ static void print_usage(const char *prog)
             "  --max-ctx <N>        KV cache max context per slot (default 131072)\n"
             "  --kv-slots <1..8>    Multi-slot GPU KV cache slots (default 4)\n"
             "  --chunk <N>          Prefill chunk size (default 512)\n"
+            "  --expert-cache-gib N BF16 expert GPU cache budget in GiB (0 = auto)\n"
             "  --exact-attn         Use exact F32 prefill attention instead of FP16-WMMA FlashMLA\n"
             "  --fast-attn          Use FP16-WMMA FlashMLA prefill attention (default)\n"
             "  --max-tokens <N>     Default max_tokens (default 4096)\n"
@@ -1038,7 +1039,7 @@ int main(int argc, char **argv)
 
     const char *host     = "0.0.0.0";
     uint16_t    port     = 8141u;
-    const char *model_id = "hy4.1-flash-int4";
+    const char *model_id = nullptr;
     uint32_t    def_max  = 4096u;
     uint32_t    dfly_k   = 7u;
     float       dfly_conf = 0.50f;
@@ -1054,6 +1055,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc)     cfg.max_context = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc)    cfg.kv_slots = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc)       cfg.chunk_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--expert-cache-gib") == 0 && i + 1 < argc) cfg.expert_cache_gib = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--exact-attn") == 0)                  cfg.fast_prefill_attn = false;
         else if (strcmp(argv[i], "--fast-attn") == 0)                   cfg.fast_prefill_attn = true;
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc)  def_max = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
@@ -1140,13 +1142,18 @@ int main(int argc, char **argv)
 
     hy41_worker_info winfo;
     hy41_worker_get_info(worker, &winfo);
+    if (!model_id) {
+        model_id = (winfo.variant == HY41_VARIANT_BF16_NATIVE) ? "hy4.1-flash-bf16" : "hy4.1-flash-int4";
+    }
 
     server_state st;
     st.worker             = worker;
     st.vision             = vision;
     st.tok                = tok;
     st.model_id           = model_id;
-    st.fingerprint        = HY41_FINGERPRINT_PREFIX "-int4";
+    st.fingerprint        = (winfo.variant == HY41_VARIANT_BF16_NATIVE)
+                                ? (HY41_FINGERPRINT_PREFIX "-bf16")
+                                : (HY41_FINGERPRINT_PREFIX "-int4");
     st.max_context        = winfo.max_context;
     st.default_max_tokens = def_max;
     st.dfly_k             = dfly_k;
