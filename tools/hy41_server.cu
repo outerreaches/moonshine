@@ -1009,6 +1009,7 @@ static void print_usage(const char *prog)
             "  --max-ctx <N>        KV cache max context per slot (default 131072)\n"
             "  --kv-slots <1..8>    Multi-slot GPU KV cache slots (default 4)\n"
             "  --chunk <N>          Prefill chunk size (default 512)\n"
+            "  --fast-attn          Opt into FP16-WMMA FlashMLA prefill attention (default: exact F32)\n"
             "  --max-tokens <N>     Default max_tokens (default 4096)\n"
             "  --no-engram          Disable SSD Engram\n"
             "  --engram-bf16-eps    Use bf16_eps for Engram Q/K RMSNorm\n"
@@ -1052,6 +1053,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc)     cfg.max_context = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc)    cfg.kv_slots = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc)       cfg.chunk_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--fast-attn") == 0)                   cfg.fast_prefill_attn = true;
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc)  def_max = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--no-engram") == 0)                   cfg.disable_engram = true;
         else if (strcmp(argv[i], "--engram-bf16-eps") == 0)             cfg.engram_bf16_eps = true;
@@ -1154,8 +1156,9 @@ int main(int argc, char **argv)
     st.logits_buf.resize(HY41_VOCAB_SIZE);
 
     fprintf(stderr,
-            "[hy41_server] listening on http://%s:%u (model=%s, ctx=%u, kv_slots=%u, dfly=%s[k=%u,conf=%.2f], vision=%s)\n",
+            "[hy41_server] listening on http://%s:%u (model=%s, ctx=%u, kv_slots=%u, attn=%s, dfly=%s[k=%u,conf=%.2f], vision=%s)\n",
             host, port, model_id, winfo.max_context, winfo.kv_slots,
+            winfo.fast_prefill_attn ? "fp16-wmma" : "f32",
             st.dfly_active ? "on" : "off", dfly_k, dfly_conf,
             vision ? (vision_on_demand ? "on-demand" : "resident") : "off");
 
@@ -1192,11 +1195,13 @@ int main(int argc, char **argv)
                 int n = snprintf(body, sizeof body,
                                  "{\"status\":\"ok\",\"model\":\"%s\",\"max_context\":%u,"
                                  "\"kv_slots\":%u,\"slots_used\":%u,\"active_slot\":%u,\"seq_pos\":%u,"
+                                 "\"fast_prefill_attn\":%s,"
                                  "\"dfly\":%s,\"dfly_k\":%u,\"dfly_conf\":%.2f,"
                                  "\"vision\":%s,\"vision_on_demand\":%s,"
                                  "\"engram\":%s,\"engram_direct_io\":%s}\n",
                                  st.model_id, wi.max_context,
                                  wi.kv_slots, slots_used, wi.active_slot, wi.seq_pos,
+                                 wi.fast_prefill_attn ? "true" : "false",
                                  st.dfly_active ? "true" : "false", st.dfly_k, st.dfly_conf,
                                  st.vision ? "true" : "false",
                                  (st.vision && hy41_vision_is_on_demand(st.vision)) ? "true" : "false",

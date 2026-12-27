@@ -1658,10 +1658,12 @@ static int test_indexpool_deterministic_topk(void)
     return 0;
 }
 
-/* ---------------- Test 11: FP16-WMMA FlashAttention-MLA & Fused FP8 Sigmoid-Mul Parity ---------------- */
+/* ---------------- Test 11: Exact-F32 Default & Opt-In FP16-WMMA FlashMLA + Fused FP8 Sigmoid-Mul ---------------- */
 static int test_prefill_wmma_flash_mla_and_fused_gate(void)
 {
-    /* 11a. SWA (nh=64) and DSA (nh=32) WMMA FlashAttention-MLA (T=13) vs exact F32 T=1 split4! */
+    /* 11a. SWA (nh=64) and DSA (nh=32) at T=13:
+     *   - Default hy41_rocm_mla_attn_latent_f32 must stay exact F32 (< 1e-5 vs T=1 split4).
+     *   - Opt-in hy41_rocm_mla_attn_latent_ex_f32(..., allow_fp16_wmma=true) must match < 5e-3. */
     const uint32_t T = 13u;
     const uint32_t kv_len = 80u;
     const uint32_t ring_cap = 528u;
@@ -1693,8 +1695,8 @@ static int test_prefill_wmma_flash_mla_and_fused_gate(void)
         if (is_dsa) {
             h_topk.assign(static_cast<size_t>(T) * topk_len, -1);
             for (uint32_t t = 0u; t < T; ++t) {
-                /* Mix valid indices (33 entries, non-multiple of 16) + -1 tail! */
-                const uint32_t valid_n = 25u + (t % 11u); /* 25..35 */
+                /* Mix valid indices (25..35 entries, non-multiple of 16) + -1 tail! */
+                const uint32_t valid_n = 25u + (t % 11u);
                 for (uint32_t j = 0u; j < valid_n; ++j) {
                     h_topk[static_cast<size_t>(t) * topk_len + j] = static_cast<int32_t>((j * 2u) % static_cast<uint32_t>(h_pos[t] + 1));
                 }
@@ -1703,20 +1705,24 @@ static int test_prefill_wmma_flash_mla_and_fused_gate(void)
             HIP_CHECK(hipMemcpy(d_topk, h_topk.data(), h_topk.size() * 4u, hipMemcpyHostToDevice));
         }
 
-        float *d_q = nullptr, *d_sinks = nullptr, *d_out_wmma = nullptr, *d_out_ref = nullptr;
+        float *d_q = nullptr, *d_sinks = nullptr, *d_out_f32 = nullptr, *d_out_wmma = nullptr, *d_out_ref = nullptr;
         int32_t *d_pos = nullptr;
         HIP_CHECK(hipMalloc(&d_q,        h_q.size() * 4u));
         HIP_CHECK(hipMalloc(&d_sinks,    h_sinks.size() * 4u));
         HIP_CHECK(hipMalloc(&d_pos,      h_pos.size() * 4u));
+        HIP_CHECK(hipMalloc(&d_out_f32,  static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK * 4u));
         HIP_CHECK(hipMalloc(&d_out_wmma, static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK * 4u));
         HIP_CHECK(hipMalloc(&d_out_ref,  static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK * 4u));
         HIP_CHECK(hipMemcpy(d_q,     h_q.data(),     h_q.size()     * 4u, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * 4u, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_pos,   h_pos.data(),   h_pos.size()   * 4u, hipMemcpyHostToDevice));
 
-        CHECK(hy41_rocm_mla_attn_latent_f32(d_out_wmma, d_q, d_kv, d_sinks, d_pos, d_topk,
+        CHECK(hy41_rocm_mla_attn_latent_f32(d_out_f32, d_q, d_kv, d_sinks, d_pos, d_topk,
                                             T, nh, ring_cap, topk_len, is_dsa ? 0u : HY41_SWA_WINDOW,
-                                            !is_dsa, kq_scale, nullptr), "wmma flash mla");
+                                            !is_dsa, kq_scale, nullptr), "default exact-f32 mla");
+        CHECK(hy41_rocm_mla_attn_latent_ex_f32(d_out_wmma, d_q, d_kv, d_sinks, d_pos, d_topk,
+                                               T, nh, ring_cap, topk_len, is_dsa ? 0u : HY41_SWA_WINDOW,
+                                               !is_dsa, kq_scale, true, nullptr), "opt-in wmma flash mla");
         for (uint32_t t = 0u; t < T; ++t) {
             CHECK(hy41_rocm_mla_attn_latent_f32(
                       d_out_ref + static_cast<size_t>(t) * nh * HY41_KV_LORA_RANK,
@@ -1728,25 +1734,38 @@ static int test_prefill_wmma_flash_mla_and_fused_gate(void)
         }
         HIP_CHECK(hipDeviceSynchronize());
 
+        std::vector<float> o_f32(static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK);
         std::vector<float> o_wmma(static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK);
         std::vector<float> o_ref(static_cast<size_t>(T) * nh * HY41_KV_LORA_RANK);
+        HIP_CHECK(hipMemcpy(o_f32.data(),  d_out_f32,  o_f32.size()  * 4u, hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(o_wmma.data(), d_out_wmma, o_wmma.size() * 4u, hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(o_ref.data(),  d_out_ref,  o_ref.size()  * 4u, hipMemcpyDeviceToHost));
         std::vector<double> o_refd(o_ref.begin(), o_ref.end());
-        const double diff = max_abs_diff(o_wmma, o_refd);
-        if (!(diff < 5e-3)) {
-            fprintf(stderr, "FP16-WMMA FlashMLA (%s) max_abs_diff=%.6e\n", is_dsa ? "DSA" : "SWA", diff);
+        const double diff_f32  = max_abs_diff(o_f32, o_refd);
+        const double diff_wmma = max_abs_diff(o_wmma, o_refd);
+        if (!(diff_f32 < 1e-5)) {
+            fprintf(stderr, "Default exact-F32 MLA (%s) max_abs_diff=%.6e\n", is_dsa ? "DSA" : "SWA", diff_f32);
+            return 1;
+        }
+        if (!(diff_wmma < 5e-3)) {
+            fprintf(stderr, "FP16-WMMA FlashMLA (%s) max_abs_diff=%.6e\n", is_dsa ? "DSA" : "SWA", diff_wmma);
             return 1;
         }
 
-        HIP_FREE(d_q); HIP_FREE(d_sinks); HIP_FREE(d_pos); HIP_FREE(d_out_wmma); HIP_FREE(d_out_ref);
+        HIP_FREE(d_q); HIP_FREE(d_sinks); HIP_FREE(d_pos);
+        HIP_FREE(d_out_f32); HIP_FREE(d_out_wmma); HIP_FREE(d_out_ref);
         if (d_topk) HIP_FREE(d_topk);
     }
     HIP_FREE(d_kv);
 
-    /* 11b. Fused FP8 128x128 LDS-LUT WMMA + sigmoid_mul epilogue vs unfused (non-multiple M=135, N=260!). */
+    /* 11b. Fused FP8 eligibility check + 128x128 LDS-LUT WMMA sigmoid_mul epilogue vs unfused (M=135, N=260!). */
     {
+        CHECK(!hy41_rocm_fp8_block128_matmul_sigmoid_mul_supported(8u, 256u), "fused fp8 must reject T=8");
+        CHECK(!hy41_rocm_fp8_block128_matmul_sigmoid_mul_supported(9u, 240u), "fused fp8 must reject cols%32!=0");
+        CHECK(!hy41_rocm_fp8_block128_matmul_sigmoid_mul_supported(9u, 0u),   "fused fp8 must reject cols==0");
+
         const uint32_t Tf = 135u, Rf = 260u, Cf = 256u;
+        const bool fused_ok = hy41_rocm_fp8_block128_matmul_sigmoid_mul_supported(Tf, Cf);
         const uint32_t sr = (Rf + 127u) / 128u, sc = (Cf + 127u) / 128u;
         std::vector<uint8_t>  hw(static_cast<size_t>(Rf) * Cf);
         std::vector<uint16_t> hs(static_cast<size_t>(sr) * sc);
@@ -1770,7 +1789,13 @@ static int test_prefill_wmma_flash_mla_and_fused_gate(void)
         HIP_CHECK(hipMemcpy(dv_fused, hv.data(), hv.size() * 4u, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(dv_ref,   hv.data(), hv.size() * 4u, hipMemcpyHostToDevice));
 
-        CHECK(hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(dv_fused, dw, ds, dx, Tf, Rf, Cf, nullptr), "fused fp8 gate");
+        if (fused_ok) {
+            CHECK(hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(dv_fused, dw, ds, dx, Tf, Rf, Cf, nullptr), "fused fp8 gate");
+        } else {
+            CHECK(!hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(dv_fused, dw, ds, dx, Tf, Rf, Cf, nullptr), "unsupported fused fp8 must return false");
+            CHECK(hy41_rocm_fp8_block128_matmul_f32(dg_ref, dw, ds, dx, Tf, Rf, Cf, nullptr), "fallback fp8 gate");
+            CHECK(hy41_rocm_sigmoid_mul_f32(dv_fused, dv_fused, dg_ref, static_cast<uint64_t>(Tf) * Rf, nullptr), "fallback sigmoid");
+        }
         CHECK(hy41_rocm_fp8_block128_matmul_f32(dg_ref, dw, ds, dx, Tf, Rf, Cf, nullptr), "unfused fp8 gate");
         CHECK(hy41_rocm_sigmoid_mul_f32(dv_ref, dv_ref, dg_ref, static_cast<uint64_t>(Tf) * Rf, nullptr), "unfused sigmoid");
         HIP_CHECK(hipDeviceSynchronize());
@@ -1783,7 +1808,7 @@ static int test_prefill_wmma_flash_mla_and_fused_gate(void)
 
         HIP_FREE(dw); HIP_FREE(ds); HIP_FREE(dx); HIP_FREE(dv_fused); HIP_FREE(dv_ref); HIP_FREE(dg_ref);
     }
-    printf("  [11] FP16-WMMA FlashMLA (SWA/DSA) & Fused FP8 128x128 Sigmoid-Mul: OK\n");
+    printf("  [11] Exact-F32 Default & Opt-In FP16 FlashMLA (SWA/DSA) + Fused FP8 Sigmoid-Mul: OK\n");
     return 0;
 }
 

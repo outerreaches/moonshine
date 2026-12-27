@@ -100,6 +100,10 @@ bool hy41_rocm_fp8_block128_matmul_f32(float          *out_TxR,
                                        uint32_t        cols,
                                        void           *stream);
 
+/* Returns true when hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32 is supported on the current
+ * GPU for the given (T, cols) dimensions (T >= 9, cols % 32 == 0, gfx11 WMMA available). */
+bool hy41_rocm_fp8_block128_matmul_sigmoid_mul_supported(uint32_t T, uint32_t cols);
+
 /* Fused in-place FP8 matmul + sigmoid gate multiply:
  *   inout_TxR[i] = inout_TxR[i] * sigmoid((in_TxC @ w_fp8^T)[i]).
  * Eliminates writing/reading the intermediate gate tensor during prefill (T >= 9). */
@@ -337,7 +341,7 @@ bool hy41_rocm_indexpool_assemble_groups_f32(float       *out_groups_Gx4x128,
                                              uint32_t     T,
                                              void        *stream);
 
-/* Absorbed MLA attention with learnable attention sinks:
+/* Absorbed MLA attention with learnable attention sinks (exact F32 default):
  *   q_absorbed: [T, n_heads, 576] F32 (first 512 = q_nope @ wk_b, last 64 = q_pe)
  *   kv_cache_f16: [kv_cap, 576] FP16 (first 512 = kv_cmpr, last 64 = k_pe)
  *   sinks_f32: [n_heads] F32 (learnable_sink_param)
@@ -359,6 +363,26 @@ bool hy41_rocm_mla_attn_latent_f32(float          *out_latent_TxHx512,
                                    bool            swa_is_ring,
                                    float           kq_scale,
                                    void           *stream);
+
+/* Extended absorbed MLA attention with opt-in FP16-WMMA FlashMLA prefill (`allow_fp16_wmma`):
+ *   - allow_fp16_wmma == false: exact F32 attention (`split4` for T <= 4, `wave` for T >= 5).
+ *   - allow_fp16_wmma == true:  dispatches FP16-WMMA FlashMLA when T >= 9, n_heads % 32 == 0,
+ *     and gfx11 WMMA is available; falls back to exact F32 otherwise. */
+bool hy41_rocm_mla_attn_latent_ex_f32(float          *out_latent_TxHx512,
+                                      const float    *q_absorbed_TxHx576,
+                                      const uint16_t *kv_cache_f16,
+                                      const float    *sinks_f32,
+                                      const int32_t  *query_pos_dev,
+                                      const int32_t  *topk_tokens_opt,
+                                      uint32_t        T,
+                                      uint32_t        n_heads,
+                                      uint32_t        kv_cap,
+                                      uint32_t        topk_len,
+                                      uint32_t        swa_window,
+                                      bool            swa_is_ring,
+                                      float           kq_scale,
+                                      bool            allow_fp16_wmma,
+                                      void           *stream);
 
 /* ---- LatentMoE Top-16 Sigmoid Router & Stacked INT4 Experts ---- */
 

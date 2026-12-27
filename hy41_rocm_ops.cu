@@ -471,8 +471,8 @@ static bool hy41_device_has_gfx11_wmma(void)
 }
 
 /* Cooperative LDS-tiled 128x64 (K_tile=32, 8 warps = 256 threads) RDNA 3.5 BF16 WMMA:
- *   smA[128][32] = BF16 inputs  (8 KiB)
- *   smB[64][32]  = BF16 weights (4 KiB)
+ *   smA[128][40] = BF16 inputs  (10 KiB, +8 half-word row padding avoids 32-bank conflicts)
+ *   smB[64][40]  = BF16 weights ( 5 KiB, +8 half-word row padding avoids 32-bank conflicts)
  *   Each warp computes 32 (M) x 32 (N) = 2x2 WMMA tiles (4x higher weight reuse vs 32x64!). */
 #ifdef HY41_HAVE_GFX11_WMMA
 static __device__ __forceinline__ hy41_bf16x16_t load_bf16x16_lds(const hy41_bf16_t *p)
@@ -505,8 +505,8 @@ __global__ void k_bf16_wmma_f32(float          *out,
                                 uint32_t        cols)
 {
 #ifdef HY41_HAVE_GFX11_WMMA
-    __shared__ hy41_bf16_t smA[128][32];
-    __shared__ hy41_bf16_t smB[64][32];
+    alignas(16) __shared__ hy41_bf16_t smA[128][40];
+    alignas(16) __shared__ hy41_bf16_t smB[64][40];
 
     const uint32_t tile_n = blockIdx.x * 64u;
     const uint32_t tile_m = blockIdx.y * 128u;
@@ -761,9 +761,9 @@ __global__ void k_fp8_block128_wmma_f32(float          *out,
                                         uint32_t        cols)
 {
 #ifdef HY41_HAVE_GFX11_WMMA
-    __shared__ float       fp8_lut[256];
-    __shared__ hy41_bf16_t smA[128][32];
-    __shared__ hy41_bf16_t smB[128][32];
+    __shared__ float                   fp8_lut[256];
+    alignas(16) __shared__ hy41_bf16_t smA[128][40];
+    alignas(16) __shared__ hy41_bf16_t smB[128][40];
 
     const uint32_t tile_n  = blockIdx.x * 128u;
     const uint32_t tile_m  = blockIdx.y * 128u;
@@ -2064,8 +2064,8 @@ __global__ void k_mla_absorb_q_wmma_f32(float          *out_q_abs,
                                         uint32_t        n_heads)
 {
 #ifdef HY41_HAVE_GFX11_WMMA
-    __shared__ hy41_bf16_t smA[32][32];
-    __shared__ hy41_bf16_t smB[64][32];
+    alignas(16) __shared__ hy41_bf16_t smA[32][40];
+    alignas(16) __shared__ hy41_bf16_t smB[64][40];
 
     const uint32_t tile_n = blockIdx.x * 64u;
     const uint32_t tile_m = blockIdx.y * 32u;
@@ -2243,6 +2243,7 @@ __global__ void k_mla_unabsorb_v_wmma_f32(float          *out_v,
                                           uint32_t        n_heads)
 {
 #ifdef HY41_HAVE_GFX11_WMMA
+    /* Keep unpadded [32] stride: +8 padding regresses unabsorb_v (~116 -> 126 ms on gfx1151). */
     __shared__ hy41_bf16_t smA[32][32];
     __shared__ hy41_bf16_t smB[64][32];
 
@@ -2599,7 +2600,7 @@ __global__ void k_mla_attn_latent_wave_f32(float          *out_latent,
  *   - Both Q*K^T (9 WMMAs/warp over 144-col K-slices) and P*V (8 WMMAs/warp over 128-col V-slices)
  *     execute on native gfx1151 FP16 WMMA tensor cores with F32 accumulation and exact sinks.
  *   - Softmax & P-matrix shuffle happen entirely in registers via 2-lane __shfl_xor(..., 16, 32)!
- *   - Total LDS: smQ(36 KiB) + smKV(18.25 KiB, padded 584 stride) + smS(8 KiB) = 62.3 KiB < 64 KiB. */
+ *   - Total LDS: smQ(36.5 KiB, padded 584) + smKV(18.25 KiB, padded 584) + smS(8 KiB) = 62.8 KiB < 64 KiB. */
 __global__ void k_mla_attn_latent_wmma_f16(float          *out_latent,
                                            const float    *q_absorbed,
                                            const uint16_t *kv_cache_f16,
@@ -2627,8 +2628,8 @@ __global__ void k_mla_attn_latent_wmma_f16(float          *out_latent,
     const uint32_t wy     = wid >> 2u;   /* 0..1 (2 x 16-head slabs = 32 heads) */
     const uint32_t wd     = wid & 3u;    /* 0..3 (4 x 144 K-slices / 4 x 128 V-slices) */
 
-    __shared__ hy41_f16_t smQ[32][576];      /* 36,864 B */
-    __shared__ hy41_f16_t smKV[16][584];     /* 18,688 B (stride 584 avoids 32-bank V-transpose conflicts) */
+    alignas(16) __shared__ hy41_f16_t smQ[32][584];  /* 37,376 B (stride 584 avoids LDS bank conflicts) */
+    alignas(16) __shared__ hy41_f16_t smKV[16][584]; /* 18,688 B (stride 584 avoids 32-bank V-transpose conflicts) */
     __shared__ float      smS[2][4][256];    /*  8,192 B (partial Q*K^T across wd=0..3) */
     __shared__ uint32_t   smSlot[16];
     __shared__ uint8_t    smValid[16];
@@ -3193,7 +3194,7 @@ static __device__ __forceinline__ void unpack_int4_u32_to_bf16(uint32_t u, float
 }
 #endif
 
-/* Grouped 32x128 (K_tile=32, 8 warps = 256 threads, 18 KiB LDS) INT4 WMMA fused gate+up+SwiGLU -> BF16!
+/* Grouped 32x128 (K_tile=32, 8 warps = 256 threads, 22.5 KiB padded LDS) INT4 WMMA fused gate+up+SwiGLU -> BF16!
  *   - 32x128 N-tile halves grid blocks & smA reads vs 32x64 and uses 64-bit uint2 INT4 loads.
  *   - Hoisted group-128 scale reload (every 4 K-steps) + skips idle wy=1 WMMA when m_len <= 16! */
 __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_inter_bf16,
@@ -3212,9 +3213,9 @@ __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_in
     const uint32_t mt = blockIdx.y;
     if (mt >= d_num_tiles[0]) return;
 
-    __shared__ hy41_bf16_t smA[32][32];
-    __shared__ hy41_bf16_t smBg[128][32];
-    __shared__ hy41_bf16_t smBu[128][32];
+    alignas(16) __shared__ hy41_bf16_t smA[32][40];
+    alignas(16) __shared__ hy41_bf16_t smBg[128][40];
+    alignas(16) __shared__ hy41_bf16_t smBu[128][40];
 
     const uint32_t exp    = tile_expert[mt];
     const uint32_t p0     = tile_start[mt];
@@ -3323,7 +3324,7 @@ __global__ void k_int4_moe_grouped_gate_up_swiglu_wmma(uint16_t       *sorted_in
 #endif
 }
 
-/* Grouped 32x128 (K_tile=32, 8 warps = 256 threads, 10 KiB LDS) INT4 WMMA down_proj -> F32! */
+/* Grouped 32x128 (K_tile=32, 8 warps = 256 threads, 12.5 KiB padded LDS) INT4 WMMA down_proj -> F32! */
 __global__ void k_int4_moe_grouped_down_wmma(float          *sorted_out_f32,
                                              const uint16_t *sorted_inter_bf16,
                                              const uint32_t *down_packed,
@@ -3339,8 +3340,8 @@ __global__ void k_int4_moe_grouped_down_wmma(float          *sorted_out_f32,
     const uint32_t mt = blockIdx.y;
     if (mt >= d_num_tiles[0]) return;
 
-    __shared__ hy41_bf16_t smA[32][32];
-    __shared__ hy41_bf16_t smB[128][32];
+    alignas(16) __shared__ hy41_bf16_t smA[32][40];
+    alignas(16) __shared__ hy41_bf16_t smB[128][40];
 
     const uint32_t exp    = tile_expert[mt];
     const uint32_t p0     = tile_start[mt];
@@ -3961,6 +3962,11 @@ bool hy41_rocm_fp8_block128_matmul_f32(float          *out_TxR,
     return hipGetLastError() == hipSuccess;
 }
 
+bool hy41_rocm_fp8_block128_matmul_sigmoid_mul_supported(uint32_t T, uint32_t cols)
+{
+    return T >= 9u && cols > 0u && (cols % 32u) == 0u && hy41_device_has_gfx11_wmma();
+}
+
 bool hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(float          *inout_TxR,
                                                    const uint8_t  *w_fp8_e4m3,
                                                    const uint16_t *scale_bf16,
@@ -3973,7 +3979,7 @@ bool hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(float          *inout_TxR,
     if (!inout_TxR || !w_fp8_e4m3 || !scale_bf16 || !in_TxC || T == 0u || rows == 0u || cols == 0u) {
         return false;
     }
-    if (T < 9u || (cols % 32u) != 0u || !hy41_device_has_gfx11_wmma()) {
+    if (!hy41_rocm_fp8_block128_matmul_sigmoid_mul_supported(T, cols)) {
         return false;
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
@@ -4340,27 +4346,28 @@ bool hy41_rocm_indexpool_assemble_groups_f32(float       *out_groups_Gx4x128,
     return true;
 }
 
-bool hy41_rocm_mla_attn_latent_f32(float          *out_latent_TxHx512,
-                                   const float    *q_absorbed_TxHx576,
-                                   const uint16_t *kv_cache_f16,
-                                   const float    *sinks_f32,
-                                   const int32_t  *query_pos_dev,
-                                   const int32_t  *topk_tokens_opt,
-                                   uint32_t        T,
-                                   uint32_t        n_heads,
-                                   uint32_t        kv_cap,
-                                   uint32_t        topk_len,
-                                   uint32_t        swa_window,
-                                   bool            swa_is_ring,
-                                   float           kq_scale,
-                                   void           *stream)
+bool hy41_rocm_mla_attn_latent_ex_f32(float          *out_latent_TxHx512,
+                                      const float    *q_absorbed_TxHx576,
+                                      const uint16_t *kv_cache_f16,
+                                      const float    *sinks_f32,
+                                      const int32_t  *query_pos_dev,
+                                      const int32_t  *topk_tokens_opt,
+                                      uint32_t        T,
+                                      uint32_t        n_heads,
+                                      uint32_t        kv_cap,
+                                      uint32_t        topk_len,
+                                      uint32_t        swa_window,
+                                      bool            swa_is_ring,
+                                      float           kq_scale,
+                                      bool            allow_fp16_wmma,
+                                      void           *stream)
 {
     if (!out_latent_TxHx512 || !q_absorbed_TxHx576 || !kv_cache_f16 || !sinks_f32 ||
         !query_pos_dev || T == 0u || n_heads == 0u || kv_cap == 0u) {
         return false;
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
-    if (T >= 9u && (n_heads % 32u) == 0u && hy41_device_has_gfx11_wmma()) {
+    if (allow_fp16_wmma && T >= 9u && (n_heads % 32u) == 0u && hy41_device_has_gfx11_wmma()) {
         dim3 grid(n_heads / 32u, T, 1u);
         k_mla_attn_latent_wmma_f16<<<grid, 256u, 0u, s>>>(
             out_latent_TxHx512, q_absorbed_TxHx576, kv_cache_f16, sinks_f32, query_pos_dev, topk_tokens_opt,
@@ -4380,6 +4387,26 @@ bool hy41_rocm_mla_attn_latent_f32(float          *out_latent_TxHx512,
         out_latent_TxHx512, q_absorbed_TxHx576, kv_cache_f16, sinks_f32, query_pos_dev, topk_tokens_opt,
         T, n_heads, kv_cap, topk_len, swa_window, swa_is_ring, kq_scale);
     return hipGetLastError() == hipSuccess;
+}
+
+bool hy41_rocm_mla_attn_latent_f32(float          *out_latent_TxHx512,
+                                   const float    *q_absorbed_TxHx576,
+                                   const uint16_t *kv_cache_f16,
+                                   const float    *sinks_f32,
+                                   const int32_t  *query_pos_dev,
+                                   const int32_t  *topk_tokens_opt,
+                                   uint32_t        T,
+                                   uint32_t        n_heads,
+                                   uint32_t        kv_cap,
+                                   uint32_t        topk_len,
+                                   uint32_t        swa_window,
+                                   bool            swa_is_ring,
+                                   float           kq_scale,
+                                   void           *stream)
+{
+    return hy41_rocm_mla_attn_latent_ex_f32(
+        out_latent_TxHx512, q_absorbed_TxHx576, kv_cache_f16, sinks_f32, query_pos_dev, topk_tokens_opt,
+        T, n_heads, kv_cap, topk_len, swa_window, swa_is_ring, kq_scale, false, stream);
 }
 
 bool hy41_rocm_moe_topk_router_f32(int32_t     *out_ids_TxK,

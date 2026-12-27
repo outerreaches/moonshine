@@ -347,6 +347,7 @@ struct hy41_worker {
     bool               engram_q8_0;
     bool               engram_direct_io;
     bool               dfly_enabled;
+    bool               fast_prefill_attn;
     float              engram_kq_eps;
     uint32_t           vocab_size;
     uint32_t           max_context;
@@ -1262,15 +1263,17 @@ static bool forward_chunk(hy41_worker    *w,
             }
             ptock(p_idx);
             ptick(p_attn);
-            if (!hy41_rocm_mla_attn_latent_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_param,
-                                               w->pos_dev, w->idx_topk, T, nh, kv_cap, HY41_INDEX_TOP_K, 0u, false, kq_scale, s)) {
+            if (!hy41_rocm_mla_attn_latent_ex_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_param,
+                                                  w->pos_dev, w->idx_topk, T, nh, kv_cap, HY41_INDEX_TOP_K, 0u, false,
+                                                  kq_scale, w->fast_prefill_attn, s)) {
                 return set_err(error, error_size, "DSA MLA failed at layer %u", l);
             }
             ptock(p_attn);
         } else {
             ptick(p_attn);
-            if (!hy41_rocm_mla_attn_latent_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_param,
-                                               w->pos_dev, nullptr, T, nh, kv_cap, 0u, HY41_SWA_WINDOW, true, kq_scale, s)) {
+            if (!hy41_rocm_mla_attn_latent_ex_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_param,
+                                                  w->pos_dev, nullptr, T, nh, kv_cap, 0u, HY41_SWA_WINDOW, true,
+                                                  kq_scale, w->fast_prefill_attn, s)) {
                 return set_err(error, error_size, "SWA MLA failed at layer %u", l);
             }
             ptock(p_attn);
@@ -1284,7 +1287,8 @@ static bool forward_chunk(hy41_worker    *w,
         ptock(p_unabs);
         ptick(p_gate_o);
         bool gate_ok = false;
-        if (lw.linear_gate.is_fp8 && T >= 9u) {
+        if (lw.linear_gate.is_fp8 &&
+            hy41_rocm_fp8_block128_matmul_sigmoid_mul_supported(T, HY41_HIDDEN_SIZE)) {
             gate_ok = hy41_rocm_fp8_block128_matmul_sigmoid_mul_f32(
                 w->attn_v, static_cast<const uint8_t *>(lw.linear_gate.weight),
                 lw.linear_gate.scale_bf16, w->cur, T, nh * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s);
@@ -1575,8 +1579,9 @@ void hy41_worker_config_init(hy41_worker_config *cfg)
     memset(cfg, 0, sizeof *cfg);
     cfg->max_context      = kDefaultMaxContext;
     cfg->chunk_size       = HY41_DEFAULT_PREFILL_CHUNK;
-    cfg->kv_slots         = 1u;
-    cfg->engram_direct_io = true;
+    cfg->kv_slots          = 1u;
+    cfg->engram_direct_io  = true;
+    cfg->fast_prefill_attn = false;
 }
 
 void hy41_spec_params_init(hy41_spec_params *p)
@@ -1606,8 +1611,9 @@ bool hy41_worker_create(hy41_worker             **out,
     w->chunk_size       = hy41_normalize_prefill_chunk(cfg->chunk_size);
     w->kv_slots         = (cfg->kv_slots > 0u && cfg->kv_slots <= kMaxKvSlots) ? cfg->kv_slots : 1u;
     w->active_slot      = 0u;
-    w->engram_kq_eps    = cfg->engram_bf16_eps ? HY41_ENGRAM_BF16_EPS : HY41_ENGRAM_EPS;
-    w->engram_direct_io = cfg->engram_direct_io;
+    w->engram_kq_eps     = cfg->engram_bf16_eps ? HY41_ENGRAM_BF16_EPS : HY41_ENGRAM_EPS;
+    w->engram_direct_io  = cfg->engram_direct_io;
+    w->fast_prefill_attn = cfg->fast_prefill_attn;
     if (hipStreamCreate(&w->stream) != hipSuccess) {
         free(w);
         return set_err(error, error_size, "hipStreamCreate failed");
@@ -1830,7 +1836,7 @@ bool hy41_worker_create(hy41_worker             **out,
     if (cfg->verbose) {
         fprintf(stderr,
                 "[hy41] loaded %s: static=%.2f GiB experts=%.2f GiB dfly=%.2f GiB(%s) "
-                "kv=%.2f GiB(%ux%u) scratch=%.2f MiB engram=%s(%s)\n",
+                "kv=%.2f GiB(%ux%u) scratch=%.2f MiB attn=%s engram=%s(%s)\n",
                 cfg->bundle_dir,
                 static_cast<double>(w->static_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
                 static_cast<double>(w->experts_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
@@ -1839,6 +1845,7 @@ bool hy41_worker_create(hy41_worker             **out,
                 static_cast<double>(w->kv_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
                 w->kv_slots, w->max_context,
                 static_cast<double>(w->scratch_gpu_bytes) / (1024.0 * 1024.0),
+                w->fast_prefill_attn ? "fp16-wmma" : "f32",
                 w->engram_enabled ? (w->engram_q8_0 ? "q8_0" : "bf16") : "disabled",
                 (w->engram_ring && w->engram_pack.direct_fd >= 0) ? "O_DIRECT+io_uring" : "pread");
     }
@@ -2254,6 +2261,7 @@ void hy41_worker_get_info(const hy41_worker *w, hy41_worker_info *info)
     info->engram_q8_0            = w->engram_q8_0;
     info->engram_using_direct_io = (w->engram_ring != nullptr && w->engram_pack.direct_fd >= 0);
     info->dfly_enabled           = w->dfly_enabled;
+    info->fast_prefill_attn      = w->fast_prefill_attn;
     info->max_context            = w->max_context;
     info->chunk_size             = w->chunk_size;
     info->kv_slots               = w->kv_slots;
