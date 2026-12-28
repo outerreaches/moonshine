@@ -3586,17 +3586,12 @@ static bool run_mtp_kv_only_multislot(nc5f_worker    *w,
         const uint32_t b = rows[j];
         const float *h_prev = (pre_pos[b] == 0u) ? nullptr : w->gdp_lanes[lanes[b]].mtp_pending_h_f32;
         uint16_t *eh_dst = m.eh_bf16 + static_cast<uint64_t>(j) * 2u * NC5F_HIDDEN_SIZE;
-        bool cok = false;
-        if (w->disk_embed) {
-            const uint16_t *d_row = w->disk_embd_d + static_cast<uint64_t>(b) * NC5F_HIDDEN_SIZE;
-            cok = nc5f_rocm_mtp_concat_enorm_hnorm_from_embd(eh_dst, d_row, h_prev, nullptr,
-                                                             m.enorm, m.hnorm, 1u,
-                                                             NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
-        } else {
-            cok = nc5f_rocm_mtp_concat_enorm_hnorm_bf16(eh_dst, w->token_embd_bf16, token_ids[b],
-                                                        h_prev, m.enorm, m.hnorm,
-                                                        NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
-        }
+        /* A staged row has a different index, but must use the same MTP
+         * normalization and reduction order as a resident token. */
+        const bool cok = nc5f_rocm_mtp_concat_enorm_hnorm_bf16(
+            eh_dst, w->disk_embed ? w->disk_embd_d : w->token_embd_bf16,
+            w->disk_embed ? b : token_ids[b], h_prev, m.enorm, m.hnorm,
+            NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
         if (!cok) {
             set_err(error, error_size, "multislot MTP concat failed j=%u", j);
             return false;
@@ -3866,25 +3861,20 @@ static bool run_mtp_step_internal(nc5f_worker *w,
         (void)hipStreamSynchronize(s);
         clock_gettime(CLOCK_MONOTONIC, &mp0);
     }
-    bool concat_ok = false;
+    uint32_t embd_idx = token_id;
     if (w->disk_embed) {
         const size_t row_bytes = static_cast<size_t>(NC5F_HIDDEN_SIZE) * sizeof(uint16_t);
-        const uint32_t slot = pos % w->chunk_cap;
-        uint16_t *h_row = w->disk_embd_h + static_cast<uint64_t>(slot) * NC5F_HIDDEN_SIZE;
-        const uint16_t *d_row = w->disk_embd_d + static_cast<uint64_t>(slot) * NC5F_HIDDEN_SIZE;
+        embd_idx = pos % w->chunk_cap;
+        uint16_t *h_row = w->disk_embd_h + static_cast<uint64_t>(embd_idx) * NC5F_HIDDEN_SIZE;
         const uint64_t off = w->token_embd_offset + static_cast<uint64_t>(token_id) * row_bytes;
         if (!nc5f_gguf_pread_shard(&w->gguf, w->token_embd_shard, off, h_row, row_bytes, error, error_size)) {
             set_err(error, error_size, "MTP disk_embed read failed pos=%u", pos);
             return false;
         }
-        concat_ok = nc5f_rocm_mtp_concat_enorm_hnorm_from_embd(m.eh_bf16, d_row,
-                                                               h_in_f32_or_null, nullptr, m.enorm, m.hnorm,
-                                                               1u, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
-    } else {
-        concat_ok = nc5f_rocm_mtp_concat_enorm_hnorm_bf16(m.eh_bf16, w->token_embd_bf16, token_id,
-                                                          h_in_f32_or_null, m.enorm, m.hnorm,
-                                                          NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
     }
+    const bool concat_ok = nc5f_rocm_mtp_concat_enorm_hnorm_bf16(
+        m.eh_bf16, w->disk_embed ? w->disk_embd_d : w->token_embd_bf16,
+        embd_idx, h_in_f32_or_null, m.enorm, m.hnorm, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
     const int32_t *bt_d = active_bt_d(w);
     if (!concat_ok ||
         !static_gemv_f32(m.eh_proj, m.x_f32, m.eh_bf16, s) ||
@@ -4574,16 +4564,17 @@ static void drain_remaining_ring_sqes(nc5f_worker *w, uint32_t io_inflight_sqes)
 }
 
 static bool run_mtp_kv_only_chunk(nc5f_worker *w, uint32_t T, uint32_t pos0,
-                                  const uint16_t *embd_dev_opt, char *error, size_t error_size)
+                                  const uint16_t *vision_rows, char *error, size_t error_size)
 {
     MtpLayer &m = w->mtp;
     hipStream_t s = w->stream;
     const float *h_prev0 = (pos0 == 0u) ? nullptr : m.pending_h_f32;
-    const bool concat_ok = embd_dev_opt
-        ? nc5f_rocm_mtp_concat_enorm_hnorm_from_embd(m.eh_bf16, embd_dev_opt,
+    const uint16_t *text_rows = w->disk_embed ? w->disk_embd_d : w->token_embd_bf16;
+    const bool concat_ok = vision_rows
+        ? nc5f_rocm_mtp_concat_enorm_hnorm_from_embd(m.eh_bf16, vision_rows,
                                                      h_prev0, w->h_final_f32, m.enorm, m.hnorm,
                                                      T, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s)
-        : nc5f_rocm_mtp_concat_enorm_hnorm_chunk_bf16(m.eh_bf16, w->token_embd_bf16, w->prefill_tids_d,
+        : nc5f_rocm_mtp_concat_enorm_hnorm_chunk_bf16(m.eh_bf16, text_rows, w->prefill_tids_d,
                                                       h_prev0, w->h_final_f32, m.enorm, m.hnorm,
                                                       T, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s);
     if (!concat_ok ||
@@ -4631,7 +4622,9 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
             set_err(error, error_size, "invalid prefill token_id[%u]=%u", t, token_ids[t]);
             return false;
         }
-        w->prefill_tids_h[t] = token_ids[t];
+        /* File-backed embeddings are staged in prompt order. Keep the
+         * original vocabulary IDs for GGUF reads and prefix matching. */
+        w->prefill_tids_h[t] = w->disk_embed ? t : token_ids[t];
     }
 
     struct timespec t0, t1;
@@ -5064,7 +5057,8 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
     if (w->mtp.loaded) {
         struct timespec pt;
         pf_prof_begin(w, &pt);
-        if (!run_mtp_kv_only_chunk(w, T, pos0, chunk_embd_dev, error, error_size)) return false;
+        const uint16_t *vision_rows = has_override ? chunk_embd_dev : nullptr;
+        if (!run_mtp_kv_only_chunk(w, T, pos0, vision_rows, error, error_size)) return false;
         pf_prof_end(w, nc5f_worker::PF_MTP_KV, &pt);
     }
 
