@@ -99,22 +99,45 @@ static bool pwrite_exact(int fd, const void *buf, size_t nbytes, uint64_t off)
 
 static uint64_t kv_crc64_ecma(uint64_t crc, const void *data, size_t len)
 {
-    static uint64_t table[256];
-    static bool initialized = false;
-    if (!initialized) {
-        for (uint64_t i = 0u; i < 256u; ++i) {
-            uint64_t c = i;
-            for (int b = 0; b < 8; ++b) {
-                c = (c & 1u) ? (UINT64_C(0xC96C5795D7870F42) ^ (c >> 1u)) : (c >> 1u);
+    /* Reflected CRC64 with the v1 polynomial, seed and final complement.
+     * Each successive slice adds one trailing zero byte to the previous one. */
+    struct crc_tables {
+        uint64_t t[8][256];
+        crc_tables() {
+            for (uint64_t i = 0u; i < 256u; ++i) {
+                uint64_t c = i;
+                for (int b = 0; b < 8; ++b) {
+                    c = (c & 1u) ? (UINT64_C(0xC96C5795D7870F42) ^ (c >> 1u)) : (c >> 1u);
+                }
+                t[0][i] = c;
             }
-            table[i] = c;
+            for (unsigned j = 1; j < 8; ++j) {
+                for (unsigned i = 0; i < 256; ++i) {
+                    const uint64_t c = t[j - 1][i];
+                    t[j][i] = t[0][c & 0xffu] ^ (c >> 8u);
+                }
+            }
         }
-        initialized = true;
-    }
+    };
+    static const crc_tables tables;
+    const auto &t = tables.t;
     const uint8_t *p = static_cast<const uint8_t *>(data);
     crc = ~crc;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (len >= 8u) {
+        uint64_t x;
+        memcpy(&x, p, sizeof x);
+        x ^= crc;
+        crc = t[7][ x         & 0xffu] ^ t[6][(x >>  8u) & 0xffu] ^
+              t[5][(x >> 16u) & 0xffu] ^ t[4][(x >> 24u) & 0xffu] ^
+              t[3][(x >> 32u) & 0xffu] ^ t[2][(x >> 40u) & 0xffu] ^
+              t[1][(x >> 48u) & 0xffu] ^ t[0][ x >> 56u];
+        p += 8u;
+        len -= 8u;
+    }
+#endif
     for (size_t i = 0u; i < len; ++i) {
-        crc = table[(crc ^ p[i]) & 0xffu] ^ (crc >> 8u);
+        crc = t[0][(crc ^ p[i]) & 0xffu] ^ (crc >> 8u);
     }
     return ~crc;
 }

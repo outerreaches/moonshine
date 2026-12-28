@@ -5891,14 +5891,27 @@ bool hy41_rocm_indexpool_select_f32(int32_t        *out_topk_tokens,
         T == 0u || topk_tokens == 0u || (topk_tokens & 3u) != 0u || topk_tokens > HY41_INDEX_TOP_K) {
         return false;
     }
+    if (T > UINT32_MAX / 256u) return false; /* top-k launches T blocks */
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (total_groups > 0u) {
         if (!scratch_scores || !pooled_k_f16) return false;
-        const uint64_t n_warps = static_cast<uint64_t>(T) * total_groups;
-        const uint32_t grid = static_cast<uint32_t>((n_warps + 7u) / 8u);
-        k_indexpool_score_f32<<<grid, 256u, 0u, s>>>(scratch_scores, iq_Tx16x128, head_weights_Tx16,
-                                                     pooled_k_f16, query_pos_dev, T, total_groups);
-        if (hipGetLastError() != hipSuccess) return false;
+        /* A direct API caller can request a full score matrix. HIP flattens
+         * grid.x * block.x to a 32-bit length. Split only the score launches,
+         * retaining the caller's [T, total_groups] layout for top-k. */
+        constexpr uint32_t max_pairs = (UINT32_MAX / 256u) * 8u;
+        const uint32_t batch_rows = max_pairs / total_groups;
+        if (batch_rows == 0u) return false;
+        for (uint32_t row = 0; row < T; ) {
+            const uint32_t rows = (T - row < batch_rows) ? T - row : batch_rows;
+            const uint32_t grid = (rows * total_groups + 7u) / 8u;
+            const size_t offset = row;
+            k_indexpool_score_f32<<<grid, 256u, 0u, s>>>(scratch_scores + offset * total_groups,
+                                                         iq_Tx16x128 + offset * HY41_INDEX_Q_DIM,
+                                                         head_weights_Tx16 + offset * HY41_INDEX_HEADS,
+                                                         pooled_k_f16, query_pos_dev + row, rows, total_groups);
+            if (hipGetLastError() != hipSuccess) return false;
+            row += rows;
+        }
     }
     k_indexpool_topk_expand_f32<<<T, 256u, 0u, s>>>(out_topk_tokens, scratch_scores, query_pos_dev,
                                                     T, total_groups, topk_tokens);

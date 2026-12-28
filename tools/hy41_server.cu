@@ -618,6 +618,19 @@ static bool ensure_disk_space_for_spill(server_state      &st,
                                         const std::string &protect_base)
 {
     if (st.kv_park_max_disk_bytes == 0u) return true;
+
+    /* The incoming snapshot and the base we are extending cannot be evicted.
+     * Reject an impossible reservation before dropping unrelated sessions. */
+    uint64_t fixed = st.inflight_disk_bytes;
+    if (!protect_base.empty()) {
+        for (const auto &p : st.parked) {
+            if (p.disk_base == protect_base) fixed += p.disk_state.total_bytes;
+        }
+        for (const auto &slot : st.slots) {
+            if (slot.disk_base == protect_base) fixed += slot.disk_state.total_bytes;
+        }
+    }
+    if (fixed > st.kv_park_max_disk_bytes || add_bytes > st.kv_park_max_disk_bytes - fixed) return false;
     while (compute_park_disk_bytes(st) + add_bytes > st.kv_park_max_disk_bytes) {
         /* 1. Detach redundant disk copies on RAM-parked sessions first (session stays in RAM). */
         int best_pr = -1;
@@ -767,23 +780,29 @@ static void park_active_gpu_slot(server_state &st, uint32_t gpu_idx)
         return;
     }
 
-    /* Evict LRU parked session if parked table is full. */
-    while (st.parked.size() >= st.kv_park_slots_max) {
+    /* Delay table eviction until admission, unless a RAM export itself
+     * needs space. A skipped disk spill does not consume a table slot. */
+    auto make_table_room = [&]() {
+        if (st.parked.size() < st.kv_park_slots_max) return;
         size_t lru = 0u;
         for (size_t i = 1u; i < st.parked.size(); ++i) {
             if (st.parked[i].last_used < st.parked[lru].last_used) lru = i;
         }
         clear_parked_entry(st.parked[lru]);
         st.parked.erase(st.parked.begin() + static_cast<ptrdiff_t>(lru));
-    }
+    };
 
     const uint32_t seq_pos  = static_cast<uint32_t>(slot.tokens.size());
     const uint64_t need_ram = hy41_kv_snapshot_estimate_bytes(seq_pos, st.dfly_active);
     char err[256] = "";
 
     /* Path A: Host-RAM park first (zero NVMe writes!). */
-    if (need_ram > 0u && need_ram <= st.kv_park_ram_budget_bytes) {
-        enforce_park_ram_budget(st, need_ram);
+    if (need_ram > 0u && st.inflight_ram_bytes <= st.kv_park_ram_budget_bytes &&
+        need_ram <= st.kv_park_ram_budget_bytes - st.inflight_ram_bytes) {
+        if (compute_park_ram_bytes(st) + need_ram > st.kv_park_ram_budget_bytes) {
+            make_table_room();
+            enforce_park_ram_budget(st, need_ram);
+        }
         if (compute_park_ram_bytes(st) + need_ram <= st.kv_park_ram_budget_bytes) {
             hy41_kv_snapshot *snap = nullptr;
             if (hy41_worker_export_slot_ram(st.worker, &snap, err, sizeof err)) {
@@ -796,6 +815,7 @@ static void park_active_gpu_slot(server_state &st, uint32_t gpu_idx)
                 slot.tokens.clear();
                 slot.disk_base.clear();
                 memset(&slot.disk_state, 0, sizeof slot.disk_state);
+                make_table_room();
                 st.parked.push_back(std::move(pe));
                 st.kv_ram_parks++;
                 return;
@@ -854,6 +874,7 @@ static void park_active_gpu_slot(server_state &st, uint32_t gpu_idx)
     slot.tokens.clear();
     slot.disk_base.clear();
     memset(&slot.disk_state, 0, sizeof slot.disk_state);
+    make_table_room();
     st.parked.push_back(std::move(pe));
 }
 

@@ -1114,6 +1114,32 @@ static int test_tiered_kv_parking(hy41_tokenizer *tok, uint32_t tok_a, uint32_t 
           "inflight RAM charge must spill outgoing slot instead of exceeding RAM budget");
     CHECK(st.inflight_ram_bytes == 0u && st.inflight_disk_bytes == 0u, "inflight counters must reset");
 
+    /* 6. Impossible RAM or disk admission must NOT evict unrelated parked sessions! */
+    reset_server(st, w, false);
+    w.kv_slots = 1u;
+    st.slots.resize(1u);
+    st.kv_park_slots_max        = 4u;
+    st.kv_park_dir              = park_dir;
+    st.kv_park_min_tokens       = 10u;
+    st.kv_park_max_disk_bytes   = (one_slot_est * 3u) / 2u; /* < 2x one_slot_est */
+    st.kv_park_max_write_bytes  = 0u;
+    st.kv_park_ram_budget_bytes = (one_slot_est * 3u) / 2u;
+    /* Place an unrelated short RAM entry + unrelated disk entry in st.parked, then attempt an
+     * impossible disk reservation (fixed + add > max_disk_bytes): unrelated entries must survive! */
+    parked_slot_entry unrelated_disk;
+    unrelated_disk.tokens.assign(32u, tok_b);
+    unrelated_disk.last_used = 1u;
+    unrelated_disk.disk_base = park_dir + "/hy41_park_keep_disk";
+    unrelated_disk.disk_state.total_bytes = one_slot_est / 4u;
+    CHECK(mock_write_file(unrelated_disk.disk_base + ".kv", 32u, false), "create keep_disk kv");
+    st.parked.push_back(std::move(unrelated_disk));
+    st.inflight_disk_bytes = one_slot_est;
+    CHECK(!ensure_disk_space_for_spill(st, one_slot_est, ""),
+          "impossible disk reservation must fail without evicting unrelated parked sessions");
+    CHECK(st.parked.size() == 1u && !st.parked[0].disk_base.empty(),
+          "unrelated disk-parked session must survive rejected reservation");
+    st.inflight_disk_bytes = 0u;
+
     /* Clean shutdown unlinks all parked files; orphan sweep cleans stale files. */
     cleanup_all_parked_files(st);
     CHECK(compute_park_disk_bytes(st) == 0u && compute_park_ram_bytes(st) == 0u, "cleanup must zero RAM & disk bytes");
