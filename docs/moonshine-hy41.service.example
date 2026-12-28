@@ -1,20 +1,26 @@
-# Moonshine Tencent Hy4.1-flash-INT4 — Example systemd User Unit
+# Moonshine Tencent Hy4.1-flash — Example systemd User Unit
 #
 # Install as ~/.config/systemd/user/moonshine-hy41-server.service (or /etc/systemd/system/),
-# adjust paths, model ID, and port, then run:
+# adjust paths, bundle, model ID, and bind host, then run:
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now moonshine-hy41-server.service
 #
-# Target profile: single-node 192 GiB unified-memory APU (gfx1151, NVMe SSD, VmSwap=0 KiB)
-#   - Weights:  static.hy41 (9.17 GiB) + experts.hy41 (71.35 GiB) + dfly.hy41 (1.19 GiB)
-#               + vision.hy41 (0.87 GiB resident, or add --vision-on-demand for 0 B idle)
-#   - Engram:   engram.hy41 (118.02 GiB BF16 or 62.70 GiB Q8_0) streamed via O_DIRECT + io_uring
-#   - Context:  131072 tokens x 4 multi-slot LRU prefix-reusing GPU KV slots (~7.3 GiB total KV)
-#   - Decode:   DFly2.1 built-in speculative drafter (k=7, conf=0.50, 100% lossless greedy & sampled)
-#   - Vision:   Native 27-layer SigLIP2 ViT + 3D MRoPE [12, 10, 10] via OpenAI image_url base64
+# Supported bundles on AMD gfx1151 unified-memory APUs (NVMe SSD, VmSwap=0 KiB):
+#   1. 192 GiB recommended — Symmetric INT8 (hy41-flash-int8-moonshine, 100% resident, 43.75 dB SQNR):
+#      static.hy41 (13.05 GiB) + experts.hy41 (140.54 GiB) + dfly.hy41 (1.59 GiB)
+#      + 4 x 131K KV slots + chunk-1024 scratch -> 164.19 GiB modeled (incl. 512 MiB reserve)
+#      (add --vision-on-demand for 0 B idle VRAM, or omit for 0.87 GiB resident SigLIP2 ViT)
+#   2. 128 GiB / fastest — Official INT4 (hy41-flash-int4-moonshine, 100% resident):
+#      static.hy41 (9.17 GiB) + experts.hy41 (71.35 GiB) + dfly.hy41 (1.19 GiB) -> ~88.5 GiB total
+#   3. Lossless BF16 — Streamed DLFU (hy41-flash-bf16-moonshine):
+#      add --expert-cache-gib N (or omit for auto MemAvail - 22 GiB)
+#
+# In all modes, engram.hy41 (118.02 GiB BF16 or 62.70 GiB Q8_0) streams via O_DIRECT + io_uring.
+# Note: hy41_server does not enforce --api-key auth; keep --host 127.0.0.1 unless behind a
+# reverse proxy or trusted LAN firewall.
 
 [Unit]
-Description=Moonshine Tencent Hy4.1-flash-INT4 OpenAI Server (DFly2.1 + SigLIP2 + 4-Slot KV)
+Description=Moonshine Tencent Hy4.1-flash OpenAI Server (DFly2.1 + SigLIP2 + 4-Slot KV)
 Wants=network-online.target
 After=network-online.target local-fs.target
 StartLimitIntervalSec=3600
@@ -26,16 +32,16 @@ WorkingDirectory=%h
 Environment=ROCM_PATH=/opt/rocm
 Environment=LD_LIBRARY_PATH=/opt/rocm/lib
 Environment=HSA_ENABLE_SDMA=0
-ExecStart=%h/Workspace/moonshine-hy41/tools/hy41_server \
-    --bundle /srv/modelstore/hy41-flash-int4-moonshine \
+ExecStart=%h/Workspace/moonshine/tools/hy41_server \
+    --bundle /srv/modelstore/hy41-flash-int8-moonshine \
     --max-ctx 131072 \
     --kv-slots 4 \
     --chunk 1024 \
     --dfly-k 7 \
     --dfly-conf 0.50 \
+    --vision-on-demand \
     --max-tokens 8192 \
-    --model-id hy4.1-flash-int4 \
-    --host 0.0.0.0 \
+    --host 127.0.0.1 \
     --port 8141
 
 # Guardrails: zero swap, unlimited memlock for pinned HIP/io_uring buffers, clean SIGINT shutdown

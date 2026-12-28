@@ -3,7 +3,7 @@
 Start with [getting-started.md](getting-started.md), then
 [architecture.md](architecture.md). The rest is grouped by what it is for.
 [The README's lane table](../README.md#which-model-are-you-running) decides which
-of these apply to the binary you are running — the seven lanes do not share an
+of these apply to the binary you are running — the eight lanes do not share an
 entry point.
 
 ## Using it
@@ -35,6 +35,13 @@ documentation; where one disagrees with the code, the code is newer.
 | Doc | What it covers |
 |---|---|
 | [ergo.md](ergo.md) | Model contract, standalone MZG2-Ergo bundle, single-node serving, two-node Hybrid `TP=2 + EP=2`, paired disk KV checkpoints, and qualification gates |
+
+## Tencent Hy4.1-Flash (`tencent/Hy4.1-flash`, `tencent/Hy4.1-flash-INT4`)
+
+| Doc | What it covers |
+|---|---|
+| [hy41-flash.md](hy41-flash.md) | 42-layer hybrid MLA + LatentMoE + 4-layer SSD Engram + DFly2.1 + SigLIP2 contracts, `HY41PACK` packing and INT8-g128 quantization (`tools/hy41_pack.py`, `tools/hy41_quantize_int8`), KLD/PPL quality & Gorgon throughput across INT4/INT8/BF16, exact memory budgets, and multi-slot serving (`tools/hy41_server`) |
+| [moonshine-hy41.service.example](moonshine-hy41.service.example) | Example `systemd` user unit covering `192 GiB` INT8 (`100%` resident), `128 GiB` INT4, and streamed BF16 profiles with zero-swap and `SIGINT` guardrails |
 
 ## DeepSeek V4.1-Flash-1214
 

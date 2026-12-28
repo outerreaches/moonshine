@@ -60,6 +60,25 @@ the current K3.1 model identity.
 Model weights are not included and are not covered by this repository's MIT
 license.
 
+### Tencent Hy4.1-Flash (`tencent/Hy4.1-flash`, `tencent/Hy4.1-flash-INT4`)
+
+The Hy4.1 lane (`make hy41`) implements the tensor layout, 4-stream iHC residual,
+12-DSA/30-SWA hybrid MLA, LatentMoE (`512` experts, `top-16`), 4-layer SSD Engram,
+5-layer DFly2.1 KV/Index-Share speculative drafter, and 27-layer SigLIP2 vision
+encoder of the official Tencent checkpoints:
+
+- [`tencent/Hy4.1-flash`](https://huggingface.co/tencent/Hy4.1-flash) (BF16), pinned at
+  revision `e08355106a4203e212bc512c809912a28d2509ff` (132 SafeTensors shards).
+- [`tencent/Hy4.1-flash-INT4`](https://huggingface.co/tencent/Hy4.1-flash-INT4) (official
+  mixed-precision INT4 MoE + FP8 attention/DFly), pinned at revision
+  `511b3709fccd1889fbc2f5abb8b957fbdbaf1872`.
+
+Architecture equations, FlashEngram PCG64 hash multiplier generation, and DFly2.1
+(`fuse012`, `logit_correction`, confidence head) contracts were cross-checked against
+SGLang's `hunyuan_v4_flash.py` reference. No SGLang source is vendored or imported at
+runtime. Model weights and packed/quantized `HY41PACK` bundles are not included and
+remain governed by Tencent's upstream model license.
+
 ### Amazon Ergo (`Amazon-FMR/Ergo`)
 
 The Ergo lane implements the tensor layout, precision contract, and `<ctrl0>..<ctrl100>`
@@ -255,7 +274,7 @@ runtime dependencies.
 
 ## Vendored third-party code
 
-- `vendor/wuffs/` — Google **Wuffs** v0.4 single-file C image decoders (BMP, GIF, JPEG, PNG, TGA) used by the Mistral 5 Flash Pixtral vision encoder (`nc5f_vision.cu`) to decode OpenAI `data:image/...;base64,...` inputs with zero external image-library dependencies. Dual-licensed under the Apache License 2.0 and the MIT License; see `vendor/wuffs/LICENSE`.
+- `vendor/wuffs/` — Google **Wuffs** v0.4 single-file C image decoders (BMP, GIF, JPEG, PNG, TGA) used by the Mistral 5 Flash Pixtral vision encoder (`nc5f_vision.cu`) and Tencent Hy4.1-Flash SigLIP2 vision encoder (`hy41_vision.cu`) to decode OpenAI `data:image/...;base64,...` inputs with zero external image-library dependencies. Dual-licensed under the Apache License 2.0 and the MIT License; see `vendor/wuffs/LICENSE`.
 
 ## Platform dependencies
 

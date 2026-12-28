@@ -11,6 +11,41 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
 
 ### Added
 
+- **A new model lane: Tencent Hy4.1-Flash (`tencent/Hy4.1-flash`, `tencent/Hy4.1-flash-INT4`)**,
+  built via `make hy41` and documented in `docs/hy41-flash.md` and
+  `docs/moonshine-hy41.service.example`:
+  - Full 42-layer native ROCm `gfx1151` runtime (`hy41_architecture.{h,c}`,
+    `hy41_rocm_ops.{h,cu}`, `hy41_worker.{h,cu}`, `hy41_tokenizer.{h,c}`,
+    `hy41_vision.{h,cu}`): 4-stream iHC residual, 12 sparse DSA/IndexPool + 30
+    SWA-512 hybrid MLA layers, LatentMoE (`512` routed experts `top-16` + `1`
+    shared), 4-layer `O_DIRECT` + `io_uring` overlapped SSD Engram (`0 B` GPU
+    VRAM, `~0.20–0.23 ms/tok`), native 27-layer SigLIP2 ViT (`0.87 GiB` resident
+    or `--vision-on-demand` `0 B` idle), and 4-slot LRU OpenAI HTTP/SSE server
+    (`tools/hy41_server`).
+  - **Three verified precision lanes (`HY41PACK` via zero-PyTorch `tools/hy41_pack.py`
+    and hardened AVX2 multi-threaded `tools/hy41_quantize_int8.cpp`)**:
+    - **Official INT4** (`~88.5 GiB` resident on `128/192 GiB`): up to `428.8 tok/s`
+      prefill (1,024 tok, default FP16-WMMA FlashMLA; `--exact-attn` opt-out at
+      `318 tok/s`), `13.7 tok/s` base decode, `29.2–42.0 tok/s` with DFly2.1.
+    - **100%-resident Symmetric INT8 group-128** (`156.2 GiB` on `192 GiB`, `43.75 dB`
+      SQNR across 41 per-layer slabs): **`KLD = 0.00506`** (`12.3×` lower than INT4's
+      `0.0622` on `CHAT24-WIKI`), `ΔPPL = −0.047%`, `Top5 = 100%`; `333–370 tok/s`
+      prefill (`--chunk 1024`), `10.1 tok/s` base decode, `11.3–27.3 tok/s` DFly2.1
+      (up to `39.4 tok/s` on short high-accept bursts).
+    - **Lossless BF16** (`411 GiB` bundle, Global DLFU + wave-pipelined `O_DIRECT` +
+      `io_uring` streaming): `32/32` cache-size invariance (`32 GiB` vs `147 GiB`),
+      per-phase prefill/decode cache counters, `5.9 tok/s` DFly2.1 (`88.2%` decode hit).
+  - **Built-in DFly2.1 speculative decoding (`dfly.hy41`)**: KV-Share + Index-Share
+    5-layer drafter with `fuse012`, 7-slot rank-128 `logit_correction`, confidence
+    early-trim, atomic IndexPool/Engram/DFly rewind, and **byte-exact `T=2..8` vs
+    `T=1` verification** verified across `10.39M` FP32 scores (INT8 & INT4, including
+    SWA ring wrap) plus streamed BF16.
+  - **Hardened quantizer & exact memory budgeting**: `hy41_estimate_scratch_bytes()`
+    and `hy41_estimate_memory_budget()` verified exact across `18,432` configurations;
+    `tools/hy41_quantize_int8` protects source inodes, validates manifests/companions
+    up front, stages and rolls back on publish error, rejects non-finite weights, and
+    handles subnormal scales without FP32 reciprocal overflow.
+
 - **Kimi K3.1 Pro (`EP=2` & single-node) kernel, prefill-warming, and pipeline optimization pass**:
   - **Hardware-peak `gfx1151` ROCm GEMV & WMMA prefill kernels (`k3_rocm_ops.cu`)**:
     - Replaced 8-barrier LDS tree reductions with 1-barrier wave32-shuffle 1-row/block
