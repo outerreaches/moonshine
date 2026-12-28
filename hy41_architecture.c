@@ -914,12 +914,11 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
     if (!out || max_context == 0u || max_context > HY41_MAX_CONTEXT || n_slots == 0u) return false;
     memset(out, 0, sizeof *out);
 
-    /* Exact static backbone size (BF16 global + L0 + L1..41 spine + Engram small projs). */
+    /* Static and DFly arenas for the reference bundles, with the worker's 256-byte
+     * tensor alignment. File headers, directories and disk padding stay on disk.
+     * FP8/Q8 repacks use the nearest reference backbone as an estimate. */
     const bool fp8_attn = (variant == HY41_VARIANT_INT4_NATIVE || variant == HY41_VARIANT_FP8_PACKED);
-    /* Exact packed static.hy41 size:
-     *   - Hy4.1-flash-INT4 (FP8 attn L1..41): 9,848,934,400 B (9.17 GiB) exact packed!
-     *   - Hy4.1-flash (BF16 attn L0..41):     ~13.85 GB (12.9 GiB). */
-    out->static_bytes = fp8_attn ? UINT64_C(9848934400) : UINT64_C(13850000000);
+    out->static_bytes = fp8_attn ? UINT64_C(9846883328) : UINT64_C(14015512576);
 
     switch (variant) {
         case HY41_VARIANT_INT4_NATIVE:
@@ -944,7 +943,7 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
             return false;
     }
 
-    out->dfly_bytes       = with_dfly ? (fp8_attn ? UINT64_C(1277894656) : UINT64_C(1760000000)) : 0u;
+    out->dfly_bytes       = with_dfly ? (fp8_attn ? UINT64_C(1277714176) : UINT64_C(1704231936)) : 0u;
     out->vision_bytes     = with_vision_resident ? UINT64_C(933879808) : 0u;
     out->engram_ssd_bytes = engram_q8_0 ? HY41_ENGRAM_TOTAL_Q8_0_BYTES : HY41_ENGRAM_TOTAL_BF16_BYTES;
 
@@ -953,6 +952,14 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
     /* 12 IndexPool pooled-key caches: (max_context / 4) * 128 * 2 B per DSA layer. */
     const uint64_t n_groups = ((uint64_t)max_context + HY41_INDEX_COMPRESS_RATIO - 1u) / HY41_INDEX_COMPRESS_RATIO;
     out->indexpool_cache_bytes = (uint64_t)n_slots * n_groups * HY41_DSA_LAYER_COUNT * (HY41_INDEX_HEAD_DIM * 2u);
+    /* Each slot also keeps four FP32 carry rows and a 16-row rewind ring per
+     * DSA layer. The worker charges DFly hidden state and top-k snapshots to KV. */
+    out->indexpool_cache_bytes += (uint64_t)n_slots * HY41_DSA_LAYER_COUNT *
+                                  (4u + 16u) * HY41_INDEX_HEAD_DIM * sizeof(float);
+    if (with_dfly) {
+        out->kv_cache_bytes += (uint64_t)n_slots * (HY41_HIDDEN_SIZE * sizeof(float) +
+                               HY41_DFLY_LAYER_COUNT * HY41_INDEX_TOP_K * sizeof(int32_t));
+    }
     /* 30 SWA layers: sliding ring buffer sized for simultaneous chunk writes without overwrite. */
     const uint64_t swa_ring = hy41_swa_ring_capacity(max_chunk_tokens);
     out->swa_cache_bytes = (uint64_t)n_slots * swa_ring * HY41_SWA_LAYER_COUNT * (HY41_KV_CACHE_DIM * 2u);

@@ -343,6 +343,43 @@ static bool run_dfly_decode(hy41_worker                 *w,
     return true;
 }
 
+static void report_bf16_cache(hy41_worker *w, hy41_worker_info &snapshot, const char *mode)
+{
+    if (snapshot.variant != HY41_VARIANT_BF16_NATIVE) return;
+    hy41_worker_info now;
+    hy41_worker_get_info(w, &now);
+    hy41_worker_info wend = now;
+    wend.expert_cache_hits -= snapshot.expert_cache_hits;
+    wend.expert_cache_misses -= snapshot.expert_cache_misses;
+    wend.expert_io_ms -= snapshot.expert_io_ms;
+    wend.expert_admitted_copies -= snapshot.expert_admitted_copies;
+    wend.expert_stage_wait_ms -= snapshot.expert_stage_wait_ms;
+    wend.expert_prefill_hits -= snapshot.expert_prefill_hits;
+    wend.expert_prefill_misses -= snapshot.expert_prefill_misses;
+    wend.expert_prefill_io_ms -= snapshot.expert_prefill_io_ms;
+    wend.expert_decode_hits -= snapshot.expert_decode_hits;
+    wend.expert_decode_misses -= snapshot.expert_decode_misses;
+    wend.expert_decode_io_ms -= snapshot.expert_decode_io_ms;
+    snapshot = now;
+    if ((wend.expert_cache_hits + wend.expert_cache_misses) > 0u) {
+        const uint64_t tot = wend.expert_cache_hits + wend.expert_cache_misses;
+        const uint64_t ptot = wend.expert_prefill_hits + wend.expert_prefill_misses;
+        const uint64_t dtot = wend.expert_decode_hits + wend.expert_decode_misses;
+        fprintf(stderr,
+                "[hy41 BF16 cache%s] slots=%u/512 total=%" PRIu64 "/%" PRIu64 " (%.1f%% hit, io=%.1f ms, admit=%" PRIu64 ", wait=%.1f ms)"
+                " | prefill=%" PRIu64 "/%" PRIu64 " (%.1f%%, io=%.1f ms) | decode=%" PRIu64 "/%" PRIu64 " (%.1f%%, io=%.1f ms)\n",
+                mode, wend.expert_cache_slots_per_layer, wend.expert_cache_hits, tot,
+                100.0 * static_cast<double>(wend.expert_cache_hits) / static_cast<double>(tot),
+                wend.expert_io_ms, wend.expert_admitted_copies, wend.expert_stage_wait_ms,
+                wend.expert_prefill_hits, ptot,
+                ptot ? (100.0 * static_cast<double>(wend.expert_prefill_hits) / static_cast<double>(ptot)) : 0.0,
+                wend.expert_prefill_io_ms,
+                wend.expert_decode_hits, dtot,
+                dtot ? (100.0 * static_cast<double>(wend.expert_decode_hits) / static_cast<double>(dtot)) : 0.0,
+                wend.expert_decode_io_ms);
+    }
+}
+
 int main(int argc, char **argv)
 {
     hy41_worker_config cfg;
@@ -546,6 +583,10 @@ int main(int argc, char **argv)
                 prompt_ids.size(), pf_b, 1000.0 * prompt_ids.size() / pf_b,
                 b_steps, dec_b, b_steps ? 1000.0 * b_steps / dec_b : 0.0, b_steps ? dec_b / b_steps : 0.0);
 
+        report_bf16_cache(w, winfo, " BASE");
+        if (winfo.variant == HY41_VARIANT_BF16_NATIVE && winfo.expert_cache_slots_per_layer < HY41_ROUTED_EXPERTS) {
+            fprintf(stderr, "[hy41] DFLY reuses the BASE expert cache. Run each mode separately for a cold comparison.\n");
+        }
         double pf_d = 0.0, dec_d = 0.0, draft_d = 0.0, verify_d = 0.0, io_d = 0.0;
         uint32_t d_steps = 0u, d_drafted = 0u, d_accepted = 0u;
         if (!run_dfly_decode(w, prompt_ids, vis_ptr, vis_cnt, xyz_ptr, has_mrope, mrope_delta,
@@ -635,25 +676,7 @@ int main(int argc, char **argv)
         }
     }
 
-    hy41_worker_info wend;
-    hy41_worker_get_info(w, &wend);
-    if (wend.variant == HY41_VARIANT_BF16_NATIVE && (wend.expert_cache_hits + wend.expert_cache_misses) > 0u) {
-        const uint64_t tot = wend.expert_cache_hits + wend.expert_cache_misses;
-        const uint64_t ptot = wend.expert_prefill_hits + wend.expert_prefill_misses;
-        const uint64_t dtot = wend.expert_decode_hits + wend.expert_decode_misses;
-        fprintf(stderr,
-                "[hy41 BF16 cache] slots=%u/512 total=%" PRIu64 "/%" PRIu64 " (%.1f%% hit, io=%.1f ms, admit=%" PRIu64 ", wait=%.1f ms)"
-                " | prefill=%" PRIu64 "/%" PRIu64 " (%.1f%%, io=%.1f ms) | decode=%" PRIu64 "/%" PRIu64 " (%.1f%%, io=%.1f ms)\n",
-                wend.expert_cache_slots_per_layer, wend.expert_cache_hits, tot,
-                100.0 * static_cast<double>(wend.expert_cache_hits) / static_cast<double>(tot),
-                wend.expert_io_ms, wend.expert_admitted_copies, wend.expert_stage_wait_ms,
-                wend.expert_prefill_hits, ptot,
-                ptot ? (100.0 * static_cast<double>(wend.expert_prefill_hits) / static_cast<double>(ptot)) : 0.0,
-                wend.expert_prefill_io_ms,
-                wend.expert_decode_hits, dtot,
-                dtot ? (100.0 * static_cast<double>(wend.expert_decode_hits) / static_cast<double>(dtot)) : 0.0,
-                wend.expert_decode_io_ms);
-    }
+    report_bf16_cache(w, winfo, verify_dfly ? " DFLY (warm)" : "");
 
     printf("Generated IDs (%zu):", generated.size());
     for (uint32_t id : generated) printf(" %u", id);

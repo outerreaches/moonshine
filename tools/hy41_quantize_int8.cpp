@@ -9,6 +9,7 @@
  */
 
 #include "hy41_architecture.h"
+#include "k3_json.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -183,27 +184,42 @@ static bool write_int8_manifest(const std::string &in_manifest,
     oss << ifs.rdbuf();
     std::string s = oss.str();
 
-    const std::string old_var = "\"hy41-flash-bf16\"";
-    const std::string new_var = "\"hy41-flash-int8\"";
-    size_t pos = s.find(old_var);
-    if (pos == std::string::npos) {
-        fprintf(stderr, "manifest %s does not contain %s\n", in_manifest.c_str(), old_var.c_str());
+    k3_json_document doc{};
+    char error[256] = {};
+    if (!k3_json_parse(&doc, s.data(), s.size(), error, sizeof error)) {
+        fprintf(stderr, "manifest %s parse error %s\n", in_manifest.c_str(), error);
         return false;
     }
-    s.replace(pos, old_var.size(), new_var);
-
-    /* Update experts.hy41 byte size in manifest "files" if present. */
-    const std::string exp_key = "\"experts.hy41\":";
-    size_t ep = s.find(exp_key);
-    if (ep != std::string::npos) {
-        size_t num_s = ep + exp_key.size();
-        while (num_s < s.size() && (s[num_s] == ' ' || s[num_s] == '\t')) ++num_s;
-        size_t num_e = num_s;
-        while (num_e < s.size() && s[num_e] >= '0' && s[num_e] <= '9') ++num_e;
-        if (num_e > num_s) {
-            s.replace(num_s, num_e - num_s, std::to_string(experts_total_bytes));
-        }
+    const int32_t variant = k3_json_object_get(&doc, doc.root, "variant");
+    const int32_t dtype = k3_json_object_get(&doc, doc.root, "expert_dtype");
+    const int32_t flags = k3_json_object_get(&doc, doc.root, "flags");
+    const int32_t files = k3_json_object_get(&doc, doc.root, "files");
+    const int32_t experts = k3_json_object_get(&doc, files, "experts");
+    const int32_t bytes = k3_json_object_get(&doc, experts, "bytes");
+    uint32_t old_flags = 0;
+    uint64_t old_bytes = 0;
+    if (!k3_json_string_equal(&doc, variant, "hy41-flash-bf16") ||
+        !k3_json_string_equal(&doc, dtype, "bf16") ||
+        !k3_json_u32(&doc, flags, &old_flags) ||
+        !k3_json_u64(&doc, bytes, &old_bytes)) {
+        fprintf(stderr, "expected a BF16 manifest with flags and files.experts.bytes\n");
+        k3_json_document_free(&doc);
+        return false;
     }
+
+    /* Tokens omit string quotes. Rewrite from the end to keep original offsets valid. */
+    struct edit { k3_json_token token; std::string value; };
+    std::vector<edit> edits = {
+        {doc.tokens[variant], "hy41-flash-int8"},
+        {doc.tokens[dtype], "int8_g128"},
+        {doc.tokens[flags], std::to_string(old_flags | HY41_PACK_FLAG_INT8_EXPERTS)},
+        {doc.tokens[bytes], std::to_string(experts_total_bytes)}
+    };
+    k3_json_document_free(&doc);
+    std::sort(edits.begin(), edits.end(), [](const edit &a, const edit &b) {
+        return a.token.start > b.token.start;
+    });
+    for (const auto &e : edits) s.replace(e.token.start, e.token.end - e.token.start, e.value);
 
     std::ofstream ofs(out_manifest, std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
