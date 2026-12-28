@@ -446,9 +446,10 @@ struct server_state {
     std::string                    kv_park_dir;
     uint64_t                       kv_park_ram_budget_bytes = UINT64_C(4096) * 1024u * 1024u;
     uint32_t                       kv_park_min_tokens = 2048u;
-    uint64_t                       kv_park_max_disk_bytes = UINT64_C(32) * 1024u * 1024u * 1024u;
+    uint64_t                       kv_park_max_disk_bytes = UINT64_C(48) * 1024u * 1024u * 1024u;
     uint64_t                       kv_park_max_write_bytes = 0u;
     uint64_t                       park_file_seq = 0u;
+    uint64_t                       inflight_ram_bytes = 0u;
     uint64_t                       inflight_disk_bytes = 0u;
     std::vector<parked_slot_entry> parked;
 
@@ -509,6 +510,7 @@ static void cleanup_all_parked_files(server_state &st)
     for (auto &p : st.parked) clear_parked_entry(p);
     st.parked.clear();
     for (auto &s : st.slots) detach_gpu_slot_disk(s);
+    st.inflight_ram_bytes  = 0u;
     st.inflight_disk_bytes = 0u;
 }
 
@@ -546,7 +548,7 @@ static bool sweep_orphan_park_files(const std::string &dir, char *error, size_t 
 
 static uint64_t compute_park_ram_bytes(const server_state &st)
 {
-    uint64_t sum = 0u;
+    uint64_t sum = st.inflight_ram_bytes;
     for (const auto &p : st.parked) {
         if (p.ram_snap) sum += hy41_kv_snapshot_bytes(p.ram_snap);
     }
@@ -617,28 +619,25 @@ static bool ensure_disk_space_for_spill(server_state      &st,
 {
     if (st.kv_park_max_disk_bytes == 0u) return true;
     while (compute_park_disk_bytes(st) + add_bytes > st.kv_park_max_disk_bytes) {
-        int best_p = -1;
-        uint64_t oldest_p = UINT64_MAX;
+        /* 1. Detach redundant disk copies on RAM-parked sessions first (session stays in RAM). */
+        int best_pr = -1;
+        uint64_t oldest_pr = UINT64_MAX;
         for (size_t i = 0u; i < st.parked.size(); ++i) {
             const auto &p = st.parked[i];
-            if (p.disk_base.empty() || p.disk_base == protect_base) continue;
-            if (p.last_used < oldest_p) {
-                oldest_p = p.last_used;
-                best_p = static_cast<int>(i);
+            if (!p.ram_snap || p.disk_base.empty() || p.disk_base == protect_base) continue;
+            if (p.last_used < oldest_pr) {
+                oldest_pr = p.last_used;
+                best_pr = static_cast<int>(i);
             }
         }
-        if (best_p >= 0) {
-            auto &vp = st.parked[static_cast<size_t>(best_p)];
-            if (vp.ram_snap) {
-                unlink_disk_backing(vp.disk_base);
-                vp.disk_base.clear();
-                memset(&vp.disk_state, 0, sizeof vp.disk_state);
-            } else {
-                clear_parked_entry(vp);
-                st.parked.erase(st.parked.begin() + best_p);
-            }
+        if (best_pr >= 0) {
+            auto &vp = st.parked[static_cast<size_t>(best_pr)];
+            unlink_disk_backing(vp.disk_base);
+            vp.disk_base.clear();
+            memset(&vp.disk_state, 0, sizeof vp.disk_state);
             continue;
         }
+        /* 2. Detach redundant disk copies on live GPU-hot slots (session stays live in VRAM). */
         int best_g = -1;
         uint64_t oldest_g = UINT64_MAX;
         for (size_t i = 0u; i < st.slots.size(); ++i) {
@@ -651,6 +650,22 @@ static bool ensure_disk_space_for_spill(server_state      &st,
         }
         if (best_g >= 0) {
             detach_gpu_slot_disk(st.slots[static_cast<size_t>(best_g)]);
+            continue;
+        }
+        /* 3. Only evict a unique disk-only parked session as a last resort. */
+        int best_p = -1;
+        uint64_t oldest_p = UINT64_MAX;
+        for (size_t i = 0u; i < st.parked.size(); ++i) {
+            const auto &p = st.parked[i];
+            if (p.ram_snap || p.disk_base.empty() || p.disk_base == protect_base) continue;
+            if (p.last_used < oldest_p) {
+                oldest_p = p.last_used;
+                best_p = static_cast<int>(i);
+            }
+        }
+        if (best_p >= 0) {
+            clear_parked_entry(st.parked[static_cast<size_t>(best_p)]);
+            st.parked.erase(st.parked.begin() + best_p);
             continue;
         }
         return false;
@@ -921,6 +936,7 @@ static uint32_t select_kv_slot(server_state                &st,
         if (best_park >= 0) {
             parked_slot_entry chosen = std::move(st.parked[static_cast<size_t>(best_park)]);
             st.parked.erase(st.parked.begin() + best_park);
+            st.inflight_ram_bytes  = chosen.ram_snap ? hy41_kv_snapshot_bytes(chosen.ram_snap) : 0u;
             st.inflight_disk_bytes = chosen.disk_base.empty() ? 0u : chosen.disk_state.total_bytes;
 
             const uint32_t victim = pick_victim_gpu_slot(st);
@@ -944,6 +960,7 @@ static uint32_t select_kv_slot(server_state                &st,
                                                          &chosen.disk_state, err, sizeof err);
                 if (restored) st.kv_disk_reloads++;
             }
+            st.inflight_ram_bytes  = 0u;
             st.inflight_disk_bytes = 0u;
 
             if (restored) {
@@ -1478,7 +1495,7 @@ static void print_usage(const char *prog)
             "  --kv-park-dir <dir>      Directory for delta-append NVMe KV spillover (optional; omit for RAM-only park)\n"
             "  --kv-park-ram-mib <N>    Host-RAM budget for parked KV slots before NVMe spill (default 4096 MiB)\n"
             "  --kv-park-min-tokens <N> Minimum tokens eligible for NVMe spill (default 2048; shorter chats never touch SSD)\n"
-            "  --kv-park-max-disk-gib N Hard cap on parked NVMe footprint in GiB (default 32)\n"
+            "  --kv-park-max-disk-gib N Hard cap on parked NVMe footprint in GiB (default 48)\n"
             "  --kv-park-max-write-gib N Optional lifetime NVMe write circuit breaker in GiB (default 0 = off)\n"
             "  --chunk <N>              Prefill chunk size (default 512)\n"
             "  --expert-cache-gib N BF16 expert GPU cache budget in GiB (0 = auto)\n"
@@ -1522,7 +1539,7 @@ int main(int argc, char **argv)
     const char *kv_park_dir = nullptr;
     uint32_t    kv_park_ram_mib = 4096u;
     uint32_t    kv_park_min_tokens = 2048u;
-    uint32_t    kv_park_max_disk_gib = 32u;
+    uint32_t    kv_park_max_disk_gib = 48u;
     uint32_t    kv_park_max_write_gib = 0u;
 
     for (int i = 1; i < argc; ++i) {

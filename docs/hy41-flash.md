@@ -26,7 +26,7 @@ Key architectural components implemented in `hy41_architecture.{h,c}`, `hy41_roc
 - **42-layer hybrid MLA (`H = 3,072`, `V = 120,832`, 4-stream iHC residual, sandwich RMSNorm, `swiglu_limit = 10.0`):**
   - `12` sparse MLA + Compressed Indexer (**DSA / IndexPool**, compression ratio `4`, `group_topk = 512` → `2,048` selected tokens, `kv_lora_rank = 512`, `qk_rope = 64`, `32` Q heads, learnable sink + elementwise MLA gate).
   - `30` sliding-window MLA (**SWA-512**, `64` Q heads) backed by a constant-size per-slot ring buffer sized dynamically for simultaneous chunk writes without overwrite (`hy41_swa_ring_capacity(max_chunk_tokens)`).
-  - **Lossless BF16 KV cache:** `14,592 B/tok` across the 12 DSA layers (`1.78 GiB` at `128K`, `7.12 GiB` at `512K`, `14.25 GiB` at `1M` per slot) plus per-slot IndexPool carry/rewind rings (`120 KiB/slot`) and DFly snapshots (`52 KiB/slot`).
+  - **FP16 KV cache:** `14,592 B/tok` across the 12 DSA layers (`1.78 GiB` at `128K`, `7.12 GiB` at `512K`, `14.25 GiB` at `1M` per slot) plus per-slot IndexPool carry/rewind rings (`120 KiB/slot`) and DFly snapshots (`52 KiB/slot`).
 - **LatentMoE (`L0` dense + `L1..41` routed):** `512` routed experts operating in `1,536` latent dim (`1536 → 1536 → 1536`), `top-16` sigmoid router with bias and `scale = 3.998`, plus `1` shared expert.
 - **4-layer SSD Engram (`L2, L12, L22, L32`):** Bigram + trigram × 8 heads × `96` dim (`660,006,416` rows total) stored in `engram.hy41` and prefetched asynchronously via `O_DIRECT` + `io_uring` overlapped behind GPU compute (`~0.20–0.23 ms/tok` decode I/O).
 - **DFly2.1 built-in speculative drafter (`dfly.hy41`):** 5-layer drafter reusing the target's sparse MLA KV (**KV-Share**) and top-2K indexer selection (**Index-Share**) with `fuse012`, 7-slot rank-128 `logit_correction`, confidence early-trim (`--dfly-conf 0.50`, `--dfly-k 7`), and exact atomic rewind. Supports both greedy and mathematically lossless Leviathan rejection sampling (`T > 0`), with **byte-exact `T = 2..8` vs `T = 1` verification parity** across INT4, INT8, and BF16.
@@ -114,7 +114,7 @@ Measured on Gorgon against the full lossless BF16 (`--exact-attn`) reference:
 | **Lossless BF16** (`411 GiB`, streamed DLFU) | `21.4 t/s` (`1,445`, auto cache) | `3.5–4.5 t/s` | `5.8–5.9 t/s` (`88.2%` decode hit, `0.4 ms` wait) | `32/32` cache-size invariance (`32 GiB` vs `147 GiB`); `64/64` greedy parity |
 
 > **Prefill attention mode:** FP16-WMMA FlashMLA (`--fast-attn`) is the default; pass `--exact-attn` for bit-exact FP32 prefill attention (`~318 t/s` vs `429 t/s` at 1,024 tokens on INT4).
-> **Chunk size vs memory:** `--chunk 1024` improves long INT8 prefill by `+13.5%–22.2%` over `--chunk 512` at a cost of **`673.34 MiB`** across 4 × `131K` slots. Exact modeled `4 × 131K` INT8 chunk-1024 budget (from `hy41_estimate_memory_budget`) is **`176,300,681,224 B` (`164.19 GiB`)** with DFly (`174,587,125,032 B` without), including the fixed `512 MiB` HIP/KFD reserve.
+> **Chunk size vs memory** — IndexPool scores now share the attention output buffer. At 4 × 131K slots, chunk 1024 costs 609.34 MiB more than 512. The modeled INT8 budget for chunk 1024 is 176,166,463,496 B (164.07 GiB) with DFly and 174,452,907,304 B without, including the 512 MiB HIP/KFD reserve. The earlier 13.5%–22.2% prefill gain predates query tiling. Remeasure throughput for long contexts.
 
 ---
 
@@ -146,7 +146,7 @@ Measured on Gorgon against the full lossless BF16 (`--exact-attn`) reference:
   --bundle /srv/modelstore/hy41-flash-int8-moonshine \
   --max-ctx 524288 --kv-slots 2 --kv-park-slots 4 \
   --kv-park-dir /srv/modelstore/hy41-slots --kv-park-ram-mib 4096 \
-  --kv-park-min-tokens 2048 --kv-park-max-disk-gib 32 --kv-park-max-write-gib 256 \
+  --kv-park-min-tokens 2048 --kv-park-max-disk-gib 48 --kv-park-max-write-gib 256 \
   --chunk 1024 --dfly-k 7 --dfly-conf 0.50 \
   --vision-on-demand \
   --host 127.0.0.1 --port 8141
@@ -160,7 +160,7 @@ Key flags:
   - `--kv-park-ram-mib <N>` (default `4096`) — bounded host-RAM park tier using exact `seq_pos` snapshots so normal session switching incurs **zero NVMe writes**.
   - `--kv-park-dir <dir>` — optional NVMe spillover directory (omit for RAM-only parking). Uses strictly append-only delta frames (`<base>.kv`) + atomic tail metadata (`<base>.meta`), clean-skip when unchanged, `<= 16 MiB` streaming transfers, `POSIX_FADV_DONTNEED`, CRC64 verification, and automatic startup/shutdown cleanup.
   - `--kv-park-min-tokens <N>` (default `2048`) — sessions shorter than this stay in RAM park or recompute and **never touch NVMe**.
-  - `--kv-park-max-disk-gib <N>` (default `32`) — hard cap on total parked NVMe bytes across all active/parked backing files.
+  - `--kv-park-max-disk-gib <N>` (default `48`) — hard cap on total parked NVMe bytes across all active/parked backing files (use `64` for `1 × 1M + 3` parked).
   - `--kv-park-max-write-gib <N>` (default `0` = off) — optional lifetime NVMe write circuit breaker; once reached, new spills fail over gracefully to RAM-only / recompute.
 - `--expert-cache-gib <N>` — GPU expert cache budget for streamed BF16 (`0` = auto).
 - `--exact-attn` / `--fast-attn` — switch between FP32 exact and default FP16-WMMA FlashMLA prefill attention.

@@ -287,7 +287,7 @@ static int test_memory_budgets(void)
                                       true, false, 128u * gib, &b), "budget 128G INT8-g128");
     CHECK(!b.fits_target_ram, "INT8-g128 must NOT fit 128 GiB");
 
-    /* Exact chunk/context scratch estimator must reflect ~673 MiB total growth at 4x131k (chunk 512 -> 1024). */
+    /* Exact chunk/context scratch estimator must reflect ~609 MiB total growth at 4x131k (chunk 512 -> 1024). */
     {
         hy41_memory_budget b512, b1024;
         CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT8_G128, false, 131072u, 4u, 512u,
@@ -297,32 +297,35 @@ static int test_memory_budgets(void)
         const uint64_t mib = 1024ULL * 1024ULL;
         /* Absolute requests from alloc_caches_and_scratch, including mapped storage.
          * The 512 -> 1024 delta alone cancels a constant overestimate. */
-        CHECK(hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 131072u, 512u, true) == UINT64_C(644911112),
+        CHECK(hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 131072u, 512u, true) == UINT64_C(577802248),
               "INT8 scratch at aligned chunk");
-        CHECK(hy41_estimate_scratch_bytes(HY41_VARIANT_INT4_NATIVE, 131072u, 513u, true) == UINT64_C(646152496),
+        CHECK(hy41_estimate_scratch_bytes(HY41_VARIANT_INT4_NATIVE, 131072u, 513u, true) == UINT64_C(578912560),
               "INT4 scratch at unaligned chunk");
         hy41_memory_budget resident;
         CHECK(hy41_estimate_memory_budget(HY41_VARIANT_BF16_NATIVE, false, 131072u, 4u, 512u, true, false,
                                           0u, &resident), "BF16 resident budget");
         CHECK(resident.experts_bytes == HY41_BF16_ALL_EXPERTS_BYTES, "resident BF16 expert total");
-        CHECK(resident.scratch_overhead_bytes == UINT64_C(846282760) - 16u * HY41_BF16_EXPERT_TOTAL_BYTES +
+        CHECK(resident.scratch_overhead_bytes == UINT64_C(779173896) - 16u * HY41_BF16_EXPERT_TOTAL_BYTES +
                                                  UINT64_C(536870912), "resident BF16 excludes streaming buffers");
         /* Absolute allocation requests for the reference INT8 bundle and four KV slots. */
         CHECK(b1024.static_bytes == UINT64_C(14015512576) && b1024.dfly_bytes == UINT64_C(1704231936),
               "BF16 static and DFly worker arenas");
         CHECK(b1024.kv_cache_bytes + b1024.indexpool_cache_bytes + b1024.swa_cache_bytes ==
               UINT64_C(7863313408), "per-slot carry, rewind and DFly state");
-        CHECK(b1024.total_ram_bytes == UINT64_C(176300681224), "INT8 resident reference budget");
+        CHECK(b1024.total_ram_bytes == UINT64_C(176166463496), "INT8 resident reference budget");
         hy41_memory_budget without_dfly;
         CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT8_G128, false, 131072u, 4u, 1024u,
                                           false, false, 0u, &without_dfly), "INT8 no DFly");
-        CHECK(without_dfly.total_ram_bytes == UINT64_C(174587125032), "INT8 budget without DFly");
+        CHECK(without_dfly.total_ram_bytes == UINT64_C(174452907304), "INT8 budget without DFly");
         const uint64_t delta_total = b1024.total_ram_bytes - b512.total_ram_bytes;
-        CHECK(delta_total >= 660u * mib && delta_total <= 690u * mib,
-              "4x131k chunk 512->1024 delta must be ~673 MiB");
+        CHECK(delta_total == UINT64_C(638939136),
+              "4x131k chunk 512->1024 delta must be ~609 MiB");
         const uint64_t sc_1m_512  = hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 1048576u, 512u, true);
         const uint64_t sc_1m_1024 = hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 1048576u, 1024u, true);
-        CHECK(sc_1m_1024 > sc_1m_512 + 1000u * mib, "1M ctx chunk 512->1024 scratch delta > 1 GiB");
+        CHECK(sc_1m_1024 > sc_1m_512 + 540u * mib, "1M ctx chunk 512->1024 scratch delta > 540 MiB");
+        CHECK(sc_1m_1024 == hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 131072u, 1024u, true),
+              "score workspace shared with latent output");
+        CHECK(hy41_attn_workspace_floats(1u, 262144u) == 262144u, "one full score row at 1M");
         CHECK(hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 0u, 512u, true) == 0u, "zero ctx rejected");
     }
     return 0;

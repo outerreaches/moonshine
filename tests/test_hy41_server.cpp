@@ -1058,6 +1058,62 @@ static int test_tiered_kv_parking(hy41_tokenizer *tok, uint32_t tok_a, uint32_t 
     CHECK(r_fail.find("\"cached_tokens\":0") != std::string::npos, "failed disk restore must fall back to cached_tokens=0");
     w.fail_disk_restore = false;
 
+    /* 4. Redundant hot-GPU disk backing must be detached before evicting unique disk-only parked sessions! */
+    reset_server(st, w, false);
+    w.kv_slots = 2u;
+    st.slots.resize(2u);
+    st.kv_park_slots_max        = 4u;
+    st.kv_park_dir              = park_dir;
+    st.kv_park_ram_budget_bytes = 0u;
+    st.kv_park_min_tokens       = 10u;
+    st.kv_park_max_write_bytes  = 0u;
+    /* Set tight disk cap fitting ~2.5 slots so a 3rd spill must free a redundant hot GPU backup first. */
+    const uint64_t one_slot_est = hy41_kv_snapshot_estimate_bytes(72u, false);
+    st.kv_park_max_disk_bytes   = (one_slot_est * 5u) / 2u;
+    st.slots[0].tokens.assign(72u, tok_a);
+    st.slots[0].last_used  = 1u;
+    st.slots[0].disk_base  = park_dir + "/hy41_park_hot_redundant";
+    st.slots[0].disk_state.total_bytes = one_slot_est;
+    CHECK(mock_write_file(st.slots[0].disk_base + ".kv", 72u, false), "create hot redundant kv");
+    parked_slot_entry unique_disk;
+    unique_disk.tokens.assign(72u, tok_b);
+    unique_disk.last_used = 1u;
+    unique_disk.disk_base = park_dir + "/hy41_park_unique_disk";
+    unique_disk.disk_state.total_bytes = one_slot_est;
+    CHECK(mock_write_file(unique_disk.disk_base + ".kv", 72u, false), "create unique disk kv");
+    st.parked.push_back(std::move(unique_disk));
+    CHECK(ensure_disk_space_for_spill(st, one_slot_est, ""), "ensure_disk_space_for_spill must succeed");
+    CHECK(st.slots[0].disk_base.empty(), "redundant hot-GPU disk copy must be detached first");
+    CHECK(st.parked.size() == 1u && !st.parked[0].disk_base.empty(),
+          "unique disk-only parked session must be preserved when redundant hot copy suffices");
+
+    /* 5. In-flight RAM swap accounting keeps overlapping snapshots within kv_park_ram_budget_bytes! */
+    reset_server(st, w, false);
+    w.kv_slots = 1u;
+    st.slots.resize(1u);
+    st.kv_park_slots_max        = 2u;
+    st.kv_park_dir              = park_dir;
+    st.kv_park_min_tokens       = 10u;
+    st.kv_park_max_disk_bytes   = UINT64_C(4) * 1024u * 1024u * 1024u;
+    st.kv_park_max_write_bytes  = 0u;
+    /* Budget fits 1.5 slots (NOT 2 simultaneous snapshots during swap!). */
+    st.kv_park_ram_budget_bytes = (one_slot_est * 3u) / 2u;
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_a, HY41_TOKEN_END };
+    CHECK(post_chat(st, req_a1).find("HTTP/1.1 200 OK") == 0u, "ram swap alpha 1");
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_b, HY41_TOKEN_END };
+    CHECK(post_chat(st, req_b1).find("HTTP/1.1 200 OK") == 0u, "ram swap beta 1 parks alpha in RAM");
+    CHECK(st.kv_ram_parks == 1u && st.kv_disk_spills == 0u, "alpha parked in RAM");
+    /* Now reload alpha from RAM while beta is live: inflight_ram_bytes forces beta to spill to disk
+     * rather than exceeding 1.5x RAM budget! */
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_a, HY41_TOKEN_END };
+    CHECK(post_chat(st, req_a2).find("HTTP/1.1 200 OK") == 0u, "ram swap alpha 2");
+    CHECK(st.kv_ram_reloads == 1u && st.kv_disk_spills == 1u,
+          "inflight RAM charge must spill outgoing slot instead of exceeding RAM budget");
+    CHECK(st.inflight_ram_bytes == 0u && st.inflight_disk_bytes == 0u, "inflight counters must reset");
+
     /* Clean shutdown unlinks all parked files; orphan sweep cleans stale files. */
     cleanup_all_parked_files(st);
     CHECK(compute_park_disk_bytes(st) == 0u && compute_park_ram_bytes(st) == 0u, "cleanup must zero RAM & disk bytes");

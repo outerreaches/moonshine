@@ -860,13 +860,14 @@ uint64_t hy41_estimate_scratch_bytes(hy41_variant variant,
     const uint64_t per_tok_f32 =
         HY41_HC_DIM + HY41_HIDDEN_SIZE + HY41_HC_MULT + HY41_ENGRAM_FLAT_DIM + HY41_ENGRAM_KV_OUT_DIM +
         HY41_Q_LORA_RANK + HY41_SWA_HEADS * HY41_QK_HEAD_DIM + HY41_SWA_HEADS * HY41_KV_CACHE_DIM +
-        HY41_KV_CACHE_DIM + HY41_SWA_HEADS * HY41_KV_LORA_RANK + 2u * HY41_SWA_HEADS * HY41_V_HEAD_DIM +
+        HY41_KV_CACHE_DIM + 2u * HY41_SWA_HEADS * HY41_V_HEAD_DIM +
         HY41_HIDDEN_SIZE +
-        HY41_INDEX_HEAD_DIM + HY41_INDEX_Q_DIM + HY41_INDEX_HEADS + max_groups + HY41_INDEX_TOP_K +
+        HY41_INDEX_HEAD_DIM + HY41_INDEX_Q_DIM + HY41_INDEX_HEADS + HY41_INDEX_TOP_K +
         2u * HY41_DENSE_INTERMEDIATE_SIZE + HY41_ROUTED_EXPERTS + 2u * HY41_EXPERTS_PER_TOK +
         HY41_ROUTED_LATENT_SIZE + HY41_EXPERTS_PER_TOK * HY41_MOE_INTERMEDIATE_SIZE +
         HY41_ROUTED_LATENT_SIZE + 2u * HY41_HIDDEN_SIZE + 2u * HY41_MOE_INTERMEDIATE_SIZE;
     uint64_t dev = C * per_tok_f32 * 4u + max_emit_g * (4u * HY41_INDEX_HEAD_DIM + 1u) * 4u;
+    dev += hy41_attn_workspace_floats((uint32_t)C, (uint32_t)max_groups) * 4u;
 
     /* MoE grouped/wave scratch + BF16 double-buffered staging buffers. */
     if (variant == HY41_VARIANT_BF16_NATIVE) {

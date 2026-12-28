@@ -10,7 +10,7 @@
 #      static.hy41 (13.05 GiB) + experts.hy41 (140.54 GiB) + dfly.hy41 (1.59 GiB)
 #      + 2 x 512K hot GPU KV slots + 4 tiered RAM/NVMe parked slots (= 6 x 512K logical sessions)
 #      -> 171.6 GiB GPU (~13 GiB MemAvail idle; 4 GiB RAM park tier absorbs normal switching w/ 0 SSD writes)
-#      (or use --max-ctx 1048576 --kv-slots 1 --kv-park-slots 3 for 4 x 1M logical sessions!)
+#      (or use --max-ctx 1048576 --kv-slots 1 --kv-park-slots 3 --kv-park-max-disk-gib 64 for 4 x 1M!)
 #   2. 128 GiB / fastest — Official INT4 (hy41-flash-int4-moonshine, 100% resident):
 #      static.hy41 (9.17 GiB) + experts.hy41 (71.35 GiB) + dfly.hy41 (1.19 GiB) -> ~88.5 GiB total
 #   3. Lossless BF16 — Streamed DLFU (hy41-flash-bf16-moonshine):
@@ -41,7 +41,7 @@ ExecStart=%h/Workspace/moonshine/tools/hy41_server \
     --kv-park-dir /srv/modelstore/hy41-slots \
     --kv-park-ram-mib 4096 \
     --kv-park-min-tokens 2048 \
-    --kv-park-max-disk-gib 32 \
+    --kv-park-max-disk-gib 48 \
     --kv-park-max-write-gib 256 \
     --chunk 1024 \
     --dfly-k 7 \

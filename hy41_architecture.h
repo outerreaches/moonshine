@@ -308,6 +308,15 @@ bool     hy41_token_is_engram_dead(uint32_t token_id);  /* pad / image_pad / vid
 /* Normalize a requested prefill chunk size identically for worker allocation and memory estimation:
  * returns HY41_DEFAULT_PREFILL_CHUNK (512) when 0 or > HY41_MAX_PREFILL_CHUNK (1024), else raw. */
 uint32_t hy41_normalize_prefill_chunk(uint32_t max_chunk_tokens);
+
+/* The attention output and IndexPool scores are live at disjoint points on
+ * the same stream. Even a one-token chunk needs one full row of scores. */
+static inline size_t hy41_attn_workspace_floats(uint32_t chunk, uint32_t max_groups)
+{
+    const size_t latent = (size_t)chunk * HY41_SWA_HEADS * HY41_KV_LORA_RANK;
+    return latent > max_groups ? latent : max_groups;
+}
+
 /* Minimum safe SWA ring buffer capacity (rows per SWA layer per slot) so writing a chunk of
  * `hy41_normalize_prefill_chunk(max_chunk_tokens)` tokens never overwrites rows still needed by
  * the first query in that chunk: max(HY41_SWA_WINDOW + 16, (HY41_SWA_WINDOW - 1) + max(chunk, 8)). */

@@ -550,7 +550,7 @@ struct hy41_worker {
     int32_t           *idx_first_pos;    /* [C/4 + 2] */
     float             *idx_iq;           /* [C, 16, 128] */
     float             *idx_hw;           /* [C, 16] */
-    float             *idx_scores;       /* [C, max_groups] */
+    size_t             attn_workspace_floats; /* capacity of attn_latent, shared with IndexPool */
     int32_t           *idx_topk;         /* [C, 2048] */
 
     float             *dense_g;          /* [C, 13824] */
@@ -673,7 +673,8 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
     ok = ok && dalloc(&w->q_full,         static_cast<size_t>(C) * HY41_SWA_HEADS * HY41_QK_HEAD_DIM * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->q_absorbed,     static_cast<size_t>(C) * HY41_SWA_HEADS * HY41_KV_CACHE_DIM * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->kv_raw,         static_cast<size_t>(C) * HY41_KV_CACHE_DIM * sizeof(float), &sc_bytes);
-    ok = ok && dalloc(&w->attn_latent,    static_cast<size_t>(C) * HY41_SWA_HEADS * HY41_KV_LORA_RANK * sizeof(float), &sc_bytes);
+    w->attn_workspace_floats = hy41_attn_workspace_floats(C, max_groups);
+    ok = ok && dalloc(&w->attn_latent,    w->attn_workspace_floats * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->attn_v,         static_cast<size_t>(C) * HY41_SWA_HEADS * HY41_V_HEAD_DIM * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->attn_gate,      static_cast<size_t>(C) * HY41_SWA_HEADS * HY41_V_HEAD_DIM * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->attn_o,         static_cast<size_t>(C) * HY41_HIDDEN_SIZE * sizeof(float), &sc_bytes);
@@ -683,7 +684,6 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
     ok = ok && dalloc(&w->idx_first_pos,  static_cast<size_t>(max_emit_g) * sizeof(int32_t), &sc_bytes);
     ok = ok && dalloc(&w->idx_iq,         static_cast<size_t>(C) * HY41_INDEX_Q_DIM * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->idx_hw,         static_cast<size_t>(C) * HY41_INDEX_HEADS * sizeof(float), &sc_bytes);
-    ok = ok && dalloc(&w->idx_scores,     static_cast<size_t>(C) * max_groups * sizeof(float), &sc_bytes);
     ok = ok && dalloc(&w->idx_topk,       static_cast<size_t>(C) * HY41_INDEX_TOP_K * sizeof(int32_t), &sc_bytes);
 
     ok = ok && dalloc(&w->dense_g,        static_cast<size_t>(C) * HY41_DENSE_INTERMEDIATE_SIZE * sizeof(float), &sc_bytes);
@@ -1739,6 +1739,24 @@ static bool restore_indexpool_carries_atomic(hy41_worker        *w,
     return true;
 }
 
+/* Each score row sees the full key history. Tile only the independent queries.
+ * The next score pass and MLA both run after top-k on this stream. Only the
+ * separate idx_topk array has to survive until attention and DFly capture. */
+static bool select_indexpool_tiled(hy41_worker *w, const uint16_t *pool,
+                                   uint32_t T, uint32_t groups, hipStream_t stream)
+{
+    if (!groups || w->attn_workspace_floats < groups) return false;
+    const size_t rows = w->attn_workspace_floats / groups;
+    for (size_t row = 0; row < T; row += rows) {
+        const uint32_t n = static_cast<uint32_t>(std::min<size_t>(T - row, rows));
+        if (!hy41_rocm_indexpool_select_f32(w->idx_topk + row * HY41_INDEX_TOP_K, w->attn_latent,
+                                           w->idx_iq + row * HY41_INDEX_Q_DIM,
+                                           w->idx_hw + row * HY41_INDEX_HEADS, pool, w->pos_dev + row,
+                                           n, groups, HY41_INDEX_TOP_K, stream)) return false;
+    }
+    return true;
+}
+
 /* Forward a single chunk of T tokens (1 <= T <= chunk_size) on active slot.
  *   - compute_last_logits: computes final head + logits + argmax for token T-1 (and saves DFly state).
  *   - compute_all_logits:  verify mode (T <= 8), computes final head + logits + argmax for ALL T tokens
@@ -1977,9 +1995,7 @@ static bool forward_chunk(hy41_worker    *w,
                     !hy41_rocm_rope_interleaved_inplace_f32(w->idx_iq, w->pos_dev, pos_xyz_dev_use, static_cast<int32_t>(pos0),
                                                             T, HY41_INDEX_HEADS, HY41_INDEX_HEAD_DIM, HY41_INDEX_ROPE_DIM, theta, s) ||
                     !hy41_rocm_bf16_matmul_f32(w->idx_hw, lw.idx_head_weight_proj, nullptr, w->cur, T, HY41_INDEX_HEADS, HY41_HIDDEN_SIZE, true, s) ||
-                    !hy41_rocm_indexpool_select_f32(w->idx_topk, w->idx_scores, w->idx_iq, w->idx_hw,
-                                                    ks.dsa_indexpool_cache[dsa_slot], w->pos_dev,
-                                                    T, end_groups, HY41_INDEX_TOP_K, s)) {
+                    !select_indexpool_tiled(w, ks.dsa_indexpool_cache[dsa_slot], T, end_groups, s)) {
                     return set_err(error, error_size, "DSA IndexPool failed at layer %u", l);
                 }
             }
@@ -3110,7 +3126,7 @@ void hy41_worker_destroy(hy41_worker *w)
     dfree(w->qr); dfree(w->q_full); dfree(w->q_absorbed); dfree(w->kv_raw);
     dfree(w->attn_latent); dfree(w->attn_v); dfree(w->attn_gate); dfree(w->attn_o);
     dfree(w->idx_tk); dfree(w->idx_groups_f32); dfree(w->idx_first_pos);
-    dfree(w->idx_iq); dfree(w->idx_hw); dfree(w->idx_scores); dfree(w->idx_topk);
+    dfree(w->idx_iq); dfree(w->idx_hw); dfree(w->idx_topk);
     dfree(w->dense_g); dfree(w->dense_u); dfree(w->router_logits);
     dfree(w->topk_ids); dfree(w->topk_weights); dfree(w->routed_in); dfree(w->moe_inter);
     dfree(w->moe_grouped_scratch);
