@@ -14,9 +14,13 @@ welcome when they preserve its explicit memory, I/O, and correctness model.
 
 ## Build and test
 
-Portable changes must pass:
+Portable changes must pass `make test-cpu`. To match CI, use a Python 3.12
+virtual environment with NumPy for the Hy4.1 packing tests.
 
 ```sh
+python3.12 -m venv "$HOME/.venvs/moonshine-cpu"
+. "$HOME/.venvs/moonshine-cpu/bin/activate"
+python -m pip install --only-binary=:all: -r tests/requirements-cpu.txt
 make test-cpu
 ```
 
