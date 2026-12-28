@@ -63,6 +63,12 @@ static bool test_build_sse_chunk(const char *completion_id, time_t created, cons
     } \
 } while (0)
 
+struct hy41_kv_snapshot {
+    uint32_t seq_pos = 0u;
+    uint64_t est_bytes = 0u;
+    bool     dfly_valid = false;
+};
+
 struct hy41_worker {
     uint32_t max_context = 4096u;
     uint32_t kv_slots    = 4u;
@@ -77,10 +83,15 @@ struct hy41_worker {
     bool                  fail_dfly_decode = false;
     bool                  fail_rewind      = false;
     bool                  fail_unaligned_rewind = false;
+    bool                  fail_disk_restore = false;
     bool                  return_zero_emitted = false;
     uint32_t              reset_calls  = 0u;
     uint32_t              rewind_calls = 0u;
     uint32_t              spec_calls   = 0u;
+    uint32_t              ram_export_calls = 0u;
+    uint32_t              ram_import_calls = 0u;
+    uint32_t              disk_park_calls  = 0u;
+    uint32_t              disk_restore_calls = 0u;
     std::vector<uint32_t> seen_max_drafts;
     uint32_t              last_prefill_new_tokens = 0u;
 };
@@ -272,6 +283,143 @@ bool hy41_build_mrope_positions(const uint32_t *, size_t, const uint32_t *, cons
     return false;
 }
 
+static bool mock_write_file(const std::string &path, uint32_t seq_pos, bool append_mode)
+{
+    FILE *fp = fopen(path.c_str(), append_mode ? "ab" : "wb");
+    if (!fp) return false;
+    const bool ok = (fwrite(&seq_pos, sizeof seq_pos, 1u, fp) == 1u);
+    fclose(fp);
+    return ok;
+}
+
+static bool mock_park_to_disk_common(uint32_t            seq_pos,
+                                     bool                with_dfly,
+                                     const char         *base_path,
+                                     hy41_kv_disk_state *io_disk,
+                                     uint64_t           *out_written,
+                                     uint64_t           *out_saved,
+                                     char               *error,
+                                     size_t              error_size)
+{
+    if (out_written) *out_written = 0u;
+    if (out_saved)   *out_saved   = 0u;
+    if (!base_path || !base_path[0] || !io_disk || seq_pos == 0u) {
+        if (error && error_size) snprintf(error, error_size, "invalid mock disk park args");
+        return false;
+    }
+    const std::string kv_p   = std::string(base_path) + ".kv";
+    const std::string meta_p = std::string(base_path) + ".meta";
+    struct stat st;
+    const bool have_kv = (io_disk->synced_pos > 0u && io_disk->synced_pos <= seq_pos &&
+                          stat(kv_p.c_str(), &st) == 0);
+    if (!have_kv) memset(io_disk, 0, sizeof *io_disk);
+    if (have_kv && io_disk->meta_synced && io_disk->synced_pos == seq_pos && stat(meta_p.c_str(), &st) == 0) {
+        if (out_saved) *out_saved = hy41_kv_snapshot_estimate_bytes(seq_pos, with_dfly);
+        return true;
+    }
+    const uint32_t pos0   = have_kv ? io_disk->synced_pos : 0u;
+    const uint64_t full_b = hy41_kv_snapshot_estimate_bytes(seq_pos, with_dfly);
+    const uint64_t saved  = (pos0 > 0u) ? (static_cast<uint64_t>(pos0) * HY41_DSA_LAYER_COUNT * HY41_KV_CACHE_DIM * 2u) : 0u;
+    const uint64_t wr_b   = (full_b > saved) ? (full_b - saved) : 4096u;
+    if (!mock_write_file(kv_p, seq_pos, have_kv) || !mock_write_file(meta_p, seq_pos, false)) {
+        if (error && error_size) snprintf(error, error_size, "mock disk park file write failed");
+        return false;
+    }
+    io_disk->synced_pos    = seq_pos;
+    io_disk->frame_count   = have_kv ? (io_disk->frame_count + 1u) : 1u;
+    io_disk->kv_file_bytes = full_b;
+    io_disk->total_bytes   = full_b;
+    io_disk->meta_synced   = true;
+    if (out_written) *out_written = wr_b;
+    if (out_saved)   *out_saved   = saved;
+    return true;
+}
+
+void hy41_kv_snapshot_free(hy41_kv_snapshot *snap) { delete snap; }
+uint64_t hy41_kv_snapshot_bytes(const hy41_kv_snapshot *snap) { return snap ? snap->est_bytes : 0u; }
+
+bool hy41_worker_export_slot_ram(hy41_worker *w, hy41_kv_snapshot **out_snap, char *error, size_t error_size)
+{
+    if (!w || !out_snap || w->slot_pos[w->active_slot] == 0u) {
+        if (error && error_size) snprintf(error, error_size, "mock export empty slot");
+        return false;
+    }
+    w->ram_export_calls++;
+    hy41_kv_snapshot *s = new hy41_kv_snapshot();
+    s->seq_pos    = w->slot_pos[w->active_slot];
+    s->dfly_valid = w->dfly_enabled;
+    s->est_bytes  = hy41_kv_snapshot_estimate_bytes(s->seq_pos, s->dfly_valid);
+    *out_snap = s;
+    return true;
+}
+
+bool hy41_worker_import_slot_ram(hy41_worker *w, const hy41_kv_snapshot *snap, char *error, size_t error_size)
+{
+    if (!w || !snap || snap->seq_pos == 0u || snap->seq_pos > w->max_context) {
+        if (error && error_size) snprintf(error, error_size, "mock import invalid snap");
+        return false;
+    }
+    w->ram_import_calls++;
+    w->slot_pos[w->active_slot] = snap->seq_pos;
+    return true;
+}
+
+bool hy41_worker_park_slot_disk(hy41_worker *w, const char *base_path, hy41_kv_disk_state *io_disk,
+                                uint64_t *out_written_bytes, uint64_t *out_saved_bytes,
+                                char *error, size_t error_size)
+{
+    if (!w) return false;
+    w->disk_park_calls++;
+    return mock_park_to_disk_common(w->slot_pos[w->active_slot], w->dfly_enabled, base_path, io_disk,
+                                    out_written_bytes, out_saved_bytes, error, error_size);
+}
+
+bool hy41_kv_snapshot_spill_disk(const hy41_kv_snapshot *snap, const char *base_path, hy41_kv_disk_state *io_disk,
+                                 uint64_t *out_written_bytes, uint64_t *out_saved_bytes,
+                                 char *error, size_t error_size)
+{
+    if (!snap) return false;
+    return mock_park_to_disk_common(snap->seq_pos, snap->dfly_valid, base_path, io_disk,
+                                    out_written_bytes, out_saved_bytes, error, error_size);
+}
+
+bool hy41_worker_restore_slot_disk(hy41_worker *w, const char *base_path, hy41_kv_disk_state *out_disk,
+                                   char *error, size_t error_size)
+{
+    if (!w || !base_path) return false;
+    w->disk_restore_calls++;
+    if (w->fail_disk_restore) {
+        w->slot_pos[w->active_slot] = 0u;
+        if (error && error_size) snprintf(error, error_size, "injected mock disk restore failure");
+        return false;
+    }
+    const std::string kv_p   = std::string(base_path) + ".kv";
+    const std::string meta_p = std::string(base_path) + ".meta";
+    FILE *fp = fopen(meta_p.c_str(), "rb");
+    struct stat st;
+    if (!fp || stat(kv_p.c_str(), &st) != 0) {
+        if (fp) fclose(fp);
+        w->slot_pos[w->active_slot] = 0u;
+        if (error && error_size) snprintf(error, error_size, "missing mock park file");
+        return false;
+    }
+    uint32_t seq_pos = 0u;
+    const bool ok = (fread(&seq_pos, sizeof seq_pos, 1u, fp) == 1u) && seq_pos > 0u && seq_pos <= w->max_context;
+    fclose(fp);
+    if (!ok) {
+        w->slot_pos[w->active_slot] = 0u;
+        if (error && error_size) snprintf(error, error_size, "corrupt mock meta file");
+        return false;
+    }
+    w->slot_pos[w->active_slot] = seq_pos;
+    if (out_disk) {
+        out_disk->synced_pos  = seq_pos;
+        out_disk->total_bytes = hy41_kv_snapshot_estimate_bytes(seq_pos, w->dfly_enabled);
+        out_disk->meta_synced = true;
+    }
+    return true;
+}
+
 } /* extern "C" */
 
 static std::string post_chat(server_state &st, const std::string &body)
@@ -315,6 +463,7 @@ static void reset_server(server_state &st, hy41_worker &w, bool dfly)
     g_fail_dist_on    = 0;
     g_sse_call_count  = 0;
     g_fail_sse_on     = 0;
+    cleanup_all_parked_files(st);
     w = hy41_worker{};
     w.dfly_enabled = dfly;
     st.dfly_active = dfly;
@@ -323,6 +472,15 @@ static void reset_server(server_state &st, hy41_worker &w, bool dfly)
     st.req_counter = 0u;
     st.lru_clock   = 0u;
     st.slots.assign(w.kv_slots, kv_slot_entry{});
+    st.kv_ram_parks           = 0u;
+    st.kv_ram_reloads         = 0u;
+    st.kv_disk_spills         = 0u;
+    st.kv_disk_reloads        = 0u;
+    st.kv_disk_spill_failures = 0u;
+    st.kv_disk_skips_short    = 0u;
+    st.kv_disk_bytes_written  = 0u;
+    st.kv_disk_bytes_saved    = 0u;
+    st.kv_disk_write_capped   = false;
 }
 
 static int test_decode_failure_paths(hy41_tokenizer *tok, uint32_t tok_a)
@@ -756,6 +914,164 @@ static int test_custom_stop_rewind(hy41_tokenizer *tok)
     return 0;
 }
 
+static int test_tiered_kv_parking(hy41_tokenizer *tok, uint32_t tok_a, uint32_t tok_b)
+{
+    char tmpl[] = "/tmp/hy41-park-test-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != nullptr, "mkdtemp for park test failed");
+    const std::string park_dir(dir);
+
+    hy41_worker w;
+    server_state st;
+    st.worker             = &w;
+    st.vision             = nullptr;
+    st.tok                = tok;
+    st.model_id           = "hy4.1-flash-int8";
+    st.fingerprint        = "moonshine-hy41-int8";
+    st.max_context        = 4096u;
+    st.default_max_tokens = 32u;
+    st.logits_buf.resize(HY41_VOCAB_SIZE);
+
+    reset_server(st, w, false);
+    w.kv_slots = 1u;
+    st.slots.resize(1u);
+    st.kv_park_slots_max        = 3u;
+    st.kv_park_dir              = park_dir;
+    st.kv_park_ram_budget_bytes = UINT64_C(256) * 1024u * 1024u;
+    st.kv_park_min_tokens       = 2048u;
+    st.kv_park_max_disk_bytes   = UINT64_C(4) * 1024u * 1024u * 1024u;
+    st.kv_park_max_write_bytes  = 0u;
+
+    /* 1. RAM-first parking: 2 sessions share 1 GPU slot -> ZERO NVMe writes! */
+    w.reply_tokens = { tok_a, HY41_TOKEN_END };
+    const std::string req_a1 =
+        "{\"model\":\"hy4.1-flash-int8\",\"max_tokens\":8,\"temperature\":0,"
+        "\"reasoning_effort\":\"no_think\",\"stream\":false,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"session alpha one\"}]}";
+    CHECK(post_chat(st, req_a1).find("HTTP/1.1 200 OK") == 0u, "park RAM alpha turn 1");
+    const uint32_t a1_pos = static_cast<uint32_t>(st.slots[0].tokens.size());
+    CHECK(a1_pos > 10u, "alpha turn 1 committed tokens");
+
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_b, HY41_TOKEN_END };
+    const std::string req_b1 =
+        "{\"model\":\"hy4.1-flash-int8\",\"max_tokens\":8,\"temperature\":0,"
+        "\"reasoning_effort\":\"no_think\",\"stream\":false,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"session beta one\"}]}";
+    CHECK(post_chat(st, req_b1).find("HTTP/1.1 200 OK") == 0u, "park RAM beta turn 1");
+    CHECK(st.kv_ram_parks == 1u && st.parked.size() == 1u && st.parked[0].ram_snap != nullptr,
+          "alpha must park into RAM tier");
+    CHECK(st.kv_disk_spills == 0u && st.kv_disk_bytes_written == 0u,
+          "RAM-first parking must write 0 bytes to NVMe");
+
+    /* Alpha turn 2 reloads from RAM (0 NVMe writes) and reuses exact prefix! */
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_a, HY41_TOKEN_END };
+    const std::string req_a2 =
+        "{\"model\":\"hy4.1-flash-int8\",\"max_tokens\":8,\"temperature\":0,"
+        "\"reasoning_effort\":\"no_think\",\"stream\":false,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"session alpha one\"},"
+        "{\"role\":\"assistant\",\"content\":\"a\"},"
+        "{\"role\":\"user\",\"content\":\"alpha follow up\"}]}";
+    const std::string r_a2 = post_chat(st, req_a2);
+    CHECK(r_a2.find("HTTP/1.1 200 OK") == 0u, "park RAM alpha turn 2");
+    char want_cached[64];
+    snprintf(want_cached, sizeof want_cached, "\"cached_tokens\":%u", a1_pos);
+    CHECK(r_a2.find(want_cached) != std::string::npos, "alpha turn 2 must reuse RAM-parked prefix");
+    CHECK(st.kv_ram_reloads == 1u && st.kv_disk_spills == 0u && st.kv_disk_bytes_written == 0u,
+          "RAM reload must incur 0 NVMe writes");
+
+    /* 2. min_tokens NVMe wear protection: RAM budget=0 + min_tokens=2048 skips short chats! */
+    reset_server(st, w, false);
+    w.kv_slots = 1u;
+    st.slots.resize(1u);
+    st.kv_park_slots_max        = 3u;
+    st.kv_park_dir              = park_dir;
+    st.kv_park_ram_budget_bytes = 0u;
+    st.kv_park_min_tokens       = 2048u;
+    st.kv_park_max_disk_bytes   = UINT64_C(4) * 1024u * 1024u * 1024u;
+    st.kv_park_max_write_bytes  = 0u;
+
+    w.reply_tokens = { tok_a, HY41_TOKEN_END };
+    CHECK(post_chat(st, req_a1).find("HTTP/1.1 200 OK") == 0u, "short skip alpha");
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_b, HY41_TOKEN_END };
+    CHECK(post_chat(st, req_b1).find("HTTP/1.1 200 OK") == 0u, "short skip beta");
+    CHECK(st.kv_disk_skips_short == 1u && st.kv_disk_spills == 0u && st.kv_disk_bytes_written == 0u,
+          "short slot below min_tokens must never spill to NVMe");
+
+    /* 3. Delta-append NVMe spill + reload + savings + write cap + fail-closed corrupt restore! */
+    reset_server(st, w, false);
+    w.kv_slots = 1u;
+    st.slots.resize(1u);
+    st.kv_park_slots_max        = 3u;
+    st.kv_park_dir              = park_dir;
+    st.kv_park_ram_budget_bytes = 0u;
+    st.kv_park_min_tokens       = 10u;
+    st.kv_park_max_disk_bytes   = UINT64_C(4) * 1024u * 1024u * 1024u;
+    st.kv_park_max_write_bytes  = 0u;
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_a, HY41_TOKEN_END };
+    CHECK(post_chat(st, req_a1).find("HTTP/1.1 200 OK") == 0u, "disk spill alpha turn 1");
+    const uint32_t d_a1_pos = static_cast<uint32_t>(st.slots[0].tokens.size());
+
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_b, HY41_TOKEN_END };
+    CHECK(post_chat(st, req_b1).find("HTTP/1.1 200 OK") == 0u, "disk spill beta evicts alpha");
+    CHECK(st.kv_disk_spills == 1u && st.kv_disk_bytes_written > 0u, "alpha must spill to NVMe");
+
+    /* Reload alpha from NVMe and advance it -> delta-append on next eviction must save bytes! */
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_a, HY41_TOKEN_END };
+    const std::string r_da2 = post_chat(st, req_a2);
+    CHECK(r_da2.find("HTTP/1.1 200 OK") == 0u, "disk reload alpha turn 2");
+    snprintf(want_cached, sizeof want_cached, "\"cached_tokens\":%u", d_a1_pos);
+    CHECK(r_da2.find(want_cached) != std::string::npos, "alpha turn 2 must reuse NVMe-parked prefix");
+    CHECK(st.kv_disk_reloads == 1u, "expected 1 NVMe reload");
+
+    const uint64_t written_before_delta = st.kv_disk_bytes_written;
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_b, HY41_TOKEN_END };
+    CHECK(post_chat(st, req_b1).find("HTTP/1.1 200 OK") == 0u, "beta evicts grown alpha with delta-append");
+    CHECK(st.kv_disk_bytes_saved > 0u, "delta-append must report nonzero NVMe bytes saved");
+    CHECK(st.kv_disk_bytes_written > written_before_delta, "delta-append writes incremental frame");
+
+    /* Lifetime write circuit breaker stops further NVMe writes gracefully! */
+    st.kv_park_max_write_bytes = st.kv_disk_bytes_written;
+    const uint64_t capped_written = st.kv_disk_bytes_written;
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_a, HY41_TOKEN_END };
+    const std::string req_c1 =
+        "{\"model\":\"hy4.1-flash-int8\",\"max_tokens\":8,\"temperature\":0,"
+        "\"reasoning_effort\":\"no_think\",\"stream\":false,"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"session gamma triggers write cap\"}]}";
+    CHECK(post_chat(st, req_c1).find("HTTP/1.1 200 OK") == 0u, "write-capped eviction still returns 200 OK");
+    CHECK(st.kv_disk_write_capped && st.kv_disk_bytes_written == capped_written,
+          "lifetime write cap must halt further NVMe writes cleanly");
+
+    /* Fail-closed disk restore falls back cleanly to cold prefill without crashing! */
+    w.fail_disk_restore = true;
+    w.reply_cursor = 0u;
+    w.reply_tokens = { tok_a, HY41_TOKEN_END };
+    const std::string r_fail = post_chat(st, req_a2);
+    CHECK(r_fail.find("HTTP/1.1 200 OK") == 0u, "failed disk restore must still serve 200 OK via cold prefill");
+    CHECK(r_fail.find("\"cached_tokens\":0") != std::string::npos, "failed disk restore must fall back to cached_tokens=0");
+    w.fail_disk_restore = false;
+
+    /* Clean shutdown unlinks all parked files; orphan sweep cleans stale files. */
+    cleanup_all_parked_files(st);
+    CHECK(compute_park_disk_bytes(st) == 0u && compute_park_ram_bytes(st) == 0u, "cleanup must zero RAM & disk bytes");
+    const std::string stale_kv = park_dir + "/hy41_park_999999_1.kv";
+    const std::string stale_mt = park_dir + "/hy41_park_999999_1.meta";
+    CHECK(mock_write_file(stale_kv, 1u, false) && mock_write_file(stale_mt, 1u, false), "create stale orphan files");
+    char err[128] = "";
+    CHECK(sweep_orphan_park_files(park_dir, err, sizeof err), "orphan sweep must succeed");
+    struct stat ost;
+    CHECK(stat(stale_kv.c_str(), &ost) != 0 && stat(stale_mt.c_str(), &ost) != 0, "orphan files must be deleted");
+    (void)rmdir(park_dir.c_str());
+    return 0;
+}
+
 int main(void)
 {
     char err[256];
@@ -775,6 +1091,7 @@ int main(void)
     if (test_eot_stop_and_prefix_reuse(tok, tok_seq[0], tok_seq[1]) != 0) { hy41_tokenizer_destroy(tok); return 1; }
     if (test_sampling_and_sse_faults(tok, tok_seq[0], tok_seq[1], tok_seq[2]) != 0) { hy41_tokenizer_destroy(tok); return 1; }
     if (test_custom_stop_rewind(tok) != 0) { hy41_tokenizer_destroy(tok); return 1; }
+    if (test_tiered_kv_parking(tok, tok_seq[0], tok_seq[1]) != 0) { hy41_tokenizer_destroy(tok); return 1; }
 
     hy41_tokenizer_destroy(tok);
     printf("test_hy41_server: OK\n");

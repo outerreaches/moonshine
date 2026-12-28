@@ -40,6 +40,15 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
     early-trim, atomic IndexPool/Engram/DFly rewind, and **byte-exact `T=2..8` vs
     `T=1` verification** verified across `10.39M` FP32 scores (INT8 & INT4, including
     SWA ring wrap) plus streamed BF16.
+  - **Wear-cautious tiered RAM + delta-append NVMe KV slot parking**
+    (`hy41_worker.{h,cu}`, `tools/hy41_server.cu`): enables `2 × 512K` hot GPU +
+    `4` parked slots (`6 × 512K`) or `1 × 1M` hot GPU + `3` parked slots (`4 × 1M`)
+    on `192 GiB` INT8 via a RAM-first exact-length tier (`--kv-park-ram-mib`),
+    short-session SSD skip (`--kv-park-min-tokens`), strictly append-only delta
+    frames (`<base>.kv`) + atomic tail (`<base>.meta`) with `<= 16 MiB` streaming,
+    `POSIX_FADV_DONTNEED`, CRC64 fail-closed restore, disk/write caps
+    (`--kv-park-max-disk-gib`, `--kv-park-max-write-gib`), and `/health` wear
+    telemetry.
   - **Hardened quantizer & exact memory budgeting**: `hy41_estimate_scratch_bytes()`
     and `hy41_estimate_memory_budget()` verified exact across `18,432` configurations;
     `tools/hy41_quantize_int8` protects source inodes, validates manifests/companions

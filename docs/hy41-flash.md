@@ -141,18 +141,27 @@ Measured on Gorgon against the full lossless BF16 (`--exact-attn`) reference:
 ## Serving (`tools/hy41_server`)
 
 ```sh
-# Recommended 192 GiB profile: 100%-resident INT8, 4x 131K slots, chunk 1024, DFly2.1 + SigLIP2
+# Recommended 192 GiB profile: 100%-resident INT8, 2x 512K hot GPU + 4 tiered RAM/NVMe parked slots (= 6x 512K)
 ./tools/hy41_server \
   --bundle /srv/modelstore/hy41-flash-int8-moonshine \
-  --max-ctx 131072 --kv-slots 4 --chunk 1024 \
-  --dfly-k 7 --dfly-conf 0.50 \
+  --max-ctx 524288 --kv-slots 2 --kv-park-slots 4 \
+  --kv-park-dir /srv/modelstore/hy41-slots --kv-park-ram-mib 4096 \
+  --kv-park-min-tokens 2048 --kv-park-max-disk-gib 32 --kv-park-max-write-gib 256 \
+  --chunk 1024 --dfly-k 7 --dfly-conf 0.50 \
   --vision-on-demand \
   --host 127.0.0.1 --port 8141
 ```
 
 Key flags:
 - `--bundle <dir>` — path to packed `HY41PACK` bundle (auto-selects variant and default `--model-id`: `hy4.1-flash-int4`, `hy4.1-flash-int8`, or `hy4.1-flash-bf16`).
-- `--max-ctx <N>` (default `131072`), `--kv-slots <1..8>` (default `4`), `--chunk <N>` (default `512`; use `1024` on `192 GiB` when headroom permits).
+- `--max-ctx <N>` (default `131072`, up to `1048576`), `--kv-slots <1..8>` (resident hot GPU KV slots, default `4`), `--chunk <N>` (default `512`; use `1024` on `192 GiB` when headroom permits).
+- **Wear-cautious tiered KV slot parking:**
+  - `--kv-park-slots <0..32>` — additional logical parked sessions beyond resident GPU slots (default `0`, or `4` when `--kv-park-dir` is given).
+  - `--kv-park-ram-mib <N>` (default `4096`) — bounded host-RAM park tier using exact `seq_pos` snapshots so normal session switching incurs **zero NVMe writes**.
+  - `--kv-park-dir <dir>` — optional NVMe spillover directory (omit for RAM-only parking). Uses strictly append-only delta frames (`<base>.kv`) + atomic tail metadata (`<base>.meta`), clean-skip when unchanged, `<= 16 MiB` streaming transfers, `POSIX_FADV_DONTNEED`, CRC64 verification, and automatic startup/shutdown cleanup.
+  - `--kv-park-min-tokens <N>` (default `2048`) — sessions shorter than this stay in RAM park or recompute and **never touch NVMe**.
+  - `--kv-park-max-disk-gib <N>` (default `32`) — hard cap on total parked NVMe bytes across all active/parked backing files.
+  - `--kv-park-max-write-gib <N>` (default `0` = off) — optional lifetime NVMe write circuit breaker; once reached, new spills fail over gracefully to RAM-only / recompute.
 - `--expert-cache-gib <N>` — GPU expert cache budget for streamed BF16 (`0` = auto).
 - `--exact-attn` / `--fast-attn` — switch between FP32 exact and default FP16-WMMA FlashMLA prefill attention.
 - `--no-dfly`, `--dfly-k <1..7>` (default `7`), `--dfly-conf <f>` (default `0.50`).
@@ -160,7 +169,7 @@ Key flags:
 - `--no-vision`, `--vision-on-demand` (`0 B` idle GPU RAM for `vision.hy41`).
 
 Endpoints:
-- `GET /health` — readiness, `model`, `max_context`, `kv_slots`, `slots_used`, `fast_prefill_attn`, `dfly`, `vision`, and `engram` status.
+- `GET /health` — readiness, `model`, `max_context`, `kv_slots`, `slots_used`, parked RAM/NVMe slot & byte telemetry (`kv_park_*`, `kv_disk_bytes_written`, `kv_disk_bytes_saved`, `kv_disk_skips_short`, `kv_disk_write_capped`), `fast_prefill_attn`, `dfly`, `vision`, and `engram` status.
 - `GET /v1/models` — advertised OpenAI model ID and context length.
 - `POST /v1/chat/completions` — streaming SSE & non-streaming JSON, multi-turn LRU KV prefix reuse, `reasoning_content`, tool calling, stop strings, and base64 `image_url` vision.
 

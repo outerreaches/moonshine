@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 static void print_usage(const char *prog)
@@ -151,6 +152,119 @@ static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_
         fprintf(stderr, "FAIL: post-rewind token mismatch (%u vs %u)\n", id_after_rewind, id_after_slot1);
         hy41_worker_destroy(w);
         return 1;
+    }
+
+    /* 1d. Verify bit-exact RAM KV export/import + delta-append NVMe park/restore + CRC fail-closed! */
+    if (info.max_context >= 20u) {
+        const uint32_t tail4[4] = { 101u, 202u, 303u, 404u };
+        const uint32_t probe17  = 505u;
+        std::vector<float> ref12(1024u), ref17(1024u), got12(1024u), got17(1024u);
+
+        hy41_worker_reset(w);
+        if (!hy41_worker_forward(w, prompt, 11u, nullptr, nullptr, nullptr, nullptr, err, sizeof err) ||
+            !hy41_worker_forward(w, &id_chunk, 1u, ref12.data(), nullptr, nullptr, nullptr, err, sizeof err) ||
+            !hy41_worker_forward(w, tail4, 4u, nullptr, nullptr, nullptr, nullptr, err, sizeof err) ||
+            !hy41_worker_forward(w, &probe17, 1u, ref17.data(), nullptr, nullptr, nullptr, err, sizeof err)) {
+            fprintf(stderr, "synthetic KV park reference failed: %s\n", err);
+            hy41_worker_destroy(w);
+            return 1;
+        }
+
+        /* RAM round-trip at unaligned pos=11 */
+        hy41_worker_reset(w);
+        hy41_kv_snapshot *ram_snap = nullptr;
+        if (!hy41_worker_forward(w, prompt, 11u, nullptr, nullptr, nullptr, nullptr, err, sizeof err) ||
+            !hy41_worker_export_slot_ram(w, &ram_snap, err, sizeof err)) {
+            fprintf(stderr, "synthetic RAM KV export failed: %s\n", err);
+            hy41_worker_destroy(w);
+            return 1;
+        }
+        hy41_worker_reset(w);
+        if (!hy41_worker_import_slot_ram(w, ram_snap, err, sizeof err) ||
+            !hy41_worker_forward(w, &id_chunk, 1u, got12.data(), nullptr, nullptr, nullptr, err, sizeof err)) {
+            fprintf(stderr, "synthetic RAM KV import failed: %s\n", err);
+            hy41_kv_snapshot_free(ram_snap);
+            hy41_worker_destroy(w);
+            return 1;
+        }
+        if (memcmp(got12.data(), ref12.data(), ref12.size() * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: RAM KV park/restore logits differed from reference!\n");
+            hy41_kv_snapshot_free(ram_snap);
+            hy41_worker_destroy(w);
+            return 1;
+        }
+
+        /* NVMe initial spill from RAM snapshot + clean-skip + delta-append [11..16) + CRC fail-closed */
+        char tmpl[] = "/tmp/hy41-kvpark-XXXXXX";
+        char *tdir = mkdtemp(tmpl);
+        if (!tdir) {
+            fprintf(stderr, "FAIL: mkdtemp for KV park test failed\n");
+            hy41_kv_snapshot_free(ram_snap);
+            hy41_worker_destroy(w);
+            return 1;
+        }
+        const std::string base = std::string(tdir) + "/slot0";
+        hy41_kv_disk_state dstate;
+        memset(&dstate, 0, sizeof dstate);
+        uint64_t wr1 = 0u, sv1 = 0u, wr_clean = 0u, sv_clean = 0u, wr_delta = 0u, sv_delta = 0u;
+        bool disk_ok = hy41_kv_snapshot_spill_disk(ram_snap, base.c_str(), &dstate, &wr1, &sv1, err, sizeof err) &&
+                       wr1 > 0u && sv1 == 0u && dstate.synced_pos == 11u && dstate.frame_count == 1u && dstate.meta_synced;
+        if (disk_ok) {
+            disk_ok = hy41_kv_snapshot_spill_disk(ram_snap, base.c_str(), &dstate, &wr_clean, &sv_clean, err, sizeof err) &&
+                      wr_clean == 0u && sv_clean > 0u;
+        }
+        hy41_kv_snapshot_free(ram_snap);
+        ram_snap = nullptr;
+
+        if (disk_ok) {
+            hy41_worker_reset(w);
+            disk_ok = hy41_worker_restore_slot_disk(w, base.c_str(), &dstate, err, sizeof err) &&
+                      hy41_worker_forward(w, &id_chunk, 1u, got12.data(), nullptr, nullptr, nullptr, err, sizeof err) &&
+                      (memcmp(got12.data(), ref12.data(), ref12.size() * sizeof(float)) == 0);
+        }
+        if (disk_ok) {
+            dstate.meta_synced = false;
+            disk_ok = hy41_worker_forward(w, tail4, 4u, nullptr, nullptr, nullptr, nullptr, err, sizeof err) &&
+                      hy41_worker_park_slot_disk(w, base.c_str(), &dstate, &wr_delta, &sv_delta, err, sizeof err) &&
+                      dstate.synced_pos == 16u && dstate.frame_count == 2u && sv_delta > 0u;
+        }
+        if (disk_ok) {
+            hy41_worker_reset(w);
+            disk_ok = hy41_worker_restore_slot_disk(w, base.c_str(), &dstate, err, sizeof err) &&
+                      hy41_worker_forward(w, &probe17, 1u, got17.data(), nullptr, nullptr, nullptr, err, sizeof err) &&
+                      (memcmp(got17.data(), ref17.data(), ref17.size() * sizeof(float)) == 0);
+        }
+        /* Flip one bit in .kv and verify CRC64 rejects corruption fail-closed! */
+        if (disk_ok) {
+            const std::string kv_p = base + ".kv";
+            FILE *fp = fopen(kv_p.c_str(), "r+b");
+            if (fp) {
+                fseek(fp, 64, SEEK_SET);
+                int b = fgetc(fp);
+                if (b >= 0) {
+                    fseek(fp, 64, SEEK_SET);
+                    fputc(b ^ 0x55, fp);
+                }
+                fclose(fp);
+            }
+            hy41_kv_disk_state bad_st;
+            char cerr[128] = "";
+            if (hy41_worker_restore_slot_disk(w, base.c_str(), &bad_st, cerr, sizeof cerr)) {
+                fprintf(stderr, "FAIL: corrupted KV disk file was accepted!\n");
+                disk_ok = false;
+            }
+        }
+        (void)unlink((base + ".kv").c_str());
+        (void)unlink((base + ".meta").c_str());
+        (void)unlink((base + ".meta.tmp").c_str());
+        (void)rmdir(tdir);
+        if (!disk_ok) {
+            fprintf(stderr, "FAIL: synthetic NVMe delta-park round-trip failed (%s)\n", err);
+            hy41_worker_destroy(w);
+            return 1;
+        }
+        printf("  RAM + delta-append NVMe KV park/restore parity (clean-skip=0B, delta saved=%" PRIu64 " B, CRC fail-closed): OK\n",
+               sv_delta);
     }
 
     hy41_worker_reset(w);

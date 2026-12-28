@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <netinet/in.h>
@@ -412,24 +413,434 @@ struct kv_slot_entry {
     std::vector<uint32_t> tokens;
     uint64_t              last_used = 0u;
     bool                  has_images = false;
+    std::string           disk_base;
+    hy41_kv_disk_state    disk_state{};
+};
+
+struct parked_slot_entry {
+    std::vector<uint32_t> tokens;
+    uint64_t              last_used = 0u;
+    hy41_kv_snapshot     *ram_snap  = nullptr;
+    std::string           disk_base;
+    hy41_kv_disk_state    disk_state{};
 };
 
 struct server_state {
-    hy41_worker               *worker;
-    hy41_vision               *vision;
-    hy41_tokenizer            *tok;
-    const char                *model_id;
-    const char                *fingerprint;
-    uint32_t                   max_context;
-    uint32_t                   default_max_tokens;
-    uint32_t                   dfly_k;
-    float                      dfly_conf;
-    bool                       dfly_active;
-    uint64_t                   req_counter;
-    uint64_t                   lru_clock;
-    std::vector<kv_slot_entry> slots;
-    std::vector<float>         logits_buf;
+    hy41_worker                   *worker = nullptr;
+    hy41_vision                   *vision = nullptr;
+    hy41_tokenizer                *tok = nullptr;
+    const char                    *model_id = nullptr;
+    const char                    *fingerprint = nullptr;
+    uint32_t                       max_context = 0u;
+    uint32_t                       default_max_tokens = 0u;
+    uint32_t                       dfly_k = 0u;
+    float                          dfly_conf = 0.0f;
+    bool                           dfly_active = false;
+    uint64_t                       req_counter = 0u;
+    uint64_t                       lru_clock = 0u;
+    std::vector<kv_slot_entry>     slots;
+    std::vector<float>             logits_buf;
+
+    /* Tiered RAM -> NVMe KV slot parking config & live state */
+    uint32_t                       kv_park_slots_max = 0u;
+    std::string                    kv_park_dir;
+    uint64_t                       kv_park_ram_budget_bytes = UINT64_C(4096) * 1024u * 1024u;
+    uint32_t                       kv_park_min_tokens = 2048u;
+    uint64_t                       kv_park_max_disk_bytes = UINT64_C(32) * 1024u * 1024u * 1024u;
+    uint64_t                       kv_park_max_write_bytes = 0u;
+    uint64_t                       park_file_seq = 0u;
+    uint64_t                       inflight_disk_bytes = 0u;
+    std::vector<parked_slot_entry> parked;
+
+    /* Parking & NVMe wear telemetry */
+    uint64_t                       kv_ram_parks = 0u;
+    uint64_t                       kv_ram_reloads = 0u;
+    uint64_t                       kv_disk_spills = 0u;
+    uint64_t                       kv_disk_reloads = 0u;
+    uint64_t                       kv_disk_spill_failures = 0u;
+    uint64_t                       kv_disk_skips_short = 0u;
+    uint64_t                       kv_disk_bytes_written = 0u;
+    uint64_t                       kv_disk_bytes_saved = 0u;
+    bool                           kv_disk_write_capped = false;
 };
+
+static void unlink_disk_backing(const std::string &base)
+{
+    if (base.empty()) return;
+    (void)unlink((base + ".kv").c_str());
+    (void)unlink((base + ".meta").c_str());
+    (void)unlink((base + ".meta.tmp").c_str());
+}
+
+static void detach_gpu_slot_disk(kv_slot_entry &slot)
+{
+    if (!slot.disk_base.empty()) {
+        unlink_disk_backing(slot.disk_base);
+        slot.disk_base.clear();
+    }
+    memset(&slot.disk_state, 0, sizeof slot.disk_state);
+}
+
+static void reset_gpu_slot(server_state &st, uint32_t idx)
+{
+    hy41_worker_reset(st.worker);
+    detach_gpu_slot_disk(st.slots[idx]);
+    st.slots[idx].tokens.clear();
+    st.slots[idx].has_images = false;
+}
+
+static void clear_parked_entry(parked_slot_entry &p)
+{
+    if (p.ram_snap) {
+        hy41_kv_snapshot_free(p.ram_snap);
+        p.ram_snap = nullptr;
+    }
+    if (!p.disk_base.empty()) {
+        unlink_disk_backing(p.disk_base);
+        p.disk_base.clear();
+    }
+    memset(&p.disk_state, 0, sizeof p.disk_state);
+    p.tokens.clear();
+    p.last_used = 0u;
+}
+
+static void cleanup_all_parked_files(server_state &st)
+{
+    for (auto &p : st.parked) clear_parked_entry(p);
+    st.parked.clear();
+    for (auto &s : st.slots) detach_gpu_slot_disk(s);
+    st.inflight_disk_bytes = 0u;
+}
+
+static bool sweep_orphan_park_files(const std::string &dir, char *error, size_t error_size)
+{
+    if (dir.empty()) return true;
+    if (mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) {
+        if (error && error_size) snprintf(error, error_size, "mkdir(%s): %s", dir.c_str(), strerror(errno));
+        return false;
+    }
+    DIR *dp = opendir(dir.c_str());
+    if (!dp) {
+        if (error && error_size) snprintf(error, error_size, "opendir(%s): %s", dir.c_str(), strerror(errno));
+        return false;
+    }
+    uint64_t removed = 0u;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dp)) != nullptr) {
+        const char *name = ent->d_name;
+        if (strncmp(name, "hy41_park_", 10u) != 0) continue;
+        const size_t nlen = strlen(name);
+        const bool match = (nlen > 3u && strcmp(name + nlen - 3u, ".kv") == 0) ||
+                           (nlen > 5u && strcmp(name + nlen - 5u, ".meta") == 0) ||
+                           (nlen > 9u && strcmp(name + nlen - 9u, ".meta.tmp") == 0);
+        if (!match) continue;
+        const std::string full = dir + "/" + name;
+        if (unlink(full.c_str()) == 0) ++removed;
+    }
+    closedir(dp);
+    if (removed > 0u) {
+        fprintf(stderr, "[hy41_server] swept %" PRIu64 " stale park file(s) from %s\n", removed, dir.c_str());
+    }
+    return true;
+}
+
+static uint64_t compute_park_ram_bytes(const server_state &st)
+{
+    uint64_t sum = 0u;
+    for (const auto &p : st.parked) {
+        if (p.ram_snap) sum += hy41_kv_snapshot_bytes(p.ram_snap);
+    }
+    return sum;
+}
+
+static uint64_t compute_park_disk_bytes(const server_state &st)
+{
+    uint64_t sum = st.inflight_disk_bytes;
+    for (const auto &p : st.parked) {
+        if (!p.disk_base.empty()) sum += p.disk_state.total_bytes;
+    }
+    for (const auto &s : st.slots) {
+        if (!s.disk_base.empty()) sum += s.disk_state.total_bytes;
+    }
+    return sum;
+}
+
+static std::string make_park_base_path(server_state &st)
+{
+    char buf[1024];
+    const unsigned long long seq = ++st.park_file_seq;
+    snprintf(buf, sizeof buf, "%s/hy41_park_%ld_%llu",
+             st.kv_park_dir.c_str(), static_cast<long>(getpid()), seq);
+    return std::string(buf);
+}
+
+static void estimate_disk_write_and_growth(uint32_t                  seq_pos,
+                                           bool                      with_dfly,
+                                           const hy41_kv_disk_state &disk,
+                                           bool                      has_base,
+                                           uint64_t                 *out_write_bytes,
+                                           uint64_t                 *out_add_disk_bytes)
+{
+    const uint32_t swa_count = (seq_pos < HY41_SWA_WINDOW) ? seq_pos : HY41_SWA_WINDOW;
+    const uint64_t tail_b =
+        static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * (4u + 16u) * HY41_INDEX_HEAD_DIM * 4u +
+        static_cast<uint64_t>(HY41_SWA_LAYER_COUNT) * swa_count * HY41_KV_CACHE_DIM * 2u +
+        (with_dfly ? (static_cast<uint64_t>(HY41_HIDDEN_SIZE) * 4u +
+                      static_cast<uint64_t>(HY41_DFLY_LAYER_COUNT) * HY41_INDEX_TOP_K * 4u)
+                   : 0u);
+    const uint64_t meta_b = 512u + tail_b; /* conservative upper bound for header + tail */
+
+    if (has_base && disk.synced_pos == seq_pos && disk.meta_synced) {
+        *out_write_bytes    = 0u;
+        *out_add_disk_bytes = 0u;
+        return;
+    }
+    const bool delta_ok = has_base && disk.synced_pos > 0u && disk.synced_pos <= seq_pos;
+    const uint32_t pos0 = delta_ok ? disk.synced_pos : 0u;
+    uint64_t frame_b = 0u;
+    if (seq_pos > pos0) {
+        const uint64_t n_tok = static_cast<uint64_t>(seq_pos - pos0);
+        const uint64_t n_grp = static_cast<uint64_t>((seq_pos >> 2u) - (pos0 >> 2u));
+        frame_b = 48u +
+                  static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * n_tok * HY41_KV_CACHE_DIM * 2u +
+                  static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * n_grp * HY41_INDEX_HEAD_DIM * 2u;
+    }
+    *out_write_bytes = frame_b + meta_b;
+    const uint64_t new_total = (delta_ok ? disk.kv_file_bytes : 0u) + frame_b + meta_b;
+    const uint64_t old_total = has_base ? disk.total_bytes : 0u;
+    *out_add_disk_bytes = (new_total > old_total) ? (new_total - old_total) : 0u;
+}
+
+static bool ensure_disk_space_for_spill(server_state      &st,
+                                        uint64_t           add_bytes,
+                                        const std::string &protect_base)
+{
+    if (st.kv_park_max_disk_bytes == 0u) return true;
+    while (compute_park_disk_bytes(st) + add_bytes > st.kv_park_max_disk_bytes) {
+        int best_p = -1;
+        uint64_t oldest_p = UINT64_MAX;
+        for (size_t i = 0u; i < st.parked.size(); ++i) {
+            const auto &p = st.parked[i];
+            if (p.disk_base.empty() || p.disk_base == protect_base) continue;
+            if (p.last_used < oldest_p) {
+                oldest_p = p.last_used;
+                best_p = static_cast<int>(i);
+            }
+        }
+        if (best_p >= 0) {
+            auto &vp = st.parked[static_cast<size_t>(best_p)];
+            if (vp.ram_snap) {
+                unlink_disk_backing(vp.disk_base);
+                vp.disk_base.clear();
+                memset(&vp.disk_state, 0, sizeof vp.disk_state);
+            } else {
+                clear_parked_entry(vp);
+                st.parked.erase(st.parked.begin() + best_p);
+            }
+            continue;
+        }
+        int best_g = -1;
+        uint64_t oldest_g = UINT64_MAX;
+        for (size_t i = 0u; i < st.slots.size(); ++i) {
+            const auto &s = st.slots[i];
+            if (s.disk_base.empty() || s.disk_base == protect_base) continue;
+            if (s.last_used < oldest_g) {
+                oldest_g = s.last_used;
+                best_g = static_cast<int>(i);
+            }
+        }
+        if (best_g >= 0) {
+            detach_gpu_slot_disk(st.slots[static_cast<size_t>(best_g)]);
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool try_spill_ram_parked_to_disk(server_state &st, size_t idx)
+{
+    if (st.kv_park_dir.empty() || idx >= st.parked.size()) return false;
+    hy41_kv_snapshot *target_snap = st.parked[idx].ram_snap;
+    if (!target_snap) return false;
+
+    const size_t tok_len = st.parked[idx].tokens.size();
+    if (tok_len < st.kv_park_min_tokens) {
+        st.kv_disk_skips_short++;
+        return false;
+    }
+
+    uint64_t est_write = 0u, est_add = 0u;
+    estimate_disk_write_and_growth(static_cast<uint32_t>(tok_len), st.dfly_active,
+                                   st.parked[idx].disk_state, !st.parked[idx].disk_base.empty(),
+                                   &est_write, &est_add);
+    if (st.kv_park_max_write_bytes > 0u && est_write > 0u &&
+        st.kv_disk_bytes_written + est_write > st.kv_park_max_write_bytes) {
+        st.kv_disk_write_capped = true;
+        return false;
+    }
+    const std::string protect = st.parked[idx].disk_base;
+    if (!ensure_disk_space_for_spill(st, est_add, protect)) {
+        return false;
+    }
+
+    /* Re-locate entry after potential LRU disk evictions in st.parked. */
+    size_t cur_idx = st.parked.size();
+    for (size_t i = 0u; i < st.parked.size(); ++i) {
+        if (st.parked[i].ram_snap == target_snap) { cur_idx = i; break; }
+    }
+    if (cur_idx >= st.parked.size()) return false;
+
+    parked_slot_entry &p = st.parked[cur_idx];
+    const bool fresh_base = p.disk_base.empty();
+    if (fresh_base) p.disk_base = make_park_base_path(st);
+
+    uint64_t written = 0u, saved = 0u;
+    char err[256] = "";
+    if (!hy41_kv_snapshot_spill_disk(p.ram_snap, p.disk_base.c_str(), &p.disk_state,
+                                     &written, &saved, err, sizeof err)) {
+        fprintf(stderr, "[hy41_server] WARN: disk spill failed (%s)\n", err);
+        st.kv_disk_spill_failures++;
+        if (fresh_base) {
+            unlink_disk_backing(p.disk_base);
+            p.disk_base.clear();
+            memset(&p.disk_state, 0, sizeof p.disk_state);
+        }
+        return false;
+    }
+
+    hy41_kv_snapshot_free(p.ram_snap);
+    p.ram_snap = nullptr;
+    st.kv_disk_bytes_written += written;
+    st.kv_disk_bytes_saved   += saved;
+    if (written > 0u) st.kv_disk_spills++;
+    return true;
+}
+
+static void enforce_park_ram_budget(server_state &st, uint64_t reserve_bytes)
+{
+    while (compute_park_ram_bytes(st) + reserve_bytes > st.kv_park_ram_budget_bytes) {
+        int victim = -1;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0u; i < st.parked.size(); ++i) {
+            if (!st.parked[i].ram_snap) continue;
+            if (st.parked[i].last_used < oldest) {
+                oldest = st.parked[i].last_used;
+                victim = static_cast<int>(i);
+            }
+        }
+        if (victim < 0) break;
+        hy41_kv_snapshot *victim_snap = st.parked[static_cast<size_t>(victim)].ram_snap;
+        if (!try_spill_ram_parked_to_disk(st, static_cast<size_t>(victim))) {
+            for (size_t i = 0u; i < st.parked.size(); ++i) {
+                if (st.parked[i].ram_snap == victim_snap) {
+                    clear_parked_entry(st.parked[i]);
+                    st.parked.erase(st.parked.begin() + static_cast<ptrdiff_t>(i));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/* Park active GPU slot (caller must have already selected gpu_idx on st.worker). */
+static void park_active_gpu_slot(server_state &st, uint32_t gpu_idx)
+{
+    kv_slot_entry &slot = st.slots[gpu_idx];
+    if (st.kv_park_slots_max == 0u || slot.tokens.empty() || slot.has_images) {
+        detach_gpu_slot_disk(slot);
+        return;
+    }
+
+    /* Evict LRU parked session if parked table is full. */
+    while (st.parked.size() >= st.kv_park_slots_max) {
+        size_t lru = 0u;
+        for (size_t i = 1u; i < st.parked.size(); ++i) {
+            if (st.parked[i].last_used < st.parked[lru].last_used) lru = i;
+        }
+        clear_parked_entry(st.parked[lru]);
+        st.parked.erase(st.parked.begin() + static_cast<ptrdiff_t>(lru));
+    }
+
+    const uint32_t seq_pos  = static_cast<uint32_t>(slot.tokens.size());
+    const uint64_t need_ram = hy41_kv_snapshot_estimate_bytes(seq_pos, st.dfly_active);
+    char err[256] = "";
+
+    /* Path A: Host-RAM park first (zero NVMe writes!). */
+    if (need_ram > 0u && need_ram <= st.kv_park_ram_budget_bytes) {
+        enforce_park_ram_budget(st, need_ram);
+        if (compute_park_ram_bytes(st) + need_ram <= st.kv_park_ram_budget_bytes) {
+            hy41_kv_snapshot *snap = nullptr;
+            if (hy41_worker_export_slot_ram(st.worker, &snap, err, sizeof err)) {
+                parked_slot_entry pe;
+                pe.tokens     = std::move(slot.tokens);
+                pe.last_used  = slot.last_used;
+                pe.ram_snap   = snap;
+                pe.disk_base  = std::move(slot.disk_base);
+                pe.disk_state = slot.disk_state;
+                slot.tokens.clear();
+                slot.disk_base.clear();
+                memset(&slot.disk_state, 0, sizeof slot.disk_state);
+                st.parked.push_back(std::move(pe));
+                st.kv_ram_parks++;
+                return;
+            }
+            fprintf(stderr, "[hy41_server] WARN: RAM KV export failed (%s)\n", err);
+        }
+    }
+
+    /* Path B: Direct chunked GPU -> NVMe delta-append spill (for slots > RAM tier). */
+    if (st.kv_park_dir.empty()) {
+        detach_gpu_slot_disk(slot);
+        return;
+    }
+    if (seq_pos < st.kv_park_min_tokens) {
+        st.kv_disk_skips_short++;
+        detach_gpu_slot_disk(slot);
+        return;
+    }
+
+    uint64_t est_write = 0u, est_add = 0u;
+    estimate_disk_write_and_growth(seq_pos, st.dfly_active, slot.disk_state, !slot.disk_base.empty(),
+                                   &est_write, &est_add);
+    if (st.kv_park_max_write_bytes > 0u && est_write > 0u &&
+        st.kv_disk_bytes_written + est_write > st.kv_park_max_write_bytes) {
+        st.kv_disk_write_capped = true;
+        detach_gpu_slot_disk(slot);
+        return;
+    }
+    if (!ensure_disk_space_for_spill(st, est_add, slot.disk_base)) {
+        detach_gpu_slot_disk(slot);
+        return;
+    }
+
+    const bool fresh_base = slot.disk_base.empty();
+    if (fresh_base) slot.disk_base = make_park_base_path(st);
+
+    uint64_t written = 0u, saved = 0u;
+    if (!hy41_worker_park_slot_disk(st.worker, slot.disk_base.c_str(), &slot.disk_state,
+                                    &written, &saved, err, sizeof err)) {
+        fprintf(stderr, "[hy41_server] WARN: direct NVMe KV park failed (%s)\n", err);
+        st.kv_disk_spill_failures++;
+        detach_gpu_slot_disk(slot);
+        return;
+    }
+
+    st.kv_disk_bytes_written += written;
+    st.kv_disk_bytes_saved   += saved;
+    if (written > 0u) st.kv_disk_spills++;
+
+    parked_slot_entry pe;
+    pe.tokens     = std::move(slot.tokens);
+    pe.last_used  = slot.last_used;
+    pe.ram_snap   = nullptr;
+    pe.disk_base  = std::move(slot.disk_base);
+    pe.disk_state = slot.disk_state;
+    slot.tokens.clear();
+    slot.disk_base.clear();
+    memset(&slot.disk_state, 0, sizeof slot.disk_state);
+    st.parked.push_back(std::move(pe));
+}
 
 static bool sample_next_token(const std::vector<float>  &logits,
                               uint32_t                   vocab,
@@ -450,6 +861,21 @@ static bool sample_next_token(const std::vector<float>  &logits,
     return true;
 }
 
+static uint32_t pick_victim_gpu_slot(const server_state &st)
+{
+    const uint32_t n_slots = static_cast<uint32_t>(st.slots.size());
+    uint32_t victim = 0u;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t i = 0u; i < n_slots; ++i) {
+        if (st.slots[i].tokens.empty()) return i;
+        if (st.slots[i].last_used < oldest) {
+            oldest = st.slots[i].last_used;
+            victim = i;
+        }
+    }
+    return victim;
+}
+
 static uint32_t select_kv_slot(server_state                &st,
                                const uint32_t              *prompt_ids,
                                size_t                       prompt_len,
@@ -459,44 +885,91 @@ static uint32_t select_kv_slot(server_state                &st,
     *out_cached_prefix = 0u;
     const uint32_t n_slots = static_cast<uint32_t>(st.slots.size());
     if (!has_images) {
-        int best = -1;
-        size_t best_len = 0u;
+        int best_gpu = -1;
+        size_t best_gpu_len = 0u;
         for (uint32_t i = 0u; i < n_slots; ++i) {
             const kv_slot_entry &e = st.slots[i];
             if (e.has_images || e.tokens.empty() || e.tokens.size() >= prompt_len) continue;
-            if (e.tokens.size() > best_len &&
+            if (e.tokens.size() > best_gpu_len &&
                 memcmp(e.tokens.data(), prompt_ids, e.tokens.size() * sizeof(uint32_t)) == 0) {
-                best = static_cast<int>(i);
-                best_len = e.tokens.size();
+                best_gpu = static_cast<int>(i);
+                best_gpu_len = e.tokens.size();
             }
         }
-        if (best >= 0) {
-            *out_cached_prefix = static_cast<uint32_t>(best_len);
-            (void)hy41_worker_select_slot(st.worker, static_cast<uint32_t>(best));
-            st.slots[best].last_used = ++st.lru_clock;
-            return static_cast<uint32_t>(best);
+
+        int best_park = -1;
+        size_t best_park_len = 0u;
+        for (size_t i = 0u; i < st.parked.size(); ++i) {
+            const parked_slot_entry &p = st.parked[i];
+            if (p.tokens.empty() || p.tokens.size() >= prompt_len) continue;
+            if (p.tokens.size() > best_park_len &&
+                memcmp(p.tokens.data(), prompt_ids, p.tokens.size() * sizeof(uint32_t)) == 0) {
+                best_park = static_cast<int>(i);
+                best_park_len = p.tokens.size();
+            }
+        }
+
+        /* Prefer hot GPU slot on tie (zero copies, zero I/O). */
+        if (best_gpu >= 0 && best_gpu_len >= best_park_len) {
+            *out_cached_prefix = static_cast<uint32_t>(best_gpu_len);
+            (void)hy41_worker_select_slot(st.worker, static_cast<uint32_t>(best_gpu));
+            st.slots[static_cast<size_t>(best_gpu)].last_used = ++st.lru_clock;
+            return static_cast<uint32_t>(best_gpu);
+        }
+
+        /* Restore winning parked session into an empty or LRU GPU slot! */
+        if (best_park >= 0) {
+            parked_slot_entry chosen = std::move(st.parked[static_cast<size_t>(best_park)]);
+            st.parked.erase(st.parked.begin() + best_park);
+            st.inflight_disk_bytes = chosen.disk_base.empty() ? 0u : chosen.disk_state.total_bytes;
+
+            const uint32_t victim = pick_victim_gpu_slot(st);
+            (void)hy41_worker_select_slot(st.worker, victim);
+            if (!st.slots[victim].tokens.empty()) {
+                park_active_gpu_slot(st, victim);
+            }
+            detach_gpu_slot_disk(st.slots[victim]);
+            st.slots[victim].tokens.clear();
+            st.slots[victim].has_images = false;
+
+            char err[256] = "";
+            bool restored = false;
+            if (chosen.ram_snap) {
+                restored = hy41_worker_import_slot_ram(st.worker, chosen.ram_snap, err, sizeof err);
+                hy41_kv_snapshot_free(chosen.ram_snap);
+                chosen.ram_snap = nullptr;
+                if (restored) st.kv_ram_reloads++;
+            } else if (!chosen.disk_base.empty()) {
+                restored = hy41_worker_restore_slot_disk(st.worker, chosen.disk_base.c_str(),
+                                                         &chosen.disk_state, err, sizeof err);
+                if (restored) st.kv_disk_reloads++;
+            }
+            st.inflight_disk_bytes = 0u;
+
+            if (restored) {
+                st.slots[victim].tokens     = std::move(chosen.tokens);
+                st.slots[victim].disk_base  = std::move(chosen.disk_base);
+                st.slots[victim].disk_state = chosen.disk_state;
+                st.slots[victim].has_images = false;
+                st.slots[victim].last_used  = ++st.lru_clock;
+                *out_cached_prefix = static_cast<uint32_t>(st.slots[victim].tokens.size());
+                return victim;
+            }
+            fprintf(stderr, "[hy41_server] WARN: parked KV restore failed (%s); falling back to cold prefill\n", err);
+            clear_parked_entry(chosen);
+            reset_gpu_slot(st, victim);
+            st.slots[victim].last_used = ++st.lru_clock;
+            return victim;
         }
     }
 
-    /* Miss or multimodal request: prefer empty slot, else LRU victim. */
-    uint32_t victim = 0u;
-    bool found_empty = false;
-    uint64_t oldest = UINT64_MAX;
-    for (uint32_t i = 0u; i < n_slots; ++i) {
-        if (st.slots[i].tokens.empty()) {
-            victim = i;
-            found_empty = true;
-            break;
-        }
-        if (st.slots[i].last_used < oldest) {
-            oldest = st.slots[i].last_used;
-            victim = i;
-        }
-    }
-    (void)found_empty;
+    /* Miss or multimodal request: prefer empty slot, else park & evict LRU victim. */
+    const uint32_t victim = pick_victim_gpu_slot(st);
     (void)hy41_worker_select_slot(st.worker, victim);
-    hy41_worker_reset(st.worker);
-    st.slots[victim].tokens.clear();
+    if (!st.slots[victim].tokens.empty()) {
+        park_active_gpu_slot(st, victim);
+    }
+    reset_gpu_slot(st, victim);
     st.slots[victim].has_images = has_images;
     st.slots[victim].last_used  = ++st.lru_clock;
     return victim;
@@ -649,15 +1122,11 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
         hy41_stream_parser_free(&sp);
         ergo_token_buffer_free(&prompt_tb);
         ergo_openai_request_free(&req);
-        hy41_worker_reset(st.worker);
-        slot.tokens.clear();
-        slot.has_images = false;
+        reset_gpu_slot(st, slot_idx);
         return;
     }
     if (!greedy && !sample_next_token(st.logits_buf, HY41_VOCAB_SIZE, req, &rng_state, &next_id, err, sizeof err)) {
-        hy41_worker_reset(st.worker);
-        slot.tokens.clear();
-        slot.has_images = false;
+        reset_gpu_slot(st, slot_idx);
         send_http_error(cfd, 500, "Internal Server Error", "server_error", "sample_failed", err);
         hy41_stream_parser_free(&sp);
         ergo_token_buffer_free(&prompt_tb);
@@ -665,6 +1134,7 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
         return;
     }
     slot.tokens.assign(prompt_tb.ids, prompt_tb.ids + prompt_tb.count);
+    if (!slot.disk_base.empty()) slot.disk_state.meta_synced = false;
     const double t_pf_end = now_sec();
 
     bool client_ok = true;
@@ -755,9 +1225,7 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
             if (!hy41_worker_spec_decode_step(st.worker, bonus_fed, &dp, &sr, err, sizeof err) ||
                 sr.emitted_count == 0u) {
                 if (!err[0]) snprintf(err, sizeof err, "speculative decode returned no tokens");
-                hy41_worker_reset(st.worker);
-                slot.tokens.clear();
-                slot.has_images = false;
+                reset_gpu_slot(st, slot_idx);
                 decode_failed = true;
                 fail_code = "decode_failed";
                 break;
@@ -767,6 +1235,7 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
             for (uint32_t j = 0u; j < sr.accepted_count; ++j) {
                 slot.tokens.push_back(sr.out_tokens[j]);
             }
+            if (!slot.disk_base.empty()) slot.disk_state.meta_synced = false;
             dec_io_ms        += sr.engram_io_ms;
             dfly_steps       += 1u;
             dfly_emitted_tot += sr.emitted_count;
@@ -784,19 +1253,16 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
             if (!hy41_worker_forward(st.worker, &fed_id, 1u,
                                      greedy ? nullptr : st.logits_buf.data(),
                                      greedy ? &next_id : nullptr, nullptr, &dst, err, sizeof err)) {
-                hy41_worker_reset(st.worker);
-                slot.tokens.clear();
-                slot.has_images = false;
+                reset_gpu_slot(st, slot_idx);
                 decode_failed = true;
                 fail_code = "decode_failed";
                 break;
             }
             slot.tokens.push_back(fed_id);
+            if (!slot.disk_base.empty()) slot.disk_state.meta_synced = false;
             dec_io_ms += dst.engram_io_ms;
             if (!greedy && !sample_next_token(st.logits_buf, HY41_VOCAB_SIZE, req, &rng_state, &next_id, err, sizeof err)) {
-                hy41_worker_reset(st.worker);
-                slot.tokens.clear();
-                slot.has_images = false;
+                reset_gpu_slot(st, slot_idx);
                 decode_failed = true;
                 fail_code = "sample_failed";
                 break;
@@ -868,6 +1334,10 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
                 char rw_err[128] = "";
                 if (hy41_worker_rewind(st.worker, static_cast<uint32_t>(pos), prev2, rw_err, sizeof rw_err)) {
                     slot.tokens.resize(pos);
+                    if (!slot.disk_base.empty()) {
+                        if (pos < slot.disk_state.synced_pos) detach_gpu_slot_disk(slot);
+                        else slot.disk_state.meta_synced = false;
+                    }
                     return true;
                 }
                 return false;
@@ -885,9 +1355,7 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
 
     if (decode_failed) {
         if (strcmp(fail_code, "decode_failed") != 0 && strcmp(fail_code, "sample_failed") != 0) {
-            hy41_worker_reset(st.worker);
-            slot.tokens.clear();
-            slot.has_images = false;
+            reset_gpu_slot(st, slot_idx);
         }
         const char *emsg = err[0] ? err : "decode failed";
         if (req.stream) {
@@ -919,9 +1387,7 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
                                          false, nullptr, 0u, nullptr, 0u, sp.finish_reason,
                                          true, static_cast<uint32_t>(prompt_tb.count), cached_prefix, gen_tokens,
                                          &frame, &fsz, err, sizeof err)) {
-            hy41_worker_reset(st.worker);
-            slot.tokens.clear();
-            slot.has_images = false;
+            reset_gpu_slot(st, slot_idx);
             const char *emsg = err[0] ? err : "failed to build final SSE chunk";
             send_sse_error_and_done(cfd, "server_error", "serialize_failed", emsg);
             const double t_end = now_sec();
@@ -1006,9 +1472,15 @@ static void print_usage(const char *prog)
             "  --host <ip>          Bind IP (default 0.0.0.0)\n"
             "  --port <port>        Listen port (default 8141)\n"
             "  --model-id <name>    Advertised OpenAI model ID (default hy4.1-flash-int4)\n"
-            "  --max-ctx <N>        KV cache max context per slot (default 131072)\n"
-            "  --kv-slots <1..8>    Multi-slot GPU KV cache slots (default 4)\n"
-            "  --chunk <N>          Prefill chunk size (default 512)\n"
+            "  --max-ctx <N>            KV cache max context per slot (default 131072)\n"
+            "  --kv-slots <1..8>        Resident GPU KV cache slots (default 4)\n"
+            "  --kv-park-slots <0..32>  Additional logical parked sessions in RAM/NVMe (default 0, or 4 if --kv-park-dir)\n"
+            "  --kv-park-dir <dir>      Directory for delta-append NVMe KV spillover (optional; omit for RAM-only park)\n"
+            "  --kv-park-ram-mib <N>    Host-RAM budget for parked KV slots before NVMe spill (default 4096 MiB)\n"
+            "  --kv-park-min-tokens <N> Minimum tokens eligible for NVMe spill (default 2048; shorter chats never touch SSD)\n"
+            "  --kv-park-max-disk-gib N Hard cap on parked NVMe footprint in GiB (default 32)\n"
+            "  --kv-park-max-write-gib N Optional lifetime NVMe write circuit breaker in GiB (default 0 = off)\n"
+            "  --chunk <N>              Prefill chunk size (default 512)\n"
             "  --expert-cache-gib N BF16 expert GPU cache budget in GiB (0 = auto)\n"
             "  --exact-attn         Use exact F32 prefill attention instead of FP16-WMMA FlashMLA\n"
             "  --fast-attn          Use FP16-WMMA FlashMLA prefill attention (default)\n"
@@ -1045,16 +1517,29 @@ int main(int argc, char **argv)
     float       dfly_conf = 0.50f;
     bool        no_vision = false;
     bool        vision_on_demand = false;
+    uint32_t    kv_park_slots = 0u;
+    bool        kv_park_slots_set = false;
+    const char *kv_park_dir = nullptr;
+    uint32_t    kv_park_ram_mib = 4096u;
+    uint32_t    kv_park_min_tokens = 2048u;
+    uint32_t    kv_park_max_disk_gib = 32u;
+    uint32_t    kv_park_max_write_gib = 0u;
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--bundle") == 0 && i + 1 < argc)           cfg.bundle_dir = argv[++i];
-        else if (strcmp(argv[i], "--engram") == 0 && i + 1 < argc)      cfg.engram_path_override = argv[++i];
-        else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc)        host = argv[++i];
-        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc)        port = static_cast<uint16_t>(strtoul(argv[++i], nullptr, 10));
-        else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc)    model_id = argv[++i];
-        else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc)     cfg.max_context = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
-        else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc)    cfg.kv_slots = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
-        else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc)       cfg.chunk_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        if (strcmp(argv[i], "--bundle") == 0 && i + 1 < argc)                 cfg.bundle_dir = argv[++i];
+        else if (strcmp(argv[i], "--engram") == 0 && i + 1 < argc)            cfg.engram_path_override = argv[++i];
+        else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc)              host = argv[++i];
+        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc)              port = static_cast<uint16_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc)          model_id = argv[++i];
+        else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc)           cfg.max_context = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc)          cfg.kv_slots = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--kv-park-slots") == 0 && i + 1 < argc)     { kv_park_slots = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10)); kv_park_slots_set = true; }
+        else if (strcmp(argv[i], "--kv-park-dir") == 0 && i + 1 < argc)       kv_park_dir = argv[++i];
+        else if (strcmp(argv[i], "--kv-park-ram-mib") == 0 && i + 1 < argc)   kv_park_ram_mib = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--kv-park-min-tokens") == 0 && i + 1 < argc) kv_park_min_tokens = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--kv-park-max-disk-gib") == 0 && i + 1 < argc) kv_park_max_disk_gib = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--kv-park-max-write-gib") == 0 && i + 1 < argc) kv_park_max_write_gib = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc)             cfg.chunk_size = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--expert-cache-gib") == 0 && i + 1 < argc) cfg.expert_cache_gib = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--exact-attn") == 0)                  cfg.fast_prefill_attn = false;
         else if (strcmp(argv[i], "--fast-attn") == 0)                   cfg.fast_prefill_attn = true;
@@ -1072,12 +1557,20 @@ int main(int argc, char **argv)
     if (!cfg.bundle_dir) { print_usage(argv[0]); return 2; }
     if (dfly_k < 1u) dfly_k = 1u;
     if (dfly_k > HY41_DFLY_LC_NUM_SLOTS) dfly_k = HY41_DFLY_LC_NUM_SLOTS;
+    if (!kv_park_slots_set && kv_park_dir && kv_park_dir[0]) kv_park_slots = 4u;
+    if (kv_park_slots > 32u) kv_park_slots = 32u;
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
     signal(SIGPIPE, SIG_IGN);
 
     char err[256];
+    if (kv_park_dir && kv_park_dir[0]) {
+        if (!sweep_orphan_park_files(kv_park_dir, err, sizeof err)) {
+            fprintf(stderr, "hy41_server: kv park dir init failed: %s\n", err);
+            return 1;
+        }
+    }
     char tok_path[1024];
     snprintf(tok_path, sizeof tok_path, "%s/tokenizer.json", cfg.bundle_dir);
     hy41_tokenizer *tok = nullptr;
@@ -1167,10 +1660,19 @@ int main(int argc, char **argv)
     st.lru_clock          = 0u;
     st.slots.resize(winfo.kv_slots);
     st.logits_buf.resize(HY41_VOCAB_SIZE);
+    st.kv_park_slots_max       = kv_park_slots;
+    if (kv_park_dir && kv_park_dir[0]) st.kv_park_dir = kv_park_dir;
+    st.kv_park_ram_budget_bytes = static_cast<uint64_t>(kv_park_ram_mib) * 1024u * 1024u;
+    st.kv_park_min_tokens       = kv_park_min_tokens;
+    st.kv_park_max_disk_bytes   = static_cast<uint64_t>(kv_park_max_disk_gib) * 1024u * 1024u * 1024u;
+    st.kv_park_max_write_bytes  = static_cast<uint64_t>(kv_park_max_write_gib) * 1024u * 1024u * 1024u;
 
     fprintf(stderr,
-            "[hy41_server] listening on http://%s:%u (model=%s, ctx=%u, kv_slots=%u, attn=%s, dfly=%s[k=%u,conf=%.2f], vision=%s)\n",
+            "[hy41_server] listening on http://%s:%u (model=%s, ctx=%u, kv_slots=%u, kv_park=%u[ram=%uMiB,dir=%s,min_tok=%u,disk<=%uGiB,wr<=%uGiB], attn=%s, dfly=%s[k=%u,conf=%.2f], vision=%s)\n",
             host, port, model_id, winfo.max_context, winfo.kv_slots,
+            st.kv_park_slots_max, kv_park_ram_mib,
+            st.kv_park_dir.empty() ? "ram-only" : st.kv_park_dir.c_str(),
+            st.kv_park_min_tokens, kv_park_max_disk_gib, kv_park_max_write_gib,
             winfo.fast_prefill_attn ? "fp16-wmma" : "f32",
             st.dfly_active ? "on" : "off", dfly_k, dfly_conf,
             vision ? (vision_on_demand ? "on-demand" : "resident") : "off");
@@ -1204,16 +1706,33 @@ int main(int argc, char **argv)
                 for (const auto &s : st.slots) {
                     if (!s.tokens.empty()) ++slots_used;
                 }
-                char body[768];
+                uint32_t park_ram_slots = 0u, park_disk_slots = 0u;
+                for (const auto &p : st.parked) {
+                    if (p.ram_snap) ++park_ram_slots;
+                    else if (!p.disk_base.empty()) ++park_disk_slots;
+                }
+                const uint64_t park_ram_b  = compute_park_ram_bytes(st);
+                const uint64_t park_disk_b = compute_park_disk_bytes(st);
+                char body[1536];
                 int n = snprintf(body, sizeof body,
                                  "{\"status\":\"ok\",\"model\":\"%s\",\"max_context\":%u,"
                                  "\"kv_slots\":%u,\"slots_used\":%u,\"active_slot\":%u,\"seq_pos\":%u,"
+                                 "\"kv_park_slots_max\":%u,\"kv_park_slots_ram\":%u,\"kv_park_slots_disk\":%u,"
+                                 "\"kv_park_ram_bytes\":%" PRIu64 ",\"kv_park_disk_bytes\":%" PRIu64 ","
+                                 "\"kv_disk_bytes_written\":%" PRIu64 ",\"kv_disk_bytes_saved\":%" PRIu64 ","
+                                 "\"kv_disk_spills\":%" PRIu64 ",\"kv_disk_reloads\":%" PRIu64 ","
+                                 "\"kv_disk_skips_short\":%" PRIu64 ",\"kv_disk_write_capped\":%s,"
                                  "\"fast_prefill_attn\":%s,"
                                  "\"dfly\":%s,\"dfly_k\":%u,\"dfly_conf\":%.2f,"
                                  "\"vision\":%s,\"vision_on_demand\":%s,"
                                  "\"engram\":%s,\"engram_direct_io\":%s}\n",
                                  st.model_id, wi.max_context,
                                  wi.kv_slots, slots_used, wi.active_slot, wi.seq_pos,
+                                 st.kv_park_slots_max, park_ram_slots, park_disk_slots,
+                                 park_ram_b, park_disk_b,
+                                 st.kv_disk_bytes_written, st.kv_disk_bytes_saved,
+                                 st.kv_disk_spills, st.kv_disk_reloads,
+                                 st.kv_disk_skips_short, st.kv_disk_write_capped ? "true" : "false",
                                  wi.fast_prefill_attn ? "true" : "false",
                                  st.dfly_active ? "true" : "false", st.dfly_k, st.dfly_conf,
                                  st.vision ? "true" : "false",
@@ -1238,6 +1757,7 @@ int main(int argc, char **argv)
     }
 
     fprintf(stderr, "[hy41_server] shutting down cleanly\n");
+    cleanup_all_parked_files(st);
     close(lfd);
     hy41_vision_destroy(vision);
     hy41_worker_destroy(worker);

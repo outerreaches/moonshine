@@ -180,6 +180,82 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
                                   char                   *error,
                                   size_t                  error_size);
 
+/* ---------------- Tiered RAM & Delta-Append NVMe KV Slot Parking ---------------- */
+
+typedef struct hy41_kv_snapshot hy41_kv_snapshot;
+
+/* Tracks append-only delta-frame NVMe backing (<base>.kv + <base>.meta) for a slot. */
+typedef struct {
+    uint32_t synced_pos;    /* Monotonic DSA KV tokens durably written in <base>.kv */
+    uint32_t frame_count;   /* Number of committed delta frames in <base>.kv */
+    uint64_t kv_file_bytes; /* Valid byte prefix length of <base>.kv */
+    uint64_t frames_crc64;  /* Chained CRC64 over all committed frames in <base>.kv */
+    uint64_t total_bytes;   /* Total disk footprint across <base>.kv + <base>.meta */
+    bool     meta_synced;   /* True if <base>.meta already matches current slot state */
+} hy41_kv_disk_state;
+
+/* Exact host-RAM payload bytes required to park a slot at `seq_pos` tokens. */
+static inline uint64_t hy41_kv_snapshot_estimate_bytes(uint32_t seq_pos, bool with_dfly)
+{
+    if (seq_pos == 0u) return 0u;
+    const uint64_t n_groups   = (uint64_t)(seq_pos >> 2u);
+    const uint64_t swa_count  = (seq_pos < HY41_SWA_WINDOW) ? (uint64_t)seq_pos : (uint64_t)HY41_SWA_WINDOW;
+    const uint64_t dsa_kv     = (uint64_t)HY41_DSA_LAYER_COUNT * seq_pos * HY41_KV_CACHE_DIM * 2u;
+    const uint64_t dsa_idx    = (uint64_t)HY41_DSA_LAYER_COUNT * n_groups * HY41_INDEX_HEAD_DIM * 2u;
+    const uint64_t carry      = (uint64_t)HY41_DSA_LAYER_COUNT * 4u * HY41_INDEX_HEAD_DIM * 4u;
+    const uint64_t tk_ring    = (uint64_t)HY41_DSA_LAYER_COUNT * 16u * HY41_INDEX_HEAD_DIM * 4u;
+    const uint64_t swa_kv     = (uint64_t)HY41_SWA_LAYER_COUNT * swa_count * HY41_KV_CACHE_DIM * 2u;
+    const uint64_t dfly_state = with_dfly
+        ? ((uint64_t)HY41_HIDDEN_SIZE * 4u + (uint64_t)HY41_DFLY_LAYER_COUNT * HY41_INDEX_TOP_K * 4u)
+        : 0u;
+    return dsa_kv + dsa_idx + carry + tk_ring + swa_kv + dfly_state;
+}
+
+void     hy41_kv_snapshot_free(hy41_kv_snapshot *snap);
+uint64_t hy41_kv_snapshot_bytes(const hy41_kv_snapshot *snap);
+
+/* Export active GPU KV slot into an exact-length host-RAM snapshot (zero NVMe writes). */
+bool hy41_worker_export_slot_ram(hy41_worker       *w,
+                                 hy41_kv_snapshot **out_snap,
+                                 char              *error,
+                                 size_t             error_size);
+
+/* Import an exact-length host-RAM snapshot into the active GPU KV slot (bit-exact). */
+bool hy41_worker_import_slot_ram(hy41_worker            *w,
+                                 const hy41_kv_snapshot *snap,
+                                 char                   *error,
+                                 size_t                  error_size);
+
+/* Park active GPU KV slot directly to NVMe (<base_path>.kv + <base_path>.meta) using <= 16 MiB
+ * chunked streaming + POSIX_FADV_DONTNEED. Uses clean-skip when already synced and append-only
+ * delta frames when advancing past io_disk->synced_pos. */
+bool hy41_worker_park_slot_disk(hy41_worker        *w,
+                                const char         *base_path,
+                                hy41_kv_disk_state *io_disk,
+                                uint64_t           *out_written_bytes,
+                                uint64_t           *out_saved_bytes,
+                                char               *error,
+                                size_t              error_size);
+
+/* Spill an existing in-RAM KV snapshot to NVMe (<base_path>.kv + <base_path>.meta) using
+ * clean-skip / delta-append (no GPU sync required). */
+bool hy41_kv_snapshot_spill_disk(const hy41_kv_snapshot *snap,
+                                 const char             *base_path,
+                                 hy41_kv_disk_state     *io_disk,
+                                 uint64_t               *out_written_bytes,
+                                 uint64_t               *out_saved_bytes,
+                                 char                   *error,
+                                 size_t                  error_size);
+
+/* Restore active GPU KV slot from NVMe (<base_path>.kv + <base_path>.meta) using <= 16 MiB
+ * chunked streaming + POSIX_FADV_DONTNEED and strict CRC64 verification. Fails closed (resets
+ * active slot) on any integrity or I/O error. */
+bool hy41_worker_restore_slot_disk(hy41_worker        *w,
+                                   const char         *base_path,
+                                   hy41_kv_disk_state *out_disk,
+                                   char               *error,
+                                   size_t              error_size);
+
 #ifdef __cplusplus
 }
 #endif

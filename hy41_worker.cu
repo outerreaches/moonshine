@@ -81,6 +81,44 @@ static uint64_t read_proc_mem_available_bytes(void)
     return avail_kb * 1024u;
 }
 
+static bool pwrite_exact(int fd, const void *buf, size_t nbytes, uint64_t off)
+{
+    const uint8_t *p = static_cast<const uint8_t *>(buf);
+    size_t done = 0u;
+    while (done < nbytes) {
+        ssize_t w = pwrite(fd, p + done, nbytes - done, static_cast<off_t>(off + done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        done += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+static uint64_t kv_crc64_ecma(uint64_t crc, const void *data, size_t len)
+{
+    static uint64_t table[256];
+    static bool initialized = false;
+    if (!initialized) {
+        for (uint64_t i = 0u; i < 256u; ++i) {
+            uint64_t c = i;
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 1u) ? (UINT64_C(0xC96C5795D7870F42) ^ (c >> 1u)) : (c >> 1u);
+            }
+            table[i] = c;
+        }
+        initialized = true;
+    }
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    crc = ~crc;
+    for (size_t i = 0u; i < len; ++i) {
+        crc = table[(crc ^ p[i]) & 0xffu] ^ (crc >> 8u);
+    }
+    return ~crc;
+}
+
 static bool pread_exact(int fd, void *buf, size_t nbytes, uint64_t off)
 {
     uint8_t *p = static_cast<uint8_t *>(buf);
@@ -3501,6 +3539,933 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
     for (uint32_t j = 0u; j < accepted; ++j) res->out_tokens[j] = drafts[j];
     res->out_tokens[accepted] = next_bonus;
     res->emitted_count        = 1u + accepted;
+    return true;
+}
+
+} /* extern "C" */
+
+/* ---------------- Tiered RAM & Delta-Append NVMe KV Slot Parking ---------------- */
+
+struct hy41_kv_snapshot {
+    hy41_variant variant;
+    uint32_t     seq_pos;
+    uint32_t     swa_count;
+    bool         dfly_valid;
+    uint32_t     dfly_state_seq_pos;
+    int32_t      mrope_delta;
+    uint32_t     engram_prev[2];
+    uint32_t     tk_ring_pos[16];
+    int32_t      mrope_ring[16][3];
+    uint64_t     payload_bytes;
+    uint8_t     *payload;
+    /* Offsets into payload */
+    size_t       off_dsa_kv;
+    size_t       off_dsa_idx;
+    size_t       off_carry;
+    size_t       off_tk_ring;
+    size_t       off_swa;
+    size_t       off_dfly_hidden;
+    size_t       off_dfly_topk;
+};
+
+namespace {
+
+constexpr size_t kKvDiskChunkBytes = 16u * 1024u * 1024u;
+constexpr uint32_t kKvDiskVersion  = 1u;
+
+struct kv_disk_frame_hdr {
+    char     magic[8];       /* "H41KVFR1" */
+    uint32_t pos0;
+    uint32_t pos1;
+    uint32_t grp0;
+    uint32_t grp1;
+    uint64_t payload_bytes;
+    uint64_t payload_crc64;
+    uint64_t hdr_crc64;
+};
+
+struct kv_disk_meta_hdr {
+    char     magic[8];       /* "H41KVM01" */
+    uint32_t version;
+    uint32_t variant;
+    uint32_t seq_pos;
+    uint32_t swa_count;
+    uint32_t frame_count;
+    uint32_t dfly_valid;
+    uint32_t dfly_state_seq_pos;
+    int32_t  mrope_delta;
+    uint32_t engram_prev[2];
+    uint32_t tk_ring_pos[16];
+    int32_t  mrope_ring[16][3];
+    uint64_t kv_file_bytes;
+    uint64_t kv_frames_crc64;
+    uint64_t tail_bytes;
+    uint64_t tail_crc64;
+    uint64_t hdr_crc64;
+};
+
+static uint64_t kv_tail_payload_bytes(uint32_t swa_count, bool dfly_valid)
+{
+    const uint64_t carry   = static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * 4u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const uint64_t tk_ring = static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * 16u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const uint64_t swa     = static_cast<uint64_t>(HY41_SWA_LAYER_COUNT) * swa_count * HY41_KV_CACHE_DIM * 2u;
+    const uint64_t dfly    = dfly_valid
+        ? (static_cast<uint64_t>(HY41_HIDDEN_SIZE) * sizeof(float) +
+           static_cast<uint64_t>(HY41_DFLY_LAYER_COUNT) * HY41_INDEX_TOP_K * sizeof(int32_t))
+        : 0u;
+    return carry + tk_ring + swa + dfly;
+}
+
+static uint64_t kv_frame_payload_bytes(uint32_t pos0, uint32_t pos1)
+{
+    const uint64_t n_tok = static_cast<uint64_t>(pos1 - pos0);
+    const uint64_t n_grp = static_cast<uint64_t>((pos1 >> 2u) - (pos0 >> 2u));
+    return static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * n_tok * HY41_KV_CACHE_DIM * 2u +
+           static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * n_grp * HY41_INDEX_HEAD_DIM * 2u;
+}
+
+static bool validate_live_swa_window(const hy41_worker *w, const hy41_kv_slot_state &ks, uint32_t swa_count,
+                                     char *error, size_t error_size)
+{
+    if (swa_count == 0u) return true;
+    const uint32_t swa_start = ks.seq_pos - swa_count;
+    if (!ks.swa_ring_pos) return set_err(error, error_size, "missing SWA ring position table");
+    for (uint32_t p = swa_start; p < ks.seq_pos; ++p) {
+        if (ks.swa_ring_pos[p % w->swa_ring_cap] != p) {
+            return set_err(error, error_size, "SWA ring missing live position %u (seq_pos=%u)", p, ks.seq_pos);
+        }
+    }
+    return true;
+}
+
+static bool copy_swa_gpu_to_host(const hy41_worker *w, const hy41_kv_slot_state &ks, uint32_t swa_count,
+                                 uint8_t *dst_host, hipStream_t s)
+{
+    if (swa_count == 0u) return true;
+    const uint32_t swa_start = ks.seq_pos - swa_count;
+    const uint32_t r0        = swa_start % w->swa_ring_cap;
+    const uint32_t first_n   = std::min(swa_count, w->swa_ring_cap - r0);
+    const uint32_t second_n  = swa_count - first_n;
+    const size_t   row_bytes = static_cast<size_t>(HY41_KV_CACHE_DIM) * 2u;
+    const size_t   lyr_bytes = static_cast<size_t>(swa_count) * row_bytes;
+    for (uint32_t l = 0u; l < HY41_SWA_LAYER_COUNT; ++l) {
+        uint8_t *out_l = dst_host + static_cast<size_t>(l) * lyr_bytes;
+        const uint8_t *src_l = reinterpret_cast<const uint8_t *>(ks.swa_kv_cache[l]);
+        if (hipMemcpyAsync(out_l, src_l + static_cast<size_t>(r0) * row_bytes,
+                           static_cast<size_t>(first_n) * row_bytes, hipMemcpyDeviceToHost, s) != hipSuccess) {
+            return false;
+        }
+        if (second_n > 0u) {
+            if (hipMemcpyAsync(out_l + static_cast<size_t>(first_n) * row_bytes, src_l,
+                               static_cast<size_t>(second_n) * row_bytes, hipMemcpyDeviceToHost, s) != hipSuccess) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool copy_swa_host_to_gpu(hy41_worker *w, hy41_kv_slot_state &ks, uint32_t seq_pos, uint32_t swa_count,
+                                 const uint8_t *src_host, hipStream_t s)
+{
+    for (uint32_t i = 0u; i < w->swa_ring_cap; ++i) ks.swa_ring_pos[i] = UINT32_MAX;
+    if (swa_count == 0u) return true;
+    const uint32_t swa_start = seq_pos - swa_count;
+    const uint32_t r0        = swa_start % w->swa_ring_cap;
+    const uint32_t first_n   = std::min(swa_count, w->swa_ring_cap - r0);
+    const uint32_t second_n  = swa_count - first_n;
+    const size_t   row_bytes = static_cast<size_t>(HY41_KV_CACHE_DIM) * 2u;
+    const size_t   lyr_bytes = static_cast<size_t>(swa_count) * row_bytes;
+    for (uint32_t l = 0u; l < HY41_SWA_LAYER_COUNT; ++l) {
+        const uint8_t *in_l = src_host + static_cast<size_t>(l) * lyr_bytes;
+        uint8_t *dst_l = reinterpret_cast<uint8_t *>(ks.swa_kv_cache[l]);
+        if (hipMemcpyAsync(dst_l + static_cast<size_t>(r0) * row_bytes, in_l,
+                           static_cast<size_t>(first_n) * row_bytes, hipMemcpyHostToDevice, s) != hipSuccess) {
+            return false;
+        }
+        if (second_n > 0u) {
+            if (hipMemcpyAsync(dst_l, in_l + static_cast<size_t>(first_n) * row_bytes,
+                               static_cast<size_t>(second_n) * row_bytes, hipMemcpyHostToDevice, s) != hipSuccess) {
+                return false;
+            }
+        }
+    }
+    for (uint32_t p = swa_start; p < seq_pos; ++p) {
+        ks.swa_ring_pos[p % w->swa_ring_cap] = p;
+    }
+    return true;
+}
+
+static bool write_meta_file_atomic(const std::string      &meta_path,
+                                   const kv_disk_meta_hdr &hdr_in,
+                                   const uint8_t          *tail_buf,
+                                   size_t                  tail_bytes,
+                                   uint64_t               *out_meta_file_bytes,
+                                   char                   *error,
+                                   size_t                  error_size)
+{
+    kv_disk_meta_hdr hdr = hdr_in;
+    hdr.tail_bytes = static_cast<uint64_t>(tail_bytes);
+    hdr.tail_crc64 = kv_crc64_ecma(0u, tail_buf, tail_bytes);
+    hdr.hdr_crc64  = 0u;
+    hdr.hdr_crc64  = kv_crc64_ecma(0u, &hdr, offsetof(kv_disk_meta_hdr, hdr_crc64));
+
+    const std::string tmp_path = meta_path + ".tmp";
+    const int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return set_err(error, error_size, "open(%s): %s", tmp_path.c_str(), strerror(errno));
+
+    const bool ok = pwrite_exact(fd, &hdr, sizeof hdr, 0u) &&
+                    (tail_bytes == 0u || pwrite_exact(fd, tail_buf, tail_bytes, sizeof hdr));
+    const uint64_t total = sizeof hdr + static_cast<uint64_t>(tail_bytes);
+    (void)posix_fadvise(fd, 0, static_cast<off_t>(total), POSIX_FADV_DONTNEED);
+    const int close_rc = close(fd);
+    if (!ok || close_rc != 0) {
+        (void)unlink(tmp_path.c_str());
+        return set_err(error, error_size, "write(%s) failed: %s", tmp_path.c_str(), strerror(errno));
+    }
+    if (rename(tmp_path.c_str(), meta_path.c_str()) != 0) {
+        (void)unlink(tmp_path.c_str());
+        return set_err(error, error_size, "rename(%s -> %s): %s", tmp_path.c_str(), meta_path.c_str(), strerror(errno));
+    }
+    if (out_meta_file_bytes) *out_meta_file_bytes = total;
+    return true;
+}
+
+static bool disk_backing_matches(const std::string &kv_path, const hy41_kv_disk_state &disk)
+{
+    if (disk.synced_pos == 0u || disk.frame_count == 0u || disk.kv_file_bytes == 0u) return false;
+    struct stat st;
+    return stat(kv_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+           static_cast<uint64_t>(st.st_size) == disk.kv_file_bytes;
+}
+
+static bool disk_meta_exists(const std::string &meta_path)
+{
+    struct stat st;
+    return stat(meta_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= static_cast<off_t>(sizeof(kv_disk_meta_hdr));
+}
+
+} /* namespace */
+
+extern "C" {
+
+void hy41_kv_snapshot_free(hy41_kv_snapshot *snap)
+{
+    if (!snap) return;
+    free(snap->payload);
+    free(snap);
+}
+
+uint64_t hy41_kv_snapshot_bytes(const hy41_kv_snapshot *snap)
+{
+    return snap ? snap->payload_bytes : 0u;
+}
+
+bool hy41_worker_export_slot_ram(hy41_worker       *w,
+                                 hy41_kv_snapshot **out_snap,
+                                 char              *error,
+                                 size_t             error_size)
+{
+    if (!w || !out_snap) return set_err(error, error_size, "invalid args to export_slot_ram");
+    *out_snap = nullptr;
+    const hy41_kv_slot_state &ks = w->slots[w->active_slot];
+    if (ks.seq_pos == 0u) return set_err(error, error_size, "cannot export empty KV slot");
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        return set_err(error, error_size, "stream sync failed before KV export");
+    }
+
+    const uint32_t seq_pos   = ks.seq_pos;
+    const uint32_t n_groups  = seq_pos >> 2u;
+    const uint32_t swa_count = std::min(seq_pos, HY41_SWA_WINDOW);
+    if (!validate_live_swa_window(w, ks, swa_count, error, error_size)) return false;
+
+    const bool has_dfly = (w->dfly_enabled && ks.dfly_state_valid && ks.dfly_target_hidden && ks.dfly_target_topk);
+    const uint64_t dsa_kv_bytes  = static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * seq_pos * HY41_KV_CACHE_DIM * 2u;
+    const uint64_t dsa_idx_bytes = static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * n_groups * HY41_INDEX_HEAD_DIM * 2u;
+    const uint64_t carry_bytes   = static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * 4u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const uint64_t tk_bytes      = static_cast<uint64_t>(HY41_DSA_LAYER_COUNT) * 16u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const uint64_t swa_bytes     = static_cast<uint64_t>(HY41_SWA_LAYER_COUNT) * swa_count * HY41_KV_CACHE_DIM * 2u;
+    const uint64_t dfly_h_bytes  = has_dfly ? static_cast<uint64_t>(HY41_HIDDEN_SIZE) * sizeof(float) : 0u;
+    const uint64_t dfly_t_bytes  = has_dfly ? static_cast<uint64_t>(HY41_DFLY_LAYER_COUNT) * HY41_INDEX_TOP_K * sizeof(int32_t) : 0u;
+    const uint64_t total_bytes   = dsa_kv_bytes + dsa_idx_bytes + carry_bytes + tk_bytes + swa_bytes + dfly_h_bytes + dfly_t_bytes;
+
+    hy41_kv_snapshot *snap = static_cast<hy41_kv_snapshot *>(calloc(1u, sizeof *snap));
+    if (!snap) return set_err(error, error_size, "OOM allocating KV snapshot header");
+    snap->payload = static_cast<uint8_t *>(malloc(static_cast<size_t>(total_bytes)));
+    if (!snap->payload) {
+        free(snap);
+        return set_err(error, error_size, "OOM allocating %" PRIu64 " B RAM KV snapshot", total_bytes);
+    }
+
+    snap->variant            = w->variant;
+    snap->seq_pos            = seq_pos;
+    snap->swa_count          = swa_count;
+    snap->dfly_valid         = has_dfly;
+    snap->dfly_state_seq_pos = has_dfly ? ks.dfly_state_seq_pos : 0u;
+    snap->mrope_delta        = ks.mrope_delta;
+    snap->engram_prev[0]     = ks.engram_prev[0];
+    snap->engram_prev[1]     = ks.engram_prev[1];
+    memcpy(snap->tk_ring_pos, ks.tk_ring_pos, sizeof snap->tk_ring_pos);
+    memcpy(snap->mrope_ring, ks.mrope_ring, sizeof snap->mrope_ring);
+    snap->payload_bytes      = total_bytes;
+
+    size_t off = 0u;
+    snap->off_dsa_kv      = off; off += static_cast<size_t>(dsa_kv_bytes);
+    snap->off_dsa_idx     = off; off += static_cast<size_t>(dsa_idx_bytes);
+    snap->off_carry       = off; off += static_cast<size_t>(carry_bytes);
+    snap->off_tk_ring     = off; off += static_cast<size_t>(tk_bytes);
+    snap->off_swa         = off; off += static_cast<size_t>(swa_bytes);
+    snap->off_dfly_hidden = off; off += static_cast<size_t>(dfly_h_bytes);
+    snap->off_dfly_topk   = off;
+
+    hipStream_t s = w->stream;
+    const size_t dsa_kv_l  = static_cast<size_t>(seq_pos) * HY41_KV_CACHE_DIM * 2u;
+    const size_t dsa_idx_l = static_cast<size_t>(n_groups) * HY41_INDEX_HEAD_DIM * 2u;
+    const size_t carry_l   = 4u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const size_t tk_l      = 16u * HY41_INDEX_HEAD_DIM * sizeof(float);
+
+    bool ok = true;
+    for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok; ++l) {
+        ok = ok && (hipMemcpyAsync(snap->payload + snap->off_dsa_kv + static_cast<size_t>(l) * dsa_kv_l,
+                                   ks.dsa_kv_cache[l], dsa_kv_l, hipMemcpyDeviceToHost, s) == hipSuccess);
+        if (dsa_idx_l > 0u) {
+            ok = ok && (hipMemcpyAsync(snap->payload + snap->off_dsa_idx + static_cast<size_t>(l) * dsa_idx_l,
+                                       ks.dsa_indexpool_cache[l], dsa_idx_l, hipMemcpyDeviceToHost, s) == hipSuccess);
+        }
+        ok = ok && (hipMemcpyAsync(snap->payload + snap->off_carry + static_cast<size_t>(l) * carry_l,
+                                   ks.dsa_indexpool_carry[l], carry_l, hipMemcpyDeviceToHost, s) == hipSuccess);
+        ok = ok && (hipMemcpyAsync(snap->payload + snap->off_tk_ring + static_cast<size_t>(l) * tk_l,
+                                   ks.dsa_tk_ring[l], tk_l, hipMemcpyDeviceToHost, s) == hipSuccess);
+    }
+    ok = ok && copy_swa_gpu_to_host(w, ks, swa_count, snap->payload + snap->off_swa, s);
+    if (has_dfly && ok) {
+        ok = ok && (hipMemcpyAsync(snap->payload + snap->off_dfly_hidden, ks.dfly_target_hidden,
+                                   static_cast<size_t>(dfly_h_bytes), hipMemcpyDeviceToHost, s) == hipSuccess);
+        ok = ok && (hipMemcpyAsync(snap->payload + snap->off_dfly_topk, ks.dfly_target_topk,
+                                   static_cast<size_t>(dfly_t_bytes), hipMemcpyDeviceToHost, s) == hipSuccess);
+    }
+    if (!ok || hipStreamSynchronize(s) != hipSuccess) {
+        hy41_kv_snapshot_free(snap);
+        return set_err(error, error_size, "hipMemcpyAsync failed during RAM KV export");
+    }
+    *out_snap = snap;
+    return true;
+}
+
+bool hy41_worker_import_slot_ram(hy41_worker            *w,
+                                 const hy41_kv_snapshot *snap,
+                                 char                   *error,
+                                 size_t                  error_size)
+{
+    if (!w || !snap || !snap->payload) return set_err(error, error_size, "invalid args to import_slot_ram");
+    if (snap->variant != w->variant) return set_err(error, error_size, "KV snapshot variant mismatch");
+    if (snap->seq_pos == 0u || snap->seq_pos > w->max_context) {
+        return set_err(error, error_size, "KV snapshot seq_pos=%u exceeds max_context=%u", snap->seq_pos, w->max_context);
+    }
+    const uint32_t seq_pos   = snap->seq_pos;
+    const uint32_t n_groups  = seq_pos >> 2u;
+    const uint32_t swa_count = std::min(seq_pos, HY41_SWA_WINDOW);
+    if (snap->swa_count != swa_count) return set_err(error, error_size, "KV snapshot SWA count mismatch");
+
+    hy41_kv_slot_state &ks = w->slots[w->active_slot];
+    reset_slot_state(w, w->active_slot);
+    hipStream_t s = w->stream;
+
+    const size_t dsa_kv_l  = static_cast<size_t>(seq_pos) * HY41_KV_CACHE_DIM * 2u;
+    const size_t dsa_idx_l = static_cast<size_t>(n_groups) * HY41_INDEX_HEAD_DIM * 2u;
+    const size_t carry_l   = 4u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const size_t tk_l      = 16u * HY41_INDEX_HEAD_DIM * sizeof(float);
+
+    bool ok = true;
+    for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok; ++l) {
+        ok = ok && (hipMemcpyAsync(ks.dsa_kv_cache[l], snap->payload + snap->off_dsa_kv + static_cast<size_t>(l) * dsa_kv_l,
+                                   dsa_kv_l, hipMemcpyHostToDevice, s) == hipSuccess);
+        if (dsa_idx_l > 0u) {
+            ok = ok && (hipMemcpyAsync(ks.dsa_indexpool_cache[l], snap->payload + snap->off_dsa_idx + static_cast<size_t>(l) * dsa_idx_l,
+                                       dsa_idx_l, hipMemcpyHostToDevice, s) == hipSuccess);
+        }
+        ok = ok && (hipMemcpyAsync(ks.dsa_indexpool_carry[l], snap->payload + snap->off_carry + static_cast<size_t>(l) * carry_l,
+                                   carry_l, hipMemcpyHostToDevice, s) == hipSuccess);
+        ok = ok && (hipMemcpyAsync(ks.dsa_tk_ring[l], snap->payload + snap->off_tk_ring + static_cast<size_t>(l) * tk_l,
+                                   tk_l, hipMemcpyHostToDevice, s) == hipSuccess);
+    }
+    ok = ok && copy_swa_host_to_gpu(w, ks, seq_pos, swa_count, snap->payload + snap->off_swa, s);
+
+    const bool restore_dfly = (snap->dfly_valid && w->dfly_enabled && ks.dfly_target_hidden && ks.dfly_target_topk);
+    if (restore_dfly && ok) {
+        const size_t dfly_h = static_cast<size_t>(HY41_HIDDEN_SIZE) * sizeof(float);
+        const size_t dfly_t = static_cast<size_t>(HY41_DFLY_LAYER_COUNT) * HY41_INDEX_TOP_K * sizeof(int32_t);
+        ok = ok && (hipMemcpyAsync(ks.dfly_target_hidden, snap->payload + snap->off_dfly_hidden,
+                                   dfly_h, hipMemcpyHostToDevice, s) == hipSuccess);
+        ok = ok && (hipMemcpyAsync(ks.dfly_target_topk, snap->payload + snap->off_dfly_topk,
+                                   dfly_t, hipMemcpyHostToDevice, s) == hipSuccess);
+    }
+    if (!ok || hipStreamSynchronize(s) != hipSuccess) {
+        reset_slot_state(w, w->active_slot);
+        return set_err(error, error_size, "hipMemcpyAsync failed during RAM KV import");
+    }
+
+    ks.seq_pos            = seq_pos;
+    ks.mrope_delta        = snap->mrope_delta;
+    ks.engram_prev[0]     = snap->engram_prev[0];
+    ks.engram_prev[1]     = snap->engram_prev[1];
+    memcpy(ks.tk_ring_pos, snap->tk_ring_pos, sizeof ks.tk_ring_pos);
+    memcpy(ks.mrope_ring, snap->mrope_ring, sizeof ks.mrope_ring);
+    ks.dfly_state_valid   = restore_dfly;
+    ks.dfly_state_seq_pos = restore_dfly ? snap->dfly_state_seq_pos : 0u;
+    return true;
+}
+
+bool hy41_worker_park_slot_disk(hy41_worker        *w,
+                                const char         *base_path,
+                                hy41_kv_disk_state *io_disk,
+                                uint64_t           *out_written_bytes,
+                                uint64_t           *out_saved_bytes,
+                                char               *error,
+                                size_t              error_size)
+{
+    if (out_written_bytes) *out_written_bytes = 0u;
+    if (out_saved_bytes)   *out_saved_bytes   = 0u;
+    if (!w || !base_path || !base_path[0] || !io_disk) {
+        return set_err(error, error_size, "invalid args to park_slot_disk");
+    }
+    const hy41_kv_slot_state &ks = w->slots[w->active_slot];
+    if (ks.seq_pos == 0u) return set_err(error, error_size, "cannot park empty KV slot to disk");
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        return set_err(error, error_size, "stream sync failed before disk KV park");
+    }
+
+    const uint32_t seq_pos   = ks.seq_pos;
+    const uint32_t swa_count = std::min(seq_pos, HY41_SWA_WINDOW);
+    if (!validate_live_swa_window(w, ks, swa_count, error, error_size)) return false;
+
+    const std::string kv_path   = std::string(base_path) + ".kv";
+    const std::string meta_path = std::string(base_path) + ".meta";
+
+    /* Verify existing backing file before clean-skip or delta-append. */
+    const bool have_kv = disk_backing_matches(kv_path, *io_disk) && (io_disk->synced_pos <= seq_pos);
+    if (!have_kv) {
+        memset(io_disk, 0, sizeof *io_disk);
+    }
+
+    /* Clean-skip: exact same state is already synced on disk -> 0 bytes written! */
+    if (have_kv && io_disk->meta_synced && io_disk->synced_pos == seq_pos && disk_meta_exists(meta_path)) {
+        if (out_saved_bytes) {
+            *out_saved_bytes = kv_frame_payload_bytes(0u, seq_pos) +
+                               kv_tail_payload_bytes(swa_count, w->dfly_enabled && ks.dfly_state_valid);
+        }
+        return true;
+    }
+
+    const uint32_t pos0        = have_kv ? io_disk->synced_pos : 0u;
+    const uint32_t prev_frames = have_kv ? io_disk->frame_count : 0u;
+    const uint64_t prev_kv_sz  = have_kv ? io_disk->kv_file_bytes : 0u;
+    const uint64_t prev_crc    = have_kv ? io_disk->frames_crc64 : 0u;
+
+    uint64_t written = 0u;
+    uint64_t saved   = (pos0 > 0u) ? kv_frame_payload_bytes(0u, pos0) : 0u;
+
+    uint32_t new_frames = prev_frames;
+    uint64_t new_kv_sz  = prev_kv_sz;
+    uint64_t new_crc    = prev_crc;
+
+    /* 1. Append delta frame [pos0..seq_pos) to <base>.kv using <= 16 MiB bounce buffer. */
+    if (seq_pos > pos0) {
+        const uint32_t grp0 = pos0 >> 2u;
+        const uint32_t grp1 = seq_pos >> 2u;
+        const uint64_t fbytes = kv_frame_payload_bytes(pos0, seq_pos);
+        std::vector<uint8_t> bounce(kKvDiskChunkBytes);
+
+        const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (have_kv ? 0 : O_TRUNC);
+        const int fd = open(kv_path.c_str(), flags, 0644);
+        if (fd < 0) return set_err(error, error_size, "open(%s): %s", kv_path.c_str(), strerror(errno));
+
+        kv_disk_frame_hdr fhdr;
+        memset(&fhdr, 0, sizeof fhdr);
+        memcpy(fhdr.magic, "H41KVFR1", 8u);
+        fhdr.pos0          = pos0;
+        fhdr.pos1          = seq_pos;
+        fhdr.grp0          = grp0;
+        fhdr.grp1          = grp1;
+        fhdr.payload_bytes = fbytes;
+
+        uint64_t cur_off = prev_kv_sz + sizeof fhdr;
+        uint64_t pcrc    = 0u;
+        bool ok = true;
+
+        /* Stream DSA KV rows [pos0..seq_pos) for all 12 layers */
+        const size_t kv_row_b  = static_cast<size_t>(HY41_KV_CACHE_DIM) * 2u;
+        const uint32_t kv_step = static_cast<uint32_t>(std::max<size_t>(1u, kKvDiskChunkBytes / kv_row_b));
+        for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok; ++l) {
+            uint32_t p = pos0;
+            while (p < seq_pos && ok) {
+                const uint32_t n = std::min(kv_step, seq_pos - p);
+                const size_t nb  = static_cast<size_t>(n) * kv_row_b;
+                const uint8_t *src = reinterpret_cast<const uint8_t *>(ks.dsa_kv_cache[l]) + static_cast<size_t>(p) * kv_row_b;
+                if (hipMemcpy(bounce.data(), src, nb, hipMemcpyDeviceToHost) != hipSuccess ||
+                    !pwrite_exact(fd, bounce.data(), nb, cur_off)) {
+                    ok = false;
+                    break;
+                }
+                pcrc = kv_crc64_ecma(pcrc, bounce.data(), nb);
+                cur_off += nb;
+                p += n;
+            }
+        }
+        /* Stream IndexPool groups [grp0..grp1) for all 12 layers */
+        const size_t idx_row_b  = static_cast<size_t>(HY41_INDEX_HEAD_DIM) * 2u;
+        const uint32_t idx_step = static_cast<uint32_t>(std::max<size_t>(1u, kKvDiskChunkBytes / idx_row_b));
+        for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok && grp1 > grp0; ++l) {
+            uint32_t g = grp0;
+            while (g < grp1 && ok) {
+                const uint32_t n = std::min(idx_step, grp1 - g);
+                const size_t nb  = static_cast<size_t>(n) * idx_row_b;
+                const uint8_t *src = reinterpret_cast<const uint8_t *>(ks.dsa_indexpool_cache[l]) + static_cast<size_t>(g) * idx_row_b;
+                if (hipMemcpy(bounce.data(), src, nb, hipMemcpyDeviceToHost) != hipSuccess ||
+                    !pwrite_exact(fd, bounce.data(), nb, cur_off)) {
+                    ok = false;
+                    break;
+                }
+                pcrc = kv_crc64_ecma(pcrc, bounce.data(), nb);
+                cur_off += nb;
+                g += n;
+            }
+        }
+
+        fhdr.payload_crc64 = pcrc;
+        fhdr.hdr_crc64     = kv_crc64_ecma(0u, &fhdr, offsetof(kv_disk_frame_hdr, hdr_crc64));
+        if (ok) ok = pwrite_exact(fd, &fhdr, sizeof fhdr, prev_kv_sz);
+
+        const uint64_t frame_total = sizeof fhdr + fbytes;
+        (void)posix_fadvise(fd, static_cast<off_t>(prev_kv_sz), static_cast<off_t>(frame_total), POSIX_FADV_DONTNEED);
+        if (!ok) {
+            if (have_kv) (void)ftruncate(fd, static_cast<off_t>(prev_kv_sz));
+            (void)close(fd);
+            if (!have_kv) (void)unlink(kv_path.c_str());
+            return set_err(error, error_size, "failed appending KV delta frame [%u..%u) to %s", pos0, seq_pos, kv_path.c_str());
+        }
+        if (close(fd) != 0) {
+            if (!have_kv) (void)unlink(kv_path.c_str());
+            return set_err(error, error_size, "close(%s): %s", kv_path.c_str(), strerror(errno));
+        }
+
+        written    += frame_total;
+        new_frames  = prev_frames + 1u;
+        new_kv_sz   = prev_kv_sz + frame_total;
+        uint64_t pair[2] = { fhdr.hdr_crc64, fhdr.payload_crc64 };
+        new_crc     = kv_crc64_ecma(prev_crc, pair, sizeof pair);
+    }
+
+    /* 2. Gather bounded tail (<= 17 MiB: carry + tk_ring + SWA-512 + optional DFly) & atomically write <base>.meta. */
+    const bool has_dfly = (w->dfly_enabled && ks.dfly_state_valid && ks.dfly_target_hidden && ks.dfly_target_topk);
+    const uint64_t tail_bytes = kv_tail_payload_bytes(swa_count, has_dfly);
+    std::vector<uint8_t> tail(static_cast<size_t>(tail_bytes));
+
+    const size_t carry_l = 4u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const size_t tk_l    = 16u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const size_t swa_off = static_cast<size_t>(HY41_DSA_LAYER_COUNT) * (carry_l + tk_l);
+    const size_t swa_sz  = static_cast<size_t>(HY41_SWA_LAYER_COUNT) * swa_count * HY41_KV_CACHE_DIM * 2u;
+
+    hipStream_t s = w->stream;
+    bool ok = true;
+    for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok; ++l) {
+        ok = ok && (hipMemcpyAsync(tail.data() + static_cast<size_t>(l) * carry_l,
+                                   ks.dsa_indexpool_carry[l], carry_l, hipMemcpyDeviceToHost, s) == hipSuccess);
+        ok = ok && (hipMemcpyAsync(tail.data() + static_cast<size_t>(HY41_DSA_LAYER_COUNT) * carry_l + static_cast<size_t>(l) * tk_l,
+                                   ks.dsa_tk_ring[l], tk_l, hipMemcpyDeviceToHost, s) == hipSuccess);
+    }
+    ok = ok && copy_swa_gpu_to_host(w, ks, swa_count, tail.data() + swa_off, s);
+    if (has_dfly && ok) {
+        const size_t dfly_h = static_cast<size_t>(HY41_HIDDEN_SIZE) * sizeof(float);
+        const size_t dfly_t = static_cast<size_t>(HY41_DFLY_LAYER_COUNT) * HY41_INDEX_TOP_K * sizeof(int32_t);
+        ok = ok && (hipMemcpyAsync(tail.data() + swa_off + swa_sz, ks.dfly_target_hidden, dfly_h, hipMemcpyDeviceToHost, s) == hipSuccess);
+        ok = ok && (hipMemcpyAsync(tail.data() + swa_off + swa_sz + dfly_h, ks.dfly_target_topk, dfly_t, hipMemcpyDeviceToHost, s) == hipSuccess);
+    }
+    if (!ok || hipStreamSynchronize(s) != hipSuccess) {
+        if (new_kv_sz > prev_kv_sz) {
+            if (have_kv) (void)truncate(kv_path.c_str(), static_cast<off_t>(prev_kv_sz));
+            else         (void)unlink(kv_path.c_str());
+        }
+        return set_err(error, error_size, "hipMemcpyAsync failed gathering KV tail for disk park");
+    }
+
+    kv_disk_meta_hdr mhdr;
+    memset(&mhdr, 0, sizeof mhdr);
+    memcpy(mhdr.magic, "H41KVM01", 8u);
+    mhdr.version            = kKvDiskVersion;
+    mhdr.variant            = static_cast<uint32_t>(w->variant);
+    mhdr.seq_pos            = seq_pos;
+    mhdr.swa_count          = swa_count;
+    mhdr.frame_count        = new_frames;
+    mhdr.dfly_valid         = has_dfly ? 1u : 0u;
+    mhdr.dfly_state_seq_pos = has_dfly ? ks.dfly_state_seq_pos : 0u;
+    mhdr.mrope_delta        = ks.mrope_delta;
+    mhdr.engram_prev[0]     = ks.engram_prev[0];
+    mhdr.engram_prev[1]     = ks.engram_prev[1];
+    memcpy(mhdr.tk_ring_pos, ks.tk_ring_pos, sizeof mhdr.tk_ring_pos);
+    memcpy(mhdr.mrope_ring, ks.mrope_ring, sizeof mhdr.mrope_ring);
+    mhdr.kv_file_bytes      = new_kv_sz;
+    mhdr.kv_frames_crc64    = new_crc;
+
+    uint64_t meta_bytes = 0u;
+    if (!write_meta_file_atomic(meta_path, mhdr, tail.data(), tail.size(), &meta_bytes, error, error_size)) {
+        if (new_kv_sz > prev_kv_sz) {
+            if (have_kv) (void)truncate(kv_path.c_str(), static_cast<off_t>(prev_kv_sz));
+            else         (void)unlink(kv_path.c_str());
+        }
+        return false;
+    }
+
+    written += meta_bytes;
+    io_disk->synced_pos    = seq_pos;
+    io_disk->frame_count   = new_frames;
+    io_disk->kv_file_bytes = new_kv_sz;
+    io_disk->frames_crc64  = new_crc;
+    io_disk->total_bytes   = new_kv_sz + meta_bytes;
+    io_disk->meta_synced   = true;
+    if (out_written_bytes) *out_written_bytes = written;
+    if (out_saved_bytes)   *out_saved_bytes   = saved;
+    return true;
+}
+
+bool hy41_kv_snapshot_spill_disk(const hy41_kv_snapshot *snap,
+                                 const char             *base_path,
+                                 hy41_kv_disk_state     *io_disk,
+                                 uint64_t               *out_written_bytes,
+                                 uint64_t               *out_saved_bytes,
+                                 char                   *error,
+                                 size_t                  error_size)
+{
+    if (out_written_bytes) *out_written_bytes = 0u;
+    if (out_saved_bytes)   *out_saved_bytes   = 0u;
+    if (!snap || !snap->payload || !base_path || !base_path[0] || !io_disk) {
+        return set_err(error, error_size, "invalid args to kv_snapshot_spill_disk");
+    }
+    const uint32_t seq_pos   = snap->seq_pos;
+    const uint32_t swa_count = snap->swa_count;
+    const std::string kv_path   = std::string(base_path) + ".kv";
+    const std::string meta_path = std::string(base_path) + ".meta";
+
+    const bool have_kv = disk_backing_matches(kv_path, *io_disk) && (io_disk->synced_pos <= seq_pos);
+    if (!have_kv) memset(io_disk, 0, sizeof *io_disk);
+
+    if (have_kv && io_disk->meta_synced && io_disk->synced_pos == seq_pos && disk_meta_exists(meta_path)) {
+        if (out_saved_bytes) {
+            *out_saved_bytes = kv_frame_payload_bytes(0u, seq_pos) + kv_tail_payload_bytes(swa_count, snap->dfly_valid);
+        }
+        return true;
+    }
+
+    const uint32_t pos0        = have_kv ? io_disk->synced_pos : 0u;
+    const uint32_t prev_frames = have_kv ? io_disk->frame_count : 0u;
+    const uint64_t prev_kv_sz  = have_kv ? io_disk->kv_file_bytes : 0u;
+    const uint64_t prev_crc    = have_kv ? io_disk->frames_crc64 : 0u;
+
+    uint64_t written = 0u;
+    uint64_t saved   = (pos0 > 0u) ? kv_frame_payload_bytes(0u, pos0) : 0u;
+    uint32_t new_frames = prev_frames;
+    uint64_t new_kv_sz  = prev_kv_sz;
+    uint64_t new_crc    = prev_crc;
+
+    if (seq_pos > pos0) {
+        const uint32_t grp0   = pos0 >> 2u;
+        const uint32_t grp1   = seq_pos >> 2u;
+        const uint32_t n_grp  = seq_pos >> 2u;
+        const uint64_t fbytes = kv_frame_payload_bytes(pos0, seq_pos);
+        const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (have_kv ? 0 : O_TRUNC);
+        const int fd = open(kv_path.c_str(), flags, 0644);
+        if (fd < 0) return set_err(error, error_size, "open(%s): %s", kv_path.c_str(), strerror(errno));
+
+        kv_disk_frame_hdr fhdr;
+        memset(&fhdr, 0, sizeof fhdr);
+        memcpy(fhdr.magic, "H41KVFR1", 8u);
+        fhdr.pos0          = pos0;
+        fhdr.pos1          = seq_pos;
+        fhdr.grp0          = grp0;
+        fhdr.grp1          = grp1;
+        fhdr.payload_bytes = fbytes;
+
+        uint64_t cur_off = prev_kv_sz + sizeof fhdr;
+        uint64_t pcrc    = 0u;
+        bool ok = true;
+
+        const size_t kv_row_b  = static_cast<size_t>(HY41_KV_CACHE_DIM) * 2u;
+        const size_t dsa_kv_l  = static_cast<size_t>(seq_pos) * kv_row_b;
+        const size_t delta_kv  = static_cast<size_t>(seq_pos - pos0) * kv_row_b;
+        for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok; ++l) {
+            const uint8_t *src = snap->payload + snap->off_dsa_kv + static_cast<size_t>(l) * dsa_kv_l +
+                                 static_cast<size_t>(pos0) * kv_row_b;
+            ok = pwrite_exact(fd, src, delta_kv, cur_off);
+            if (ok) {
+                pcrc = kv_crc64_ecma(pcrc, src, delta_kv);
+                cur_off += delta_kv;
+            }
+        }
+        const size_t idx_row_b = static_cast<size_t>(HY41_INDEX_HEAD_DIM) * 2u;
+        const size_t dsa_idx_l = static_cast<size_t>(n_grp) * idx_row_b;
+        const size_t delta_idx = static_cast<size_t>(grp1 - grp0) * idx_row_b;
+        for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok && delta_idx > 0u; ++l) {
+            const uint8_t *src = snap->payload + snap->off_dsa_idx + static_cast<size_t>(l) * dsa_idx_l +
+                                 static_cast<size_t>(grp0) * idx_row_b;
+            ok = pwrite_exact(fd, src, delta_idx, cur_off);
+            if (ok) {
+                pcrc = kv_crc64_ecma(pcrc, src, delta_idx);
+                cur_off += delta_idx;
+            }
+        }
+
+        fhdr.payload_crc64 = pcrc;
+        fhdr.hdr_crc64     = kv_crc64_ecma(0u, &fhdr, offsetof(kv_disk_frame_hdr, hdr_crc64));
+        if (ok) ok = pwrite_exact(fd, &fhdr, sizeof fhdr, prev_kv_sz);
+
+        const uint64_t frame_total = sizeof fhdr + fbytes;
+        (void)posix_fadvise(fd, static_cast<off_t>(prev_kv_sz), static_cast<off_t>(frame_total), POSIX_FADV_DONTNEED);
+        if (!ok) {
+            if (have_kv) (void)ftruncate(fd, static_cast<off_t>(prev_kv_sz));
+            (void)close(fd);
+            if (!have_kv) (void)unlink(kv_path.c_str());
+            return set_err(error, error_size, "failed spilling KV delta frame [%u..%u) to %s", pos0, seq_pos, kv_path.c_str());
+        }
+        if (close(fd) != 0) {
+            if (!have_kv) (void)unlink(kv_path.c_str());
+            return set_err(error, error_size, "close(%s): %s", kv_path.c_str(), strerror(errno));
+        }
+
+        written    += frame_total;
+        new_frames  = prev_frames + 1u;
+        new_kv_sz   = prev_kv_sz + frame_total;
+        uint64_t pair[2] = { fhdr.hdr_crc64, fhdr.payload_crc64 };
+        new_crc     = kv_crc64_ecma(prev_crc, pair, sizeof pair);
+    }
+
+    /* Tail bytes sit contiguously in snap->payload starting at off_carry! */
+    const uint64_t tail_bytes = kv_tail_payload_bytes(swa_count, snap->dfly_valid);
+    kv_disk_meta_hdr mhdr;
+    memset(&mhdr, 0, sizeof mhdr);
+    memcpy(mhdr.magic, "H41KVM01", 8u);
+    mhdr.version            = kKvDiskVersion;
+    mhdr.variant            = static_cast<uint32_t>(snap->variant);
+    mhdr.seq_pos            = seq_pos;
+    mhdr.swa_count          = swa_count;
+    mhdr.frame_count        = new_frames;
+    mhdr.dfly_valid         = snap->dfly_valid ? 1u : 0u;
+    mhdr.dfly_state_seq_pos = snap->dfly_state_seq_pos;
+    mhdr.mrope_delta        = snap->mrope_delta;
+    mhdr.engram_prev[0]     = snap->engram_prev[0];
+    mhdr.engram_prev[1]     = snap->engram_prev[1];
+    memcpy(mhdr.tk_ring_pos, snap->tk_ring_pos, sizeof mhdr.tk_ring_pos);
+    memcpy(mhdr.mrope_ring, snap->mrope_ring, sizeof mhdr.mrope_ring);
+    mhdr.kv_file_bytes      = new_kv_sz;
+    mhdr.kv_frames_crc64    = new_crc;
+
+    uint64_t meta_bytes = 0u;
+    if (!write_meta_file_atomic(meta_path, mhdr, snap->payload + snap->off_carry,
+                                static_cast<size_t>(tail_bytes), &meta_bytes, error, error_size)) {
+        if (new_kv_sz > prev_kv_sz) {
+            if (have_kv) (void)truncate(kv_path.c_str(), static_cast<off_t>(prev_kv_sz));
+            else         (void)unlink(kv_path.c_str());
+        }
+        return false;
+    }
+
+    written += meta_bytes;
+    io_disk->synced_pos    = seq_pos;
+    io_disk->frame_count   = new_frames;
+    io_disk->kv_file_bytes = new_kv_sz;
+    io_disk->frames_crc64  = new_crc;
+    io_disk->total_bytes   = new_kv_sz + meta_bytes;
+    io_disk->meta_synced   = true;
+    if (out_written_bytes) *out_written_bytes = written;
+    if (out_saved_bytes)   *out_saved_bytes   = saved;
+    return true;
+}
+
+bool hy41_worker_restore_slot_disk(hy41_worker        *w,
+                                   const char         *base_path,
+                                   hy41_kv_disk_state *out_disk,
+                                   char               *error,
+                                   size_t              error_size)
+{
+    if (!w || !base_path || !base_path[0]) return set_err(error, error_size, "invalid args to restore_slot_disk");
+
+    const std::string kv_path   = std::string(base_path) + ".kv";
+    const std::string meta_path = std::string(base_path) + ".meta";
+
+    /* 1. Read & verify <base>.meta (header CRC64 + tail CRC64 + schema bounds). */
+    const int mfd = open(meta_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (mfd < 0) return set_err(error, error_size, "open(%s): %s", meta_path.c_str(), strerror(errno));
+
+    struct stat mst;
+    if (fstat(mfd, &mst) != 0 || !S_ISREG(mst.st_mode) || mst.st_size < static_cast<off_t>(sizeof(kv_disk_meta_hdr))) {
+        (void)close(mfd);
+        return set_err(error, error_size, "invalid meta file %s", meta_path.c_str());
+    }
+    kv_disk_meta_hdr mhdr;
+    if (!pread_exact(mfd, &mhdr, sizeof mhdr, 0u)) {
+        (void)close(mfd);
+        return set_err(error, error_size, "failed reading meta header %s", meta_path.c_str());
+    }
+    const uint64_t exp_hcrc = kv_crc64_ecma(0u, &mhdr, offsetof(kv_disk_meta_hdr, hdr_crc64));
+    if (memcmp(mhdr.magic, "H41KVM01", 8u) != 0 || mhdr.version != kKvDiskVersion ||
+        mhdr.hdr_crc64 != exp_hcrc || mhdr.variant != static_cast<uint32_t>(w->variant) ||
+        mhdr.seq_pos == 0u || mhdr.seq_pos > w->max_context ||
+        mhdr.swa_count != std::min(mhdr.seq_pos, HY41_SWA_WINDOW) ||
+        mhdr.frame_count == 0u || mhdr.frame_count > mhdr.seq_pos ||
+        mhdr.dfly_valid > 1u) {
+        (void)close(mfd);
+        return set_err(error, error_size, "meta header validation failed for %s", meta_path.c_str());
+    }
+    const uint64_t exp_tail = kv_tail_payload_bytes(mhdr.swa_count, mhdr.dfly_valid != 0u);
+    if (mhdr.tail_bytes != exp_tail || static_cast<uint64_t>(mst.st_size) != sizeof mhdr + exp_tail) {
+        (void)close(mfd);
+        return set_err(error, error_size, "meta tail size mismatch for %s", meta_path.c_str());
+    }
+    std::vector<uint8_t> tail(static_cast<size_t>(exp_tail));
+    const bool tail_ok = (exp_tail == 0u) || pread_exact(mfd, tail.data(), tail.size(), sizeof mhdr);
+    (void)posix_fadvise(mfd, 0, mst.st_size, POSIX_FADV_DONTNEED);
+    (void)close(mfd);
+    if (!tail_ok || kv_crc64_ecma(0u, tail.data(), tail.size()) != mhdr.tail_crc64) {
+        return set_err(error, error_size, "meta tail CRC mismatch for %s", meta_path.c_str());
+    }
+
+    /* 2. Stream and CRC-verify all delta frames from <base>.kv into the active GPU slot. */
+    const int kfd = open(kv_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (kfd < 0) return set_err(error, error_size, "open(%s): %s", kv_path.c_str(), strerror(errno));
+
+    struct stat kst;
+    if (fstat(kfd, &kst) != 0 || !S_ISREG(kst.st_mode) || static_cast<uint64_t>(kst.st_size) < mhdr.kv_file_bytes) {
+        (void)close(kfd);
+        return set_err(error, error_size, "invalid kv file %s", kv_path.c_str());
+    }
+
+    hy41_kv_slot_state &ks = w->slots[w->active_slot];
+    reset_slot_state(w, w->active_slot);
+    if (hipStreamSynchronize(w->stream) != hipSuccess) {
+        (void)close(kfd);
+        return set_err(error, error_size, "stream sync failed before disk KV restore");
+    }
+
+    std::vector<uint8_t> bounce(kKvDiskChunkBytes);
+    uint64_t off       = 0u;
+    uint32_t exp_pos   = 0u;
+    uint64_t chain_crc = 0u;
+    bool ok = true;
+
+    const size_t kv_row_b   = static_cast<size_t>(HY41_KV_CACHE_DIM) * 2u;
+    const uint32_t kv_step  = static_cast<uint32_t>(std::max<size_t>(1u, kKvDiskChunkBytes / kv_row_b));
+    const size_t idx_row_b  = static_cast<size_t>(HY41_INDEX_HEAD_DIM) * 2u;
+    const uint32_t idx_step = static_cast<uint32_t>(std::max<size_t>(1u, kKvDiskChunkBytes / idx_row_b));
+
+    for (uint32_t fi = 0u; fi < mhdr.frame_count && ok; ++fi) {
+        if (off + sizeof(kv_disk_frame_hdr) > mhdr.kv_file_bytes) { ok = false; break; }
+        kv_disk_frame_hdr fhdr;
+        if (!pread_exact(kfd, &fhdr, sizeof fhdr, off)) { ok = false; break; }
+        const uint64_t f_hcrc = kv_crc64_ecma(0u, &fhdr, offsetof(kv_disk_frame_hdr, hdr_crc64));
+        if (memcmp(fhdr.magic, "H41KVFR1", 8u) != 0 || fhdr.hdr_crc64 != f_hcrc ||
+            fhdr.pos0 != exp_pos || fhdr.pos1 <= fhdr.pos0 || fhdr.pos1 > mhdr.seq_pos ||
+            fhdr.grp0 != (fhdr.pos0 >> 2u) || fhdr.grp1 != (fhdr.pos1 >> 2u) ||
+            fhdr.payload_bytes != kv_frame_payload_bytes(fhdr.pos0, fhdr.pos1) ||
+            off + sizeof fhdr + fhdr.payload_bytes > mhdr.kv_file_bytes) {
+            ok = false;
+            break;
+        }
+
+        uint64_t cur_off = off + sizeof fhdr;
+        uint64_t pcrc    = 0u;
+        for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok; ++l) {
+            uint32_t p = fhdr.pos0;
+            while (p < fhdr.pos1 && ok) {
+                const uint32_t n = std::min(kv_step, fhdr.pos1 - p);
+                const size_t nb  = static_cast<size_t>(n) * kv_row_b;
+                uint8_t *dst = reinterpret_cast<uint8_t *>(ks.dsa_kv_cache[l]) + static_cast<size_t>(p) * kv_row_b;
+                if (!pread_exact(kfd, bounce.data(), nb, cur_off) ||
+                    hipMemcpy(dst, bounce.data(), nb, hipMemcpyHostToDevice) != hipSuccess) {
+                    ok = false;
+                    break;
+                }
+                pcrc = kv_crc64_ecma(pcrc, bounce.data(), nb);
+                cur_off += nb;
+                p += n;
+            }
+        }
+        for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok && fhdr.grp1 > fhdr.grp0; ++l) {
+            uint32_t g = fhdr.grp0;
+            while (g < fhdr.grp1 && ok) {
+                const uint32_t n = std::min(idx_step, fhdr.grp1 - g);
+                const size_t nb  = static_cast<size_t>(n) * idx_row_b;
+                uint8_t *dst = reinterpret_cast<uint8_t *>(ks.dsa_indexpool_cache[l]) + static_cast<size_t>(g) * idx_row_b;
+                if (!pread_exact(kfd, bounce.data(), nb, cur_off) ||
+                    hipMemcpy(dst, bounce.data(), nb, hipMemcpyHostToDevice) != hipSuccess) {
+                    ok = false;
+                    break;
+                }
+                pcrc = kv_crc64_ecma(pcrc, bounce.data(), nb);
+                cur_off += nb;
+                g += n;
+            }
+        }
+        if (!ok || pcrc != fhdr.payload_crc64) { ok = false; break; }
+        uint64_t pair[2] = { fhdr.hdr_crc64, fhdr.payload_crc64 };
+        chain_crc = kv_crc64_ecma(chain_crc, pair, sizeof pair);
+        exp_pos   = fhdr.pos1;
+        off       = cur_off;
+    }
+
+    (void)posix_fadvise(kfd, 0, static_cast<off_t>(mhdr.kv_file_bytes), POSIX_FADV_DONTNEED);
+    (void)close(kfd);
+
+    if (!ok || exp_pos != mhdr.seq_pos || off != mhdr.kv_file_bytes || chain_crc != mhdr.kv_frames_crc64) {
+        reset_slot_state(w, w->active_slot);
+        return set_err(error, error_size, "kv frame stream verification failed for %s", kv_path.c_str());
+    }
+
+    /* 3. Upload bounded tail (carry + tk_ring + SWA-512 + optional DFly) and commit metadata. */
+    const size_t carry_l = 4u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const size_t tk_l    = 16u * HY41_INDEX_HEAD_DIM * sizeof(float);
+    const size_t swa_off = static_cast<size_t>(HY41_DSA_LAYER_COUNT) * (carry_l + tk_l);
+    const size_t swa_sz  = static_cast<size_t>(HY41_SWA_LAYER_COUNT) * mhdr.swa_count * HY41_KV_CACHE_DIM * 2u;
+
+    hipStream_t s = w->stream;
+    for (uint32_t l = 0u; l < HY41_DSA_LAYER_COUNT && ok; ++l) {
+        ok = ok && (hipMemcpyAsync(ks.dsa_indexpool_carry[l], tail.data() + static_cast<size_t>(l) * carry_l,
+                                   carry_l, hipMemcpyHostToDevice, s) == hipSuccess);
+        ok = ok && (hipMemcpyAsync(ks.dsa_tk_ring[l],
+                                   tail.data() + static_cast<size_t>(HY41_DSA_LAYER_COUNT) * carry_l + static_cast<size_t>(l) * tk_l,
+                                   tk_l, hipMemcpyHostToDevice, s) == hipSuccess);
+    }
+    ok = ok && copy_swa_host_to_gpu(w, ks, mhdr.seq_pos, mhdr.swa_count, tail.data() + swa_off, s);
+
+    const bool restore_dfly = (mhdr.dfly_valid != 0u && w->dfly_enabled && ks.dfly_target_hidden && ks.dfly_target_topk);
+    if (restore_dfly && ok) {
+        const size_t dfly_h = static_cast<size_t>(HY41_HIDDEN_SIZE) * sizeof(float);
+        const size_t dfly_t = static_cast<size_t>(HY41_DFLY_LAYER_COUNT) * HY41_INDEX_TOP_K * sizeof(int32_t);
+        ok = ok && (hipMemcpyAsync(ks.dfly_target_hidden, tail.data() + swa_off + swa_sz,
+                                   dfly_h, hipMemcpyHostToDevice, s) == hipSuccess);
+        ok = ok && (hipMemcpyAsync(ks.dfly_target_topk, tail.data() + swa_off + swa_sz + dfly_h,
+                                   dfly_t, hipMemcpyHostToDevice, s) == hipSuccess);
+    }
+    if (!ok || hipStreamSynchronize(s) != hipSuccess) {
+        reset_slot_state(w, w->active_slot);
+        return set_err(error, error_size, "hipMemcpyAsync failed uploading KV tail from %s", meta_path.c_str());
+    }
+
+    ks.seq_pos            = mhdr.seq_pos;
+    ks.mrope_delta        = mhdr.mrope_delta;
+    ks.engram_prev[0]     = mhdr.engram_prev[0];
+    ks.engram_prev[1]     = mhdr.engram_prev[1];
+    memcpy(ks.tk_ring_pos, mhdr.tk_ring_pos, sizeof ks.tk_ring_pos);
+    memcpy(ks.mrope_ring, mhdr.mrope_ring, sizeof ks.mrope_ring);
+    ks.dfly_state_valid   = restore_dfly;
+    ks.dfly_state_seq_pos = restore_dfly ? mhdr.dfly_state_seq_pos : 0u;
+
+    if (out_disk) {
+        out_disk->synced_pos    = mhdr.seq_pos;
+        out_disk->frame_count   = mhdr.frame_count;
+        out_disk->kv_file_bytes = mhdr.kv_file_bytes;
+        out_disk->frames_crc64  = mhdr.kv_frames_crc64;
+        out_disk->total_bytes   = mhdr.kv_file_bytes + static_cast<uint64_t>(mst.st_size);
+        out_disk->meta_synced   = true;
+    }
     return true;
 }
 
