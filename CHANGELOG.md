@@ -5,9 +5,9 @@ Semantic Versioning once its first research-preview tag is published.
 
 ## [Unreleased]
 
-Unless an item explicitly says K3.1, the qualification results below describe
-historical Kimi K3 development. Preserve their recorded outcomes; do not use
-them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
+Unless an item explicitly says K3.1, Kimi qualification results below describe
+historical Kimi K3 development. Do not use them as current K3.1 deployment,
+context, SDK, MZG2, or performance evidence.
 
 ### Added
 
@@ -343,6 +343,15 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
 
 ### Changed
 
+- Mistral 5 Flash now accepts up to 6,144 tokens per prefill chunk. The
+  default stays at 64 and Nano retains its 1,024-token maximum. When another
+  request is active, the server caps the next chunk at 1,024 tokens. Request
+  logs report `prefill_chunks` and `prefill_misses`.
+- Flash and Nano reuse scratch memory across attention and feed-forward
+  stages. At 6,144 Flash tokens this saves 1,098 MiB. The
+  [128 GiB Flash guide](docs/mistral5-flash.md#128-gib-flash-with-partial-mzg2)
+  compares resident and file-backed embeddings, including read volume,
+  latency and output checks.
 - The MiMo attention kernel is **2.35× faster at a 131,072-token history and
   3.59× at 32,768, bit-exact**. Two changes, both preserving the summation order
   by construction: a softmax normalisation was hoisted out of the loop over the
@@ -378,6 +387,9 @@ them as current K3.1 deployment, context, SDK, MZG2, or performance evidence.
 
 ### Fixed
 
+- Mistral 5 now uses the same MTP normalization kernels for file-backed
+  and resident text embeddings. This avoids changing the draft reduction
+  order when enabling `--disk-embed`.
 - Pin and verify the standalone bundle's complete static-file SHA-256 and MZG2
   inventory-manifest SHA-256 before GPU allocation. This closes silent
   same-size static-payload or MZG2 inventory-manifest corruption while retaining

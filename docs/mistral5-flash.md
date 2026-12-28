@@ -40,7 +40,7 @@ This builds:
 - `tools/nc5f_node_probe` — unified-memory BW, zero-swap GTT, and NVMe+MZG2 probe
 - `tools/transcode_nc5f_mzg2_layer` — per-layer 4-plane 256-symbol MZG2 encoder & GPU verifier
 - `tools/nc5f_mzg2_contention_gate` — concurrent NVMe + MZG2 GPU decode + MXFP4 GEMV gate
-- `tests/test_nc5f_architecture`, `tests/test_nc5f_tokenizer`, `tests/test_nc5f_spec_sample`, `tests/test_nc5f_vision` — unit, rejection-sampling, and vision tests
+- Tests for the architecture, tokenizer, speculative sampling, KV pool, scheduler, server and vision encoder
 
 ### Memory budgeting & unit gates
 ```sh
@@ -48,6 +48,9 @@ python3 tools/nc5f_budget.py
 ./tests/test_nc5f_architecture /path/to/mistral5-flash
 ./tests/test_nc5f_tokenizer /path/to/mistral5-flash
 ./tests/test_nc5f_spec_sample
+./tests/test_nc5f_kv_pool
+./tests/test_nc5f_scheduler
+./tests/test_nc5f_server
 ./tests/test_nc5f_vision /path/to/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf /path/to/sample.jpg
 ```
 
@@ -55,7 +58,11 @@ python3 tools/nc5f_budget.py
 
 ## 3. Building the MZG2-Flash Expert Store
 
-Each of the 36 MoE layers (`blk.3, 4, 5, 7, 8, 9, 11, 12, 13, 15, 16, 17, 19, 20, 21, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37, 38, 40, 41, 42, 44, 45, 46, 48, 49`) is transcoded and 100% GPU bit-exact verified:
+The following loop transcodes and verifies all 36 MoE layers on the GPU.
+With the original six GGUF shards you can also build a partial store by
+shortening the layer list. Moonshine reads the remaining experts from GGUF.
+Keep all six shards for a partial store. Static-only compaction requires all
+36 sidecars.
 
 ```sh
 mkdir -p /path/to/nc5f-mzg2
@@ -99,15 +106,99 @@ python3 tools/nc5f_extract_static.py \
   --port 8080
 ```
 
-- **Text-only 192 GiB profile (no `--mmproj`):** omit `--mmproj` and raise `--slots 360`.
+- For **text-only Q8**, omit `--mmproj` and set `--slots 360`.
+- For **native BF16**, omit `--static-q8` and set `--slots 328` (or `320` with `--mmproj`).
+
+### 128 GiB Flash with partial MZG2
+
+Start with **204 slots per MoE layer**, resident embeddings and MTP K=2 on a
+128 GiB Strix Halo APU. For long, single-client prompts, the example below
+reads BF16 embedding rows on demand to make room for **218 slots per layer**.
+Four sessions share the 65,536-token KV pool and up to two can decode together.
+
+The tested layout used two NVMe drives. One held the six GGUF shards and the
+other held MZG2 sidecars for layers `3 4 7 9 11 12 13 15 16 17 24 45`. Use
+those IDs in the loop in section 3 to reproduce the partial store.
+
+```sh
+model=/path/to/mistral5-flash
+store=/path/to/nc5f-mzg2
+./tools/nc5f_server \
+  --model-dir "$model" --mzg2-dir "$store" \
+  --mtp "$model/mtp-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf" --mtp-k 2 \
+  --mmproj "$model/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf" --mmproj-stream \
+  --static-q8 --disk-embed --slots 218 --prefill-chunk 6144 \
+  --ctx 65536 --kv-slots 4 --max-batch 2 \
+  --reasoning-effort high --model-id Mistral-5-Flash \
+  --host 127.0.0.1 --port 8080
+```
+
+For the 204-slot baseline, remove `--disk-embed` and change `--slots 218`
+to `--slots 204`. Without MTP, the earlier Q8 profile used 228 slots.
+For shared interactive service, start with `--prefill-chunk 512` or `1024`
+to limit how long a newly arrived request waits for the current chunk.
+
+With the twelve sidecars, the startup log should show `disk_embed=ON`,
+`slots=218/L` and `mzg2_experts=6144`. Check memory under a representative
+load from a second terminal on the same host.
+
+```sh
+curl -fsS http://127.0.0.1:8080/health
+grep '^MemAvailable:' /proc/meminfo
+```
+
+Reduce `--slots` if `vm_swap_kib` rises above zero or the host lacks room
+for vision and parked sessions. To compare decode misses, take the difference
+between `cache_misses` in two idle health snapshots bracketing the same
+workload. The request log reports prefill misses separately.
+
+#### Measured results on 128 GiB
+
+The tests used a Ryzen AI Max+ 395 (`gfx1151`), ROCm 7.2.0, Q8 static
+matrices, MXFP4 experts and the shared KV pool above. Requests used greedy
+sampling and low reasoning effort. Each comparison started with a fresh
+worker. Read volumes are deltas of the worker's Linux `read_bytes` across
+both prefill and generation.
+
+**Long prompt.** With 204 slots and resident embeddings, a 4,406-token code
+prompt took five expert passes at 1,024 tokens per chunk and one at 6,144.
+Prefill fell from **121.60 to 51.50 seconds** and full-request reads from
+510.78 to 280.86 GiB. The 455-token response and its follow-up matched the
+original reasoning and content streams. The baseline overlapped a compilation
+during part of prefill, so the timings are indicative.
+
+**Larger expert cache.** With the chunk limit held at 6,144, the worker
+processed a code prompt and its follow-up, then a prose prompt and its
+follow-up. Both configurations made 393,043 decode lookups and returned
+1,272 completion tokens in total.
+
+| Four-request replay | 204 slots, resident embeddings | 218 slots, file-backed embeddings |
+|---|---:|---:|
+| Decode misses | 28,573 | 23,804 |
+| Decode hit rate | 92.73% | 93.94% |
+| Full-request reads | 516.82 GiB | 460.25 GiB |
+| Device GTT after text | 108.75 GiB | 110.42 GiB |
+| Worker swap | 0 KiB | 0 KiB |
+| Total elapsed time | 190.29 s and 220.73 s | 214.86 s |
+
+The larger cache reduced decode misses by **16.7%** and reads by **10.9%**.
+Elapsed time fell between the two baseline runs, so a consistent latency
+gain remains unproven. The staged text rows use the resident MTP
+normalization kernels. All four text streams and MTP acceptance counts
+matched. An image request and a 6,255-token prompt spanning two chunks also
+matched their reference streams. The host still had about 11 GiB available
+after the long prompt.
+
+### Prefill and scheduling
+
 - **Prefill chunk size.** `--prefill-chunk` defaults to 64 tokens. Flash accepts up to 6,144 and Nano up to 1,024. Start with 512 or 1,024 on a 128–192 GiB APU, or 64 on a 24 GiB handheld. Activation scratch scales with `max(prefill_chunk, 64)` even for short prompts.
 - **Scratch memory.** The worker reuses one allocation across GDP attention, DSA attention, dense feed-forward and routed experts. At 6,144 Flash rows these temporary buffers occupy 660 MiB, saving 1,098 MiB. The savings leave more room for cached experts. Raising `--slots` by one adds 36 experts across the model (401.625 MiB on Flash). Check available memory and swap under load before increasing the cache.
 - **Large single-client Flash prompts.** When experts spill to NVMe, a larger chunk lets more tokens share each expert read. Try `--prefill-chunk 6144` if several GiB of headroom are available. A 4,406-token prompt then takes one pass instead of five with 1,024. Check `prefill_chunks` and `prefill_misses` in the request log. Set `NC5F_PREFILL_PROFILE=1` for a summary or `=2` for a GPU breakdown.
 - **Expert grouping.** A larger chunk shares each expert fetch across the chunk. Within that chunk, Moonshine selects the small-batch or WMMA kernel separately for each 1,024-token window. This keeps the per-expert arithmetic close to the 1,024-token path. Different chunk sizes can still cause numerical differences, especially for short tails. Verify greedy replay on your own prompts if reproducibility matters.
 - **Scheduling trade-off.** Each chunk runs to completion. With another live request the server caps the next chunk at 1,024 tokens or the configured size, whichever is smaller. A request that arrives during a large chunk can still wait for that chunk to finish. Prefer smaller chunks for interactive shared use.
-- **128 GiB Strix Halo profile:** set `--slots 204` (`--static-q8`, with MTP) or `--slots 228` (without MTP).
-- **128 GiB Flash with file-backed embeddings.** On Sparky, `--disk-embed --slots 218 --static-q8 --prefill-chunk 6144 --ctx 65536 --kv-slots 4 --max-batch 2` fits with MTP K=2, 12 MZG2 layers and streamed vision. This profile trades per-token BF16 row reads for a larger expert cache. Text drafts use the same normalization kernels for staged and resident rows. Check prompt latency on your storage and leave room for host allocations and vision.
-- **Native BF16 profile (192 GiB):** omit `--static-q8` and set `--slots 328` (or `320` with `--mmproj`).
+
+### Storage and server options
+
 - **Dual-NVMe mirror (optional):** add `--mzg2-dir2 /path/to/mirror --mirror --drive0-pct 50`.
 - **Memory & cache tuning flags:** `--disk-embed` keeps `token_embd.weight` file-backed via `pread()` (`-1.50 GiB` GTT on Nano / `-2.50 GiB` on Flash); `--half-life <N>` tunes Global DLFU decay half-life (default `32`, `16` recommended on tight caches); `--per-layer-dlfu` switches to per-layer DLFU; `--mtp-draft-q4` enables a draft-only symmetric `Q4_32` shadow of `output_head` (`~432 MiB` on Nano, `s_pair[256]` 1-lookup LDS LUT + 3-way prefetch cuts `K=2` draft `18.9 → 11.4 ms`, strictly quality-neutral since trunk verification still uses `Q8_128`).
 - **Lossless speculative rejection sampling (`temperature > 0`):** enabled automatically whenever `--mtp` and `--mtp-k > 0` are active; preserves the exact `(temperature, top_k, top_p)` target distribution via Leviathan/Chen rejection sampling with GPU threshold logit compaction (`< 0.3 ms`/step).

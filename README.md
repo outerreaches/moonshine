@@ -160,6 +160,11 @@ python3 tools/ds41_extract_static.py \
 
 ### Mistral 5 Flash & Nano
 
+On a **128 GiB Strix Halo** system, use the [Flash setup with two NVMe drives](docs/mistral5-flash.md#128-gib-flash-with-partial-mzg2).
+It includes a 65,536-token shared KV pool, a 204-slot baseline and a 218-slot
+option with file-backed embeddings. The larger cache cut decode misses by
+16.7% in a four-request replay. End-to-end timings varied across runs.
+
 - **Mistral 5 Flash (`422B / 24B`, `make nc5f`):** 36-layer MZG2-Flash store (`173 GiB`), resident `blk.52` native MTP (`K=2` greedy & lossless `T>0`), `256`-token paged DSA KV with host-RAM GDP parking, continuous batched decode (`--max-batch 4`), and native Pixtral vision. Full guide: [docs/mistral5-flash.md](docs/mistral5-flash.md).
 - **Mistral 5 Nano (`95B / 7B`, `make nc5n`):** Compile-time Nano lane targeting both `gfx1151` APUs and **32 GB / 24 GiB GTT `gfx1103` handhelds** (Lenovo Legion Go S & compatible 780M devices) at `128K` context with `--disk-embed`, `--mtp-draft-q4`, and `0 B`-idle `--mmproj-stream` vision. Full setup & SteamOS/GRUB tuning (`amdgpu.gttsize=24576`, `amdgpu.cwsr_enable=0`): [docs/handheld-gfx1103.md](docs/handheld-gfx1103.md).
 
