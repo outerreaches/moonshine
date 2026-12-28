@@ -87,6 +87,7 @@ struct quant_stats {
     double sum_sig_sq = 0.0;
     double sum_err_sq = 0.0;
     double max_abs_err = 0.0;
+    uint64_t invalid_group = UINT64_MAX;
 };
 
 /* Round one group independently of the ordered FP64 statistics below. */
@@ -95,30 +96,38 @@ __attribute__((target_clones("avx2", "default")))
 #endif
 static uint16_t quantize_group_i8(const uint16_t *in, int8_t *out, float *vals)
 {
-    /* Positive BF16 encodings sort in magnitude order. The original maximum
-     * comparison ignores NaNs, whose magnitude bits exceed positive infinity. */
+    /* Positive BF16 encodings sort in magnitude order, with NaNs above infinity. */
     uint16_t peak = 0u;
     for (uint32_t i = 0; i < HY41_INT8_GROUP_SIZE; ++i) {
         const uint16_t mag = in[i] & 0x7fffu;
-        const uint16_t ordered = mag <= 0x7f80u ? mag : 0u;
-        peak = std::max(peak, ordered);
+        peak = std::max(peak, mag);
         vals[i] = bf16_to_f32(in[i]);
     }
-    const uint16_t scale = peak ? f32_to_bf16_rne(bf16_to_f32(peak) / 127.0f) : 0u;
+    if (peak >= 0x7f80u) return 0x7f80u;  /* Invalid scale, rejected by caller. */
+    if (!peak) {
+        memset(out, 0, HY41_INT8_GROUP_SIZE);
+        return 0u;
+    }
+    /* Keep a representable scale even for a group of only BF16 subnormals. */
+    const uint16_t scale = std::max<uint16_t>(1u, f32_to_bf16_rne(bf16_to_f32(peak) / 127.0f));
     const float sc = bf16_to_f32(scale);
-    const float inv_sc = sc > 0.0f ? 1.0f / sc : 0.0f;
-    if (inv_sc > 0.0f) {
+    if (sc <= 0x1p-128f) {
+        /* The reciprocal overflows FP32. The ratio itself is small and finite. */
+        for (uint32_t i = 0; i < HY41_INT8_GROUP_SIZE; ++i) {
+            const int32_t qi = static_cast<int32_t>(nearbyintf(vals[i] / sc));
+            out[i] = static_cast<int8_t>(std::clamp(qi, -127, 127));
+        }
+    } else {
+        const float inv_sc = 1.0f / sc;
         for (uint32_t i = 0; i < HY41_INT8_GROUP_SIZE; ++i) {
             const int32_t qi = static_cast<int32_t>(nearbyintf(vals[i] * inv_sc));
             out[i] = static_cast<int8_t>(std::clamp(qi, -127, 127));
         }
-    } else {
-        memset(out, 0, HY41_INT8_GROUP_SIZE);
     }
     return scale;
 }
 
-static void quantize_rows_i8_g128(const uint16_t *src_bf16,
+static bool quantize_rows_i8_g128(const uint16_t *src_bf16,
                                   int8_t         *dst_i8,
                                   uint16_t       *dst_sc_bf16,
                                   uint64_t        n_rows,
@@ -146,6 +155,10 @@ static void quantize_rows_i8_g128(const uint16_t *src_bf16,
                 for (uint32_t g = 0u; g < g_cols; ++g) {
                     const uint32_t c0 = g * HY41_INT8_GROUP_SIZE;
                     sc_r[g] = quantize_group_i8(in_r + c0, out_r + c0, vals);
+                    if (sc_r[g] >= 0x7f80u) {
+                        tstats[tid].invalid_group = r * g_cols + g;
+                        return;
+                    }
                     const float sc = bf16_to_f32(sc_r[g]);
                     for (uint32_t i = 0u; i < HY41_INT8_GROUP_SIZE; ++i) {
                         const float v = vals[i];
@@ -168,10 +181,15 @@ static void quantize_rows_i8_g128(const uint16_t *src_bf16,
     for (auto &th : pool) th.join();
 
     for (const auto &st : tstats) {
+        if (st.invalid_group != UINT64_MAX) {
+            out_stats->invalid_group = st.invalid_group;
+            return false;
+        }
         out_stats->sum_sig_sq += st.sum_sig_sq;
         out_stats->sum_err_sq += st.sum_err_sq;
         if (st.max_abs_err > out_stats->max_abs_err) out_stats->max_abs_err = st.max_abs_err;
     }
+    return true;
 }
 
 /* Stage the complete conversion on the output filesystem. No final path is
@@ -192,27 +210,53 @@ struct staged_bundle {
         return dir + "/" + name;
     }
 
-    bool publish(const std::string &out) const {
-        for (const auto &name : names) {
+    std::vector<std::string> backups;
+    bool keep_for_recovery = false;
+
+    bool publish(const std::string &out) {
+        /* A single writer owns the output directory. Snapshot existing entries
+         * on the same filesystem before the first rename. Preserve symlinks. */
+        backups.resize(names.size());
+        for (size_t i = 0; i < names.size(); ++i) {
+            const std::string dst = out + "/" + names[i];
             struct stat st;
-            if (lstat((out + "/" + name).c_str(), &st) == 0) {
+            if (lstat(dst.c_str(), &st) == 0) {
                 if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
                     errno = EINVAL;
                     return false;
                 }
+                const std::string old = dir + "/.old-" + names[i];
+                if (link(dst.c_str(), old.c_str()) != 0) return false;
+                backups[i] = old;
             } else if (errno != ENOENT) {
                 return false;
             }
         }
-        for (const auto &name : names) {
-            if (rename((dir + "/" + name).c_str(), (out + "/" + name).c_str()) != 0)
-                return false;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (rename((dir + "/" + names[i]).c_str(), (out + "/" + names[i]).c_str()) == 0)
+                continue;
+
+            const int publish_error = errno;
+            while (i > 0) {
+                --i;
+                const std::string dst = out + "/" + names[i];
+                const int rc = backups[i].empty() ? unlink(dst.c_str())
+                                                  : rename(backups[i].c_str(), dst.c_str());
+                if (rc != 0) {
+                    fprintf(stderr, "restoring %s failed (%s), keeping %s for recovery\n",
+                            dst.c_str(), strerror(errno), dir.c_str());
+                    keep_for_recovery = true;
+                }
+            }
+            errno = publish_error;
+            return false;
         }
         return true;
     }
 
     ~staged_bundle() {
-        if (dir.empty()) return;
+        if (dir.empty() || keep_for_recovery) return;
+        for (const auto &path : backups) if (!path.empty()) (void)unlink(path.c_str());
         for (const auto &name : names) (void)unlink((dir + "/" + name).c_str());
         (void)rmdir(dir.c_str());
     }
@@ -220,7 +264,8 @@ struct staged_bundle {
 
 static bool hardlink_or_copy(const std::string &src, const std::string &dst)
 {
-    if (link(src.c_str(), dst.c_str()) == 0) return true;
+    /* Link the source file, not a relative symlink interpreted in another directory. */
+    if (linkat(AT_FDCWD, src.c_str(), AT_FDCWD, dst.c_str(), AT_SYMLINK_FOLLOW) == 0) return true;
 
     /* Fallback copy if cross-device */
     std::ifstream ifs(src, std::ios::binary);
@@ -233,7 +278,8 @@ static bool hardlink_or_copy(const std::string &src, const std::string &dst)
 
 static bool write_int8_manifest(const std::string &in_manifest,
                                 const std::string &out_manifest,
-                                uint64_t           experts_total_bytes)
+                                uint64_t           experts_total_bytes,
+                                const std::string *source_dir = nullptr)
 {
     std::ifstream ifs(in_manifest);
     if (!ifs) return false;
@@ -262,6 +308,26 @@ static bool write_int8_manifest(const std::string &in_manifest,
         fprintf(stderr, "expected a BF16 manifest with flags and files.experts.bytes\n");
         k3_json_document_free(&doc);
         return false;
+    }
+
+    if (source_dir) {
+        /* Bundle packs use fixed filenames in hy41_worker and hy41_server. */
+        for (const char *key : {"experts", "static", "engram", "dfly", "vision"}) {
+            const int32_t entry = k3_json_object_get(&doc, files, key);
+            if (entry < 0) continue;
+            const std::string filename = std::string(key) + ".hy41";
+            const std::string src = *source_dir + "/" + filename;
+            uint64_t expected = 0;
+            struct stat st;
+            if (!k3_json_string_equal(&doc, k3_json_object_get(&doc, entry, "path"), filename.c_str()) ||
+                !k3_json_u64(&doc, k3_json_object_get(&doc, entry, "bytes"), &expected) ||
+                stat(src.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+                static_cast<uint64_t>(st.st_size) != expected) {
+                fprintf(stderr, "missing or inconsistent pack %s\n", src.c_str());
+                k3_json_document_free(&doc);
+                return false;
+            }
+        }
     }
 
     /* Tokens omit string quotes. Rewrite from the end to keep original offsets valid. */
@@ -384,15 +450,26 @@ int main(int argc, char **argv)
         const std::string src = in_dir + "/" + fn;
         struct stat st;
         if (stat(src.c_str(), &st) != 0) {
-            if (errno == ENOENT) continue;
-            fprintf(stderr, "stat(%s): %s\n", src.c_str(), strerror(errno));
+            if (errno == ENOENT && lstat(src.c_str(), &st) != 0 && errno == ENOENT) {
+                /* Omitted features must not reappear via auto-discovery on a retry. */
+                const std::string old = out_dir + "/" + fn;
+                if (lstat(old.c_str(), &st) != 0 && errno == ENOENT) continue;
+                fprintf(stderr, "destination has unmatched companion %s, use a fresh directory\n", old.c_str());
+            } else {
+                fprintf(stderr, "missing link target or unreadable companion %s\n", src.c_str());
+            }
+            hy41_pack_close(&in_pack);
+            return 1;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            fprintf(stderr, "expected regular companion %s\n", src.c_str());
             hy41_pack_close(&in_pack);
             return 1;
         }
         stage.file(fn);
     }
     /* Validate and render the manifest before the first layer read. */
-    if (!write_int8_manifest(in_dir + "/manifest.json", stage.file("manifest.json"), total_bytes)) {
+    if (!write_int8_manifest(in_dir + "/manifest.json", stage.file("manifest.json"), total_bytes, &in_dir)) {
         fprintf(stderr, "cannot prepare INT8 manifest for %s\n", out_dir.c_str());
         hy41_pack_close(&in_pack);
         return 1;
@@ -432,9 +509,13 @@ int main(int argc, char **argv)
             close(out_fd); hy41_pack_close(&in_pack); return 1;
         }
         (void)posix_fadvise(in_pack.fd, static_cast<off_t>(tgu->offset), static_cast<off_t>(tgu->nbytes), POSIX_FADV_DONTNEED);
-        quantize_rows_i8_g128(bf16_buf.data(), i8_buf.data(), sc_buf.data(),
-                              static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * HY41_MOE_GATE_UP_ROWS,
-                              HY41_ROUTED_LATENT_SIZE, n_threads, &total_stats);
+        if (!quantize_rows_i8_g128(bf16_buf.data(), i8_buf.data(), sc_buf.data(),
+                                   static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * HY41_MOE_GATE_UP_ROWS,
+                                   HY41_ROUTED_LATENT_SIZE, n_threads, &total_stats)) {
+            fprintf(stderr, "non-finite weight in %s group %llu\n", nm,
+                    static_cast<unsigned long long>(total_stats.invalid_group));
+            close(out_fd); hy41_pack_close(&in_pack); return 1;
+        }
         const hy41_pack_tensor &ogu = out_tensors[ml * 4u + 0u];
         const hy41_pack_tensor &ogs = out_tensors[ml * 4u + 1u];
         if (!pwrite_exact(out_fd, i8_buf.data(), static_cast<size_t>(ogu.nbytes), ogu.offset) ||
@@ -452,9 +533,13 @@ int main(int argc, char **argv)
             close(out_fd); hy41_pack_close(&in_pack); return 1;
         }
         (void)posix_fadvise(in_pack.fd, static_cast<off_t>(tdn->offset), static_cast<off_t>(tdn->nbytes), POSIX_FADV_DONTNEED);
-        quantize_rows_i8_g128(bf16_buf.data(), i8_buf.data(), sc_buf.data(),
-                              static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * HY41_ROUTED_LATENT_SIZE,
-                              HY41_MOE_INTERMEDIATE_SIZE, n_threads, &total_stats);
+        if (!quantize_rows_i8_g128(bf16_buf.data(), i8_buf.data(), sc_buf.data(),
+                                   static_cast<uint64_t>(HY41_ROUTED_EXPERTS) * HY41_ROUTED_LATENT_SIZE,
+                                   HY41_MOE_INTERMEDIATE_SIZE, n_threads, &total_stats)) {
+            fprintf(stderr, "non-finite weight in %s group %llu\n", nm,
+                    static_cast<unsigned long long>(total_stats.invalid_group));
+            close(out_fd); hy41_pack_close(&in_pack); return 1;
+        }
         const hy41_pack_tensor &odn = out_tensors[ml * 4u + 2u];
         const hy41_pack_tensor &ods = out_tensors[ml * 4u + 3u];
         if (!pwrite_exact(out_fd, i8_buf.data(), static_cast<size_t>(odn.nbytes), odn.offset) ||
