@@ -89,6 +89,35 @@ struct quant_stats {
     double max_abs_err = 0.0;
 };
 
+/* Round one group independently of the ordered FP64 statistics below. */
+#if defined(__x86_64__) && defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target_clones("avx2", "default")))
+#endif
+static uint16_t quantize_group_i8(const uint16_t *in, int8_t *out, float *vals)
+{
+    /* Positive BF16 encodings sort in magnitude order. The original maximum
+     * comparison ignores NaNs, whose magnitude bits exceed positive infinity. */
+    uint16_t peak = 0u;
+    for (uint32_t i = 0; i < HY41_INT8_GROUP_SIZE; ++i) {
+        const uint16_t mag = in[i] & 0x7fffu;
+        const uint16_t ordered = mag <= 0x7f80u ? mag : 0u;
+        peak = std::max(peak, ordered);
+        vals[i] = bf16_to_f32(in[i]);
+    }
+    const uint16_t scale = peak ? f32_to_bf16_rne(bf16_to_f32(peak) / 127.0f) : 0u;
+    const float sc = bf16_to_f32(scale);
+    const float inv_sc = sc > 0.0f ? 1.0f / sc : 0.0f;
+    if (inv_sc > 0.0f) {
+        for (uint32_t i = 0; i < HY41_INT8_GROUP_SIZE; ++i) {
+            const int32_t qi = static_cast<int32_t>(nearbyintf(vals[i] * inv_sc));
+            out[i] = static_cast<int8_t>(std::clamp(qi, -127, 127));
+        }
+    } else {
+        memset(out, 0, HY41_INT8_GROUP_SIZE);
+    }
+    return scale;
+}
+
 static void quantize_rows_i8_g128(const uint16_t *src_bf16,
                                   int8_t         *dst_i8,
                                   uint16_t       *dst_sc_bf16,
@@ -116,25 +145,11 @@ static void quantize_rows_i8_g128(const uint16_t *src_bf16,
 
                 for (uint32_t g = 0u; g < g_cols; ++g) {
                     const uint32_t c0 = g * HY41_INT8_GROUP_SIZE;
-                    float amax = 0.0f;
-                    for (uint32_t i = 0u; i < HY41_INT8_GROUP_SIZE; ++i) {
-                        const float v = bf16_to_f32(in_r[c0 + i]);
-                        vals[i] = v;
-                        const float av = fabsf(v);
-                        if (av > amax) amax = av;
-                    }
-                    const uint16_t sc_bf = (amax > 0.0f) ? f32_to_bf16_rne(amax / 127.0f) : 0u;
-                    sc_r[g] = sc_bf;
-                    const float sc = bf16_to_f32(sc_bf);
-                    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-
+                    sc_r[g] = quantize_group_i8(in_r + c0, out_r + c0, vals);
+                    const float sc = bf16_to_f32(sc_r[g]);
                     for (uint32_t i = 0u; i < HY41_INT8_GROUP_SIZE; ++i) {
                         const float v = vals[i];
-                        int32_t qi = (inv_sc > 0.0f) ? static_cast<int32_t>(nearbyintf(v * inv_sc)) : 0;
-                        if (qi > 127)  qi = 127;
-                        if (qi < -127) qi = -127;
-                        out_r[c0 + i] = static_cast<int8_t>(qi);
-
+                        const int32_t qi = out_r[c0 + i];
                         const double dq = static_cast<double>(qi) * static_cast<double>(sc);
                         const double dv = static_cast<double>(v);
                         const double de = dv - dq;
@@ -159,11 +174,52 @@ static void quantize_rows_i8_g128(const uint16_t *src_bf16,
     }
 }
 
+/* Stage the complete conversion on the output filesystem. No final path is
+ * opened for writing. Publish only after validation, with the manifest last. */
+struct staged_bundle {
+    std::string dir;
+    std::vector<std::string> names;
+
+    bool init(const std::string &out) {
+        std::string path = out + "/.hy41-quant-XXXXXX";
+        if (!mkdtemp(path.data())) return false;
+        dir = path;
+        return true;
+    }
+
+    std::string file(const char *name) {
+        names.emplace_back(name);
+        return dir + "/" + name;
+    }
+
+    bool publish(const std::string &out) const {
+        for (const auto &name : names) {
+            struct stat st;
+            if (lstat((out + "/" + name).c_str(), &st) == 0) {
+                if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
+                    errno = EINVAL;
+                    return false;
+                }
+            } else if (errno != ENOENT) {
+                return false;
+            }
+        }
+        for (const auto &name : names) {
+            if (rename((dir + "/" + name).c_str(), (out + "/" + name).c_str()) != 0)
+                return false;
+        }
+        return true;
+    }
+
+    ~staged_bundle() {
+        if (dir.empty()) return;
+        for (const auto &name : names) (void)unlink((dir + "/" + name).c_str());
+        (void)rmdir(dir.c_str());
+    }
+};
+
 static bool hardlink_or_copy(const std::string &src, const std::string &dst)
 {
-    struct stat st;
-    if (stat(src.c_str(), &st) != 0) return true; /* optional file absent */
-    (void)unlink(dst.c_str());
     if (link(src.c_str(), dst.c_str()) == 0) return true;
 
     /* Fallback copy if cross-device */
@@ -171,6 +227,7 @@ static bool hardlink_or_copy(const std::string &src, const std::string &dst)
     std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
     if (!ifs || !ofs) return false;
     ofs << ifs.rdbuf();
+    ofs.close();
     return ofs.good();
 }
 
@@ -224,6 +281,7 @@ static bool write_int8_manifest(const std::string &in_manifest,
     std::ofstream ofs(out_manifest, std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
     ofs << s;
+    ofs.close();
     return ofs.good();
 }
 
@@ -300,8 +358,46 @@ int main(int argc, char **argv)
     }
     const uint64_t total_bytes = cursor;
 
-    const std::string out_exp_path = out_dir + "/experts.hy41";
-    const int out_fd = open(out_exp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const std::string final_exp_path = out_dir + "/experts.hy41";
+    struct stat src_stat, dst_stat;
+    if (fstat(in_pack.fd, &src_stat) != 0 ||
+        (stat(final_exp_path.c_str(), &dst_stat) == 0
+            ? (src_stat.st_dev == dst_stat.st_dev && src_stat.st_ino == dst_stat.st_ino)
+            : errno != ENOENT)) {
+        fprintf(stderr, "input and output experts must be distinct accessible files\n");
+        hy41_pack_close(&in_pack);
+        return 1;
+    }
+
+    staged_bundle stage;
+    if (!stage.init(out_dir)) {
+        fprintf(stderr, "creating staging directory in %s failed: %s\n", out_dir.c_str(), strerror(errno));
+        hy41_pack_close(&in_pack);
+        return 1;
+    }
+    const std::string out_exp_path = stage.file("experts.hy41");
+    const char *companion_files[] = {
+        "static.hy41", "dfly.hy41", "vision.hy41", "engram.hy41",
+        "tokenizer.json", "config.json", "tokenizer_config.json", "chat_template.jinja"
+    };
+    for (const char *fn : companion_files) {
+        const std::string src = in_dir + "/" + fn;
+        struct stat st;
+        if (stat(src.c_str(), &st) != 0) {
+            if (errno == ENOENT) continue;
+            fprintf(stderr, "stat(%s): %s\n", src.c_str(), strerror(errno));
+            hy41_pack_close(&in_pack);
+            return 1;
+        }
+        stage.file(fn);
+    }
+    /* Validate and render the manifest before the first layer read. */
+    if (!write_int8_manifest(in_dir + "/manifest.json", stage.file("manifest.json"), total_bytes)) {
+        fprintf(stderr, "cannot prepare INT8 manifest for %s\n", out_dir.c_str());
+        hy41_pack_close(&in_pack);
+        return 1;
+    }
+    const int out_fd = open(out_exp_path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (out_fd < 0) {
         fprintf(stderr, "open(%s): %s\n", out_exp_path.c_str(), strerror(errno));
         hy41_pack_close(&in_pack);
@@ -318,7 +414,7 @@ int main(int argc, char **argv)
     quant_stats total_stats;
     const auto t_start = std::chrono::steady_clock::now();
     printf("Quantizing %s -> %s (41 layers, %.2f GiB -> %.2f GiB, %u threads)...\n",
-           in_exp_path.c_str(), out_exp_path.c_str(),
+           in_exp_path.c_str(), final_exp_path.c_str(),
            static_cast<double>(HY41_BF16_ALL_EXPERTS_BYTES) / (1024.0 * 1024.0 * 1024.0),
            static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
            n_threads);
@@ -397,9 +493,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "header/directory write failed\n");
         close(out_fd); hy41_pack_close(&in_pack); return 1;
     }
-    (void)fsync(out_fd);
-    close(out_fd);
+    const int sync_result = fsync(out_fd);
+    const int close_result = close(out_fd);
     hy41_pack_close(&in_pack);
+    if (sync_result != 0 || close_result != 0) {
+        fprintf(stderr, "failed to finish writing %s\n", out_exp_path.c_str());
+        return 1;
+    }
 
     /* Self-validate written experts.hy41! */
     hy41_pack_file verify_pack;
@@ -411,19 +511,15 @@ int main(int argc, char **argv)
     }
     hy41_pack_close(&verify_pack);
 
-    /* Hardlink lossless companion packs & metadata + emit updated manifest.json! */
-    const char *companion_files[] = {
-        "static.hy41", "dfly.hy41", "vision.hy41", "engram.hy41",
-        "tokenizer.json", "config.json", "tokenizer_config.json", "chat_template.jinja"
-    };
-    for (const char *fn : companion_files) {
-        if (!hardlink_or_copy(in_dir + "/" + fn, out_dir + "/" + fn)) {
-            fprintf(stderr, "failed linking/copying %s\n", fn);
+    for (const auto &fn : stage.names) {
+        if (fn == "experts.hy41" || fn == "manifest.json") continue;
+        if (!hardlink_or_copy(in_dir + "/" + fn, stage.dir + "/" + fn)) {
+            fprintf(stderr, "failed linking/copying %s\n", fn.c_str());
             return 1;
         }
     }
-    if (!write_int8_manifest(in_dir + "/manifest.json", out_dir + "/manifest.json", total_bytes)) {
-        fprintf(stderr, "failed writing %s/manifest.json\n", out_dir.c_str());
+    if (!stage.publish(out_dir)) {
+        fprintf(stderr, "publishing %s failed: %s\n", out_dir.c_str(), strerror(errno));
         return 1;
     }
 
@@ -431,6 +527,6 @@ int main(int argc, char **argv)
     const double rel_l2 = sqrt(total_stats.sum_err_sq / total_stats.sum_sig_sq);
     const double sqnr_db = -20.0 * log10(rel_l2);
     printf("DONE in %.1fs | %s validated [PASS] | ALL 41 layers SQNR=%.2f dB relL2=%.6f maxAbs=%.6f\n",
-           elapsed, out_exp_path.c_str(), sqnr_db, rel_l2, total_stats.max_abs_err);
+           elapsed, final_exp_path.c_str(), sqnr_db, rel_l2, total_stats.max_abs_err);
     return 0;
 }
