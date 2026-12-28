@@ -4,6 +4,7 @@
 #include "k3_rocm_ops.h"
 #include "nc5f_batch_ops.h"
 #include "nc5f_prefill_ops.h"
+#include "nc5f_phase_scratch.h"
 #include "nc5f_gguf.h"
 #include "nc5f_mzg2.h"
 #include "nc5f_rocm_ops.h"
@@ -803,44 +804,47 @@ struct nc5f_worker {
     uint16_t *dsa_v_cache[NC5F_DSA_LAYER_COUNT]{};
     uint16_t *dsa_idx_k[NC5F_DSA_LAYER_COUNT]{};
 
-    /* Batched activation scratch buffers (sized for B <= 4). */
+    /* One owner for the mutually exclusive phase views bound at startup. */
+    uint8_t  *phase_scratch = nullptr;
+
+    /* Batched activation scratch buffers. */
     float    *streams_f32 = nullptr;      /* [B, 3, 5632] */
     uint16_t *x_bf16 = nullptr;           /* [B, 5632] */
     float    *h_final_f32 = nullptr;      /* [B, 5632] post-output_norm F32 for MTP */
     uint16_t *shortcut_bf16 = nullptr;    /* [B, 5632] */
     uint16_t *latent_in_bf16 = nullptr;   /* [B, 1536] */
     uint16_t *latent_norm_bf16 = nullptr; /* [B, 1536] */
-    float    *latent_accum_f32 = nullptr; /* [B, 10, 1536] */
-    uint16_t *exp_inter_bf16 = nullptr;   /* [B, 7168] */
-    uint16_t *dense_inter_bf16 = nullptr; /* [B, 19456] */
+    float    *latent_accum_f32 = nullptr; /* phase view [B, 10, latent_size] */
+    uint16_t *exp_inter_bf16 = nullptr;   /* phase view [exp_inter_cap, moe_intermediate_size] */
+    uint16_t *dense_inter_bf16 = nullptr; /* phase view [B, dense_intermediate_size] */
     uint16_t *shared_out_bf16 = nullptr;  /* [B, 5632] */
     uint16_t *ffn_out_bf16 = nullptr;     /* [B, 5632] */
     uint16_t *attn_out_bf16 = nullptr;    /* [B, 5632] */
     float    *router_logits_f32 = nullptr;/* [B, 512] */
     float    *logits_f32 = nullptr;       /* [B, 262144] */
 
-    /* GDP scratch (sized for B <= 4) */
+    /* GDP scratch */
     uint16_t *gdp_q = nullptr;            /* [B, 5120] */
     uint16_t *gdp_k = nullptr;            /* [B, 15360] */
     uint16_t *gdp_v = nullptr;            /* [B, 7680] */
     uint16_t *gdp_gate = nullptr;         /* [B, 2560] */
     uint16_t *gdp_alpha = nullptr;        /* [B, 40] */
     uint16_t *gdp_beta = nullptr;         /* [B, 120] */
-    float    *gdp_conv_out = nullptr;     /* [28160] (reused per b) */
+    float    *gdp_conv_out = nullptr;     /* phase view [B, gdp_conv_channels] */
     uint16_t *gdp_out = nullptr;          /* [B, 2560] */
 
-    /* DSA scratch (sized for B <= 4) */
-    uint16_t *dsa_q = nullptr;            /* [B, 8192] */
+    /* DSA scratch */
+    uint16_t *dsa_q = nullptr;            /* phase view [B, dsa_q_dim] */
     uint16_t *dsa_k = nullptr;            /* [B, 256] */
     uint16_t *dsa_v = nullptr;            /* [B, 256] */
-    uint16_t *dsa_attn_val = nullptr;     /* [B, 8192] */
-    uint16_t *dsa_q_ln = nullptr;         /* [B, 5632] */
+    uint16_t *dsa_attn_val = nullptr;     /* phase view [B, dsa_q_dim] */
+    uint16_t *dsa_q_ln = nullptr;         /* phase view [B, hidden_size] */
     uint16_t *dsa_idx_q = nullptr;        /* [B, 1024] */
     uint16_t *dsa_idx_k_raw = nullptr;    /* [B, 128] */
     float    *dsa_idx_w = nullptr;        /* [kMaxChunk, H] */
     float    *dsa_idx_scores = nullptr;   /* [dsa_idx_score_batch, max_context] */
     uint32_t  dsa_idx_score_batch = 1u;
-    int32_t  *dsa_topk_idx = nullptr;     /* [kMaxChunk, 2048] */
+    int32_t  *dsa_topk_idx = nullptr;     /* phase view [B, indexer_top_k] */
     float    *dsa_splitk_buf = nullptr;   /* [kMaxBatch * 8 * Q_HEADS * 258] */
     nc5f_dsa_trace_cb    dsa_trace_cb = nullptr;
     void                *dsa_trace_user = nullptr;
@@ -1987,15 +1991,13 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
         if (w->dsa_idx_k[i]) (void)hipFree(w->dsa_idx_k[i]);
     }
 
+    (void)hipFree(w->phase_scratch);
     (void)hipFree(w->streams_f32);
     (void)hipFree(w->x_bf16);
     (void)hipFree(w->h_final_f32);
     (void)hipFree(w->shortcut_bf16);
     (void)hipFree(w->latent_in_bf16);
     (void)hipFree(w->latent_norm_bf16);
-    (void)hipFree(w->latent_accum_f32);
-    (void)hipFree(w->exp_inter_bf16);
-    (void)hipFree(w->dense_inter_bf16);
     (void)hipFree(w->shared_out_bf16);
     (void)hipFree(w->ffn_out_bf16);
     (void)hipFree(w->attn_out_bf16);
@@ -2007,18 +2009,13 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
     (void)hipFree(w->gdp_gate);
     (void)hipFree(w->gdp_alpha);
     (void)hipFree(w->gdp_beta);
-    (void)hipFree(w->gdp_conv_out);
     (void)hipFree(w->gdp_out);
-    (void)hipFree(w->dsa_q);
     (void)hipFree(w->dsa_k);
     (void)hipFree(w->dsa_v);
-    (void)hipFree(w->dsa_attn_val);
-    (void)hipFree(w->dsa_q_ln);
     (void)hipFree(w->dsa_idx_q);
     (void)hipFree(w->dsa_idx_k_raw);
     (void)hipFree(w->dsa_idx_w);
     (void)hipFree(w->dsa_idx_scores);
-    (void)hipFree(w->dsa_topk_idx);
     (void)hipFree(w->dsa_splitk_buf);
 
     if (w->router_ev) (void)hipEventDestroy(w->router_ev);
@@ -2438,16 +2435,15 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
     if (idx_sb < kMaxBatch) idx_sb = kMaxBatch;
     w->dsa_idx_score_batch = idx_sb;
 
+    const nc5f_phase_scratch layout(cc, w->exp_inter_cap);
     const bool aok =
+        hipMalloc(&w->phase_scratch, layout.bytes) == hipSuccess &&
         hipMalloc(&w->streams_f32, cc * NC5F_HC_STREAMS * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->x_bf16, cc * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->h_final_f32, cc * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->shortcut_bf16, cc * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->latent_in_bf16, cc * NC5F_MOE_LATENT_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->latent_norm_bf16, cc * NC5F_MOE_LATENT_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->latent_accum_f32, cc_assign * NC5F_MOE_LATENT_SIZE * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->exp_inter_bf16, static_cast<size_t>(w->exp_inter_cap) * NC5F_MOE_INTERMEDIATE_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dense_inter_bf16, cc * NC5F_DENSE_INTERMEDIATE_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->shared_out_bf16, cc * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->ffn_out_bf16, cc * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->attn_out_bf16, cc * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
@@ -2459,24 +2455,33 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         hipMalloc(&w->gdp_gate, cc * NC5F_GDP_INNER_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->gdp_alpha, cc * NC5F_GDP_HEAD_COUNT * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->gdp_beta, cc * NC5F_GDP_HEAD_COUNT * NC5F_GDP_HOUSEHOLDER_R * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_conv_out, cc * NC5F_GDP_CONV_CHANNELS * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->gdp_out, cc * NC5F_GDP_INNER_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_q, cc * NC5F_DSA_Q_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_k, cc * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_v, cc * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_attn_val, cc * NC5F_DSA_Q_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->dsa_q_ln, cc * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_idx_q, cc * NC5F_DSA_INDEXER_HEADS * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_idx_k_raw, cc * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_idx_w, cc * NC5F_DSA_INDEXER_HEADS * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->dsa_idx_scores, static_cast<size_t>(w->dsa_idx_score_batch) * w->max_context * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->dsa_topk_idx, cc * NC5F_DSA_INDEXER_TOP_K * sizeof(int32_t)) == hipSuccess &&
         hipMalloc(&w->dsa_splitk_buf, static_cast<size_t>(kMaxBatch) * 8u * NC5F_DSA_Q_HEADS * 258u * sizeof(float)) == hipSuccess;
     if (!aok) {
         set_err(error, error_size, "activation scratch alloc failed");
         nc5f_worker_destroy(w);
         return false;
     }
+
+    /* GDP and DSA are alternative attention paths. Dense or routed FFN
+     * follows attention, including in MTP and batched decode. The shortcut
+     * router and latent input can overlap attention, so remain separate.
+     * Only phase_scratch is freed, including on partial initialization. */
+    uint8_t *const base = w->phase_scratch;
+    w->gdp_conv_out     = reinterpret_cast<float *>(base);
+    w->dsa_q            = reinterpret_cast<uint16_t *>(base);
+    w->dsa_attn_val     = reinterpret_cast<uint16_t *>(base + layout.dsa_value);
+    w->dsa_q_ln         = reinterpret_cast<uint16_t *>(base + layout.dsa_norm);
+    w->dsa_topk_idx     = reinterpret_cast<int32_t *>(base + layout.dsa_topk);
+    w->dense_inter_bf16 = reinterpret_cast<uint16_t *>(base);
+    w->latent_accum_f32 = reinterpret_cast<float *>(base);
+    w->exp_inter_bf16   = reinterpret_cast<uint16_t *>(base + layout.moe_inter);
 
     if (!nc5f_worker_reset_state(w, false, error, error_size)) {
         nc5f_worker_destroy(w);

@@ -1,6 +1,7 @@
 #define main nc5f_server_main_unused
 #include "tools/nc5f_server.cu"
 #undef main
+#include "nc5f_phase_scratch.h"
 
 #include <atomic>
 #include <chrono>
@@ -1502,6 +1503,32 @@ static int test_vision_small_and_busy_pool_admission()
     return 0;
 }
 
+static int test_phase_scratch()
+{
+    for (size_t rows = 1; rows <= NC5F_MAX_PREFILL_CHUNK; ++rows) {
+        const size_t inter_rows = std::max<size_t>(256, 2 * rows);
+        const nc5f_phase_scratch layout(rows, inter_rows);
+        const size_t q = rows * NC5F_DSA_Q_DIM * sizeof(uint16_t);
+        const size_t norm = rows * NC5F_HIDDEN_SIZE * sizeof(uint16_t);
+        const size_t topk = rows * NC5F_DSA_INDEXER_TOP_K * sizeof(int32_t);
+        const size_t accum = rows * NC5F_EXPERTS_PER_TOKEN * NC5F_MOE_LATENT_SIZE * sizeof(float);
+        const size_t inter = inter_rows * NC5F_MOE_INTERMEDIATE_SIZE * sizeof(uint16_t);
+        const size_t gdp = rows * NC5F_GDP_CONV_CHANNELS * sizeof(float);
+        const size_t dense = rows * NC5F_DENSE_INTERMEDIATE_SIZE * sizeof(uint16_t);
+        CHECK((layout.dsa_value | layout.dsa_norm | layout.dsa_topk | layout.moe_inter) % 256 == 0,
+              "phase views retain allocation alignment");
+        CHECK(q <= layout.dsa_value && layout.dsa_value + q <= layout.dsa_norm &&
+              layout.dsa_norm + norm <= layout.dsa_topk && layout.dsa_topk + topk <= layout.bytes,
+              "simultaneous DSA views fit without overlap");
+        CHECK(accum <= layout.moe_inter && layout.moe_inter + inter <= layout.bytes,
+              "simultaneous expert views fit without overlap");
+        CHECK(gdp <= layout.bytes && dense <= layout.bytes, "GDP and dense views fit");
+        CHECK(layout.bytes < gdp + dense + 2 * q + norm + topk + accum + inter,
+              "sharing saves memory at every chunk size");
+    }
+    return 0;
+}
+
 static int test_prefill_chunk_limits()
 {
     const uint32_t cap = NC5F_MAX_PREFILL_CHUNK;
@@ -1520,6 +1547,7 @@ static int test_prefill_chunk_limits()
 int main()
 {
     signal(SIGPIPE, SIG_IGN);
+    if (test_phase_scratch() != 0) return 1;
     if (test_prefill_chunk_limits() != 0) return 1;
     if (test_intake_worker_handoff_no_drop() != 0) return 1;
     if (test_quarantine_drains_all_peers() != 0) return 1;

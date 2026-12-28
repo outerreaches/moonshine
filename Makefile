@@ -1905,7 +1905,7 @@ nc5f_batch_ops.o: nc5f_batch_ops.cu nc5f_batch_ops.h nc5f_rocm_ops.h nc5f_archit
 	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
 nc5f_prefill_ops.o: nc5f_prefill_ops.cu nc5f_prefill_ops.h nc5f_architecture.h
 	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
-nc5f_worker.o: nc5f_worker.cu nc5f_worker.h nc5f_kv_pool.h nc5f_scheduler.h nc5f_spec_sample.h nc5f_prefill_ops.h nc5f_batch_ops.h nc5f_rocm_ops.h nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h
+nc5f_worker.o: nc5f_worker.cu nc5f_worker.h nc5f_phase_scratch.h nc5f_kv_pool.h nc5f_scheduler.h nc5f_spec_sample.h nc5f_prefill_ops.h nc5f_batch_ops.h nc5f_rocm_ops.h nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h
 	$(HIPCC) $(NC5F_HIPFLAGS) -c $< -o $@
 
 tools/nc5f_bench.o: tools/nc5f_bench.cu nc5f_worker.h
@@ -1952,7 +1952,7 @@ tests/test_nc5f_kv_pool: tests/test_nc5f_kv_pool.c nc5f_kv_pool.o k3_sha256.o
 tests/test_nc5f_scheduler: tests/test_nc5f_scheduler.c nc5f_scheduler.o nc5f_kv_pool.o k3_sha256.o
 	$(CC) $(NC5F_CFLAGS) -o $@ $^ -lm
 
-tests/test_nc5f_server: tests/test_nc5f_server.cpp tools/nc5f_server.cu nc5f_prefill_ops.h ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o
+tests/test_nc5f_server: tests/test_nc5f_server.cpp tools/nc5f_server.cu nc5f_prefill_ops.h nc5f_phase_scratch.h nc5f_architecture.h ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I. -o $@ tests/test_nc5f_server.cpp ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o -lm
 
 tests/test_nc5f_vision: tests/test_nc5f_vision.o $(NC5F_VISION_OBJS) nc5f_gguf.o
@@ -2031,7 +2031,7 @@ $(NC5N_DIR)/nc5f_batch_ops.o: nc5f_batch_ops.cu nc5f_batch_ops.h nc5f_rocm_ops.h
 	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
 $(NC5N_DIR)/nc5f_prefill_ops.o: nc5f_prefill_ops.cu nc5f_prefill_ops.h nc5f_architecture.h | $(NC5N_DIR)
 	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
-$(NC5N_DIR)/nc5f_worker.o: nc5f_worker.cu nc5f_worker.h nc5f_kv_pool.h nc5f_scheduler.h nc5f_spec_sample.h nc5f_prefill_ops.h nc5f_batch_ops.h nc5f_rocm_ops.h nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h | $(NC5N_DIR)
+$(NC5N_DIR)/nc5f_worker.o: nc5f_worker.cu nc5f_worker.h nc5f_phase_scratch.h nc5f_kv_pool.h nc5f_scheduler.h nc5f_spec_sample.h nc5f_prefill_ops.h nc5f_batch_ops.h nc5f_rocm_ops.h nc5f_mzg2.h nc5f_architecture.h nc5f_gguf.h | $(NC5N_DIR)
 	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
 $(NC5N_DIR)/nc5f_bench.o: tools/nc5f_bench.cu nc5f_worker.h | $(NC5N_DIR)
 	$(HIPCC) $(NC5N_HIPFLAGS) -c $< -o $@
