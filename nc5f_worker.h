@@ -36,7 +36,7 @@ typedef struct {
     bool               shortcut_prefetch;  /* true = early-router io_uring prefetch before attn */
     bool               force_raw_gguf;     /* Ignore mzg2_dir even if provided (for A/B) */
     bool               enable_rollback;    /* Allocate 3 GDP rollback snapshots even without MTP */
-    uint32_t           prefill_chunk_size; /* 0 -> default 64 (max NC5F_MAX_PREFILL_CHUNK=1024) */
+    uint32_t           prefill_chunk_size; /* 0 -> default 64 (max NC5F_MAX_PREFILL_CHUNK) */
     uint32_t           kv_slots;           /* Max concurrent session slots (0 -> 1, max NC5F_SCHED_MAX_SLOTS) */
     uint32_t           max_batch;          /* Max continuous-batch decode lanes (0 -> 1, max NC5F_MAX_VERIFY_BATCH=4) */
     bool               gdp_host_park;      /* Park inactive slot GDP state & checkpoints in host RAM (0 B GTT) */

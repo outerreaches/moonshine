@@ -1491,7 +1491,7 @@ template <uint32_t Bexp>
 struct MultiHitDownArgs {
     uint16_t slot[kMultiHitMax];
     uint16_t inter_off[kMultiHitMax];
-    uint16_t dst_slot[kMultiHitMax][Bexp]; /* supports decode (0..39) AND prefill T<=1024 (0..10239) */
+    uint16_t dst_slot[kMultiHitMax][Bexp]; /* flattened token * top_k + rank */
     float    weight[kMultiHitMax][Bexp];
 };
 

@@ -24,7 +24,11 @@ namespace {
 constexpr uint32_t kStagingSlots = 16u; /* 16 slots = 100% steady-state B=1..4 misses in 1 wave */
 constexpr uint32_t kScratchExpertSlots = kStagingSlots; /* 1 dedicated scratch slot per staging slot (zero serial fallback) */
 constexpr uint32_t kMaxBatch = NC5F_MAX_VERIFY_BATCH;
-constexpr uint32_t kMaxChunk = NC5F_MAX_PREFILL_CHUNK; /* 1024 */
+constexpr uint32_t kMaxChunk = NC5F_MAX_PREFILL_CHUNK;
+/* MultiHitDownArgs::dst_slot and ErgoWmmaMoeArgs::assign_off pack
+ * flattened token/expert indices into uint16_t. */
+static_assert(kMaxChunk <= UINT16_MAX / NC5F_EXPERTS_PER_TOKEN,
+              "prefill assignments exceed the packed expert descriptors");
 constexpr uint32_t kMaxUnique = kMaxBatch * NC5F_EXPERTS_PER_TOKEN; /* 40 */
 constexpr uint64_t kRawSubCap = ((NC5F_EXPERT_UP_RAW_BYTES + 8192u + 4095u) / 4096u) * 4096u;
 
@@ -162,6 +166,22 @@ struct MtpLayer {
 struct UniqueExpert {
     uint16_t          expert_id;
     nc5f_expert_group grp;
+};
+
+struct PrefillBatch {
+    bool is_wmma;
+    uint32_t b_cnt;   /* for multi-hit: Bexp (1..4); for wmma: max_m */
+    uint32_t n_b;
+    union {
+        nc5f_hit_expert_desc descs[kStagingSlots];
+        ergo_wmma_moe_item   wmma[ERGO_WMMA_MOE_MAX_BATCH];
+    };
+};
+
+constexpr uint32_t kComputeWindow = 1024u;
+constexpr uint32_t kMaxWindows = (kMaxChunk + kComputeWindow - 1u) / kComputeWindow;
+struct PrefillGroup {
+    uint32_t slot, offset, count;
 };
 
 struct ChunkExpert {
@@ -659,6 +679,8 @@ struct nc5f_worker {
     uint32_t last_batch_B = 0u;
     uint32_t total_cache_slots = 0u;
     uint32_t prefill_chunk_size = 64u;
+    std::vector<PrefillBatch> hit_batches;
+    std::vector<PrefillBatch> miss_batches;
     uint32_t chunk_cap = 64u;
     uint32_t exp_inter_cap = 256u;
     uint32_t last_logits_row = 0u;
@@ -4357,6 +4379,99 @@ static bool submit_prefill_miss_ring(nc5f_worker           *w,
     return true;
 }
 
+/* Fetch each expert once per chunk, but keep the multi-hit vs WMMA
+ * decision local to each 1024-token window. build_chunk_experts places
+ * each expert's assignments in token order, so every window is contiguous. */
+static void append_prefill_groups(const nc5f_worker *w, const ChunkExpert &ce,
+                                  uint32_t slot, PrefillGroup *groups, uint32_t &n)
+{
+    const uint32_t end = ce.offset + ce.count;
+    for (uint32_t begin = ce.offset; begin < end; ) {
+        const uint32_t window = w->prefill_tok_idx_h[begin] / kComputeWindow;
+        uint32_t next = begin + 1u;
+        while (next < end && w->prefill_tok_idx_h[next] / kComputeWindow == window) ++next;
+        groups[n++] = { slot, begin, next - begin };
+        begin = next;
+    }
+}
+
+static void pack_prefill_batches(nc5f_worker *w, const PrefillGroup *groups, uint32_t n_groups,
+                                 std::vector<PrefillBatch> &batches)
+{
+    batches.clear();
+    for (uint32_t b_cnt = 1u; b_cnt <= kMaxBatch; ++b_cnt) {
+        PrefillBatch *cur = nullptr;
+        uint32_t inter_off = 0u;
+        for (uint32_t u = 0u; u < n_groups; ++u) {
+            if (groups[u].count != b_cnt) continue;
+            if (!cur || cur->n_b == kStagingSlots || inter_off + b_cnt > w->exp_inter_cap) {
+                cur = &batches.emplace_back();
+                cur->is_wmma = false;
+                cur->b_cnt = b_cnt;
+                cur->n_b = 0u;
+                inter_off = 0u;
+            }
+            nc5f_hit_expert_desc &hd = cur->descs[cur->n_b++];
+            hd.slot = groups[u].slot;
+            hd.inter_offset = inter_off;
+            hd.count = b_cnt;
+            hd.pad0 = 0u;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                if (j < b_cnt) {
+                    const uint32_t sf = w->prefill_dst_slot_h[groups[u].offset + j];
+                    hd.tok_idx[j]  = sf / NC5F_EXPERTS_PER_TOKEN;
+                    hd.dst_slot[j] = sf;
+                    hd.weight[j]   = w->prefill_wt_h[groups[u].offset + j];
+                } else {
+                    hd.tok_idx[j] = 0u; hd.dst_slot[j] = 0u; hd.weight[j] = 0.0f;
+                }
+            }
+            inter_off += b_cnt;
+        }
+    }
+    static constexpr uint32_t kHitWmmaLo[4] = { 5u, 17u, 33u, 65u };
+    static constexpr uint32_t kHitWmmaHi[4] = { 16u, 32u, 64u, UINT32_MAX };
+    for (uint32_t bkt = 0u; bkt < 4u; ++bkt) {
+        PrefillBatch *cur = nullptr;
+        uint32_t inter_off = 0u;
+        for (uint32_t u = 0u; u < n_groups; ++u) {
+            const uint32_t cnt = groups[u].count;
+            if (cnt < kHitWmmaLo[bkt] || cnt > kHitWmmaHi[bkt]) continue;
+            if (!cur || cur->n_b == ERGO_WMMA_MOE_MAX_BATCH || inter_off + cnt > w->exp_inter_cap) {
+                cur = &batches.emplace_back();
+                cur->is_wmma = true;
+                cur->b_cnt = 0u; /* tracks max_m */
+                cur->n_b = 0u;
+                inter_off = 0u;
+            }
+            ergo_wmma_moe_item &it = cur->wmma[cur->n_b++];
+            it.slot = groups[u].slot;
+            it.count = cnt;
+            it.assign_off = groups[u].offset;
+            it.inter_off = inter_off;
+            inter_off += cnt;
+            if (cnt > cur->b_cnt) cur->b_cnt = cnt;
+        }
+    }
+}
+
+static bool launch_prefill_batch(nc5f_worker *w, const PrefillBatch &hb)
+{
+    struct timespec hpt;
+    pf_prof_begin(w, &hpt);
+    if (!hb.is_wmma) {
+        const bool ok = nc5f_rocm_mxfp4_multi_hit(w->exp_inter_bf16, w->latent_accum_f32, w->expert_pool,
+                                                  w->latent_in_bf16, hb.descs, hb.b_cnt, hb.n_b, w->stream);
+        pf_prof_end(w, nc5f_worker::PF_MOE_MULTI, &hpt);
+        if (w->pf_prof_detail) w->pf_multi_experts += hb.n_b;
+        return ok;
+    }
+    const bool ok = run_wmma_moe_batch(w, hb.wmma, hb.n_b, hb.b_cnt);
+    pf_prof_end(w, nc5f_worker::PF_MOE_WMMA, &hpt);
+    if (w->pf_prof_detail) w->pf_wmma_experts += hb.n_b;
+    return ok;
+}
+
 static bool launch_chunk_miss_slots_gpu_ring(nc5f_worker       *w,
                                              uint32_t           layer,
                                              const ChunkExpert *uniq,
@@ -4416,80 +4531,16 @@ static bool launch_chunk_miss_slots_gpu_ring(nc5f_worker       *w,
         }
     }
 
-    /* Execute count=1..4 misses in fused mxfp4_multi_hit batches, then count>=5 via WMMA. */
-    nc5f_hit_expert_desc mp[kStagingSlots];
-    for (uint32_t b_cnt = 1u; b_cnt <= kMaxBatch; ++b_cnt) {
-        uint32_t n_b = 0u, inter_off = 0u;
-        for (uint32_t i = 0u; i < count; ++i) {
-            const PendingMiss &pm = misses[slots[i]];
-            const ChunkExpert &ce = uniq[pm.uniq_idx];
-            if (ce.count != b_cnt) continue;
-            nc5f_hit_expert_desc &hd = mp[n_b++];
-            hd.slot = pm.dst_slot;
-            hd.inter_offset = inter_off;
-            hd.count = b_cnt;
-            hd.pad0 = 0u;
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                if (j < b_cnt) {
-                    const uint32_t sf = w->prefill_dst_slot_h[ce.offset + j];
-                    hd.tok_idx[j]  = sf / NC5F_EXPERTS_PER_TOKEN;
-                    hd.dst_slot[j] = sf;
-                    hd.weight[j]   = w->prefill_wt_h[ce.offset + j];
-                } else {
-                    hd.tok_idx[j] = 0u; hd.dst_slot[j] = 0u; hd.weight[j] = 0.0f;
-                }
-            }
-            inter_off += b_cnt;
-        }
-        if (n_b > 0u) {
-            struct timespec pt;
-            pf_prof_begin(w, &pt);
-            const bool ok = nc5f_rocm_mxfp4_multi_hit(w->exp_inter_bf16, w->latent_accum_f32, w->expert_pool,
-                                                      w->latent_in_bf16, mp, b_cnt, n_b, w->stream);
-            pf_prof_end(w, nc5f_worker::PF_MOE_MULTI, &pt);
-            if (w->pf_prof_detail) w->pf_multi_experts += n_b;
-            if (!ok) {
-                set_err(error, error_size, "prefill pass-2 multi-hit failed L%u Bexp=%u", layer, b_cnt);
-                return false;
-            }
-        }
+    PrefillGroup ready[kStagingSlots * kMaxWindows];
+    uint32_t n_ready = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const PendingMiss &pm = misses[slots[i]];
+        append_prefill_groups(w, uniq[pm.uniq_idx], pm.dst_slot, ready, n_ready);
     }
-    /* Execute count>=5 misses in 2D-batched fused WMMA buckets: [5..16], [17..32], [33..64], [>=65]. */
-    static constexpr uint32_t kWmmaLo[4] = { 5u, 17u, 33u, 65u };
-    static constexpr uint32_t kWmmaHi[4] = { 16u, 32u, 64u, UINT32_MAX };
-    ergo_wmma_moe_item wb[ERGO_WMMA_MOE_MAX_BATCH];
-    for (uint32_t bkt = 0u; bkt < 4u; ++bkt) {
-        uint32_t n_w = 0u, inter_off = 0u, max_m = 0u;
-        auto flush_wb = [&]() -> bool {
-            if (n_w == 0u) return true;
-            struct timespec pt;
-            pf_prof_begin(w, &pt);
-            const bool ok = run_wmma_moe_batch(w, wb, n_w, max_m);
-            pf_prof_end(w, nc5f_worker::PF_MOE_WMMA, &pt);
-            if (w->pf_prof_detail) w->pf_wmma_experts += n_w;
-            n_w = 0u; inter_off = 0u; max_m = 0u;
-            return ok;
-        };
-        for (uint32_t i = 0u; i < count; ++i) {
-            const PendingMiss &pm = misses[slots[i]];
-            const ChunkExpert &ce = uniq[pm.uniq_idx];
-            if (ce.count < kWmmaLo[bkt] || ce.count > kWmmaHi[bkt]) continue;
-            if (n_w == ERGO_WMMA_MOE_MAX_BATCH || inter_off + ce.count > w->exp_inter_cap) {
-                if (!flush_wb()) {
-                    set_err(error, error_size, "prefill pass-2 wmma batch failed L%u bkt=%u", layer, bkt);
-                    return false;
-                }
-            }
-            ergo_wmma_moe_item &it = wb[n_w++];
-            it.slot = pm.dst_slot;
-            it.count = ce.count;
-            it.assign_off = ce.offset;
-            it.inter_off = inter_off;
-            inter_off += ce.count;
-            if (ce.count > max_m) max_m = ce.count;
-        }
-        if (!flush_wb()) {
-            set_err(error, error_size, "prefill pass-2 wmma batch failed L%u bkt=%u", layer, bkt);
+    pack_prefill_batches(w, ready, n_ready, w->miss_batches);
+    for (const auto &batch : w->miss_batches) {
+        if (!launch_prefill_batch(w, batch)) {
+            set_err(error, error_size, "prefill miss compute failed L%u", layer);
             return false;
         }
     }
@@ -4651,7 +4702,7 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
     }
 
     /* Bounded prefill decay: keep globally hot experts pinned across chunks on tight caches
-     * (e.g. half_life=16 with T=64..1024) while ranking in-chunk frequency + gentle 2:1
+     * (even for chunks much longer than the half-life) while ranking in-chunk frequency + gentle 2:1
      * recency toward chunk end on the exact same score scale as decode (+1.0/step). */
     const double pf_hl = ergo_expert_cache_get_half_life(w->cache);
     const double hl_eff = (pf_hl > 0.0) ? pf_hl : 32.0;
@@ -4805,92 +4856,15 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
             qsort(miss_items, n_miss, sizeof(PrefillMissItem), cmp_prefill_miss_lba);
         }
 
-        /* Pre-pack resident Pass-1 hit experts into compact multi-hit & 2D-batched WMMA batches! */
-        struct HitBatch {
-            bool is_wmma;
-            uint32_t b_cnt;   /* for multi-hit: Bexp (1..4); for wmma: max_m */
-            uint32_t n_b;
-            union {
-                nc5f_hit_expert_desc descs[kStagingSlots];
-                ergo_wmma_moe_item   wmma[ERGO_WMMA_MOE_MAX_BATCH];
-            };
-        };
-        HitBatch hit_batches[NC5F_ROUTED_EXPERTS_PER_LAYER];
-        uint32_t n_hit_batches = 0u;
-        for (uint32_t b_cnt = 1u; b_cnt <= kMaxBatch; ++b_cnt) {
-            HitBatch *cur = nullptr;
-            uint32_t inter_off = 0u;
-            for (uint32_t u = 0u; u < n_uniq; ++u) {
-                if (hit_slot_of[u] == ERGO_EXPERT_CACHE_NO_SLOT || uniq[u].count != b_cnt) continue;
-                if (!cur || cur->n_b == kStagingSlots || inter_off + b_cnt > w->exp_inter_cap) {
-                    cur = &hit_batches[n_hit_batches++];
-                    cur->is_wmma = false;
-                    cur->b_cnt = b_cnt;
-                    cur->n_b = 0u;
-                    inter_off = 0u;
-                }
-                nc5f_hit_expert_desc &hd = cur->descs[cur->n_b++];
-                hd.slot = hit_slot_of[u];
-                hd.inter_offset = inter_off;
-                hd.count = b_cnt;
-                hd.pad0 = 0u;
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    if (j < b_cnt) {
-                        const uint32_t sf = w->prefill_dst_slot_h[uniq[u].offset + j];
-                        hd.tok_idx[j]  = sf / NC5F_EXPERTS_PER_TOKEN;
-                        hd.dst_slot[j] = sf;
-                        hd.weight[j]   = w->prefill_wt_h[uniq[u].offset + j];
-                    } else {
-                        hd.tok_idx[j] = 0u; hd.dst_slot[j] = 0u; hd.weight[j] = 0.0f;
-                    }
-                }
-                inter_off += b_cnt;
-            }
+        PrefillGroup resident[NC5F_ROUTED_EXPERTS_PER_LAYER * kMaxWindows];
+        uint32_t n_resident = 0u;
+        for (uint32_t u = 0u; u < n_uniq; ++u) {
+            if (hit_slot_of[u] != ERGO_EXPERT_CACHE_NO_SLOT)
+                append_prefill_groups(w, uniq[u], hit_slot_of[u], resident, n_resident);
         }
-        static constexpr uint32_t kHitWmmaLo[4] = { 5u, 17u, 33u, 65u };
-        static constexpr uint32_t kHitWmmaHi[4] = { 16u, 32u, 64u, UINT32_MAX };
-        for (uint32_t bkt = 0u; bkt < 4u; ++bkt) {
-            HitBatch *cur = nullptr;
-            uint32_t inter_off = 0u;
-            for (uint32_t u = 0u; u < n_uniq; ++u) {
-                if (hit_slot_of[u] == ERGO_EXPERT_CACHE_NO_SLOT) continue;
-                const uint32_t cnt = uniq[u].count;
-                if (cnt < kHitWmmaLo[bkt] || cnt > kHitWmmaHi[bkt]) continue;
-                if (!cur || cur->n_b == ERGO_WMMA_MOE_MAX_BATCH || inter_off + cnt > w->exp_inter_cap) {
-                    cur = &hit_batches[n_hit_batches++];
-                    cur->is_wmma = true;
-                    cur->b_cnt = 0u; /* tracks max_m */
-                    cur->n_b = 0u;
-                    inter_off = 0u;
-                }
-                ergo_wmma_moe_item &it = cur->wmma[cur->n_b++];
-                it.slot = hit_slot_of[u];
-                it.count = cnt;
-                it.assign_off = uniq[u].offset;
-                it.inter_off = inter_off;
-                inter_off += cnt;
-                if (cnt > cur->b_cnt) cur->b_cnt = cnt;
-            }
-        }
+        pack_prefill_batches(w, resident, n_resident, w->hit_batches);
         clock_gettime(CLOCK_MONOTONIC, &p1);
         chunk_plan_cpu_ms += elapsed_ms(p0, p1);
-
-        auto launch_one_hit_batch = [&](uint32_t hi) -> bool {
-            const HitBatch &hb = hit_batches[hi];
-            struct timespec hpt;
-            pf_prof_begin(w, &hpt);
-            if (!hb.is_wmma) {
-                const bool ok = nc5f_rocm_mxfp4_multi_hit(w->exp_inter_bf16, w->latent_accum_f32, w->expert_pool,
-                                                          w->latent_in_bf16, hb.descs, hb.b_cnt, hb.n_b, s);
-                pf_prof_end(w, nc5f_worker::PF_MOE_MULTI, &hpt);
-                if (w->pf_prof_detail) w->pf_multi_experts += hb.n_b;
-                return ok;
-            }
-            const bool ok = run_wmma_moe_batch(w, hb.wmma, hb.n_b, hb.b_cnt);
-            pf_prof_end(w, nc5f_worker::PF_MOE_WMMA, &hpt);
-            if (w->pf_prof_detail) w->pf_wmma_experts += hb.n_b;
-            return ok;
-        };
 
         /* Per-slot hipEvent ring + interleaved miss-first scheduler (zero hipStreamSynchronize stalls!). */
         uint32_t hit_cursor = 0u;
@@ -5031,8 +5005,8 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
                         ergo_expert_cache_abort(w->cache);
                         return false;
                     }
-                    if (hit_cursor < n_hit_batches && (io_inflight_sqes >= 2u || next_miss == n_miss)) {
-                        if (!launch_one_hit_batch(hit_cursor++)) {
+                    if (hit_cursor < w->hit_batches.size() && (io_inflight_sqes >= 2u || next_miss == n_miss)) {
+                        if (!launch_prefill_batch(w, w->hit_batches[hit_cursor++])) {
                             drain_remaining_ring_sqes(w, io_inflight_sqes);
                             ergo_expert_cache_abort(w->cache);
                             set_err(error, error_size, "prefill interleaved hit failed L%u", l);
@@ -5042,8 +5016,8 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
                 }
             }
         }
-        while (hit_cursor < n_hit_batches) {
-            if (!launch_one_hit_batch(hit_cursor++)) {
+        while (hit_cursor < w->hit_batches.size()) {
+            if (!launch_prefill_batch(w, w->hit_batches[hit_cursor++])) {
                 ergo_expert_cache_abort(w->cache);
                 set_err(error, error_size, "prefill pass-1 hit failed L%u", l);
                 return false;

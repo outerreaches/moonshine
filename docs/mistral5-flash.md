@@ -100,7 +100,10 @@ python3 tools/nc5f_extract_static.py \
 ```
 
 - **Text-only 192 GiB profile (no `--mmproj`):** omit `--mmproj` and raise `--slots 360`.
-- **Prefill chunk tuning (`--prefill-chunk <1..1024>`):** activation scratch is sized dynamically to `max(prefill_chunk, 64)` (`~460 KiB/tok` Flash, `~290 KiB/tok` Nano). On 128–192 GiB APUs, `--prefill-chunk 512` (`~230 MiB` scratch) or `--prefill-chunk 1024` (`~460 MiB` scratch) is recommended (`2.1–3.7×` faster prefill than `64`); on tight `24 GiB` GTT handhelds, start with `64` (default). Set `NC5F_PREFILL_PROFILE=1` (summary) or `=2` (per-phase GPU kernel breakdown) for prefill profiling.
+- **Prefill chunk size.** `--prefill-chunk` defaults to 64 tokens. Flash accepts up to 6,144 and Nano up to 1,024. Start with 512 or 1,024 on a 128–192 GiB APU, or 64 on a 24 GiB handheld. Activation scratch scales with `max(prefill_chunk, 64)` even for short prompts.
+- **Large single-client Flash prompts.** When experts spill to NVMe, a larger chunk lets more tokens share each expert read. Try `--prefill-chunk 6144` if several GiB of headroom are available. A 4,406-token prompt then takes one pass instead of five with 1,024. Check `prefill_chunks` and `prefill_misses` in the request log. Set `NC5F_PREFILL_PROFILE=1` for a summary or `=2` for a GPU breakdown.
+- **Expert grouping.** A larger chunk shares each expert fetch across the chunk. Within that chunk, Moonshine selects the small-batch or WMMA kernel separately for each 1,024-token window. This keeps the per-expert arithmetic close to the 1,024-token path. Different chunk sizes can still cause numerical differences, especially for short tails. Verify greedy replay on your own prompts if reproducibility matters.
+- **Scheduling trade-off.** Each chunk runs to completion. With another live request the server caps the next chunk at 1,024 tokens or the configured size, whichever is smaller. A request that arrives during a large chunk can still wait for that chunk to finish. Prefer smaller chunks for interactive shared use.
 - **128 GiB Strix Halo profile:** set `--slots 204` (`--static-q8`, with MTP) or `--slots 228` (without MTP).
 - **Native BF16 profile (192 GiB):** omit `--static-q8` and set `--slots 328` (or `320` with `--mmproj`).
 - **Dual-NVMe mirror (optional):** add `--mzg2-dir2 /path/to/mirror --mirror --drive0-pct 50`.

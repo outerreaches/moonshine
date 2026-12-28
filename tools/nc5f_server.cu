@@ -989,6 +989,8 @@ struct ActiveRequest {
     struct timespec                 t_last_ka{};
     double                          vis_ms = 0.0;
     double                          pf_active_s = 0.0;
+    uint32_t                        pf_chunks = 0u;
+    uint64_t                        pf_misses = 0u;
     uint64_t                        mtp_drafted = 0u;
     uint64_t                        mtp_accepted = 0u;
     uint64_t                        dec_hits = 0u;
@@ -1523,13 +1525,15 @@ void finish_and_delete_request(ServerState *st,
         const double acc_pct = r->mtp_drafted ? (100.0 * (double)r->mtp_accepted / (double)r->mtp_drafted) : 0.0;
         fprintf(stderr,
                 "[REQ %s] slot=%u stream=%d temp=%.2f effort=%s imgs=%zu(enc=%u,reused=%u,%.0fms) prompt=%u(cached=%u,new=%zu %.2fs %.1f t/s) "
-                "gen=%u (%.2fs, %.2f t/s) mtp=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s VmSwap=%llu KiB\n",
+                "gen=%u (%.2fs, %.2f t/s) mtp=%llu/%llu (%.1f%%) hit=%.1f%% finish=%s VmSwap=%llu KiB "
+                "prefill_chunks=%u prefill_misses=%llu\n",
                 r->comp_id, r->slot_id, r->req.stream ? 1 : 0, r->req.temperature, r->effort.c_str(),
                 r->raw_images.size(), r->imgs_encoded_count, r->imgs_reused_count, r->vis_ms,
                 prompt_toks, r->reused_len, pf_len, r->pf_active_s, pf_tps,
                 comp_toks, gen_s, gen_tps,
                 (unsigned long long)r->mtp_accepted, (unsigned long long)r->mtp_drafted, acc_pct,
-                hit_pct, r->em.finish_reason, (unsigned long long)nc5f_worker_vm_swap_kib());
+                hit_pct, r->em.finish_reason, (unsigned long long)nc5f_worker_vm_swap_kib(),
+                r->pf_chunks, (unsigned long long)r->pf_misses);
     } else if (failed) {
         const bool is_400 = (fail_code && (strcmp(fail_code, "vision_decode_error") == 0 ||
                                            strcmp(fail_code, "template_error") == 0 ||
@@ -1568,6 +1572,14 @@ void finish_and_delete_request(ServerState *st,
     live_reqs.erase(rid);
     delete r;
     refresh_health_snapshot(st);
+}
+
+uint32_t next_prefill_chunk(uint32_t limit, size_t remaining, size_t live_requests)
+{
+    /* Reuse each loaded expert across a large prompt when alone. Once another
+     * request is visible, restore the previous scheduling granularity. */
+    if (live_requests > 1u) limit = std::min(limit, 1024u);
+    return static_cast<uint32_t>(std::min<size_t>(remaining, limit));
 }
 
 void *inference_worker_thread(void *arg)
@@ -1886,8 +1898,7 @@ void *inference_worker_thread(void *arg)
                 continue;
             }
             const size_t rem = r->prompt.count - r->done_tokens;
-            const uint32_t max_c = st->cfg.worker.prefill_chunk_size;
-            const uint32_t chunk = (rem > max_c) ? max_c : (uint32_t)rem;
+            const uint32_t chunk = next_prefill_chunk(st->cfg.worker.prefill_chunk_size, rem, live_reqs.size());
             const bool is_last = (r->done_tokens + chunk == r->prompt.count);
 
             struct timespec ct0, ct1;
@@ -1911,6 +1922,8 @@ void *inference_worker_thread(void *arg)
                 continue;
             }
             r->done_tokens += chunk;
+            ++r->pf_chunks;
+            r->pf_misses += cst.cache_misses;
 
             if (is_last) {
                 r->free_vision_payloads();
@@ -2200,7 +2213,7 @@ void print_usage(const char *prog)
             "  --no-preempt               Disable chunk-boundary preemption of long prefills by short requests\n"
             "  --static-q8                Quantize BF16 static weights to Q8_128 (recommended)\n"
             "  --disk-embed               Keep token_embd file-backed via pread (saves 1.5-2.75 GiB RAM)\n"
-            "  --prefill-chunk <1..1024>  WMMA prefill chunk size (default 64)\n"
+            "  --prefill-chunk <1..%u>  WMMA prefill chunk size (default 64, max 1024 with other requests)\n"
             "  --reasoning-effort <lvl>   Default reasoning effort: low|high|max (default high)\n"
             "  --model-id <name>          Served model name (default %s)\n"
             "  --host <addr>              Bind address (default 127.0.0.1)\n"
@@ -2218,7 +2231,7 @@ void print_usage(const char *prog)
 #else
             8u, 4u,
 #endif
-            NC5F_VARIANT_NAME);
+            NC5F_MAX_PREFILL_CHUNK, NC5F_VARIANT_NAME);
 }
 
 } /* namespace */

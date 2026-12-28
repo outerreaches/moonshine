@@ -26,6 +26,7 @@ struct MockWorkerState {
     bool     fail_prefill_on_first = false;
     bool     prefill_failed_once = false;
     bool     delay_before_prefill = false;
+    uint32_t first_chunk_len = 0u;
     uint32_t release_calls = 0u;
     uint32_t release_keep_parked_false = 0u;
     uint32_t release_keep_parked_true = 0u;
@@ -440,6 +441,7 @@ bool nc5f_worker_prefill_chunk_step(nc5f_worker *, const uint32_t *, const uint1
                                     float *out_next_logit, nc5f_step_stats *st,
                                     char *error, size_t error_size)
 {
+    if (!g_mock.first_chunk_len) g_mock.first_chunk_len = n_tokens;
     if (st) memset(st, 0, sizeof *st);
     if (ovrs) {
         for (uint32_t i = 0u; i < n_tokens; ++i) {
@@ -1287,7 +1289,7 @@ static int test_active_prefix_fork_admission_under_load()
     ServerState st;
     init_test_server_state(st, 8u, 2u);
     st.cfg.worker.max_context = 16384u;
-    st.cfg.worker.prefill_chunk_size = 8192u;
+    st.cfg.worker.prefill_chunk_size = NC5F_MAX_PREFILL_CHUNK;
 
     int clients[3];
     const char *contents[3] = { "BASE_PREFIX", "MATCHING_CONTINUATION", "UNRELATED_PROMPT" };
@@ -1324,6 +1326,7 @@ static int test_active_prefix_fork_admission_under_load()
     pthread_cond_broadcast(&st.cv);
     pthread_mutex_unlock(&st.mu);
     pthread_join(wt, NULL);
+    CHECK(g_mock.first_chunk_len == 1024u, "waiting peers limit the first real scheduler step");
     pthread_mutex_destroy(&st.mu);
     pthread_cond_destroy(&st.cv);
     nc5f_kv_pool_free(&g_mock.pool);
@@ -1499,9 +1502,25 @@ static int test_vision_small_and_busy_pool_admission()
     return 0;
 }
 
+static int test_prefill_chunk_limits()
+{
+    const uint32_t cap = NC5F_MAX_PREFILL_CHUNK;
+#ifdef NC5F_VARIANT_NANO
+    CHECK(cap == 1024u, "Nano retains small prefill buffers");
+#else
+    CHECK(next_prefill_chunk(cap, 4406u, 1u) == 4406u, "single Flash prompt fits in one pass");
+#endif
+    CHECK(next_prefill_chunk(cap, cap + 1u, 1u) == cap, "respect configured allocation");
+    CHECK(next_prefill_chunk(cap, 4406u, 2u) == 1024u, "yield earlier under contention");
+    CHECK(next_prefill_chunk(cap, 17u, 3u) == 17u, "short final chunk");
+    CHECK(next_prefill_chunk(64u, 445u, 2u) == 64u, "never increase a smaller limit");
+    return 0;
+}
+
 int main()
 {
     signal(SIGPIPE, SIG_IGN);
+    if (test_prefill_chunk_limits() != 0) return 1;
     if (test_intake_worker_handoff_no_drop() != 0) return 1;
     if (test_quarantine_drains_all_peers() != 0) return 1;
     if (test_unified_tool_parser_and_parity() != 0) return 1;

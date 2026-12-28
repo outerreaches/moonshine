@@ -10,12 +10,17 @@ extern "C" {
 #endif
 
 /*
- * Fast chunked WMMA prefill HIP kernels for Mistral 5 Flash (T = 1..128 tokens).
+ * Chunked WMMA prefill HIP kernels for Mistral 5.
  * Static Q8_128 matmuls reuse ergo_rocm_q8_128_gemm_wmma_bf16 (6x speedup on gfx1151);
  * Static BF16 matmuls reuse k3_rocm_blas_bf16_gemm_bf16 (hipBLASLt/hipBLAS);
  * Routed MXFP4 experts with m >= 16 reuse ergo_rocm_mxfp4_gemm_wmma_bf16 (cos = 1.0000000).
  */
+/* Amortize Flash expert reads over larger prompts. Keep Nano's existing limit. */
+#ifdef NC5F_VARIANT_NANO
 #define NC5F_MAX_PREFILL_CHUNK 1024u
+#else
+#define NC5F_MAX_PREFILL_CHUNK 6144u
+#endif
 
 /* Initialize [T, 3, H] F32 HC streams from device/mapped token_ids[T]. */
 bool nc5f_rocm_embed_init_hc_chunk(float          *streams_Tx3xH,
