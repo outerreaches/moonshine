@@ -57,6 +57,8 @@ typedef struct {
     uint64_t     expert_cache_hits;
     uint64_t     expert_cache_misses;
     double       expert_io_ms;
+    /* Multi-token input and the first token of a fresh slot count as prefill.
+     * Single-token continuation and speculative verification count as decode. */
     uint64_t     expert_prefill_hits;
     uint64_t     expert_prefill_misses;
     double       expert_prefill_io_ms;

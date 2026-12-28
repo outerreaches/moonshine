@@ -295,6 +295,18 @@ static int test_memory_budgets(void)
         CHECK(hy41_estimate_memory_budget(HY41_VARIANT_INT8_G128, false, 131072u, 4u, 1024u,
                                           true, false, 192u * gib, &b1024), "budget 4x131k c1024");
         const uint64_t mib = 1024ULL * 1024ULL;
+        /* Absolute requests from alloc_caches_and_scratch, including mapped storage.
+         * The 512 -> 1024 delta alone cancels a constant overestimate. */
+        CHECK(hy41_estimate_scratch_bytes(HY41_VARIANT_INT8_G128, 131072u, 512u, true) == UINT64_C(644911112),
+              "INT8 scratch at aligned chunk");
+        CHECK(hy41_estimate_scratch_bytes(HY41_VARIANT_INT4_NATIVE, 131072u, 513u, true) == UINT64_C(646152496),
+              "INT4 scratch at unaligned chunk");
+        hy41_memory_budget resident;
+        CHECK(hy41_estimate_memory_budget(HY41_VARIANT_BF16_NATIVE, false, 131072u, 4u, 512u, true, false,
+                                          0u, &resident), "BF16 resident budget");
+        CHECK(resident.experts_bytes == HY41_BF16_ALL_EXPERTS_BYTES, "resident BF16 expert total");
+        CHECK(resident.scratch_overhead_bytes == UINT64_C(846282760) - 16u * HY41_BF16_EXPERT_TOTAL_BYTES +
+                                                 UINT64_C(536870912), "resident BF16 excludes streaming buffers");
         const uint64_t delta_total = b1024.total_ram_bytes - b512.total_ram_bytes;
         CHECK(delta_total >= 660u * mib && delta_total <= 690u * mib,
               "4x131k chunk 512->1024 delta must be ~673 MiB");

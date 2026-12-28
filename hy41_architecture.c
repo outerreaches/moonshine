@@ -835,6 +835,11 @@ uint32_t hy41_swa_ring_capacity(uint32_t max_chunk_tokens)
 
 /* ---------------- Memory Budget Estimator ---------------- */
 
+static uint64_t scratch_span_256(uint64_t bytes)
+{
+    return (bytes + UINT64_C(255)) & ~UINT64_C(255);
+}
+
 uint64_t hy41_estimate_scratch_bytes(hy41_variant variant,
                                      uint32_t     max_context,
                                      uint32_t     max_chunk_tokens,
@@ -871,9 +876,12 @@ uint64_t hy41_estimate_scratch_bytes(hy41_variant variant,
         dev    += max_M * HY41_ROUTED_LATENT_SIZE * (2u + 4u);
     } else {
         const uint64_t max_tiles = (max_M < (512u + (max_M + 15u) / 16u)) ? max_M : (512u + (max_M + 15u) / 16u);
-        dev += max_M * (4u + 4u + HY41_ROUTED_LATENT_SIZE * 2u + HY41_MOE_INTERMEDIATE_SIZE * 2u +
-                        HY41_ROUTED_LATENT_SIZE * 4u) +
-               max_tiles * 12u + 2048u;
+        /* Mirror make_moe_grouped_layout. Each array starts at a 256-byte boundary. */
+        dev += 2u * scratch_span_256(max_M * 4u) +
+               3u * scratch_span_256(max_tiles * 4u) + scratch_span_256(4u) +
+               scratch_span_256(max_M * HY41_ROUTED_LATENT_SIZE * 2u) +
+               scratch_span_256(max_M * HY41_MOE_INTERMEDIATE_SIZE * 2u) +
+               scratch_span_256(max_M * HY41_ROUTED_LATENT_SIZE * 4u);
     }
 
     /* Fixed final head + atomic IndexPool rewind staging + logits/argmax. */
@@ -919,7 +927,7 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
             break;
         case HY41_VARIANT_BF16_NATIVE:
             /* 41 * 512 * (3072*1536 + 1536*1536) * 2 B */
-            out->experts_bytes = UINT64_C(297132883968);
+            out->experts_bytes = HY41_BF16_ALL_EXPERTS_BYTES;
             break;
         case HY41_VARIANT_FP8_PACKED:
             /* 41 * 512 * (3072*1536 + 1536*1536) * (1 + 2/16384) B */
@@ -949,7 +957,10 @@ bool hy41_estimate_memory_budget(hy41_variant        variant,
     const uint64_t swa_ring = hy41_swa_ring_capacity(max_chunk_tokens);
     out->swa_cache_bytes = (uint64_t)n_slots * swa_ring * HY41_SWA_LAYER_COUNT * (HY41_KV_CACHE_DIM * 2u);
     /* Exact chunk/context device + mapped scratch + 512 MiB HIP/KFD runtime headroom. */
-    const uint64_t exact_scratch = hy41_estimate_scratch_bytes(variant, max_context, max_chunk_tokens, with_dfly);
+    uint64_t exact_scratch = hy41_estimate_scratch_bytes(variant, max_context, max_chunk_tokens, with_dfly);
+    /* The footprint above includes every BF16 expert. init_bf16_experts returns
+     * before allocating mapped streaming buffers for this resident case. */
+    if (variant == HY41_VARIANT_BF16_NATIVE) exact_scratch -= 16u * HY41_BF16_EXPERT_TOTAL_BYTES;
     out->scratch_overhead_bytes = exact_scratch + UINT64_C(536870912);
 
     out->total_ram_bytes = out->static_bytes + out->experts_bytes + out->dfly_bytes +

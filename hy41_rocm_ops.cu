@@ -4541,207 +4541,6 @@ __global__ void k_int8_moe_grouped_down_gemv_f32(float          *sorted_out_f32,
     }
 }
 
-/* Grouped 16x128 (K_tile=32, 8 warps = 1x8 N-split, 21.25 KiB padded LDS) INT8 WMMA gate+up+SwiGLU!
- * Optimized for sparse short-prefill tiles (9 <= T <= 64, typical m_len <= 16): all 8 warps stay 100%
- * active across N=128 with only 2 accumulators/warp (~60 VGPRs -> 2-3x occupancy vs 64x128!). */
-__global__ void k_int8_moe_grouped_gate_up_swiglu_wmma16(uint16_t       *sorted_inter_bf16,
-                                                         const uint16_t *sorted_in_bf16,
-                                                         const int8_t   *gate_up_i8,
-                                                         const uint16_t *gate_up_scale,
-                                                         const uint32_t *tile_expert,
-                                                         const uint32_t *tile_start,
-                                                         const uint32_t *tile_len,
-                                                         const uint32_t *d_num_tiles,
-                                                         uint32_t        latent_dim,
-                                                         uint32_t        inter_dim,
-                                                         float           swiglu_limit)
-{
-#ifdef HY41_HAVE_GFX11_WMMA
-    const uint32_t mt = blockIdx.y;
-    if (mt >= d_num_tiles[0]) return;
-
-    alignas(16) __shared__ hy41_bf16_t smA[16][40];
-    alignas(16) __shared__ hy41_bf16_t smBg[128][40];
-    alignas(16) __shared__ hy41_bf16_t smBu[128][40];
-
-    const uint32_t exp    = tile_expert[mt];
-    const uint32_t p0     = tile_start[mt];
-    const uint32_t m_len  = tile_len[mt];
-    const uint32_t tile_n = blockIdx.x * 128u;
-
-    const uint32_t tid    = threadIdx.x; /* 0..255 */
-    const uint32_t wid    = tid >> 5u;   /* 0..7 (8 N-slabs of 16 -> 128 cols!) */
-    const uint32_t lane   = tid & 31u;
-    const uint32_t sub    = lane & 15u;
-    const uint32_t half_w = lane >> 4u;
-
-    /* smA[16][32] = 512 BF16 / 256 threads = 2 BF16 (uint32_t) per thread */
-    const uint32_t a_row = tid >> 4u;         /* 0..15 */
-    const uint32_t a_col = (tid & 15u) << 1u; /* 0, 2, ..., 30 */
-    const uint32_t b_row = tid >> 1u;         /* 0..127 */
-    const uint32_t b_col = (tid & 1u) << 4u;  /* 0, 16 */
-    const uint32_t gn    = tile_n + b_row;
-
-    const uint32_t u4_cols = latent_dim >> 4u;
-    const uint32_t s_cols  = latent_dim >> 7u;
-    const size_t exp_u4_off = static_cast<size_t>(exp) * (2u * inter_dim) * u4_cols;
-    const size_t exp_s_off  = static_cast<size_t>(exp) * (2u * inter_dim) * s_cols;
-    const uint4    *wp_g_base = reinterpret_cast<const uint4 *>(gate_up_i8) + exp_u4_off;
-    const uint4    *wp_u_base = wp_g_base + static_cast<size_t>(inter_dim) * u4_cols;
-    const uint16_t *ws_g_base = gate_up_scale + exp_s_off;
-    const uint16_t *ws_u_base = ws_g_base + static_cast<size_t>(inter_dim) * s_cols;
-
-    hy41_f32x8_t acc_g = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    hy41_f32x8_t acc_u = { 0, 0, 0, 0, 0, 0, 0, 0 };
-
-    float sc_g = 0.0f, sc_u = 0.0f;
-    #pragma nounroll
-    for (uint32_t k0 = 0u; k0 < latent_dim; k0 += 32u) {
-        if ((k0 & 127u) == 0u && gn < inter_dim) {
-            const uint32_t gidx = k0 >> 7u;
-            sc_g = bf16_to_f32(ws_g_base[static_cast<size_t>(gn) * s_cols + gidx]);
-            sc_u = bf16_to_f32(ws_u_base[static_cast<size_t>(gn) * s_cols + gidx]);
-        }
-        if (a_row < m_len) {
-            *reinterpret_cast<uint32_t *>(&smA[a_row][a_col]) = *reinterpret_cast<const uint32_t *>(
-                sorted_in_bf16 + static_cast<size_t>(p0 + a_row) * latent_dim + k0 + a_col);
-        } else {
-            *reinterpret_cast<uint32_t *>(&smA[a_row][a_col]) = 0u;
-        }
-
-        if (gn < inter_dim) {
-            const size_t woff = static_cast<size_t>(gn) * u4_cols + ((k0 + b_col) >> 4u);
-            unpack_i8_u4_to_bf16(wp_g_base[woff], sc_g, &smBg[b_row][b_col]);
-            unpack_i8_u4_to_bf16(wp_u_base[woff], sc_u, &smBu[b_row][b_col]);
-        } else {
-            uint4 z = { 0u, 0u, 0u, 0u };
-            *reinterpret_cast<uint4 *>(&smBg[b_row][b_col])      = z;
-            *reinterpret_cast<uint4 *>(&smBg[b_row][b_col + 8u]) = z;
-            *reinterpret_cast<uint4 *>(&smBu[b_row][b_col])      = z;
-            *reinterpret_cast<uint4 *>(&smBu[b_row][b_col + 8u]) = z;
-        }
-        __syncthreads();
-
-        const uint32_t nb = wid * 16u + sub;
-        #pragma unroll
-        for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
-            const hy41_bf16x16_t a0  = load_bf16x16_lds(&smA[sub][kk]);
-            const hy41_bf16x16_t bg0 = load_bf16x16_lds(&smBg[nb][kk]);
-            const hy41_bf16x16_t bu0 = load_bf16x16_lds(&smBu[nb][kk]);
-            acc_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(bg0, a0, acc_g);
-            acc_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(bu0, a0, acc_u);
-        }
-        __syncthreads();
-    }
-
-    if (sub < m_len) {
-        uint16_t *dst = sorted_inter_bf16 + static_cast<size_t>(p0 + sub) * inter_dim;
-        const uint32_t n_base = tile_n + wid * 16u;
-        #pragma unroll
-        for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t n0 = n_base + r * 2u + half_w;
-            if (n0 < inter_dim) dst[n0] = f32_to_bf16_rne(swiglu_clamp(acc_g[r], acc_u[r], swiglu_limit));
-        }
-    }
-#else
-    (void)sorted_inter_bf16; (void)sorted_in_bf16; (void)gate_up_i8; (void)gate_up_scale;
-    (void)tile_expert; (void)tile_start; (void)tile_len; (void)d_num_tiles;
-    (void)latent_dim; (void)inter_dim; (void)swiglu_limit;
-#endif
-}
-
-/* Grouped 16x128 (K_tile=32, 8 warps = 1x8 N-split, 11.25 KiB padded LDS) INT8 WMMA down_proj -> F32! */
-__global__ void k_int8_moe_grouped_down_wmma16(float          *sorted_out_f32,
-                                               const uint16_t *sorted_inter_bf16,
-                                               const int8_t   *down_i8,
-                                               const uint16_t *down_scale,
-                                               const uint32_t *tile_expert,
-                                               const uint32_t *tile_start,
-                                               const uint32_t *tile_len,
-                                               const uint32_t *d_num_tiles,
-                                               uint32_t        latent_dim,
-                                               uint32_t        inter_dim)
-{
-#ifdef HY41_HAVE_GFX11_WMMA
-    const uint32_t mt = blockIdx.y;
-    if (mt >= d_num_tiles[0]) return;
-
-    alignas(16) __shared__ hy41_bf16_t smA[16][40];
-    alignas(16) __shared__ hy41_bf16_t smB[128][40];
-
-    const uint32_t exp    = tile_expert[mt];
-    const uint32_t p0     = tile_start[mt];
-    const uint32_t m_len  = tile_len[mt];
-    const uint32_t tile_n = blockIdx.x * 128u;
-
-    const uint32_t tid    = threadIdx.x;
-    const uint32_t wid    = tid >> 5u;
-    const uint32_t lane   = tid & 31u;
-    const uint32_t sub    = lane & 15u;
-    const uint32_t half_w = lane >> 4u;
-
-    const uint32_t a_row = tid >> 4u;
-    const uint32_t a_col = (tid & 15u) << 1u;
-    const uint32_t b_row = tid >> 1u;
-    const uint32_t b_col = (tid & 1u) << 4u;
-    const uint32_t gn    = tile_n + b_row;
-
-    const uint32_t u4_cols = inter_dim >> 4u;
-    const uint32_t s_cols  = inter_dim >> 7u;
-    const uint4    *wp_base = reinterpret_cast<const uint4 *>(down_i8) + static_cast<size_t>(exp) * latent_dim * u4_cols;
-    const uint16_t *ws_base = down_scale + static_cast<size_t>(exp) * latent_dim * s_cols;
-
-    hy41_f32x8_t acc = { 0, 0, 0, 0, 0, 0, 0, 0 };
-
-    float sc = 0.0f;
-    #pragma nounroll
-    for (uint32_t k0 = 0u; k0 < inter_dim; k0 += 32u) {
-        if ((k0 & 127u) == 0u && gn < latent_dim) {
-            sc = bf16_to_f32(ws_base[static_cast<size_t>(gn) * s_cols + (k0 >> 7u)]);
-        }
-        if (a_row < m_len) {
-            *reinterpret_cast<uint32_t *>(&smA[a_row][a_col]) = *reinterpret_cast<const uint32_t *>(
-                sorted_inter_bf16 + static_cast<size_t>(p0 + a_row) * inter_dim + k0 + a_col);
-        } else {
-            *reinterpret_cast<uint32_t *>(&smA[a_row][a_col]) = 0u;
-        }
-
-        if (gn < latent_dim) {
-            const size_t woff = static_cast<size_t>(gn) * u4_cols + ((k0 + b_col) >> 4u);
-            unpack_i8_u4_to_bf16(wp_base[woff], sc, &smB[b_row][b_col]);
-        } else {
-            uint4 z = { 0u, 0u, 0u, 0u };
-            *reinterpret_cast<uint4 *>(&smB[b_row][b_col])      = z;
-            *reinterpret_cast<uint4 *>(&smB[b_row][b_col + 8u]) = z;
-        }
-        __syncthreads();
-
-        const uint32_t nb = wid * 16u + sub;
-        #pragma unroll
-        for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
-            const hy41_bf16x16_t a0 = load_bf16x16_lds(&smA[sub][kk]);
-            const hy41_bf16x16_t b0 = load_bf16x16_lds(&smB[nb][kk]);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc);
-        }
-        __syncthreads();
-    }
-
-    if (sub < m_len) {
-        float *dst = sorted_out_f32 + static_cast<size_t>(p0 + sub) * latent_dim;
-        const uint32_t n_base = tile_n + wid * 16u;
-        #pragma unroll
-        for (uint32_t r = 0u; r < 8u; ++r) {
-            const uint32_t n0 = n_base + r * 2u + half_w;
-            if (n0 < latent_dim) dst[n0] = acc[r];
-        }
-    }
-#else
-    (void)sorted_out_f32; (void)sorted_inter_bf16; (void)down_i8; (void)down_scale;
-    (void)tile_expert; (void)tile_start; (void)tile_len; (void)d_num_tiles;
-    (void)latent_dim; (void)inter_dim;
-#endif
-}
-
 /* Grouped 64x128 (K_tile=32, 8 warps = 256 threads, 25 KiB padded LDS) INT8 group-128 WMMA gate+up+SwiGLU -> BF16! */
 __global__ void k_int8_moe_grouped_gate_up_swiglu_wmma64(uint16_t       *sorted_inter_bf16,
                                                          const uint16_t *sorted_in_bf16,
@@ -6563,55 +6362,29 @@ bool hy41_rocm_int8_g128_latent_moe_ex_f32(float          *out_latent_Tx1536,
             }
             if (T >= 9u && hy41_device_has_gfx11_wmma()) {
                 const uint32_t M = T * top_k;
-                if (T <= 32u) {
-                    const uint32_t max_t16 = (M < (512u + (M + 15u) / 16u)) ? M : (512u + (M + 15u) / 16u);
-                    k_moe_bucket_sort<16u><<<1u, 512u, 0u, s>>>(topk_ids_TxK, M, n_experts,
-                                                                L.sorted_pair_idx, L.inv_pair_pos,
-                                                                L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles);
-                    if (hipGetLastError() != hipSuccess) return false;
+                const uint32_t max_wide = (M < (512u + (M + 63u) / 64u)) ? M : (512u + (M + 63u) / 64u);
+                k_moe_bucket_sort<64u><<<1u, 512u, 0u, s>>>(topk_ids_TxK, M, n_experts,
+                                                            L.sorted_pair_idx, L.inv_pair_pos,
+                                                            L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles);
+                if (hipGetLastError() != hipSuccess) return false;
 
-                    k_moe_gather_in_bf16<<<M, 256u, 0u, s>>>(L.sorted_in_bf16, routed_in_Tx1536, L.sorted_pair_idx,
-                                                             M, top_k, latent_dim);
-                    if (hipGetLastError() != hipSuccess) return false;
+                k_moe_gather_in_bf16<<<M, 256u, 0u, s>>>(L.sorted_in_bf16, routed_in_Tx1536, L.sorted_pair_idx,
+                                                         M, top_k, latent_dim);
+                if (hipGetLastError() != hipSuccess) return false;
 
-                    dim3 gu_grid((inter_dim + 127u) / 128u, max_t16, 1u);
-                    k_int8_moe_grouped_gate_up_swiglu_wmma16<<<gu_grid, 256u, 0u, s>>>(
-                        L.sorted_inter_bf16, L.sorted_in_bf16, gate_up_i8, gate_up_scale_bf16,
-                        L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles,
-                        latent_dim, inter_dim, swiglu_limit);
-                    if (hipGetLastError() != hipSuccess) return false;
+                dim3 gu_grid((inter_dim + 127u) / 128u, max_wide, 1u);
+                k_int8_moe_grouped_gate_up_swiglu_wmma64<<<gu_grid, 256u, 0u, s>>>(
+                    L.sorted_inter_bf16, L.sorted_in_bf16, gate_up_i8, gate_up_scale_bf16,
+                    L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles,
+                    latent_dim, inter_dim, swiglu_limit);
+                if (hipGetLastError() != hipSuccess) return false;
 
-                    dim3 dn_grid((latent_dim + 127u) / 128u, max_t16, 1u);
-                    k_int8_moe_grouped_down_wmma16<<<dn_grid, 256u, 0u, s>>>(
-                        L.sorted_out_f32, L.sorted_inter_bf16, down_i8, down_scale_bf16,
-                        L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles,
-                        latent_dim, inter_dim);
-                    if (hipGetLastError() != hipSuccess) return false;
-                } else {
-                    const uint32_t max_wide = (M < (512u + (M + 63u) / 64u)) ? M : (512u + (M + 63u) / 64u);
-                    k_moe_bucket_sort<64u><<<1u, 512u, 0u, s>>>(topk_ids_TxK, M, n_experts,
-                                                                L.sorted_pair_idx, L.inv_pair_pos,
-                                                                L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles);
-                    if (hipGetLastError() != hipSuccess) return false;
-
-                    k_moe_gather_in_bf16<<<M, 256u, 0u, s>>>(L.sorted_in_bf16, routed_in_Tx1536, L.sorted_pair_idx,
-                                                             M, top_k, latent_dim);
-                    if (hipGetLastError() != hipSuccess) return false;
-
-                    dim3 gu_grid((inter_dim + 127u) / 128u, max_wide, 1u);
-                    k_int8_moe_grouped_gate_up_swiglu_wmma64<<<gu_grid, 256u, 0u, s>>>(
-                        L.sorted_inter_bf16, L.sorted_in_bf16, gate_up_i8, gate_up_scale_bf16,
-                        L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles,
-                        latent_dim, inter_dim, swiglu_limit);
-                    if (hipGetLastError() != hipSuccess) return false;
-
-                    dim3 dn_grid((latent_dim + 127u) / 128u, max_wide, 1u);
-                    k_int8_moe_grouped_down_wmma64<<<dn_grid, 256u, 0u, s>>>(
-                        L.sorted_out_f32, L.sorted_inter_bf16, down_i8, down_scale_bf16,
-                        L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles,
-                        latent_dim, inter_dim);
-                    if (hipGetLastError() != hipSuccess) return false;
-                }
+                dim3 dn_grid((latent_dim + 127u) / 128u, max_wide, 1u);
+                k_int8_moe_grouped_down_wmma64<<<dn_grid, 256u, 0u, s>>>(
+                    L.sorted_out_f32, L.sorted_inter_bf16, down_i8, down_scale_bf16,
+                    L.tile_expert, L.tile_start, L.tile_len, L.d_num_tiles,
+                    latent_dim, inter_dim);
+                if (hipGetLastError() != hipSuccess) return false;
 
                 dim3 red_grid((latent_dim + 255u) / 256u, T, 1u);
                 k_moe_weighted_reduce<<<red_grid, 256u, 0u, s>>>(

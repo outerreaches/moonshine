@@ -380,8 +380,10 @@ bool hy41_pack_validate_vision(const hy41_pack_file *pack,
                                char                 *error,
                                size_t                error_size);
 
-/* Compute exact worker device + mapped scratch bytes for a given variant, context, chunk size,
- * and DFly2.1 toggle (`max_chunk_tokens == 0` uses HY41_DEFAULT_PREFILL_CHUNK = 512). */
+/* Count worker device and mapped scratch requests for a given variant, context, chunk size,
+ * assuming streamed BF16 when applicable (includes 16 mapped staging slots),
+ * excluding weights, KV, allocator overhead and cold-load bounce buffers.
+ * with_dfly includes DFly scratch. A zero chunk uses HY41_DEFAULT_PREFILL_CHUNK. */
 uint64_t hy41_estimate_scratch_bytes(hy41_variant variant,
                                      uint32_t     max_context,
                                      uint32_t     max_chunk_tokens,

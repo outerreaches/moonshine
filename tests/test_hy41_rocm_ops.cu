@@ -2470,17 +2470,17 @@ static int test_int8_g128_latent_moe(void)
         }
     }
 
-    /* B. Prefill T=24 (16x128 sparse WMMA) and T=72 (64x128 wide WMMA) with skewed routing spanning m_len in {1, 17, 35, 72}! */
-    const uint32_t wmma_Ts[2] = { 24u, 72u };
-    for (uint32_t wi = 0u; wi < 2u; ++wi) {
-        const uint32_t T = wmma_Ts[wi], K = 4u;
+    /* B. Prefill T=72 (64x128 wide WMMA) with skewed routing spanning m_len in {1, 17, 35, 72},
+     * plus byte-exact prefix parity across T in {9, 16, 17, 24, 31, 32, 33}! */
+    {
+        const uint32_t T = 72u, K = 4u;
         std::vector<float> h_in(static_cast<size_t>(T) * D);
         std::vector<int32_t> h_ids(static_cast<size_t>(T) * K);
         std::vector<float> h_wts(static_cast<size_t>(T) * K);
         for (auto &v : h_in) v = randf(-1.0f, 1.0f);
         for (uint32_t t = 0u; t < T; ++t) {
-            h_ids[t * K + 0u] = 0;                                  /* 24 or 72 rows -> split tiles! */
-            h_ids[t * K + 1u] = (t < 35u) ? 1 : ((t < 52u) ? 2 : 3);/* 24/35, 17, 20 rows */
+            h_ids[t * K + 0u] = 0;                                  /* 72 rows -> 64 + 8 split tile */
+            h_ids[t * K + 1u] = (t < 35u) ? 1 : ((t < 52u) ? 2 : 3);/* 35, 17, 20 rows */
             h_ids[t * K + 2u] = (t == 0u) ? 4 : static_cast<int32_t>(5u + (t % 5u));
             h_ids[t * K + 3u] = static_cast<int32_t>(10u + (t & 1u));
             for (uint32_t k = 0u; k < K; ++k) h_wts[t * K + k] = randf(0.25f, 0.75f);
@@ -2505,7 +2505,7 @@ static int test_int8_g128_latent_moe(void)
                                                     d_gu, d_gus, d_dn, d_dns,
                                                     d_in, d_ids, d_wt,
                                                     T, E, K, D, I, swiglu_lim, nullptr),
-              "int8 moe wmma launch");
+              "int8 moe wmma64 launch");
         CHECK(hy41_rocm_int8_g128_latent_moe_ex_f32(d_og, d_inter, nullptr, 0u,
                                                     d_gu, d_gus, d_dn, d_dns,
                                                     d_in, d_ids, d_wt,
@@ -2516,19 +2516,34 @@ static int test_int8_g128_latent_moe(void)
         std::vector<float> ow(static_cast<size_t>(T) * D), og(static_cast<size_t>(T) * D);
         HIP_CHECK(hipMemcpy(ow.data(), d_ow, ow.size() * 4u, hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(og.data(), d_og, og.size() * 4u, hipMemcpyDeviceToHost));
+        /* The independent CPU-style F32 reference needs a tolerance for WMMA.
+         * For identical prefix rows across shorter prefill widths, WMMA must agree bit-for-bit. */
+        for (uint32_t n : {9u, 16u, 17u, 24u, 31u, 32u, 33u}) {
+            const size_t bytes = static_cast<size_t>(n) * D * sizeof(float);
+            HIP_CHECK(hipMemset(d_og, 0, bytes));
+            CHECK(hy41_rocm_int8_g128_latent_moe_ex_f32(d_og, d_inter, d_sc, sc_bytes,
+                                                        d_gu, d_gus, d_dn, d_dns,
+                                                        d_in, d_ids, d_wt,
+                                                        n, E, K, D, I, swiglu_lim, nullptr),
+                  "INT8 WMMA prefix launch");
+            std::vector<float> prefix(static_cast<size_t>(n) * D);
+            HIP_CHECK(hipMemcpy(prefix.data(), d_og, bytes, hipMemcpyDeviceToHost));
+            CHECK(memcmp(prefix.data(), ow.data(), bytes) == 0, "INT8 WMMA prefix differs from T=72");
+        }
+        printf("  INT8 WMMA prefix parity at 9, 16, 17, 24, 31, 32 and 33 tokens: OK\n");
         std::vector<double> ogd(og.begin(), og.end());
         HIP_FREE(d_in); HIP_FREE(d_ids); HIP_FREE(d_wt); HIP_FREE(d_inter); HIP_FREE(d_ow); HIP_FREE(d_og); HIP_FREE(d_sc);
 
         const double werr = max_abs_diff(ow, ogd);
         if (werr >= 0.05) {
-            fprintf(stderr, "int8 moe wmma(T=%u) err=%.6e >= 0.05\n", T, werr);
+            fprintf(stderr, "int8 moe wmma64(T=%u) err=%.6e >= 0.05\n", T, werr);
             HIP_FREE(d_gu); HIP_FREE(d_gus); HIP_FREE(d_dn); HIP_FREE(d_dns);
             return 1;
         }
     }
 
     HIP_FREE(d_gu); HIP_FREE(d_gus); HIP_FREE(d_dn); HIP_FREE(d_dns);
-    printf("  [14] Symmetric Group-128 INT8 MoE Kernels (T=1 Decode, T=2..8 Bit-Exact GEMV, T=24 16x128 & T=72 64x128 WMMA): OK\n");
+    printf("  [14] Symmetric Group-128 INT8 MoE Kernels (T=1 Decode, T=2..8 Bit-Exact GEMV, T=9..72 64x128 WMMA): OK\n");
     return 0;
 }
 

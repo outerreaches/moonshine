@@ -1061,6 +1061,7 @@ static void drain_bf16_ring_best_effort(hy41_worker *w)
 static bool bf16_moe_layer_forward(hy41_worker *w,
                                    uint32_t     layer,
                                    uint32_t     T,
+                                   bool         is_prefill,
                                    char        *error,
                                    size_t       error_size)
 {
@@ -1130,7 +1131,9 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
     };
 
     /* 3. Fast path: 100%-resident pool (zero cache overhead, single GPU wave). */
-    const bool is_prefill = (T >= 9u);
+    /* Keep phase counters separate from width-based dispatch and cache admission. */
+    uint64_t &phase_hits   = is_prefill ? w->bf16_prefill_hits : w->bf16_decode_hits;
+    uint64_t &phase_misses = is_prefill ? w->bf16_prefill_misses : w->bf16_decode_misses;
     if (w->bf16_all_resident) {
         uint32_t wave_max_len = 0u;
         for (uint16_t i = 0u; i < n_active; ++i) {
@@ -1138,8 +1141,7 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
             append_expert_tiles(e, bf16_cache_slot_ptr(w, ml * HY41_ROUTED_EXPERTS + e), wave_max_len);
         }
         w->bf16_expert_hits += n_active;
-        if (is_prefill) w->bf16_prefill_hits += n_active;
-        else            w->bf16_decode_hits  += n_active;
+        phase_hits += n_active;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (use_wmma) {
             if (!hy41_rocm_bf16_moe_gather_in_bf16(w->bf16_sorted_in_bf16, w->routed_in,
@@ -1198,11 +1200,11 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
                 prot_mask[e] = 1u;
                 hit_tiles += append_expert_tiles(e, bf16_cache_slot_ptr(w, sl), hit_max_len);
                 w->bf16_expert_hits++;
-                w->bf16_prefill_hits++;
+                phase_hits++;
             } else {
                 miss_ids[n_misses++] = e; /* already ascending LBA order! */
                 w->bf16_expert_misses++;
-                w->bf16_prefill_misses++;
+                phase_misses++;
             }
         }
         if (!ergo_expert_cache_plan_prefill_warm(w->bf16_cache, static_cast<uint16_t>(ml),
@@ -1221,12 +1223,12 @@ static bool bf16_moe_layer_forward(hy41_worker *w,
             if (accesses[i].hit) {
                 hit_tiles += append_expert_tiles(e, bf16_cache_slot_ptr(w, accesses[i].source_slot), hit_max_len);
                 w->bf16_expert_hits++;
-                w->bf16_decode_hits++;
+                phase_hits++;
             } else {
                 admit_slot[e] = accesses[i].admit ? accesses[i].destination_slot : ERGO_EXPERT_CACHE_NO_SLOT;
                 miss_ids[n_misses++] = e; /* already ascending LBA order! */
                 w->bf16_expert_misses++;
-                w->bf16_decode_misses++;
+                phase_misses++;
             }
         }
     }
@@ -1712,6 +1714,7 @@ static bool forward_chunk(hy41_worker    *w,
                           uint32_t        T,
                           bool            compute_last_logits,
                           bool            compute_all_logits,
+                          bool            is_prefill,
                           double         *io_ms_acc,
                           uint64_t       *engram_rows_acc,
                           char           *error,
@@ -2035,7 +2038,7 @@ static bool forward_chunk(hy41_worker    *w,
             ptock(p_moe_pre);
             ptick(p_moe_int4);
             if (w->variant == HY41_VARIANT_BF16_NATIVE) {
-                if (!bf16_moe_layer_forward(w, l, T, error, error_size)) {
+                if (!bf16_moe_layer_forward(w, l, T, is_prefill, error, error_size)) {
                     return false;
                 }
             } else if (w->variant == HY41_VARIANT_INT8_G128) {
@@ -3219,6 +3222,9 @@ bool hy41_worker_forward_multimodal(hy41_worker        *w,
     uint64_t engram_rows = 0u;
     const bool want_logits = (out_logits_last_opt != nullptr || out_argmax_id_opt != nullptr || out_argmax_val_opt != nullptr);
     uint32_t vis_cursor = 0u;
+    /* Credit the whole input to one phase, including short final chunks.
+     * A single token continuing an existing slot is ordinary decode. */
+    const bool is_prefill = token_count > 1u || w->slots[w->active_slot].seq_pos == 0u;
 
     uint32_t done = 0u;
     while (done < token_count) {
@@ -3227,7 +3233,7 @@ bool hy41_worker_forward_multimodal(hy41_worker        *w,
         const int32_t *chunk_xyz = pos_xyz_host_opt ? (pos_xyz_host_opt + static_cast<size_t>(done) * 3u) : nullptr;
         if (!forward_chunk(w, tokens + done, vis_embeds_host_opt, vis_embed_count,
                            vis_embeds_host_opt ? &vis_cursor : nullptr,
-                           chunk_xyz, T, want_logits && is_last, false,
+                           chunk_xyz, T, want_logits && is_last, false, is_prefill,
                            &io_ms, &engram_rows, error, error_size)) {
             return false;
         }
@@ -3382,7 +3388,7 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
     uint64_t engram_rows = 0u;
     const double t_ver0 = now_ms();
 
-    if (!forward_chunk(w, verify_ids, nullptr, 0u, nullptr, nullptr, V_T, false, true,
+    if (!forward_chunk(w, verify_ids, nullptr, 0u, nullptr, nullptr, V_T, false, true, false,
                        &io_ms, &engram_rows, error, error_size)) {
         for (uint32_t j = 0u; j < W; ++j) nc5f_sparse_dist_free(&q_dists[j]);
         return false;
