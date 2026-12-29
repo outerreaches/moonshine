@@ -186,6 +186,49 @@ bool nc5f_rocm_rmsnorm_bf16_chunk(uint16_t       *out_TxD,
 
 #ifdef __cplusplus
 }
+
+struct nc5f_prefill_group {
+    uint32_t slot;
+    uint32_t offset;
+    uint32_t count;
+};
+
+/* Partition one expert's token-ordered assignments [offset, offset + count)
+ * into compute windows. Windows with <= small_limit assignments stay isolated
+ * so the multi-hit vs WMMA kernel decision matches window-sized chunks.
+ * Contiguous WMMA windows (> small_limit) share the exact same K=64 WMMA
+ * accumulation order and coalesce into one launch up to max_wmma_group. */
+static inline void nc5f_append_prefill_groups(const uint32_t     *tok_idx,
+                                              uint32_t            offset,
+                                              uint32_t            count,
+                                              uint32_t            slot,
+                                              uint32_t            window_tokens,
+                                              uint32_t            small_limit,
+                                              uint32_t            max_wmma_group,
+                                              nc5f_prefill_group *groups,
+                                              uint32_t           &n)
+{
+    const uint32_t end = offset + count;
+    const uint32_t base_n = n;
+    for (uint32_t begin = offset; begin < end; ) {
+        const uint32_t window = tok_idx[begin] / window_tokens;
+        uint32_t next = begin + 1u;
+        while (next < end && tok_idx[next] / window_tokens == window) ++next;
+        const uint32_t cnt = next - begin;
+        if (cnt > small_limit && n > base_n) {
+            nc5f_prefill_group &prev = groups[n - 1u];
+            if (prev.count > small_limit &&
+                prev.offset + prev.count == begin &&
+                prev.count + cnt <= max_wmma_group) {
+                prev.count += cnt;
+                begin = next;
+                continue;
+            }
+        }
+        groups[n++] = { slot, begin, cnt };
+        begin = next;
+    }
+}
 #endif
 
 #endif

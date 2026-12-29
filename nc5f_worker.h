@@ -417,6 +417,11 @@ typedef void (*nc5f_dsa_trace_cb)(void          *user,
 
 void nc5f_worker_set_dsa_trace_cb(nc5f_worker *w, nc5f_dsa_trace_cb cb, void *user);
 
+/* Optional lightweight CPU callback invoked once per trunk layer during chunked prefill
+ * on the calling thread (e.g., to emit SSE keepalives during multi-second chunks). */
+typedef void (*nc5f_layer_tick_fn)(void *user);
+void nc5f_worker_set_layer_tick_cb(nc5f_worker *w, nc5f_layer_tick_fn cb, void *user);
+
 /* Copy `n_rows` logical BF16 K and V rows [0..n_rows) for DSA layer `dsa_idx` to host buffers. */
 bool nc5f_worker_copy_dsa_kv_rows(const nc5f_worker *w,
                                   uint32_t           dsa_idx,

@@ -1592,7 +1592,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 		tests/test_glm53_static_layout tests/test_ds41_architecture \
 		tests/test_ds41_tokenizer tests/test_ds41_server \
 		tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_server \
-		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler tests/test_nc5f_server \
+		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler tests/test_nc5f_server tests/test_nc5n_server \
 		test-cache-analyzer \
 	test-prefill-screen-analyzer test-anchor-recovery-analyzer \
 	test-mzg2-bundle test-k31-checkpoint test-placement test-k31-bundle-roundtrip test-hy41-pack
@@ -1635,6 +1635,7 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 	./tests/test_nc5f_kv_pool
 	./tests/test_nc5f_scheduler
 	./tests/test_nc5f_server
+	./tests/test_nc5n_server
 
 test-decode-cache-replay: tests/test_k3_expert_cache
 	@test -n "$(MOONSHINE_DECODE_TRACE)" || \
@@ -1851,7 +1852,7 @@ clean:
 		tools/transcode_nc5f_mzg2_layer tools/nc5f_mzg2_contention_gate \
 		tests/test_nc5f_architecture tests/test_nc5f_tokenizer \
 		tests/test_nc5f_spec_sample tests/test_nc5f_vision \
-		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler tests/test_nc5f_server \
+		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler tests/test_nc5f_server tests/test_nc5n_server \
 		ds41_*.o tools/ds41_*.o tools/transcode_ds41_mzg2_layer.o \
 		tools/ds41_bench tools/ds41_server tools/transcode_ds41_mzg2_layer \
 		tests/test_ds41_architecture tests/test_ds41_tokenizer tests/test_ds41_server tests/test_ds41_rocm_ops \
@@ -1952,8 +1953,11 @@ tests/test_nc5f_kv_pool: tests/test_nc5f_kv_pool.c nc5f_kv_pool.o k3_sha256.o
 tests/test_nc5f_scheduler: tests/test_nc5f_scheduler.c nc5f_scheduler.o nc5f_kv_pool.o k3_sha256.o
 	$(CC) $(NC5F_CFLAGS) -o $@ $^ -lm
 
-tests/test_nc5f_server: tests/test_nc5f_server.cpp tools/nc5f_server.cu nc5f_prefill_ops.h nc5f_phase_scratch.h nc5f_architecture.h ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o
+tests/test_nc5f_server: tests/test_nc5f_server.cpp tools/nc5f_server.cu nc5f_worker.h nc5f_prefill_ops.h nc5f_phase_scratch.h nc5f_architecture.h ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I. -o $@ tests/test_nc5f_server.cpp ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o -lm
+
+tests/test_nc5n_server: tests/test_nc5f_server.cpp tools/nc5f_server.cu nc5f_worker.h nc5f_prefill_ops.h nc5f_phase_scratch.h nc5f_architecture.h ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o
+	$(CXX) -O2 -std=c++17 -DNC5F_VARIANT_NANO=1 -Wall -Wextra -pthread -I. -o $@ tests/test_nc5f_server.cpp ergo_openai.o k3_json.o k3_sha256.o nc5f_scheduler.o nc5f_kv_pool.o -lm
 
 tests/test_nc5f_vision: tests/test_nc5f_vision.o $(NC5F_VISION_OBJS) nc5f_gguf.o
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas -lm
@@ -2063,7 +2067,7 @@ tests/test_nc5n_vision: $(NC5N_DIR)/test_nc5f_vision.o $(NC5N_VISION_OBJS) $(NC5
 	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lhipblas -lpthread -lm
 
 .PHONY: nc5n
-nc5n: tools/nc5n_server tools/nc5n_bench tools/transcode_nc5n_mzg2_layer tests/test_nc5n_architecture tests/test_nc5n_vision
+nc5n: tools/nc5n_server tools/nc5n_bench tools/transcode_nc5n_mzg2_layer tests/test_nc5n_architecture tests/test_nc5n_server tests/test_nc5n_vision
 
 # ---- DeepSeek-V4.1-Flash-1214 (ds41) ----
 DS41_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -fPIC -Wall -Wextra -I.

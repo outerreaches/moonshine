@@ -344,14 +344,28 @@ context, SDK, MZG2, or performance evidence.
 ### Changed
 
 - Mistral 5 Flash now accepts up to 6,144 tokens per prefill chunk. The
-  default stays at 64 and Nano retains its 1,024-token maximum. When another
-  request is active, the server caps the next chunk at 1,024 tokens. Request
-  logs report `prefill_chunks` and `prefill_misses`.
-- Flash and Nano reuse scratch memory across attention and feed-forward
-  stages. At 6,144 Flash tokens this saves 1,098 MiB. The
-  [128 GiB Flash guide](docs/mistral5-flash.md#128-gib-flash-with-partial-mzg2)
-  compares resident and file-backed embeddings, including read volume,
-  latency and output checks.
+  default stays at 64 and Nano retains its 1,024-token maximum; out-of-range
+  `--prefill-chunk` values (including `0`) now fail closed with exit status `2`.
+  When another request is active, the server caps the next chunk at 1,024
+  tokens. Request logs report `prefill_chunks` and `prefill_misses`.
+- Flash and Nano share one `phase_scratch` buffer across five mutually
+  exclusive GPU stages (`1,024`-token tiled GDP prefill, DSA attention,
+  dense/shared FFN, routed MoE with `exp_inter_bf16` capped at `4,096` rows,
+  and post-trunk `h_final_f32` + `mtp.eh_bf16`) and size `mtp.x_f32` to
+  `kMaxBatch` rows. At 6,144 Flash tokens this reduces phase scratch to
+  **416 MiB** (`2,130 MiB` total saved, including `1,032 MiB` beyond the
+  initial `660 MiB` layout). Contiguous WMMA (`count >= 5`) prefill windows
+  coalesce across `1,024`-token slices up to `4,096` tokens while keeping
+  small-batch (`count <= 4`) windows isolated for bit-exact `chunk=1024`
+  parity. On 128 GiB Sparky with all 36 MZG2 layers + static-only GGUF at
+  `220` slots (`110.20 GiB` GTT, `VmSwap = 0`), the 4-request replay dropped
+  from `214.86 → 122.55 s` (`1.75×` faster; `150.0 t/s` `4.4K` cold prefill,
+  `281.2 t/s` `6.25K` prefill, `14.2–15.8 t/s` decode, `6/6` exact
+  `stream_sha256` parity; see the
+  [128 GiB Flash guide](docs/mistral5-flash.md#128-gib-flash-full-and-partial-mzg2)).
+- `make test-cpu` now also compiles and runs `tests/test_nc5n_server`
+  (`-DNC5F_VARIANT_NANO=1`), and `.github/workflows/portable-ci.yml` passes
+  matching `CXX` compilers (`g++` / `clang++`) across the matrix.
 - The MiMo attention kernel is **2.35× faster at a 131,072-token history and
   3.59× at 32,768, bit-exact**. Two changes, both preserving the summation order
   by construction: a softmax normalisation was hoisted out of the loop over the
@@ -387,6 +401,10 @@ context, SDK, MZG2, or performance evidence.
 
 ### Fixed
 
+- Mistral 5 now sends SSE `: keepalive` comments every 5 s and checks for
+  client disconnects between layers during multi-second prefill chunks
+  (`nc5f_worker_set_layer_tick_cb`), preventing reverse-proxy read timeouts
+  on long single-chunk prompts.
 - Mistral 5 now uses the same MTP normalization kernels for file-backed
   and resident text embeddings. This avoids changing the draft reduction
   order when enabling `--disk-embed`.

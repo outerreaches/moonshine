@@ -68,9 +68,11 @@ Keep all six shards for a partial store. Static-only compaction requires all
 mkdir -p /path/to/nc5f-mzg2
 for L in 3 4 5 7 8 9 11 12 13 15 16 17 19 20 21 23 24 25 27 28 29 30 32 33 34 36 37 38 40 41 42 44 45 46 48 49; do
   ./tools/transcode_nc5f_mzg2_layer \
-    /path/to/mistral5-flash \
-    /path/to/nc5f-mzg2 \
-    "$L" --verify
+    --model-dir /path/to/mistral5-flash \
+    --out-dir /path/to/nc5f-mzg2 \
+    --layer "$L" \
+    --threads "$(nproc)" \
+    --verify-gpu
 done
 ```
 
@@ -109,38 +111,47 @@ python3 tools/nc5f_extract_static.py \
 - For **text-only Q8**, omit `--mmproj` and set `--slots 360`.
 - For **native BF16**, omit `--static-q8` and set `--slots 328` (or `320` with `--mmproj`).
 
-### 128 GiB Flash with partial MZG2
+### 128 GiB Flash (full and partial MZG2)
 
 Start with **204 slots per MoE layer**, resident embeddings and MTP K=2 on a
-128 GiB Strix Halo APU. For long, single-client prompts, the example below
-reads BF16 embedding rows on demand to make room for **218 slots per layer**.
-Four sessions share the 65,536-token KV pool and up to two can decode together.
+128 GiB Strix Halo APU. For long, single-client prompts, reading BF16 embedding
+rows on demand (`--disk-embed`) together with the 5-phase scratch sharing
+makes room for **220 slots per layer** (`7,920` resident experts, `42.97%` of
+all `18,432` routed experts) while keeping `~11.2–11.8 GiB` host headroom and
+`VmSwap = 0 KiB`. Four sessions share the 65,536-token KV pool and up to two
+can decode together.
 
-The tested layout used two NVMe drives. One held the six GGUF shards and the
-other held MZG2 sidecars for layers `3 4 7 9 11 12 13 15 16 17 24 45`. Use
-those IDs in the loop in section 3 to reproduce the partial store.
+The recommended layout places the **complete 36-layer MZG2 store** (`173 GiB`,
+all `18,432` GPU-verified experts) on the fastest local NVMe drive and compacts
+the 6 raw GGUF shards (`231.5 GiB`) into the single `30.7 GiB` static-only
+GGUF alongside `mtp` (`12 GiB`) and `mmproj` (`3.2 GiB`) — `46 GiB` total
+(`~201 GiB` reclaimed). If you keep the original six shards, you can also run
+a partial store (for example the earlier 12-layer subset
+`3 4 7 9 11 12 13 15 16 17 24 45`); Moonshine reads the remaining layers from
+GGUF.
 
 ```sh
-model=/path/to/mistral5-flash
-store=/path/to/nc5f-mzg2
+model=/path/to/mistral5-flash      # static-only GGUF + mtp + mmproj (46 GiB)
+store=/path/to/nc5f-mzg2           # all 36 layer-*.mzg2 sidecars (173 GiB)
 ./tools/nc5f_server \
   --model-dir "$model" --mzg2-dir "$store" \
   --mtp "$model/mtp-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf" --mtp-k 2 \
   --mmproj "$model/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf" --mmproj-stream \
-  --static-q8 --disk-embed --slots 218 --prefill-chunk 6144 \
+  --static-q8 --disk-embed --slots 220 --prefill-chunk 6144 \
   --ctx 65536 --kv-slots 4 --max-batch 2 \
   --reasoning-effort high --model-id Mistral-5-Flash \
   --host 127.0.0.1 --port 8080
 ```
 
-For the 204-slot baseline, remove `--disk-embed` and change `--slots 218`
+For the 204-slot baseline, remove `--disk-embed` and change `--slots 220`
 to `--slots 204`. Without MTP, the earlier Q8 profile used 228 slots.
 For shared interactive service, start with `--prefill-chunk 512` or `1024`
 to limit how long a newly arrived request waits for the current chunk.
 
-With the twelve sidecars, the startup log should show `disk_embed=ON`,
-`slots=218/L` and `mzg2_experts=6144`. Check memory under a representative
-load from a second terminal on the same host.
+With all 36 sidecars, the startup log should show `disk_embed=ON`,
+`slots=220/L` and `mzg2_experts=18432` (or `mzg2_experts=6144` for a 12-layer
+partial store). Check memory under a representative load from a second terminal
+on the same host.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
@@ -160,42 +171,54 @@ sampling and low reasoning effort. Each comparison started with a fresh
 worker. Read volumes are deltas of the worker's Linux `read_bytes` across
 both prefill and generation.
 
-**Long prompt.** With 204 slots and resident embeddings, a 4,406-token code
-prompt took five expert passes at 1,024 tokens per chunk and one at 6,144.
-Prefill fell from **121.60 to 51.50 seconds** and full-request reads from
-510.78 to 280.86 GiB. The 455-token response and its follow-up matched the
-original reasoning and content streams. The baseline overlapped a compilation
-during part of prefill, so the timings are indicative.
+**Long prompt.** With 204 slots and resident embeddings (12-layer partial
+MZG2), a 4,406-token code prompt took five expert passes at 1,024 tokens per
+chunk and one at 6,144. Prefill fell from **121.60 to 51.50 seconds** and
+full-request reads from 510.78 to 280.86 GiB. Migrating all 36 MoE layers to
+MZG2 on the faster NVMe drive (`Samsung 9100 PRO`) with static-only GGUF and
+WMMA window coalescing further dropped that same 4,406-token prefill to
+**29.37 seconds (`150.0 t/s`)** and a 6,255-token two-chunk boundary prompt to
+**22.24 seconds (`281.2 t/s`)**.
 
-**Larger expert cache.** With the chunk limit held at 6,144, the worker
-processed a code prompt and its follow-up, then a prose prompt and its
-follow-up. Both configurations made 393,043 decode lookups and returned
-1,272 completion tokens in total.
+**Larger expert cache & full 36-layer MZG2.** With `--prefill-chunk 6144`, the
+worker processed a code prompt (`4,406` tok) and its follow-up (`+270` tok),
+then a prose prompt (`58` tok) and its follow-up (`+151` tok). All four
+configurations made `393,043` decode lookups and returned `1,272` completion
+tokens in total.
 
-| Four-request replay | 204 slots, resident embeddings | 218 slots, file-backed embeddings |
-|---|---:|---:|
-| Decode misses | 28,573 | 23,804 |
-| Decode hit rate | 92.73% | 93.94% |
-| Full-request reads | 516.82 GiB | 460.25 GiB |
-| Device GTT after text | 108.75 GiB | 110.42 GiB |
-| Worker swap | 0 KiB | 0 KiB |
-| Total elapsed time | 190.29 s and 220.73 s | 214.86 s |
+| Four-request replay | 204 slots, resident, 12-MZG2 | 218 slots, disk-embed, 12-MZG2 | 218 slots, disk-embed, **36-MZG2 + opt** | **220 slots, disk-embed, 36-MZG2 + opt** |
+|---|---:|---:|---:|---:|
+| Decode misses | 28,573 | 23,804 | 23,804 | **23,213** |
+| Decode hit rate | 92.73% | 93.94% | 93.94% | **94.09%** |
+| Full-request reads | 516.82 GiB | 460.25 GiB | 428.68 GiB | **421.92 GiB** |
+| `code` (`4,406t`) prefill / decode | `108.4` / `8.97 t/s` | `91.2` / `7.64 t/s` | `150.0` / `14.10 t/s` | **`150.0` / `14.17 t/s`** |
+| `prose-full` (`668t` gen) decode | `10.01 t/s` | `9.14 t/s` | `15.67 t/s` | **`15.84 t/s`** |
+| Device GTT (after text / after boundary) | `108.75` GiB | `110.42` / `110.48` GiB | `109.41` / `109.47` GiB | **`110.20` / `110.25` GiB** |
+| Host `MemAvailable` (text / boundary) | `13.11` GiB | `11.41` / `10.99` GiB | `12.32` / `11.99` GiB | **`11.59` / `11.18` GiB** |
+| Worker swap (`VmSwap` / `pswpout`) | 0 KiB / 0 | 0 KiB / 0 | 0 KiB / 0 | **0 KiB / 0** |
+| Total 4-request wall time | 190.29 s / 220.73 s | 214.86 s | **123.43 s** (`1.74×`) | **122.55 s** (`1.75×`) |
 
-The larger cache reduced decode misses by **16.7%** and reads by **10.9%**.
-Elapsed time fell between the two baseline runs, so a consistent latency
-gain remains unproven. The staged text rows use the resident MTP
-normalization kernels. All four text streams and MTP acceptance counts
-matched. An image request and a 6,255-token prompt spanning two chunks also
-matched their reference streams. The host still had about 11 GiB available
-after the long prompt.
+Moving the remaining 24 layers from raw GGUF on the secondary NVMe to MZG2 on
+the primary NVMe cut total 4-request wall time by **`42.6–43.0%` (`1.74–1.75×`
+faster)**, lifted `prose-full` decode from `9.14 → 15.84 t/s` (`+73%`), and
+trimmed read bytes by `6.9%` at `218` slots (`8.3%` at `220` slots). The
+5-phase scratch optimization reclaimed `1,032 MiB` (`110.42 → 109.41 GiB` GTT
+at `218` slots), allowing `220` slots (`+72` experts) to run at **lower GTT
+(`110.20 GiB`) and higher `MemAvailable` (`11.59 GiB`)** than the earlier
+`218`-slot build. All six replay streams (`code`, `code-reuse`, `prose-full`,
+`followup-full`, `vision` in `5.46 s`, and `6,255`-tok `boundary` at
+`281.2 t/s`) matched their reference `stream_sha256` digests and MTP
+acceptance counts bit-for-bit, `B=2` concurrent decode passed with zero swap,
+and per-layer SSE `: keepalive` frames arrived every ~5 s throughout both the
+`4,406`-token (`5` keepalives) and `6,255`-token (`4` keepalives) prefills.
 
 ### Prefill and scheduling
 
-- **Prefill chunk size.** `--prefill-chunk` defaults to 64 tokens. Flash accepts up to 6,144 and Nano up to 1,024. Start with 512 or 1,024 on a 128–192 GiB APU, or 64 on a 24 GiB handheld. Activation scratch scales with `max(prefill_chunk, 64)` even for short prompts.
-- **Scratch memory.** The worker reuses one allocation across GDP attention, DSA attention, dense feed-forward and routed experts. At 6,144 Flash rows these temporary buffers occupy 660 MiB, saving 1,098 MiB. The savings leave more room for cached experts. Raising `--slots` by one adds 36 experts across the model (401.625 MiB on Flash). Check available memory and swap under load before increasing the cache.
+- **Prefill chunk size.** `--prefill-chunk` defaults to 64 tokens. Flash accepts `1..6,144` and Nano `1..1,024`; out-of-range values (including `0`) fail closed with exit status `2`. Start with 512 or 1,024 on a 128–192 GiB APU, or 64 on a 24 GiB handheld. Activation scratch scales with `max(prefill_chunk, 64)` even for short prompts.
+- **Scratch memory.** The worker reuses one `phase_scratch` allocation across five mutually exclusive phases on `w->stream`: `1,024`-token tiled GDP attention (`175.3 MiB`), DSA attention (`306.0 MiB`), dense/shared feed-forward (`264.0 / 84.0 MiB`), routed MoE (`360.0 MiB` accumulators + `exp_inter_bf16` capped at `4,096` rows = `56.0 MiB`), and post-trunk MTP staging (`h_final_f32` + `mtp.eh_bf16` = `264.0 MiB`), while sizing `mtp.x_f32` to `kMaxBatch` rows (`88 KiB`). At `6,144` Flash rows the high-water mark is **`416 MiB`** (saving **`2,130 MiB`** vs unshared buffers, including `1,032 MiB` over the earlier `660 MiB` layout). Raising `--slots` by one adds 36 experts across the model (`401.625 MiB` on Flash). Check available memory and swap under load before increasing the cache.
 - **Large single-client Flash prompts.** When experts spill to NVMe, a larger chunk lets more tokens share each expert read. Try `--prefill-chunk 6144` if several GiB of headroom are available. A 4,406-token prompt then takes one pass instead of five with 1,024. Check `prefill_chunks` and `prefill_misses` in the request log. Set `NC5F_PREFILL_PROFILE=1` for a summary or `=2` for a GPU breakdown.
-- **Expert grouping.** A larger chunk shares each expert fetch across the chunk. Within that chunk, Moonshine selects the small-batch or WMMA kernel separately for each 1,024-token window. This keeps the per-expert arithmetic close to the 1,024-token path. Different chunk sizes can still cause numerical differences, especially for short tails. Verify greedy replay on your own prompts if reproducibility matters.
-- **Scheduling trade-off.** Each chunk runs to completion. With another live request the server caps the next chunk at 1,024 tokens or the configured size, whichever is smaller. A request that arrives during a large chunk can still wait for that chunk to finish. Prefer smaller chunks for interactive shared use.
+- **Expert grouping.** A larger chunk shares each expert fetch across the chunk. Within that chunk, Moonshine classifies each `1,024`-token window independently into small-batch (`count <= 4`) or WMMA (`count >= 5`). Small-batch windows stay isolated per `1,024`-token slice to preserve exact `chunk=1024` arithmetic, while contiguous WMMA windows coalesce up to `4,096` tokens per expert launch to cut kernel-launch overhead without changing the WMMA tile arithmetic. Different chunk sizes can still cause numerical differences, especially for short tails. Verify greedy replay on your own prompts if reproducibility matters.
+- **Scheduling trade-off & prefill keepalives.** Each chunk runs to completion. With another live request the server caps the next chunk at 1,024 tokens or the configured size, whichever is smaller. During multi-second prefill chunks, the worker invokes a per-layer tick callback (`nc5f_worker_set_layer_tick_cb`) to send SSE `: keepalive` comments every 5 seconds and detect client disconnects without waiting for the chunk to finish. A new request arriving mid-chunk still waits for the active chunk, so prefer smaller chunks for interactive shared use.
 
 ### Storage and server options
 

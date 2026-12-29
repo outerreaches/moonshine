@@ -1574,6 +1574,11 @@ void finish_and_delete_request(ServerState *st,
     refresh_health_snapshot(st);
 }
 
+bool is_valid_prefill_chunk(uint32_t chunk)
+{
+    return chunk >= 1u && chunk <= NC5F_MAX_PREFILL_CHUNK;
+}
+
 uint32_t next_prefill_chunk(uint32_t limit, size_t remaining, size_t live_requests)
 {
     /* Reuse each loaded expert across a large prompt when alone. Once another
@@ -1581,6 +1586,8 @@ uint32_t next_prefill_chunk(uint32_t limit, size_t remaining, size_t live_reques
     if (live_requests > 1u) limit = std::min(limit, 1024u);
     return static_cast<uint32_t>(std::min<size_t>(remaining, limit));
 }
+
+double g_keepalive_interval_s = 5.0;
 
 void *inference_worker_thread(void *arg)
 {
@@ -1640,7 +1647,7 @@ void *inference_worker_thread(void *arg)
                 pthread_mutex_unlock(&st->mu);
                 continue;
             }
-            if (r->sse_started && !r->em_inited && elapsed_s(r->t_last_ka, now) >= 5.0) {
+            if (r->sse_started && !r->em_inited && elapsed_s(r->t_last_ka, now) >= g_keepalive_interval_s) {
                 if (!write_all_fd_timeout(r->fd, ": keepalive\n\n", 13u, kSseWriteTimeoutMs)) {
                     pthread_mutex_lock(&st->mu);
                     (void)nc5f_scheduler_mark_cancel(&st->sched, r->req_id);
@@ -1651,6 +1658,17 @@ void *inference_worker_thread(void *arg)
             }
         }
     };
+
+    struct LayerTickCtx {
+        decltype(drain_incoming)               *drain;
+        decltype(service_keepalives_and_cancels) *service_ka;
+    } tick_ctx{ &drain_incoming, &service_keepalives_and_cancels };
+    auto on_prefill_layer_tick = [](void *ud) {
+        auto *ctx = static_cast<LayerTickCtx *>(ud);
+        (*ctx->drain)();
+        (*ctx->service_ka)();
+    };
+    nc5f_worker_set_layer_tick_cb(st->worker, on_prefill_layer_tick, &tick_ctx);
 
     for (;;) {
         drain_incoming();
@@ -2158,6 +2176,7 @@ void *inference_worker_thread(void *arg)
             continue;
         }
     }
+    nc5f_worker_set_layer_tick_cb(st->worker, NULL, NULL);
     return NULL;
 }
 
@@ -2319,8 +2338,10 @@ int main(int argc, char **argv)
         cfg.mtp_k = cfg.worker.mtp_gguf_path ? 2u : 0u;
     }
     if (cfg.mtp_k > 3u) cfg.mtp_k = 3u;
-    if (cfg.worker.prefill_chunk_size == 0u || cfg.worker.prefill_chunk_size > NC5F_MAX_PREFILL_CHUNK) {
-        cfg.worker.prefill_chunk_size = 64u;
+    if (!is_valid_prefill_chunk(cfg.worker.prefill_chunk_size)) {
+        fprintf(stderr, "invalid --prefill-chunk %u (expected 1..%u for %s)\n",
+                cfg.worker.prefill_chunk_size, NC5F_MAX_PREFILL_CHUNK, NC5F_VARIANT_NAME);
+        return 2;
     }
     if (cfg.worker.kv_slots == 0u) cfg.worker.kv_slots = 1u;
     if (cfg.worker.kv_slots > NC5F_SCHED_MAX_SLOTS) cfg.worker.kv_slots = NC5F_SCHED_MAX_SLOTS;

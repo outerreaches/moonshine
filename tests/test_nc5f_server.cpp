@@ -27,6 +27,9 @@ struct MockWorkerState {
     bool     fail_prefill_on_first = false;
     bool     prefill_failed_once = false;
     bool     delay_before_prefill = false;
+    bool     emit_layer_ticks = false;
+    nc5f_layer_tick_fn layer_tick_cb = nullptr;
+    void    *layer_tick_user = nullptr;
     uint32_t first_chunk_len = 0u;
     uint32_t release_calls = 0u;
     uint32_t release_keep_parked_false = 0u;
@@ -437,6 +440,12 @@ bool nc5f_worker_release_slot(nc5f_worker *, uint32_t sid, bool keep_parked, cha
     return true;
 }
 
+void nc5f_worker_set_layer_tick_cb(nc5f_worker *, nc5f_layer_tick_fn cb, void *user)
+{
+    g_mock.layer_tick_cb = cb;
+    g_mock.layer_tick_user = user;
+}
+
 bool nc5f_worker_prefill_chunk_step(nc5f_worker *, const uint32_t *, const uint16_t *const *ovrs,
                                     uint32_t n_tokens, bool is_last, uint32_t *out_next_id,
                                     float *out_next_logit, nc5f_step_stats *st,
@@ -448,6 +457,13 @@ bool nc5f_worker_prefill_chunk_step(nc5f_worker *, const uint32_t *, const uint1
         for (uint32_t i = 0u; i < n_tokens; ++i) {
             if (ovrs[i] != NULL) g_mock.last_prefill_non_null_ovrs++;
         }
+    }
+    if (g_mock.emit_layer_ticks && g_mock.layer_tick_cb) {
+        struct timespec ts = { 0, 20000000L }; /* 20 ms */
+        nanosleep(&ts, NULL);
+        g_mock.layer_tick_cb(g_mock.layer_tick_user);
+        nanosleep(&ts, NULL);
+        g_mock.layer_tick_cb(g_mock.layer_tick_user);
     }
     if (g_mock.delay_before_prefill) {
         struct timespec ts = { 0, 5000000L }; /* 5 ms */
@@ -1506,34 +1522,159 @@ static int test_vision_small_and_busy_pool_admission()
 static int test_phase_scratch()
 {
     for (size_t rows = 1; rows <= NC5F_MAX_PREFILL_CHUNK; ++rows) {
-        const size_t inter_rows = std::max<size_t>(256, 2 * rows);
-        const nc5f_phase_scratch layout(rows, inter_rows);
+        const size_t gdp_rows = nc5f_gdp_scratch_rows(rows);
+        const size_t inter_rows = nc5f_exp_inter_cap(rows);
+        const nc5f_phase_scratch layout(rows, gdp_rows, inter_rows);
+        const size_t gdp_conv = gdp_rows * NC5F_GDP_CONV_CHANNELS * sizeof(float);
+        const size_t gdp_q = gdp_rows * NC5F_GDP_Q_DIM * sizeof(uint16_t);
+        const size_t gdp_k = gdp_rows * NC5F_GDP_K_DIM * sizeof(uint16_t);
+        const size_t gdp_v = gdp_rows * NC5F_GDP_V_DIM * sizeof(uint16_t);
+        const size_t gdp_gate = gdp_rows * NC5F_GDP_INNER_SIZE * sizeof(uint16_t);
+        const size_t gdp_alpha = gdp_rows * NC5F_GDP_HEAD_COUNT * sizeof(uint16_t);
+        const size_t gdp_beta = gdp_rows * NC5F_GDP_HEAD_COUNT * NC5F_GDP_HOUSEHOLDER_R * sizeof(uint16_t);
+        const size_t gdp_out = gdp_rows * NC5F_GDP_INNER_SIZE * sizeof(uint16_t);
         const size_t q = rows * NC5F_DSA_Q_DIM * sizeof(uint16_t);
         const size_t norm = rows * NC5F_HIDDEN_SIZE * sizeof(uint16_t);
         const size_t topk = rows * NC5F_DSA_INDEXER_TOP_K * sizeof(int32_t);
         const size_t accum = rows * NC5F_EXPERTS_PER_TOKEN * NC5F_MOE_LATENT_SIZE * sizeof(float);
         const size_t inter = inter_rows * NC5F_MOE_INTERMEDIATE_SIZE * sizeof(uint16_t);
-        const size_t gdp = rows * NC5F_GDP_CONV_CHANNELS * sizeof(float);
         const size_t dense = rows * NC5F_DENSE_INTERMEDIATE_SIZE * sizeof(uint16_t);
-        CHECK((layout.dsa_value | layout.dsa_norm | layout.dsa_topk | layout.moe_inter) % 256 == 0,
-              "phase views retain allocation alignment");
+        const size_t shared = rows * NC5F_SHARED_INTERMEDIATE_SIZE * sizeof(uint16_t);
+        const size_t h_final = rows * NC5F_HIDDEN_SIZE * sizeof(float);
+        const size_t mtp_eh = rows * 2u * NC5F_HIDDEN_SIZE * sizeof(uint16_t);
+
+        CHECK((layout.gdp_q | layout.gdp_k | layout.gdp_v | layout.gdp_gate |
+               layout.gdp_alpha | layout.gdp_beta | layout.gdp_out |
+               layout.dsa_value | layout.dsa_norm | layout.dsa_topk |
+               layout.moe_inter | layout.mtp_eh) % 256 == 0,
+              "phase views retain 256B allocation alignment");
+        CHECK(gdp_conv <= layout.gdp_q &&
+              layout.gdp_q + gdp_q <= layout.gdp_k &&
+              layout.gdp_k + gdp_k <= layout.gdp_v &&
+              layout.gdp_v + gdp_v <= layout.gdp_gate &&
+              layout.gdp_gate + gdp_gate <= layout.gdp_alpha &&
+              layout.gdp_alpha + gdp_alpha <= layout.gdp_beta &&
+              layout.gdp_beta + gdp_beta <= layout.gdp_out &&
+              layout.gdp_out + gdp_out <= layout.bytes,
+              "simultaneous GDP views fit without overlap");
         CHECK(q <= layout.dsa_value && layout.dsa_value + q <= layout.dsa_norm &&
               layout.dsa_norm + norm <= layout.dsa_topk && layout.dsa_topk + topk <= layout.bytes,
               "simultaneous DSA views fit without overlap");
         CHECK(accum <= layout.moe_inter && layout.moe_inter + inter <= layout.bytes,
               "simultaneous expert views fit without overlap");
-        CHECK(gdp <= layout.bytes && dense <= layout.bytes, "GDP and dense views fit");
-        CHECK(layout.bytes < gdp + dense + 2 * q + norm + topk + accum + inter,
+        CHECK(h_final <= layout.mtp_eh && layout.mtp_eh + mtp_eh <= layout.bytes,
+              "simultaneous post-trunk MTP views fit without overlap");
+        CHECK(dense <= layout.bytes && shared <= layout.bytes, "dense and shared FFN views fit");
+        const size_t gdp_sum = gdp_conv + gdp_q + gdp_k + gdp_v + gdp_gate + gdp_alpha + gdp_beta + gdp_out;
+        CHECK(layout.bytes < gdp_sum + dense + shared + 2 * q + norm + topk + accum + inter + h_final + mtp_eh,
               "sharing saves memory at every chunk size");
     }
+#ifndef NC5F_VARIANT_NANO
+    {
+        const nc5f_phase_scratch flash_max(NC5F_MAX_PREFILL_CHUNK,
+                                           nc5f_gdp_scratch_rows(NC5F_MAX_PREFILL_CHUNK),
+                                           nc5f_exp_inter_cap(NC5F_MAX_PREFILL_CHUNK));
+        CHECK(flash_max.bytes == 416u * 1024u * 1024u,
+              "Flash 6144-row phase_scratch shrinks to 416 MiB (MoE high-water mark)");
+    }
+#endif
+    return 0;
+}
+
+static int test_prefill_window_coalescing()
+{
+    /* 1. Contiguous WMMA windows (>4) coalesce into one group while <=4 stay isolated. */
+    {
+        std::vector<uint32_t> toks;
+        for (uint32_t i = 0u; i < 6u; ++i) toks.push_back(i);               /* w0: 6 (WMMA) */
+        for (uint32_t i = 0u; i < 7u; ++i) toks.push_back(1024u + i);       /* w1: 7 (WMMA -> merge w0+w1=13) */
+        for (uint32_t i = 0u; i < 3u; ++i) toks.push_back(2048u + i);       /* w2: 3 (multi-hit -> isolated) */
+        for (uint32_t i = 0u; i < 5u; ++i) toks.push_back(3072u + i);       /* w3: 5 (WMMA -> new after w2) */
+        for (uint32_t i = 0u; i < 8u; ++i) toks.push_back(4096u + i);       /* w4: 8 (WMMA -> merge w3+w4=13) */
+        for (uint32_t i = 0u; i < 4u; ++i) toks.push_back(5120u + i);       /* w5: 4 (multi-hit -> isolated) */
+
+        nc5f_prefill_group groups[16]{};
+        uint32_t n = 0u;
+        nc5f_append_prefill_groups(toks.data(), 0u, (uint32_t)toks.size(), 7u, 1024u, 4u, 4096u, groups, n);
+        CHECK(n == 4u, "expected 4 groups: [13, 3, 13, 4]");
+        CHECK(groups[0].offset == 0u && groups[0].count == 13u && groups[0].slot == 7u, "w0+w1 coalesced");
+        CHECK(groups[1].offset == 13u && groups[1].count == 3u, "w2 multi-hit isolated");
+        CHECK(groups[2].offset == 16u && groups[2].count == 13u, "w3+w4 coalesced");
+        CHECK(groups[3].offset == 29u && groups[3].count == 4u, "w5 multi-hit isolated");
+    }
+    /* 2. Coalescing respects max_wmma_group (exp_inter_cap) and never merges across experts. */
+    {
+        std::vector<uint32_t> toks;
+        for (uint32_t w = 0u; w < 6u; ++w) {
+            for (uint32_t i = 0u; i < 900u; ++i) toks.push_back(w * 1024u + i);
+        }
+        nc5f_prefill_group groups[16]{};
+        uint32_t n = 0u;
+        nc5f_append_prefill_groups(toks.data(), 0u, 5400u, 11u, 1024u, 4u, 4096u, groups, n);
+        CHECK(n == 2u, "6x900 splits into [3600, 1800] under cap 4096");
+        CHECK(groups[0].offset == 0u && groups[0].count == 3600u, "first coalesced batch <= 4096");
+        CHECK(groups[1].offset == 3600u && groups[1].count == 1800u, "second coalesced batch covers tail");
+        /* Second expert appended immediately after must not merge into previous expert's group. */
+        nc5f_append_prefill_groups(toks.data(), 0u, 900u, 12u, 1024u, 4u, 4096u, groups, n);
+        CHECK(n == 3u && groups[2].slot == 12u && groups[2].count == 900u, "distinct expert stays separate");
+    }
+    return 0;
+}
+
+static int test_prefill_layer_tick_keepalive()
+{
+    g_mock = MockWorkerState{};
+    g_mock.emit_layer_ticks = true;
+    g_stop = 0;
+
+    ServerState st;
+    init_test_server_state(st, 4u, 1u);
+    const double saved_ka = g_keepalive_interval_s;
+    g_keepalive_interval_s = 0.01;
+
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair keepalive");
+    const char *body = "{\"model\":\"test\",\"stream\":true,\"temperature\":0,"
+                       "\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":2}";
+    HttpRequest req{};
+    req.body = strdup(body);
+    req.body_size = strlen(body);
+    ActiveRequest *r = NULL;
+    CHECK(prepare_request_on_intake(&st, sv[0], &req, &r) && r, "prepare streaming keepalive req");
+    http_request_free(&req);
+
+    pthread_t wt;
+    CHECK(pthread_create(&wt, NULL, inference_worker_thread, &st) == 0, "spawn keepalive worker");
+
+    bool eof = false;
+    std::string resp = read_all_with_timeout(sv[1], 3000, &eof);
+    close(sv[1]);
+
+    g_stop = 1;
+    pthread_mutex_lock(&st.mu);
+    pthread_cond_broadcast(&st.cv);
+    pthread_mutex_unlock(&st.mu);
+    pthread_join(wt, NULL);
+    pthread_mutex_destroy(&st.mu);
+    pthread_cond_destroy(&st.cv);
+    g_keepalive_interval_s = saved_ka;
+
+    CHECK(eof && resp.find("HTTP/1.1 200") == 0u, "streaming request completed");
+    CHECK(resp.find(": keepalive\n\n") != std::string::npos,
+          "layer tick emitted SSE keepalive during prefill chunk");
+    CHECK(g_mock.layer_tick_cb == nullptr, "worker clears layer tick callback on exit");
     return 0;
 }
 
 static int test_prefill_chunk_limits()
 {
     const uint32_t cap = NC5F_MAX_PREFILL_CHUNK;
+    CHECK(!is_valid_prefill_chunk(0u), "zero prefill chunk rejected");
+    CHECK(is_valid_prefill_chunk(1u) && is_valid_prefill_chunk(cap), "valid prefill chunk bounds accepted");
+    CHECK(!is_valid_prefill_chunk(cap + 1u), "oversized prefill chunk rejected");
 #ifdef NC5F_VARIANT_NANO
     CHECK(cap == 1024u, "Nano retains small prefill buffers");
+    CHECK(!is_valid_prefill_chunk(6144u), "Nano rejects Flash 6144 chunk size");
 #else
     CHECK(next_prefill_chunk(cap, 4406u, 1u) == 4406u, "single Flash prompt fits in one pass");
 #endif
@@ -1548,6 +1689,8 @@ int main()
 {
     signal(SIGPIPE, SIG_IGN);
     if (test_phase_scratch() != 0) return 1;
+    if (test_prefill_window_coalescing() != 0) return 1;
+    if (test_prefill_layer_tick_keepalive() != 0) return 1;
     if (test_prefill_chunk_limits() != 0) return 1;
     if (test_intake_worker_handoff_no_drop() != 0) return 1;
     if (test_quarantine_drains_all_peers() != 0) return 1;

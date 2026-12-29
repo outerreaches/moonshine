@@ -155,8 +155,8 @@ struct MtpLayer {
     uint16_t *k_cache = nullptr;          /* [max_ctx, 256] BF16 */
     uint16_t *v_cache = nullptr;          /* [max_ctx, 256] BF16 */
     uint16_t *idx_k = nullptr;            /* [max_ctx, 128] BF16 */
-    uint16_t *eh_bf16 = nullptr;          /* [11264] BF16 */
-    float    *x_f32 = nullptr;            /* [5632] F32 */
+    uint16_t *eh_bf16 = nullptr;          /* phase view [B, 2*H] BF16 (owned by phase_scratch) */
+    float    *x_f32 = nullptr;            /* [kMaxBatch, H] F32 */
     float    *res_f32 = nullptr;          /* [5632] F32 */
     float    *cur_out_f32 = nullptr;      /* [5632] F32 */
     float    *pending_h_f32 = nullptr;    /* [5632] F32 (exact trunk h at kv_pos - 1) */
@@ -181,9 +181,6 @@ struct PrefillBatch {
 
 constexpr uint32_t kComputeWindow = 1024u;
 constexpr uint32_t kMaxWindows = (kMaxChunk + kComputeWindow - 1u) / kComputeWindow;
-struct PrefillGroup {
-    uint32_t slot, offset, count;
-};
 
 struct ChunkExpert {
     uint16_t expert_id;
@@ -500,7 +497,6 @@ static void free_mtp_layer(MtpLayer &m)
     if (m.k_cache) (void)hipFree(m.k_cache);
     if (m.v_cache) (void)hipFree(m.v_cache);
     if (m.idx_k) (void)hipFree(m.idx_k);
-    if (m.eh_bf16) (void)hipFree(m.eh_bf16);
     if (m.x_f32) (void)hipFree(m.x_f32);
     if (m.res_f32) (void)hipFree(m.res_f32);
     if (m.cur_out_f32) (void)hipFree(m.cur_out_f32);
@@ -514,7 +510,6 @@ static bool load_mtp_layer(MtpLayer    &m,
                            const char  *mtp_path,
                            bool         static_q8,
                            uint32_t     max_context,
-                           uint32_t     chunk_cap,
                            void        *host_scratch,
                            void        *dev_scratch,
                            size_t       scratch_cap,
@@ -643,8 +638,7 @@ static bool load_mtp_layer(MtpLayer    &m,
         hipMalloc(&m.k_cache, static_cast<size_t>(max_context) * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&m.v_cache, static_cast<size_t>(max_context) * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&m.idx_k, static_cast<size_t>(max_context) * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&m.eh_bf16, static_cast<size_t>(chunk_cap) * 2u * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&m.x_f32, static_cast<size_t>(chunk_cap) * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
+        hipMalloc(&m.x_f32, static_cast<size_t>(kMaxBatch) * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
         hipMalloc(&m.res_f32, NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
         hipMalloc(&m.cur_out_f32, NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
         hipMalloc(&m.pending_h_f32, NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
@@ -683,6 +677,7 @@ struct nc5f_worker {
     std::vector<PrefillBatch> hit_batches;
     std::vector<PrefillBatch> miss_batches;
     uint32_t chunk_cap = 64u;
+    uint32_t gdp_cap = 64u;
     uint32_t exp_inter_cap = 256u;
     uint32_t last_logits_row = 0u;
 
@@ -810,28 +805,29 @@ struct nc5f_worker {
     /* Batched activation scratch buffers. */
     float    *streams_f32 = nullptr;      /* [B, 3, 5632] */
     uint16_t *x_bf16 = nullptr;           /* [B, 5632] */
-    float    *h_final_f32 = nullptr;      /* [B, 5632] post-output_norm F32 for MTP */
+    float    *h_final_f32 = nullptr;      /* phase view [B, hidden_size] post-output_norm F32 for MTP */
     uint16_t *shortcut_bf16 = nullptr;    /* [B, 5632] */
     uint16_t *latent_in_bf16 = nullptr;   /* [B, 1536] */
     uint16_t *latent_norm_bf16 = nullptr; /* [B, 1536] */
     float    *latent_accum_f32 = nullptr; /* phase view [B, 10, latent_size] */
     uint16_t *exp_inter_bf16 = nullptr;   /* phase view [exp_inter_cap, moe_intermediate_size] */
     uint16_t *dense_inter_bf16 = nullptr; /* phase view [B, dense_intermediate_size] */
+    uint16_t *shared_inter_bf16 = nullptr;/* phase view [B, shared_intermediate_size] */
     uint16_t *shared_out_bf16 = nullptr;  /* [B, 5632] */
     uint16_t *ffn_out_bf16 = nullptr;     /* [B, 5632] */
     uint16_t *attn_out_bf16 = nullptr;    /* [B, 5632] */
     float    *router_logits_f32 = nullptr;/* [B, 512] */
     float    *logits_f32 = nullptr;       /* [B, 262144] */
 
-    /* GDP scratch */
-    uint16_t *gdp_q = nullptr;            /* [B, 5120] */
-    uint16_t *gdp_k = nullptr;            /* [B, 15360] */
-    uint16_t *gdp_v = nullptr;            /* [B, 7680] */
-    uint16_t *gdp_gate = nullptr;         /* [B, 2560] */
-    uint16_t *gdp_alpha = nullptr;        /* [B, 40] */
-    uint16_t *gdp_beta = nullptr;         /* [B, 120] */
-    float    *gdp_conv_out = nullptr;     /* phase view [B, gdp_conv_channels] */
-    uint16_t *gdp_out = nullptr;          /* [B, 2560] */
+    /* GDP scratch (phase views sized for gdp_cap <= 1024) */
+    uint16_t *gdp_q = nullptr;            /* phase view [gdp_cap, gdp_q_dim] */
+    uint16_t *gdp_k = nullptr;            /* phase view [gdp_cap, gdp_k_dim] */
+    uint16_t *gdp_v = nullptr;            /* phase view [gdp_cap, gdp_v_dim] */
+    uint16_t *gdp_gate = nullptr;         /* phase view [gdp_cap, gdp_inner_size] */
+    uint16_t *gdp_alpha = nullptr;        /* phase view [gdp_cap, gdp_head_count] */
+    uint16_t *gdp_beta = nullptr;         /* phase view [gdp_cap, gdp_head_count * 3] */
+    float    *gdp_conv_out = nullptr;     /* phase view [gdp_cap, gdp_conv_channels] */
+    uint16_t *gdp_out = nullptr;          /* phase view [gdp_cap, gdp_inner_size] */
 
     /* DSA scratch */
     uint16_t *dsa_q = nullptr;            /* phase view [B, dsa_q_dim] */
@@ -849,6 +845,8 @@ struct nc5f_worker {
     nc5f_dsa_trace_cb    dsa_trace_cb = nullptr;
     void                *dsa_trace_user = nullptr;
     std::vector<int32_t> dsa_trace_host;
+    nc5f_layer_tick_fn   layer_tick_cb = nullptr;
+    void                *layer_tick_user = nullptr;
 };
 
 static inline size_t gdp_blob_total_bytes(void)
@@ -1994,7 +1992,6 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
     (void)hipFree(w->phase_scratch);
     (void)hipFree(w->streams_f32);
     (void)hipFree(w->x_bf16);
-    (void)hipFree(w->h_final_f32);
     (void)hipFree(w->shortcut_bf16);
     (void)hipFree(w->latent_in_bf16);
     (void)hipFree(w->latent_norm_bf16);
@@ -2003,13 +2000,6 @@ extern "C" void nc5f_worker_destroy(nc5f_worker *w)
     (void)hipFree(w->attn_out_bf16);
     (void)hipFree(w->router_logits_f32);
     (void)hipFree(w->logits_f32);
-    (void)hipFree(w->gdp_q);
-    (void)hipFree(w->gdp_k);
-    (void)hipFree(w->gdp_v);
-    (void)hipFree(w->gdp_gate);
-    (void)hipFree(w->gdp_alpha);
-    (void)hipFree(w->gdp_beta);
-    (void)hipFree(w->gdp_out);
     (void)hipFree(w->dsa_k);
     (void)hipFree(w->dsa_v);
     (void)hipFree(w->dsa_idx_q);
@@ -2055,7 +2045,8 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
     w->prefill_chunk_size = (cfg->prefill_chunk_size == 0u) ? 64u : cfg->prefill_chunk_size;
     if (w->prefill_chunk_size > kMaxChunk) w->prefill_chunk_size = kMaxChunk;
     w->chunk_cap = (w->prefill_chunk_size > 64u) ? w->prefill_chunk_size : 64u;
-    w->exp_inter_cap = (w->chunk_cap * 2u > 256u) ? (w->chunk_cap * 2u) : 256u;
+    w->gdp_cap = static_cast<uint32_t>(nc5f_gdp_scratch_rows(w->chunk_cap));
+    w->exp_inter_cap = static_cast<uint32_t>(nc5f_exp_inter_cap(w->chunk_cap));
     w->has_snapshots = cfg->enable_rollback || (cfg->mtp_gguf_path && cfg->mtp_gguf_path[0]);
 
     struct timespec t0, t1;
@@ -2260,7 +2251,7 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
     }
 
     if (ok && cfg->mtp_gguf_path && cfg->mtp_gguf_path[0]) {
-        ok = load_mtp_layer(w->mtp, cfg->mtp_gguf_path, w->static_q8, w->kv_pool_capacity, w->chunk_cap,
+        ok = load_mtp_layer(w->mtp, cfg->mtp_gguf_path, w->static_q8, w->kv_pool_capacity,
                             host_scratch, dev_scratch, kScratchCap, w->stream, error, error_size);
     }
 
@@ -2435,12 +2426,11 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
     if (idx_sb < kMaxBatch) idx_sb = kMaxBatch;
     w->dsa_idx_score_batch = idx_sb;
 
-    const nc5f_phase_scratch layout(cc, w->exp_inter_cap);
+    const nc5f_phase_scratch layout(cc, w->gdp_cap, w->exp_inter_cap);
     const bool aok =
         hipMalloc(&w->phase_scratch, layout.bytes) == hipSuccess &&
         hipMalloc(&w->streams_f32, cc * NC5F_HC_STREAMS * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->x_bf16, cc * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->h_final_f32, cc * NC5F_HIDDEN_SIZE * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->shortcut_bf16, cc * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->latent_in_bf16, cc * NC5F_MOE_LATENT_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->latent_norm_bf16, cc * NC5F_MOE_LATENT_SIZE * sizeof(uint16_t)) == hipSuccess &&
@@ -2449,13 +2439,6 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         hipMalloc(&w->attn_out_bf16, cc * NC5F_HIDDEN_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->router_logits_f32, cc * NC5F_ROUTED_EXPERTS_PER_LAYER * sizeof(float)) == hipSuccess &&
         hipMalloc(&w->logits_f32, kMaxBatch * NC5F_VOCAB_SIZE * sizeof(float)) == hipSuccess &&
-        hipMalloc(&w->gdp_q, cc * NC5F_GDP_Q_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_k, cc * NC5F_GDP_K_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_v, cc * NC5F_GDP_V_DIM * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_gate, cc * NC5F_GDP_INNER_SIZE * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_alpha, cc * NC5F_GDP_HEAD_COUNT * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_beta, cc * NC5F_GDP_HEAD_COUNT * NC5F_GDP_HOUSEHOLDER_R * sizeof(uint16_t)) == hipSuccess &&
-        hipMalloc(&w->gdp_out, cc * NC5F_GDP_INNER_SIZE * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_k, cc * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_v, cc * NC5F_DSA_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
         hipMalloc(&w->dsa_idx_q, cc * NC5F_DSA_INDEXER_HEADS * NC5F_DSA_INDEXER_HEAD_DIM * sizeof(uint16_t)) == hipSuccess &&
@@ -2469,19 +2452,30 @@ extern "C" bool nc5f_worker_create(nc5f_worker             **out,
         return false;
     }
 
-    /* GDP and DSA are alternative attention paths. Dense or routed FFN
-     * follows attention, including in MTP and batched decode. The shortcut
+    /* GDP and DSA are alternative attention paths. Dense/Shared FFN or routed MoE
+     * follows attention, and post-trunk MTP concat/KV catch-up (h_final_f32 +
+     * mtp.eh_bf16) follows all 52 trunk layers on the same stream. The shortcut
      * router and latent input can overlap attention, so remain separate.
      * Only phase_scratch is freed, including on partial initialization. */
     uint8_t *const base = w->phase_scratch;
-    w->gdp_conv_out     = reinterpret_cast<float *>(base);
-    w->dsa_q            = reinterpret_cast<uint16_t *>(base);
-    w->dsa_attn_val     = reinterpret_cast<uint16_t *>(base + layout.dsa_value);
-    w->dsa_q_ln         = reinterpret_cast<uint16_t *>(base + layout.dsa_norm);
-    w->dsa_topk_idx     = reinterpret_cast<int32_t *>(base + layout.dsa_topk);
-    w->dense_inter_bf16 = reinterpret_cast<uint16_t *>(base);
-    w->latent_accum_f32 = reinterpret_cast<float *>(base);
-    w->exp_inter_bf16   = reinterpret_cast<uint16_t *>(base + layout.moe_inter);
+    w->gdp_conv_out      = reinterpret_cast<float *>(base);
+    w->gdp_q             = reinterpret_cast<uint16_t *>(base + layout.gdp_q);
+    w->gdp_k             = reinterpret_cast<uint16_t *>(base + layout.gdp_k);
+    w->gdp_v             = reinterpret_cast<uint16_t *>(base + layout.gdp_v);
+    w->gdp_gate          = reinterpret_cast<uint16_t *>(base + layout.gdp_gate);
+    w->gdp_alpha         = reinterpret_cast<uint16_t *>(base + layout.gdp_alpha);
+    w->gdp_beta          = reinterpret_cast<uint16_t *>(base + layout.gdp_beta);
+    w->gdp_out           = reinterpret_cast<uint16_t *>(base + layout.gdp_out);
+    w->dsa_q             = reinterpret_cast<uint16_t *>(base);
+    w->dsa_attn_val      = reinterpret_cast<uint16_t *>(base + layout.dsa_value);
+    w->dsa_q_ln          = reinterpret_cast<uint16_t *>(base + layout.dsa_norm);
+    w->dsa_topk_idx      = reinterpret_cast<int32_t *>(base + layout.dsa_topk);
+    w->dense_inter_bf16  = reinterpret_cast<uint16_t *>(base);
+    w->shared_inter_bf16 = reinterpret_cast<uint16_t *>(base);
+    w->latent_accum_f32  = reinterpret_cast<float *>(base);
+    w->exp_inter_bf16    = reinterpret_cast<uint16_t *>(base + layout.moe_inter);
+    w->h_final_f32       = reinterpret_cast<float *>(base);
+    w->mtp.eh_bf16       = reinterpret_cast<uint16_t *>(base + layout.mtp_eh);
 
     if (!nc5f_worker_reset_state(w, false, error, error_size)) {
         nc5f_worker_destroy(w);
@@ -3331,8 +3325,8 @@ static bool run_trunk_batch_internal(nc5f_worker                   *w,
             if (!run_attn(l)) return false;
             prof_mark(attn_cat);
             if (!hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
-                !static_gemm_bf16_relu2(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
-                !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, B, s)) {
+                !static_gemm_bf16_relu2(lw.ffn_up_shexp, w->shared_inter_bf16, w->x_bf16, B, s) ||
+                !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->shared_inter_bf16, B, s)) {
                 set_err(error, error_size, "overlap shared FFN failed L%u", l);
                 return false;
             }
@@ -3387,8 +3381,8 @@ static bool run_trunk_batch_internal(nc5f_worker                   *w,
             /* NO-PREFETCH A/B BASELINE */
             if (!run_attn(l) ||
                 !hc_read_norm_dispatch(w->x_bf16, nullptr, w->streams_f32, lw.hc_ffn_read, lw.ffn_norm, B, s) ||
-                !static_gemm_bf16_relu2(lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, B, s) ||
-                !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, B, s) ||
+                !static_gemm_bf16_relu2(lw.ffn_up_shexp, w->shared_inter_bf16, w->x_bf16, B, s) ||
+                !static_gemm_bf16(lw.ffn_down_shexp, w->shared_out_bf16, w->shared_inter_bf16, B, s) ||
                 !static_gemm_bf16(lw.ffn_latent_down, w->latent_in_bf16, w->shortcut_bf16, B, s)) {
                 set_err(error, error_size, "baseline attn/shared failed L%u", l);
                 return false;
@@ -3948,9 +3942,9 @@ static bool run_mtp_step_internal(nc5f_worker *w,
         }
         mtp_routed_in = w->shortcut_bf16;
     }
-    if (!static_gemv_bf16(m.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, s) ||
-        !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
-        !static_gemv_bf16(m.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, s) ||
+    if (!static_gemv_bf16(m.ffn_up_shexp, w->shared_inter_bf16, w->x_bf16, s) ||
+        !nc5f_rocm_relu2_clamp16_bf16(w->shared_inter_bf16, NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
+        !static_gemv_bf16(m.ffn_down_shexp, w->shared_out_bf16, w->shared_inter_bf16, s) ||
         !static_gemv_bf16(m.ffn_latent_down, w->latent_in_bf16, mtp_routed_in, s) ||
         !nc5f_rocm_f32_gemv_bf16_in(w->router_logits_f32, m.ffn_gate_inp, mtp_routed_in,
                                     NC5F_ROUTED_EXPERTS_PER_LAYER, NC5F_HIDDEN_SIZE, s) ||
@@ -4098,33 +4092,39 @@ static bool run_attention_block_chunk(nc5f_worker *w,
 
     if (nc5f_layer_is_gdp(layer)) {
         const int32_t gi = nc5f_layer_gdp_index(layer);
-        if (!static_gemm_chunk_bf16(w, lw.attn_q, w->gdp_q, w->x_bf16, T, s) ||
-            !static_gemm_chunk_bf16(w, lw.attn_k, w->gdp_k, w->x_bf16, T, s) ||
-            !static_gemm_chunk_bf16(w, lw.attn_v, w->gdp_v, w->x_bf16, T, s) ||
-            !static_gemm_chunk_bf16(w, lw.attn_gate, w->gdp_gate, w->x_bf16, T, s) ||
-            !static_gemm_chunk_bf16(w, lw.ssm_alpha, w->gdp_alpha, w->x_bf16, T, s) ||
-            !static_gemm_chunk_bf16(w, lw.ssm_beta, w->gdp_beta, w->x_bf16, T, s)) {
-            set_err(error, error_size, "prefill GDP proj failed L%u", layer);
-            return false;
+        for (uint32_t t0 = 0u; t0 < T; t0 += w->gdp_cap) {
+            const uint32_t sub = std::min(w->gdp_cap, T - t0);
+            const uint16_t *x_sub = w->x_bf16 + static_cast<uint64_t>(t0) * NC5F_HIDDEN_SIZE;
+            uint16_t *out_sub = w->attn_out_bf16 + static_cast<uint64_t>(t0) * NC5F_HIDDEN_SIZE;
+            if (t0 > 0u) pf_prof_begin(w, &pt);
+            if (!static_gemm_chunk_bf16(w, lw.attn_q, w->gdp_q, x_sub, sub, s) ||
+                !static_gemm_chunk_bf16(w, lw.attn_k, w->gdp_k, x_sub, sub, s) ||
+                !static_gemm_chunk_bf16(w, lw.attn_v, w->gdp_v, x_sub, sub, s) ||
+                !static_gemm_chunk_bf16(w, lw.attn_gate, w->gdp_gate, x_sub, sub, s) ||
+                !static_gemm_chunk_bf16(w, lw.ssm_alpha, w->gdp_alpha, x_sub, sub, s) ||
+                !static_gemm_chunk_bf16(w, lw.ssm_beta, w->gdp_beta, x_sub, sub, s)) {
+                set_err(error, error_size, "prefill GDP proj failed L%u", layer);
+                return false;
+            }
+            pf_prof_end(w, nc5f_worker::PF_GDP_GEMM, &pt);
+            pf_prof_begin(w, &pt);
+            if (!nc5f_rocm_gdp_conv1d_silu_chunk_f32(w->gdp_conv_out, w->gdp_conv_state[gi],
+                                                    w->gdp_q, w->gdp_k, w->gdp_v, lw.ssm_conv1d, sub, s) ||
+                !nc5f_rocm_gdp_delta_chunk_bf16(w->gdp_out, w->gdp_ssm_state[gi], w->gdp_conv_out,
+                                                w->gdp_alpha, w->gdp_beta, w->gdp_gate,
+                                                lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
+                                                sub, NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s)) {
+                set_err(error, error_size, "prefill GDP ssm failed L%u", layer);
+                return false;
+            }
+            pf_prof_end(w, nc5f_worker::PF_GDP_SSM, &pt);
+            pf_prof_begin(w, &pt);
+            if (!static_gemm_chunk_bf16(w, lw.attn_output, out_sub, w->gdp_out, sub, s)) {
+                set_err(error, error_size, "prefill GDP out failed L%u", layer);
+                return false;
+            }
+            pf_prof_end(w, nc5f_worker::PF_GDP_GEMM, &pt);
         }
-        pf_prof_end(w, nc5f_worker::PF_GDP_GEMM, &pt);
-        pf_prof_begin(w, &pt);
-        if (!nc5f_rocm_gdp_conv1d_silu_chunk_f32(w->gdp_conv_out, w->gdp_conv_state[gi],
-                                                w->gdp_q, w->gdp_k, w->gdp_v, lw.ssm_conv1d, T, s) ||
-            !nc5f_rocm_gdp_delta_chunk_bf16(w->gdp_out, w->gdp_ssm_state[gi], w->gdp_conv_out,
-                                            w->gdp_alpha, w->gdp_beta, w->gdp_gate,
-                                            lw.ssm_a, lw.ssm_dt_bias, lw.ssm_norm,
-                                            T, NC5F_GDP_DECAY_MIN, NC5F_RMS_NORM_EPS, s)) {
-            set_err(error, error_size, "prefill GDP ssm failed L%u", layer);
-            return false;
-        }
-        pf_prof_end(w, nc5f_worker::PF_GDP_SSM, &pt);
-        pf_prof_begin(w, &pt);
-        if (!static_gemm_chunk_bf16(w, lw.attn_output, w->attn_out_bf16, w->gdp_out, T, s)) {
-            set_err(error, error_size, "prefill GDP out failed L%u", layer);
-            return false;
-        }
-        pf_prof_end(w, nc5f_worker::PF_GDP_GEMM, &pt);
     } else {
         const int32_t di = nc5f_layer_dsa_index(layer);
         if (!static_gemm_chunk_bf16(w, lw.attn_q, w->dsa_q, w->x_bf16, T, s) ||
@@ -4374,23 +4374,16 @@ static bool submit_prefill_miss_ring(nc5f_worker           *w,
     return true;
 }
 
-/* Fetch each expert once per chunk, but keep the multi-hit vs WMMA
- * decision local to each 1024-token window. build_chunk_experts places
- * each expert's assignments in token order, so every window is contiguous. */
+/* Fetch each expert once per chunk, keeping count<=4 multi-hit decisions local
+ * to each 1024-token window while coalescing contiguous count>=5 WMMA windows. */
 static void append_prefill_groups(const nc5f_worker *w, const ChunkExpert &ce,
-                                  uint32_t slot, PrefillGroup *groups, uint32_t &n)
+                                  uint32_t slot, nc5f_prefill_group *groups, uint32_t &n)
 {
-    const uint32_t end = ce.offset + ce.count;
-    for (uint32_t begin = ce.offset; begin < end; ) {
-        const uint32_t window = w->prefill_tok_idx_h[begin] / kComputeWindow;
-        uint32_t next = begin + 1u;
-        while (next < end && w->prefill_tok_idx_h[next] / kComputeWindow == window) ++next;
-        groups[n++] = { slot, begin, next - begin };
-        begin = next;
-    }
+    nc5f_append_prefill_groups(w->prefill_tok_idx_h, ce.offset, ce.count, slot,
+                               kComputeWindow, kMaxBatch, w->exp_inter_cap, groups, n);
 }
 
-static void pack_prefill_batches(nc5f_worker *w, const PrefillGroup *groups, uint32_t n_groups,
+static void pack_prefill_batches(nc5f_worker *w, const nc5f_prefill_group *groups, uint32_t n_groups,
                                  std::vector<PrefillBatch> &batches)
 {
     batches.clear();
@@ -4526,7 +4519,7 @@ static bool launch_chunk_miss_slots_gpu_ring(nc5f_worker       *w,
         }
     }
 
-    PrefillGroup ready[kStagingSlots * kMaxWindows];
+    nc5f_prefill_group ready[kStagingSlots * kMaxWindows];
     uint32_t n_ready = 0u;
     for (uint32_t i = 0u; i < count; ++i) {
         const PendingMiss &pm = misses[slots[i]];
@@ -4726,6 +4719,7 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
 
         if (nc5f_layer_is_no_ffn(l)) {
             if (!run_attention_block_chunk(w, l, T, error, error_size)) return false;
+            if (w->layer_tick_cb) w->layer_tick_cb(w->layer_tick_user);
             continue;
         }
         if (nc5f_layer_is_dense_ffn(l)) {
@@ -4743,6 +4737,7 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
                 return false;
             }
             pf_prof_end(w, nc5f_worker::PF_DENSE_FFN, &pt);
+            if (w->layer_tick_cb) w->layer_tick_cb(w->layer_tick_user);
             continue;
         }
 
@@ -4774,9 +4769,9 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
         pf_prof_begin(w, &pt);
         if (!nc5f_rocm_hc_read_rmsnorm_batch(w->x_bf16, nullptr, w->streams_f32,
                                              lw.hc_ffn_read, lw.ffn_norm, T, NC5F_HIDDEN_SIZE, NC5F_RMS_NORM_EPS, s) ||
-            !static_gemm_chunk_bf16(w, lw.ffn_up_shexp, w->exp_inter_bf16, w->x_bf16, T, s) ||
-            !nc5f_rocm_relu2_clamp16_bf16(w->exp_inter_bf16, T * NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
-            !static_gemm_chunk_bf16(w, lw.ffn_down_shexp, w->shared_out_bf16, w->exp_inter_bf16, T, s)) {
+            !static_gemm_chunk_bf16(w, lw.ffn_up_shexp, w->shared_inter_bf16, w->x_bf16, T, s) ||
+            !nc5f_rocm_relu2_clamp16_bf16(w->shared_inter_bf16, T * NC5F_SHARED_INTERMEDIATE_SIZE, NC5F_RELU_CLAMP, s) ||
+            !static_gemm_chunk_bf16(w, lw.ffn_down_shexp, w->shared_out_bf16, w->shared_inter_bf16, T, s)) {
             set_err(error, error_size, "prefill shared_ffn failed L%u", l);
             return false;
         }
@@ -4854,7 +4849,7 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
             qsort(miss_items, n_miss, sizeof(PrefillMissItem), cmp_prefill_miss_lba);
         }
 
-        PrefillGroup resident[NC5F_ROUTED_EXPERTS_PER_LAYER * kMaxWindows];
+        nc5f_prefill_group resident[NC5F_ROUTED_EXPERTS_PER_LAYER * kMaxWindows];
         uint32_t n_resident = 0u;
         for (uint32_t u = 0u; u < n_uniq; ++u) {
             if (hit_slot_of[u] != ERGO_EXPERT_CACHE_NO_SLOT)
@@ -5033,6 +5028,7 @@ static bool run_prefill_chunk_internal(nc5f_worker           *w,
             return false;
         }
         pf_prof_end(w, nc5f_worker::PF_MOE_MERGE, &pt);
+        if (w->layer_tick_cb) w->layer_tick_cb(w->layer_tick_user);
     }
 
     if (compute_last_logits || w->mtp.loaded) {
@@ -6343,6 +6339,13 @@ extern "C" void nc5f_worker_set_dsa_trace_cb(nc5f_worker *w, nc5f_dsa_trace_cb c
     if (!w) return;
     w->dsa_trace_cb = cb;
     w->dsa_trace_user = user;
+}
+
+extern "C" void nc5f_worker_set_layer_tick_cb(nc5f_worker *w, nc5f_layer_tick_fn cb, void *user)
+{
+    if (!w) return;
+    w->layer_tick_cb = cb;
+    w->layer_tick_user = user;
 }
 
 extern "C" bool nc5f_worker_copy_dsa_kv_rows(const nc5f_worker *w,
