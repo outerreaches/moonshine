@@ -93,6 +93,8 @@ struct hy41_worker {
     uint32_t              disk_park_calls  = 0u;
     uint32_t              disk_restore_calls = 0u;
     std::vector<uint32_t> seen_max_drafts;
+    bool                  skipped_tail = false;
+    bool                  fail_promotion = false;
     uint32_t              last_prefill_new_tokens = 0u;
 };
 
@@ -114,6 +116,14 @@ bool hy41_worker_select_slot(hy41_worker *w, uint32_t slot)
 {
     if (!w || slot >= w->kv_slots) return false;
     w->active_slot = slot;
+    return true;
+}
+
+bool hy41_worker_promote_slot(hy41_worker *w, uint32_t source, char *, size_t)
+{
+    if (w->active_slot || !source || source >= w->kv_slots || w->fail_promotion) return false;
+    w->slot_pos[0] = w->slot_pos[source];
+    w->slot_pos[source] = 0u;
     return true;
 }
 
@@ -230,6 +240,7 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
     w->spec_calls++;
     const uint32_t k = (params && params->max_draft > 0u) ? params->max_draft : 7u;
     w->seen_max_drafts.push_back(k);
+    w->skipped_tail = params && params->skip_trimmed_sampling;
 
     if (w->fail_dfly_decode) {
         if (error && error_size) snprintf(error, error_size, "injected DFly decode GPU failure");
@@ -575,9 +586,9 @@ static int test_dfly_budget_and_prefix_reuse(hy41_tokenizer *tok, const std::vec
     st.logits_buf.resize(HY41_VOCAB_SIZE);
 
     const uint32_t limits[4] = { 1u, 2u, 4u, 16u };
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 4; ++mode) {
         const bool stream  = (mode == 1);
-        const bool sampled = (mode == 2);
+        const bool sampled = (mode >= 2);
         const char *temp_s = sampled ? "0.7" : "0";
         for (uint32_t lim : limits) {
             reset_server(st, w, true);
@@ -585,15 +596,19 @@ static int test_dfly_budget_and_prefix_reuse(hy41_tokenizer *tok, const std::vec
 
             char req1[512];
             snprintf(req1, sizeof req1,
-                     "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":%u,\"temperature\":%s,\"seed\":42,"
+                     "{\"model\":\"hy4.1-flash-int4\",\"max_tokens\":%u,\"temperature\":%s,%s"
                      "\"reasoning_effort\":\"no_think\",\"stream\":%s,"
                      "\"messages\":[{\"role\":\"user\",\"content\":\"count\"}]}",
-                     lim, temp_s, stream ? "true" : "false");
+                     lim, temp_s, mode == 3 ? "" : "\"seed\":42,", stream ? "true" : "false");
 
             const std::string r1 = post_chat(st, req1);
             CHECK(r1.find("HTTP/1.1 200 OK") == 0u, "turn 1 must succeed with 200 OK");
             if (stream) {
                 CHECK(r1.find("data: [DONE]") != std::string::npos, "turn 1 SSE must end with [DONE]");
+            }
+
+            if (lim > 1u) {
+                CHECK(w.skipped_tail == (mode == 3), "only unseeded sampling may skip trimmed RNG draws");
             }
 
             /* Decode the exact emitted reply prefix of length `lim` so Turn 2 matches what client saw. */
@@ -1154,6 +1169,58 @@ static int test_tiered_kv_parking(hy41_tokenizer *tok, uint32_t tok_a, uint32_t 
     return 0;
 }
 
+static int test_secondary_context()
+{
+    hy41_worker w;
+    server_state st;
+    st.worker = &w;
+    st.max_context = w.max_context;
+    st.secondary_context = 8u;
+    reset_server(st, w, false);
+    const uint32_t prompt[] = { 11u, 12u, 13u, 14u, 15u };
+    uint32_t cached = 0u;
+
+    st.slots[0].tokens.assign(12u, 99u);
+    st.slots[1].tokens.assign(prompt, prompt + 4);
+    CHECK(select_kv_slot(st, prompt, 5u, 3u, false, &cached) == 1u && cached == 4u,
+          "exact fit must reuse the secondary slot");
+    w.slot_pos[1] = 4u;
+    CHECK(select_kv_slot(st, prompt, 5u, 4u, false, &cached) == 0u && cached == 4u &&
+          w.slot_pos[0] == 4u && w.slot_pos[1] == 0u && st.slots[1].tokens.empty(),
+          "a growing conversation must carry its secondary prefix to slot zero");
+    st.slots[0].tokens.clear();
+    st.slots[1].tokens.assign(prompt, prompt + 4);
+    w.fail_promotion = true;
+    CHECK(select_kv_slot(st, prompt, 5u, 4u, false, &cached) == 0u && cached == 0u &&
+          st.slots[1].tokens.size() == 4u && w.slot_pos[0] == 0u,
+          "failed promotion must preserve the source and prefill in the primary");
+    w.fail_promotion = false;
+    CHECK(select_kv_slot(st, prompt, 5u, 4u, true, &cached) == 0u && cached == 0u,
+          "a multimodal miss must also fit its reply");
+    for (uint32_t i = 0; i < 4; ++i) {
+        st.slots[i].tokens.assign(i ? 4u : 12u, 99u);
+        st.slots[i].last_used = i;
+    }
+    CHECK(pick_victim_gpu_slot(st, 8u) == 1u, "short misses should preserve a long primary history");
+    CHECK(pick_victim_gpu_slot(st, 9u) == 0u, "large requests must use the primary");
+    st.slots[0].tokens.resize(4u);
+    CHECK(pick_victim_gpu_slot(st, 8u) == 0u, "all four slots participate in LRU for short histories");
+
+    /* A parked prefix may fit a secondary while the new request does not. */
+    w.slot_pos[1] = 4u;
+    st.slots[1].tokens.assign(prompt, prompt + 4);
+    st.kv_park_slots_max = 1u;
+    st.kv_park_ram_budget_bytes = 1024u * 1024u;
+    CHECK(hy41_worker_select_slot(&w, 1u), "select secondary for parking");
+    park_active_gpu_slot(st, 1u);
+    reset_gpu_slot(st, 1u);
+    CHECK(st.parked.size() == 1u, "parked one secondary prefix");
+    CHECK(select_kv_slot(st, prompt, 5u, 4u, false, &cached) == 0u && cached == 4u,
+          "restore to the primary when only it fits the entire request");
+    cleanup_all_parked_files(st);
+    return 0;
+}
+
 int main(void)
 {
     char err[256];
@@ -1168,6 +1235,7 @@ int main(void)
     std::vector<uint32_t> tok_seq(tb.ids, tb.ids + tb.count);
     ergo_token_buffer_free(&tb);
 
+    if (test_secondary_context() != 0) { hy41_tokenizer_destroy(tok); return 1; }
     if (test_decode_failure_paths(tok, tok_seq[0]) != 0) { hy41_tokenizer_destroy(tok); return 1; }
     if (test_dfly_budget_and_prefix_reuse(tok, tok_seq) != 0) { hy41_tokenizer_destroy(tok); return 1; }
     if (test_eot_stop_and_prefix_reuse(tok, tok_seq[0], tok_seq[1]) != 0) { hy41_tokenizer_destroy(tok); return 1; }

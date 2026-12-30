@@ -26,6 +26,7 @@ typedef struct {
     bool        engram_bf16_eps;      /* false = FLT_EPSILON (llama.cpp), true = bf16_eps (SGLang eager) */
     bool        fast_prefill_attn;    /* true = FP16-WMMA FlashMLA prefill attention (default), false = exact F32 */
     bool        verbose;              /* Print load/memory diagnostics to stderr */
+    uint32_t    secondary_context;    /* Context for slots 1..N-1 (0 = same as slot 0) */
 } hy41_worker_config;
 
 typedef struct {
@@ -70,12 +71,13 @@ typedef struct {
 } hy41_worker_info;
 
 typedef struct {
-    uint32_t  max_draft;    /* 1..7 draft tokens per step (0 = default 5) */
+    uint32_t  max_draft;    /* 1..7 draft tokens per step (0 = default 7) */
     float     conf_thresh;  /* Early trim threshold on DFly confidence_head (0.0 = disabled) */
     float     temperature;  /* <= 0.0 for exact greedy; > 0.0 for lossless rejection sampling */
     float     top_p;        /* Nucleus threshold (used when temperature > 0) */
     uint32_t  top_k;        /* Top-K cutoff (0 = disabled; used when temperature > 0) */
     uint64_t *rng_state;    /* Caller RNG state (required when temperature > 0) */
+    bool      skip_trimmed_sampling; /* Skip unused RNG draws after confidence cutoff (default false) */
 } hy41_spec_params;
 
 typedef struct {
@@ -117,6 +119,10 @@ void hy41_worker_destroy(hy41_worker *w);
 
 /* Switch active GPU KV slot (0 .. kv_slots-1) in O(1) with zero data copy. */
 bool hy41_worker_select_slot(hy41_worker *w, uint32_t slot);
+
+/* Move a resident secondary history to slot zero, replacing its contents. Slot zero must
+ * be active. On copy failure the source remains valid and the destination is reset. */
+bool hy41_worker_promote_slot(hy41_worker *w, uint32_t source, char *error, size_t error_size);
 
 /* Reset active slot's sequence position, KV/IndexPool carry, MRoPE delta, Engram & DFly state. */
 void hy41_worker_reset(hy41_worker *w);

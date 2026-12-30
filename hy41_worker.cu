@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -305,6 +306,7 @@ struct hy41_dfly_weights {
 };
 
 struct hy41_kv_slot_state {
+    uint32_t  capacity;            /* physical context limit, retained on reset */
     uint16_t *dsa_kv_cache[HY41_DSA_LAYER_COUNT];        /* [max_context, 576] FP16 */
     uint16_t *dsa_indexpool_cache[HY41_DSA_LAYER_COUNT]; /* [max_groups, 128] FP16 */
     float    *dsa_indexpool_carry[HY41_DSA_LAYER_COUNT]; /* [4, 128] F32 */
@@ -455,6 +457,7 @@ struct hy41_worker {
 
     /* Multi-slot GPU KV pool */
     uint32_t           kv_slots;
+    uint32_t           secondary_context;
     uint32_t           active_slot;
     hy41_kv_slot_state slots[kMaxKvSlots];
     uint64_t           kv_gpu_bytes;
@@ -645,9 +648,11 @@ static bool alloc_caches_and_scratch(hy41_worker *w, char *error, size_t error_s
     /* Allocate KV / IndexPool / rewind ring / DFly state for each of w->kv_slots independent slots. */
     for (uint32_t sl = 0u; sl < w->kv_slots; ++sl) {
         hy41_kv_slot_state &ks = w->slots[sl];
+        ks.capacity = sl && w->secondary_context ? w->secondary_context : w->max_context;
+        const uint32_t groups = (ks.capacity + HY41_INDEX_COMPRESS_RATIO - 1u) / HY41_INDEX_COMPRESS_RATIO;
         for (uint32_t s = 0u; s < HY41_DSA_LAYER_COUNT; ++s) {
-            if (!dalloc(&ks.dsa_kv_cache[s],        static_cast<size_t>(w->max_context) * HY41_KV_CACHE_DIM * 2u, &kv_bytes) ||
-                !dalloc(&ks.dsa_indexpool_cache[s], static_cast<size_t>(max_groups) * HY41_INDEX_HEAD_DIM * 2u, &kv_bytes) ||
+            if (!dalloc(&ks.dsa_kv_cache[s],        static_cast<size_t>(ks.capacity) * HY41_KV_CACHE_DIM * 2u, &kv_bytes) ||
+                !dalloc(&ks.dsa_indexpool_cache[s], static_cast<size_t>(groups) * HY41_INDEX_HEAD_DIM * 2u, &kv_bytes) ||
                 !dalloc(&ks.dsa_indexpool_carry[s], 4u * HY41_INDEX_HEAD_DIM * sizeof(float), &kv_bytes) ||
                 !dalloc(&ks.dsa_tk_ring[s],         16u * HY41_INDEX_HEAD_DIM * sizeof(float), &kv_bytes)) {
                 return set_err(error, error_size, "hipMalloc DSA KV/IndexPool cache failed (kv_slot=%u dsa=%u)", sl, s);
@@ -1805,8 +1810,8 @@ static bool forward_chunk(hy41_worker    *w,
         return set_err(error, error_size, "invalid chunk size T=%u (chunk=%u, swa_ring_cap=%u)",
                        T, w->chunk_size, w->swa_ring_cap);
     }
-    if (pos0 + T > w->max_context) {
-        return set_err(error, error_size, "context overflow (%u + %u > max_context %u)", pos0, T, w->max_context);
+    if (pos0 + T > ks.capacity) {
+        return set_err(error, error_size, "context overflow (%u + %u > max_context %u)", pos0, T, ks.capacity);
     }
 
     const bool use_mrope_xyz = (pos_xyz_host_opt != nullptr) || (ks.mrope_delta != 0);
@@ -1966,7 +1971,7 @@ static bool forward_chunk(hy41_worker    *w,
         const int32_t dsa_slot = hy41_layer_dsa_slot(l);
         const int32_t swa_slot = hy41_layer_swa_slot(l);
         uint16_t *kv_cache = is_dsa ? ks.dsa_kv_cache[dsa_slot] : ks.swa_kv_cache[swa_slot];
-        const uint32_t kv_cap = is_dsa ? w->max_context : w->swa_ring_cap;
+        const uint32_t kv_cap = is_dsa ? ks.capacity : w->swa_ring_cap;
 
         /* Reuse attn_gate until gate projection, then q_full after Q absorption.
          * Both hold C x 16384 floats, enough for any of these BF16 inputs. */
@@ -2216,14 +2221,14 @@ static bool forward_chunk(hy41_worker    *w,
 }
 
 /* Exact DFly2.1 proposal: fuse012 -> 5 KV-Share/Index-Share layers -> final_norm -> FP8 lm_head ->
- * 7-step INT4 logit_correction + confidence_head. Writes `W` draft tokens + `W` confidence scores. */
+ * 7-step INT4 logit_correction + confidence_head. Returns the prefix retained for verification. */
 static bool dfly_propose(hy41_worker             *w,
                          uint32_t                 bonus_token,
                          uint32_t                 W,
                          bool                     greedy,
                          const hy41_spec_params  *params,
                          uint32_t                *out_drafts,
-                         float                   *out_confs,
+                         uint32_t                *out_count,
                          nc5f_sparse_dist        *out_q_dists_opt,
                          char                    *error,
                          size_t                   error_size)
@@ -2281,10 +2286,10 @@ static bool dfly_propose(hy41_worker             *w,
                                                     W, HY41_DFLY_HEADS, HY41_QK_HEAD_DIM, HY41_QK_ROPE_HEAD_DIM, HY41_DSA_ROPE_THETA, s) ||
             !hy41_rocm_bf16_matmul_f32(w->kv_raw, lw.kv_a_proj_with_mqa, nullptr, w->cur, W, HY41_KV_CACHE_DIM, HY41_HIDDEN_SIZE, false, s) ||
             !hy41_rocm_mla_write_kv_f16(kv_cache, w->kv_raw, lw.kv_a_layernorm, w->pos_dev, pos_xyz_use,
-                                        static_cast<int32_t>(anchor), W, w->max_context, false, HY41_RMS_NORM_EPS, HY41_DSA_ROPE_THETA, s) ||
+                                        static_cast<int32_t>(anchor), W, ks.capacity, false, HY41_RMS_NORM_EPS, HY41_DSA_ROPE_THETA, s) ||
             !hy41_rocm_mla_absorb_q_f32(w->q_absorbed, w->q_full, lw.kv_b_proj, W, HY41_DFLY_HEADS, s) ||
             !hy41_rocm_mla_attn_latent_f32(w->attn_latent, w->q_absorbed, kv_cache, lw.learnable_sink_f32,
-                                           w->pos_dev, dl_topk, W, HY41_DFLY_HEADS, w->max_context,
+                                           w->pos_dev, dl_topk, W, HY41_DFLY_HEADS, ks.capacity,
                                            kDflyDraftTopkStride, 0u, false, kq_scale, s) ||
             !hy41_rocm_mla_unabsorb_v_f32(w->attn_v, w->attn_latent, lw.kv_b_proj, W, HY41_DFLY_HEADS, s) ||
             !linear_f32(w->attn_gate, lw.linear_gate, w->cur, W, HY41_DFLY_HEADS * HY41_V_HEAD_DIM, HY41_HIDDEN_SIZE, s) ||
@@ -2360,6 +2365,14 @@ static bool dfly_propose(hy41_worker             *w,
                 hipStreamSynchronize(s) != hipSuccess) {
                 return set_err(error, error_size, "dfly sampled logits sync failed at step %u", step);
             }
+            /* The sync above also publishes confidence, which depends only on the
+             * hidden state and the preceding token. No later proposal survives this
+             * cutoff. Keep drawing the full block when RNG replay is required. */
+            if (params->skip_trimmed_sampling && params->conf_thresh > 0.0f &&
+                !(w->dfly_confs_host[step] >= params->conf_thresh)) {
+                W = step;
+                break;
+            }
             if (!nc5f_sparse_dist_from_dense(w->host_tmp_logits->data(), w->vocab_size,
                                              params->temperature, params->top_k, params->top_p,
                                              &out_q_dists_opt[step])) {
@@ -2376,10 +2389,12 @@ static bool dfly_propose(hy41_worker             *w,
             return set_err(error, error_size, "dfly propose stream sync failed");
         }
     }
-    for (uint32_t step = 0u; step < W; ++step) {
-        out_drafts[step] = w->dfly_draft_ids_host[step];
-        out_confs[step]  = w->dfly_confs_host[step];
+    uint32_t count = 0u;
+    while (count < W && (!(params->conf_thresh > 0.0f) || w->dfly_confs_host[count] >= params->conf_thresh)) {
+        out_drafts[count] = w->dfly_draft_ids_host[count];
+        ++count;
     }
+    *out_count = count;
     return true;
 }
 
@@ -2422,6 +2437,11 @@ bool hy41_worker_create(hy41_worker             **out,
     w->max_context      = (cfg->max_context > 0u && cfg->max_context <= HY41_MAX_CONTEXT) ? cfg->max_context : kDefaultMaxContext;
     w->chunk_size       = hy41_normalize_prefill_chunk(cfg->chunk_size);
     w->kv_slots         = (cfg->kv_slots > 0u && cfg->kv_slots <= kMaxKvSlots) ? cfg->kv_slots : 1u;
+    if (cfg->secondary_context && (w->kv_slots < 2u || cfg->secondary_context > w->max_context)) {
+        free(w);
+        return set_err(error, error_size, "secondary_context requires multiple slots and must not exceed max_context");
+    }
+    w->secondary_context = cfg->secondary_context;
     w->active_slot      = 0u;
     w->engram_kq_eps     = cfg->engram_bf16_eps ? HY41_ENGRAM_BF16_EPS : HY41_ENGRAM_EPS;
     w->engram_direct_io  = cfg->engram_direct_io;
@@ -2774,7 +2794,7 @@ bool hy41_worker_create(hy41_worker             **out,
         if (w->variant == HY41_VARIANT_BF16_NATIVE) {
             fprintf(stderr,
                     "[hy41] loaded %s (BF16): static=%.2f GiB experts=%.2f GiB(%u/512 %s, %s) dfly=%.2f GiB(%s) "
-                    "kv=%.2f GiB(%ux%u) scratch=%.2f MiB attn=%s engram=%s(%s)\n",
+                    "kv=%.2f GiB(slots=%u,ctx=%u,secondary=%u) scratch=%.2f MiB attn=%s engram=%s(%s)\n",
                     cfg->bundle_dir,
                     static_cast<double>(w->static_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
                     static_cast<double>(w->experts_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
@@ -2784,7 +2804,7 @@ bool hy41_worker_create(hy41_worker             **out,
                     static_cast<double>(w->dfly_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
                     w->dfly_enabled ? "on" : "off",
                     static_cast<double>(w->kv_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
-                    w->kv_slots, w->max_context,
+                    w->kv_slots, w->max_context, w->secondary_context ? w->secondary_context : w->max_context,
                     static_cast<double>(w->scratch_gpu_bytes) / (1024.0 * 1024.0),
                     w->fast_prefill_attn ? "fp16-wmma" : "f32",
                     w->engram_enabled ? (w->engram_q8_0 ? "q8_0" : "bf16") : "disabled",
@@ -2792,7 +2812,7 @@ bool hy41_worker_create(hy41_worker             **out,
         } else {
             fprintf(stderr,
                     "[hy41] loaded %s%s: static=%.2f GiB experts=%.2f GiB dfly=%.2f GiB(%s) "
-                    "kv=%.2f GiB(%ux%u) scratch=%.2f MiB attn=%s engram=%s(%s)\n",
+                    "kv=%.2f GiB(slots=%u,ctx=%u,secondary=%u) scratch=%.2f MiB attn=%s engram=%s(%s)\n",
                     cfg->bundle_dir,
                     (w->variant == HY41_VARIANT_INT8_G128) ? " (INT8-g128)" : "",
                     static_cast<double>(w->static_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
@@ -2800,7 +2820,7 @@ bool hy41_worker_create(hy41_worker             **out,
                     static_cast<double>(w->dfly_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
                     w->dfly_enabled ? "on" : "off",
                     static_cast<double>(w->kv_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
-                    w->kv_slots, w->max_context,
+                    w->kv_slots, w->max_context, w->secondary_context ? w->secondary_context : w->max_context,
                     static_cast<double>(w->scratch_gpu_bytes) / (1024.0 * 1024.0),
                     w->fast_prefill_attn ? "fp16-wmma" : "f32",
                     w->engram_enabled ? (w->engram_q8_0 ? "q8_0" : "bf16") : "disabled",
@@ -3182,6 +3202,39 @@ bool hy41_worker_select_slot(hy41_worker *w, uint32_t slot)
     return true;
 }
 
+bool hy41_worker_promote_slot(hy41_worker *w, uint32_t source, char *error, size_t error_size)
+{
+    if (!w || w->active_slot != 0u || source == 0u || source >= w->kv_slots) {
+        return set_err(error, error_size, "invalid secondary slot promotion");
+    }
+    hy41_kv_slot_state &src = w->slots[source];
+    hy41_kv_slot_state &dst = w->slots[0];
+    const uint32_t n = src.seq_pos;
+    if (!n || n > dst.capacity) return set_err(error, error_size, "invalid promotion length %u", n);
+
+    /* Only the two sequence-sized buffers are tied to the physical slot.
+     * Move ownership of all fixed-size state (including SWA and DFly) together. */
+    const size_t kv_bytes = static_cast<size_t>(n) * HY41_KV_CACHE_DIM * sizeof(uint16_t);
+    const size_t idx_bytes = static_cast<size_t>(n / HY41_INDEX_COMPRESS_RATIO) * HY41_INDEX_HEAD_DIM * sizeof(uint16_t);
+    bool ok = true;
+    for (uint32_t i = 0u; ok && i < HY41_DSA_LAYER_COUNT; ++i) {
+        ok = hipMemcpyAsync(dst.dsa_kv_cache[i], src.dsa_kv_cache[i], kv_bytes,
+                            hipMemcpyDeviceToDevice, w->stream) == hipSuccess &&
+             (!idx_bytes || hipMemcpyAsync(dst.dsa_indexpool_cache[i], src.dsa_indexpool_cache[i], idx_bytes,
+                                           hipMemcpyDeviceToDevice, w->stream) == hipSuccess);
+    }
+    if (hipStreamSynchronize(w->stream) != hipSuccess || !ok) {
+        reset_slot_state(w, 0u);
+        return set_err(error, error_size, "GPU KV promotion failed");
+    }
+    std::swap(src, dst);
+    std::swap(src.capacity, dst.capacity);
+    std::swap(src.dsa_kv_cache, dst.dsa_kv_cache);
+    std::swap(src.dsa_indexpool_cache, dst.dsa_indexpool_cache);
+    reset_slot_state(w, source);
+    return true;
+}
+
 void hy41_worker_reset(hy41_worker *w)
 {
     if (!w) return;
@@ -3294,6 +3347,11 @@ bool hy41_worker_forward_multimodal(hy41_worker        *w,
                                     size_t              error_size)
 {
     if (!w || !tokens || token_count == 0u) return set_err(error, error_size, "invalid forward args");
+    const hy41_kv_slot_state &active = w->slots[w->active_slot];
+    if (token_count > active.capacity - active.seq_pos) {
+        return set_err(error, error_size, "context overflow (%u + %u > max_context %u)",
+                       active.seq_pos, token_count, active.capacity);
+    }
     const double t_start = now_ms();
     double io_ms = 0.0;
     uint64_t engram_rows = 0u;
@@ -3396,7 +3454,7 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
 
     /* Fallback to plain 1-token forward when DFly is unavailable, unseeded, chunk=1, or near max_context. */
     if (!w->dfly_enabled || !ks.dfly_state_valid || ks.dfly_state_seq_pos != anchor ||
-        anchor == 0u || anchor + 2u > w->max_context || w->chunk_size <= 1u) {
+        anchor == 0u || anchor + 2u > ks.capacity || w->chunk_size <= 1u) {
         uint32_t next_id = 0u;
         hy41_forward_stats st;
         memset(&st, 0, sizeof st);
@@ -3432,27 +3490,20 @@ bool hy41_worker_spec_decode_step(hy41_worker            *w,
     uint32_t W = (dp.max_draft > 0u) ? dp.max_draft : kDefaultDflyMaxDraft;
     if (W > HY41_DFLY_LC_NUM_SLOTS)       W = HY41_DFLY_LC_NUM_SLOTS;
     if (W > w->chunk_size - 1u)           W = w->chunk_size - 1u;
-    if (anchor + 1u + W > w->max_context) W = w->max_context - anchor - 1u;
+    if (anchor + 1u + W > ks.capacity) W = ks.capacity - anchor - 1u;
 
     /* 1. Propose W draft tokens with DFly2.1! */
     uint32_t drafts[HY41_DFLY_LC_NUM_SLOTS] = {};
-    float    confs[HY41_DFLY_LC_NUM_SLOTS]  = {};
+    uint32_t K = 0u;
     nc5f_sparse_dist q_dists[HY41_DFLY_LC_NUM_SLOTS];
     memset(q_dists, 0, sizeof q_dists);
 
     const double t_draft0 = now_ms();
-    if (!dfly_propose(w, bonus_token, W, greedy, &dp, drafts, confs, greedy ? nullptr : q_dists, error, error_size)) {
+    if (!dfly_propose(w, bonus_token, W, greedy, &dp, drafts, &K, greedy ? nullptr : q_dists, error, error_size)) {
         for (uint32_t j = 0u; j < W; ++j) nc5f_sparse_dist_free(&q_dists[j]);
         return false;
     }
     res->draft_ms = now_ms() - t_draft0;
-
-    /* Optional confidence-based early trimming of trailing low-confidence drafts. */
-    uint32_t K = W;
-    if (dp.conf_thresh > 0.0f) {
-        K = 0u;
-        while (K < W && confs[K] >= dp.conf_thresh) ++K;
-    }
 
     /* 2. Target verify forward over verify_ids = [bonus_token, draft_0 .. draft_{K-1}] (V_T = 1 + K <= 8). */
     const uint32_t V_T = 1u + K;
@@ -3898,8 +3949,9 @@ bool hy41_worker_import_slot_ram(hy41_worker            *w,
 {
     if (!w || !snap || !snap->payload) return set_err(error, error_size, "invalid args to import_slot_ram");
     if (snap->variant != w->variant) return set_err(error, error_size, "KV snapshot variant mismatch");
-    if (snap->seq_pos == 0u || snap->seq_pos > w->max_context) {
-        return set_err(error, error_size, "KV snapshot seq_pos=%u exceeds max_context=%u", snap->seq_pos, w->max_context);
+    const uint32_t capacity = w->slots[w->active_slot].capacity;
+    if (snap->seq_pos == 0u || snap->seq_pos > capacity) {
+        return set_err(error, error_size, "KV snapshot seq_pos=%u exceeds max_context=%u", snap->seq_pos, capacity);
     }
     const uint32_t seq_pos   = snap->seq_pos;
     const uint32_t n_groups  = seq_pos >> 2u;
@@ -4347,7 +4399,7 @@ bool hy41_worker_restore_slot_disk(hy41_worker        *w,
     const uint64_t exp_hcrc = kv_crc64_ecma(0u, &mhdr, offsetof(kv_disk_meta_hdr, hdr_crc64));
     if (memcmp(mhdr.magic, "H41KVM01", 8u) != 0 || mhdr.version != kKvDiskVersion ||
         mhdr.hdr_crc64 != exp_hcrc || mhdr.variant != static_cast<uint32_t>(w->variant) ||
-        mhdr.seq_pos == 0u || mhdr.seq_pos > w->max_context ||
+        mhdr.seq_pos == 0u || mhdr.seq_pos > w->slots[w->active_slot].capacity ||
         mhdr.swa_count != std::min(mhdr.seq_pos, HY41_SWA_WINDOW) ||
         mhdr.frame_count == 0u || mhdr.frame_count > mhdr.seq_pos ||
         mhdr.dfly_valid > 1u) {

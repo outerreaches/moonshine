@@ -12,7 +12,10 @@
 #      -> 171.6 GiB GPU (~13 GiB MemAvail idle; 4 GiB RAM park tier absorbs normal switching w/ 0 SSD writes)
 #      (or use --max-ctx 1048576 --kv-slots 1 --kv-park-slots 3 --kv-park-max-disk-gib 64 for 4 x 1M!)
 #   2. 128 GiB / fastest — Official INT4 (hy41-flash-int4-moonshine, 100% resident):
-#      static.hy41 (9.17 GiB) + experts.hy41 (71.35 GiB) + dfly.hy41 (1.19 GiB) -> ~88.5 GiB total
+#      static.hy41 (9.17 GiB) + experts.hy41 (71.35 GiB) + dfly.hy41 (1.19 GiB) -> ~88.5 GiB base
+#      Asymmetric 4-slot resident profile (1 x 1M primary + 3 x 256K secondary, 25.14 GiB KV, ~108.4 GiB total):
+#      --max-ctx 1048576 --kv-slots 4 --kv-secondary-ctx 262144 --kv-park-slots 0 --vision-on-demand
+#      (GPU D2D promotes growing secondary histories to slot 0 automatically; >= 13 GiB MemAvail headroom)
 #   3. Lossless BF16 — Streamed DLFU (hy41-flash-bf16-moonshine):
 #      add --expert-cache-gib N (or omit for auto MemAvail - 22 GiB)
 #

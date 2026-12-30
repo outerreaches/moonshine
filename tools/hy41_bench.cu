@@ -170,6 +170,23 @@ static int run_synthetic_selftest(uint32_t max_ctx, uint32_t chunk_size, uint32_
             return 1;
         }
 
+        /* Moving a secondary to slot zero must preserve the partial IndexPool group,
+         * SWA ring and Engram history even when replacing an unrelated history. */
+        if (!hy41_worker_select_slot(w, 1u)) {
+            hy41_worker_destroy(w);
+            return 1;
+        }
+        hy41_worker_reset(w);
+        if (!hy41_worker_forward(w, prompt, 11u, nullptr, nullptr, nullptr, nullptr, err, sizeof err) ||
+            !hy41_worker_select_slot(w, 0u) ||
+            !hy41_worker_promote_slot(w, 1u, err, sizeof err) ||
+            !hy41_worker_forward(w, &id_chunk, 1u, got12.data(), nullptr, nullptr, nullptr, err, sizeof err) ||
+            memcmp(got12.data(), ref12.data(), ref12.size() * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL: secondary KV promotion or logit parity: %s\n", err);
+            hy41_worker_destroy(w);
+            return 1;
+        }
+
         /* RAM round-trip at unaligned pos=11 */
         hy41_worker_reset(w);
         hy41_kv_snapshot *ram_snap = nullptr;

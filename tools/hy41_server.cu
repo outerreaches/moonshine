@@ -432,6 +432,7 @@ struct server_state {
     const char                    *model_id = nullptr;
     const char                    *fingerprint = nullptr;
     uint32_t                       max_context = 0u;
+    uint32_t                       secondary_context = 0u;
     uint32_t                       default_max_tokens = 0u;
     uint32_t                       dfly_k = 0u;
     float                          dfly_conf = 0.0f;
@@ -897,13 +898,23 @@ static bool sample_next_token(const std::vector<float>  &logits,
     return true;
 }
 
-static uint32_t pick_victim_gpu_slot(const server_state &st)
+/* Slot zero always fits a validated request. Reserve room for the reply too. */
+static bool slot_fits(const server_state &st, uint32_t i, size_t required)
+{
+    return i == 0u || !st.secondary_context || required <= st.secondary_context;
+}
+
+static uint32_t pick_victim_gpu_slot(const server_state &st, size_t required)
 {
     const uint32_t n_slots = static_cast<uint32_t>(st.slots.size());
     uint32_t victim = 0u;
     uint64_t oldest = UINT64_MAX;
     for (uint32_t i = 0u; i < n_slots; ++i) {
+        if (!slot_fits(st, i, required)) continue;
         if (st.slots[i].tokens.empty()) return i;
+        /* Keep a long primary conversation through churn in the smaller slots. */
+        if (i == 0u && st.secondary_context && required <= st.secondary_context &&
+            st.slots[i].tokens.size() > st.secondary_context) continue;
         if (st.slots[i].last_used < oldest) {
             oldest = st.slots[i].last_used;
             victim = i;
@@ -915,10 +926,12 @@ static uint32_t pick_victim_gpu_slot(const server_state &st)
 static uint32_t select_kv_slot(server_state                &st,
                                const uint32_t              *prompt_ids,
                                size_t                       prompt_len,
+                               uint32_t                     max_gen,
                                bool                         has_images,
                                uint32_t                    *out_cached_prefix)
 {
     *out_cached_prefix = 0u;
+    const size_t required = prompt_len + max_gen;
     const uint32_t n_slots = static_cast<uint32_t>(st.slots.size());
     if (!has_images) {
         int best_gpu = -1;
@@ -945,12 +958,29 @@ static uint32_t select_kv_slot(server_state                &st,
             }
         }
 
-        /* Prefer hot GPU slot on tie (zero copies, zero I/O). */
+        /* A growing secondary may have the longest prefix. Copy its live rows
+         * once on the GPU instead of replaying that history through the model. */
         if (best_gpu >= 0 && best_gpu_len >= best_park_len) {
+            uint32_t winner = static_cast<uint32_t>(best_gpu);
+            if (!slot_fits(st, winner, required)) {
+                (void)hy41_worker_select_slot(st.worker, 0u);
+                if (!st.slots[0].tokens.empty()) park_active_gpu_slot(st, 0u);
+                detach_gpu_slot_disk(st.slots[0]);
+                char err[256] = "";
+                if (hy41_worker_promote_slot(st.worker, winner, err, sizeof err)) {
+                    st.slots[0] = std::move(st.slots[winner]);
+                    st.slots[winner] = kv_slot_entry{};
+                } else {
+                    fprintf(stderr, "[hy41_server] WARN: %s, replaying prompt in primary slot\n", err);
+                    reset_gpu_slot(st, 0u);
+                    best_gpu_len = 0u;
+                }
+                winner = 0u;
+            }
             *out_cached_prefix = static_cast<uint32_t>(best_gpu_len);
-            (void)hy41_worker_select_slot(st.worker, static_cast<uint32_t>(best_gpu));
-            st.slots[static_cast<size_t>(best_gpu)].last_used = ++st.lru_clock;
-            return static_cast<uint32_t>(best_gpu);
+            (void)hy41_worker_select_slot(st.worker, winner);
+            st.slots[winner].last_used = ++st.lru_clock;
+            return winner;
         }
 
         /* Restore winning parked session into an empty or LRU GPU slot! */
@@ -960,7 +990,7 @@ static uint32_t select_kv_slot(server_state                &st,
             st.inflight_ram_bytes  = chosen.ram_snap ? hy41_kv_snapshot_bytes(chosen.ram_snap) : 0u;
             st.inflight_disk_bytes = chosen.disk_base.empty() ? 0u : chosen.disk_state.total_bytes;
 
-            const uint32_t victim = pick_victim_gpu_slot(st);
+            const uint32_t victim = pick_victim_gpu_slot(st, required);
             (void)hy41_worker_select_slot(st.worker, victim);
             if (!st.slots[victim].tokens.empty()) {
                 park_active_gpu_slot(st, victim);
@@ -1002,7 +1032,7 @@ static uint32_t select_kv_slot(server_state                &st,
     }
 
     /* Miss or multimodal request: prefer empty slot, else park & evict LRU victim. */
-    const uint32_t victim = pick_victim_gpu_slot(st);
+    const uint32_t victim = pick_victim_gpu_slot(st, required);
     (void)hy41_worker_select_slot(st.worker, victim);
     if (!st.slots[victim].tokens.empty()) {
         park_active_gpu_slot(st, victim);
@@ -1113,7 +1143,7 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
 
     /* 3. Multi-slot LRU exact prefix-matching KV selection! */
     uint32_t cached_prefix = 0u;
-    const uint32_t slot_idx = select_kv_slot(st, prompt_tb.ids, prompt_tb.count, has_images, &cached_prefix);
+    const uint32_t slot_idx = select_kv_slot(st, prompt_tb.ids, prompt_tb.count, max_gen, has_images, &cached_prefix);
     kv_slot_entry &slot = st.slots[slot_idx];
 
     const uint32_t new_prompt = static_cast<uint32_t>(prompt_tb.count) - cached_prefix;
@@ -1252,6 +1282,7 @@ static void handle_chat_completion(int cfd, server_state &st, const http_request
         dp.top_p       = req.top_p;
         dp.top_k       = req.top_k;
         dp.rng_state   = greedy ? nullptr : &rng_state;
+        dp.skip_trimmed_sampling = !greedy && !req.has_seed;
 
         while (keep_going) {
             /* Cap drafts to the remaining output budget so KV never commits tokens past max_gen. */
@@ -1510,7 +1541,8 @@ static void print_usage(const char *prog)
             "  --host <ip>          Bind IP (default 0.0.0.0)\n"
             "  --port <port>        Listen port (default 8141)\n"
             "  --model-id <name>    Advertised OpenAI model ID (default hy4.1-flash-int4)\n"
-            "  --max-ctx <N>            KV cache max context per slot (default 131072)\n"
+            "  --max-ctx <N>            Maximum request context (default 131072)\n"
+            "  --kv-secondary-ctx <N>   Context for slots 1..N-1 (default same as --max-ctx)\n"
             "  --kv-slots <1..8>        Resident GPU KV cache slots (default 4)\n"
             "  --kv-park-slots <0..32>  Additional logical parked sessions in RAM/NVMe (default 0, or 4 if --kv-park-dir)\n"
             "  --kv-park-dir <dir>      Directory for delta-append NVMe KV spillover (optional; omit for RAM-only park)\n"
@@ -1571,6 +1603,12 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc)          model_id = argv[++i];
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc)           cfg.max_context = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--kv-slots") == 0 && i + 1 < argc)          cfg.kv_slots = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--kv-secondary-ctx") == 0 && i + 1 < argc) {
+            char *end = nullptr;
+            const unsigned long value = strtoul(argv[++i], &end, 10);
+            if (*end || value == 0ul || value > HY41_MAX_CONTEXT) { print_usage(argv[0]); return 2; }
+            cfg.secondary_context = static_cast<uint32_t>(value);
+        }
         else if (strcmp(argv[i], "--kv-park-slots") == 0 && i + 1 < argc)     { kv_park_slots = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10)); kv_park_slots_set = true; }
         else if (strcmp(argv[i], "--kv-park-dir") == 0 && i + 1 < argc)       kv_park_dir = argv[++i];
         else if (strcmp(argv[i], "--kv-park-ram-mib") == 0 && i + 1 < argc)   kv_park_ram_mib = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
@@ -1593,6 +1631,11 @@ int main(int argc, char **argv)
         else { print_usage(argv[0]); return 2; }
     }
     if (!cfg.bundle_dir) { print_usage(argv[0]); return 2; }
+    if (cfg.secondary_context && (cfg.kv_slots < 2u || cfg.kv_slots > 8u ||
+        cfg.secondary_context > cfg.max_context || cfg.max_context > HY41_MAX_CONTEXT)) {
+        fprintf(stderr, "--kv-secondary-ctx requires 2..8 slots and a value at most --max-ctx\n");
+        return 2;
+    }
     if (dfly_k < 1u) dfly_k = 1u;
     if (dfly_k > HY41_DFLY_LC_NUM_SLOTS) dfly_k = HY41_DFLY_LC_NUM_SLOTS;
     if (!kv_park_slots_set && kv_park_dir && kv_park_dir[0]) kv_park_slots = 4u;
@@ -1690,6 +1733,7 @@ int main(int argc, char **argv)
                                        ? (HY41_FINGERPRINT_PREFIX "-int8")
                                        : (HY41_FINGERPRINT_PREFIX "-int4"));
     st.max_context        = winfo.max_context;
+    st.secondary_context  = cfg.secondary_context;
     st.default_max_tokens = def_max;
     st.dfly_k             = dfly_k;
     st.dfly_conf          = dfly_conf;
@@ -1754,7 +1798,7 @@ int main(int argc, char **argv)
                 char body[1536];
                 int n = snprintf(body, sizeof body,
                                  "{\"status\":\"ok\",\"model\":\"%s\",\"max_context\":%u,"
-                                 "\"kv_slots\":%u,\"slots_used\":%u,\"active_slot\":%u,\"seq_pos\":%u,"
+                                 "\"kv_slots\":%u,\"kv_secondary_ctx\":%u,\"slots_used\":%u,\"active_slot\":%u,\"seq_pos\":%u,"
                                  "\"kv_park_slots_max\":%u,\"kv_park_slots_ram\":%u,\"kv_park_slots_disk\":%u,"
                                  "\"kv_park_ram_bytes\":%" PRIu64 ",\"kv_park_disk_bytes\":%" PRIu64 ","
                                  "\"kv_disk_bytes_written\":%" PRIu64 ",\"kv_disk_bytes_saved\":%" PRIu64 ","
@@ -1765,7 +1809,8 @@ int main(int argc, char **argv)
                                  "\"vision\":%s,\"vision_on_demand\":%s,"
                                  "\"engram\":%s,\"engram_direct_io\":%s}\n",
                                  st.model_id, wi.max_context,
-                                 wi.kv_slots, slots_used, wi.active_slot, wi.seq_pos,
+                                 wi.kv_slots, st.secondary_context ? st.secondary_context : wi.max_context,
+                                 slots_used, wi.active_slot, wi.seq_pos,
                                  st.kv_park_slots_max, park_ram_slots, park_disk_slots,
                                  park_ram_b, park_disk_b,
                                  st.kv_disk_bytes_written, st.kv_disk_bytes_saved,

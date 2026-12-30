@@ -11,6 +11,10 @@ context, SDK, MZG2, or performance evidence.
 
 ### Added
 
+- **Tencent Hy4.1-Flash asymmetric multi-slot KV & DFly2.1 sampled early exit (`hy41_worker.{h,cu}`, `tools/hy41_server.cu`, `tools/hy41_bench.cu`, `tests/test_hy41_server.cpp`, `docs/hy41-flash.md`, `docs/moonshine-hy41.service.example`):**
+  - Added `--kv-secondary-ctx <N>` for heterogeneous resident GPU KV pools (e.g., `1 × 1,048,576` primary + `3 × 262,144` secondary slots on `128 GiB` INT4 in `25.14 GiB` KV / `~108.4 GiB` total with `--kv-park-slots 0`), backed by GPU D2D slot promotion (`hy41_worker_promote_slot`, `35.86 ms` at full `262,144` tokens, bit-exact synthetic unaligned parity), primary-slot protection against short misses, and `kv_secondary_ctx` reporting on `/health`.
+  - Added unseeded DFly2.1 confidence early exit (`skip_trimmed_sampling`, enabled when `!greedy && !req.has_seed`; seeded requests retain full draw sequences for exact replay): on Sparky `128 GiB` INT4, combined with the `2f48204` shared sampler optimizations, unseeded `T = 1.1` decode rose from `8.22 -> 16.34 t/s` (`~2×`), unseeded `T = 1.35` from `12.87 -> 15.48 t/s`, and seeded `T = 1.1` from `14.56 -> 17.34 t/s` with greedy unchanged.
+
 - **A new model lane: inclusionAI Ling-3.3-Flash (`inclusionAI/Ling-3.3-flash` +
   `inclusionAI/Ling-3.3-flash-dspark`)**, built via `make ling33` and documented in
   `docs/ling33-flash.md` and `docs/moonshine-ling33.service.example` (Qwen3-VL

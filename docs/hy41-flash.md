@@ -152,9 +152,22 @@ Measured on Gorgon against the full lossless BF16 (`--exact-attn`) reference:
   --host 127.0.0.1 --port 8141
 ```
 
+On a dedicated 128 GiB host with resident INT4 experts, this profile reserves one 1,048,576-token context and three 262,144-token contexts. It uses about 25.14 GiB for the four resident KV caches. Keep vision on demand and disable parking for a four-session limit.
+
+```sh
+./tools/hy41_server \
+  --bundle /srv/modelstore/hy41-flash-int4-moonshine \
+  --max-ctx 1048576 --kv-slots 4 --kv-secondary-ctx 262144 --kv-park-slots 0 \
+  --chunk 1024 --dfly-k 7 --dfly-conf 0.50 --vision-on-demand \
+  --host 127.0.0.1 --port 8141
+```
+
+The server handles one generation at a time. Each slot caches an independent conversation. The prompt plus the requested reply budget determines which slots fit. If a matching text history outgrows a secondary slot, Moonshine copies the live rows to slot zero on the GPU. This displaces the previous primary history, which can be parked if parking is enabled. Short misses leave a primary history longer than the secondary limit in place. Only one history above that limit can stay resident.
+
 Key flags:
 - `--bundle <dir>` — path to packed `HY41PACK` bundle (auto-selects variant and default `--model-id`: `hy4.1-flash-int4`, `hy4.1-flash-int8`, or `hy4.1-flash-bf16`).
 - `--max-ctx <N>` (default `131072`, up to `1048576`), `--kv-slots <1..8>` (resident hot GPU KV slots, default `4`), `--chunk <N>` (default `512`; use `1024` on `192 GiB` when headroom permits).
+- `--kv-secondary-ctx <N>` sets the capacity of slots 1 and above. Omit it for equal-sized slots. With the flag set, use at least two slots and a positive limit no greater than `--max-ctx`.
 - **Wear-cautious tiered KV slot parking:**
   - `--kv-park-slots <0..32>` — additional logical parked sessions beyond resident GPU slots (default `0`, or `4` when `--kv-park-dir` is given).
   - `--kv-park-ram-mib <N>` (default `4096`) — bounded host-RAM park tier using exact `seq_pos` snapshots so normal session switching incurs **zero NVMe writes**.
@@ -164,12 +177,12 @@ Key flags:
   - `--kv-park-max-write-gib <N>` (default `0` = off) — optional lifetime NVMe write circuit breaker; once reached, new spills fail over gracefully to RAM-only / recompute.
 - `--expert-cache-gib <N>` — GPU expert cache budget for streamed BF16 (`0` = auto).
 - `--exact-attn` / `--fast-attn` — switch between FP32 exact and default FP16-WMMA FlashMLA prefill attention.
-- `--no-dfly`, `--dfly-k <1..7>` (default `7`), `--dfly-conf <f>` (default `0.50`).
+- `--no-dfly`, `--dfly-k <1..7>` (default `7`), `--dfly-conf <f>` (default `0.50`). Unseeded sampling stops proposing when confidence falls below the cutoff. Supplying a seed keeps the full sequence of random draws for replay.
 - `--no-engram`, `--engram <path>`, `--engram-buffered`, `--engram-bf16-eps`.
 - `--no-vision`, `--vision-on-demand` (`0 B` idle GPU RAM for `vision.hy41`).
 
 Endpoints:
-- `GET /health` — readiness, `model`, `max_context`, `kv_slots`, `slots_used`, parked RAM/NVMe slot & byte telemetry (`kv_park_*`, `kv_disk_bytes_written`, `kv_disk_bytes_saved`, `kv_disk_skips_short`, `kv_disk_write_capped`), `fast_prefill_attn`, `dfly`, `vision`, and `engram` status.
+- `GET /health` — readiness, `model`, `max_context`, `kv_slots`, `kv_secondary_ctx`, `slots_used`, parked RAM/NVMe slot & byte telemetry (`kv_park_*`, `kv_disk_bytes_written`, `kv_disk_bytes_saved`, `kv_disk_skips_short`, `kv_disk_write_capped`), `fast_prefill_attn`, `dfly`, `vision`, and `engram` status.
 - `GET /v1/models` — advertised OpenAI model ID and context length.
 - `POST /v1/chat/completions` — streaming SSE & non-streaming JSON, multi-turn LRU KV prefix reuse, `reasoning_content`, tool calling, stop strings, and base64 `image_url` vision.
 

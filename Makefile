@@ -2160,7 +2160,7 @@ tests/test_hy41_architecture: tests/test_hy41_architecture.c hy41_architecture.o
 tests/test_hy41_tokenizer: tests/test_hy41_tokenizer.c hy41_tokenizer.o hy41_architecture.o ergo_tokenizer.o k3_json.o
 	$(CC) $(HY41_CFLAGS) -o $@ $^ $(ICU_LDLIBS) -lm
 
-tests/test_hy41_server: tests/test_hy41_server.cpp tools/hy41_server.cu hy41_tokenizer.o hy41_architecture.o ergo_openai.o ergo_tokenizer.o k3_json.o nc5f_spec_sample.o
+tests/test_hy41_server: tests/test_hy41_server.cpp tools/hy41_server.cu hy41_worker.h hy41_tokenizer.o hy41_architecture.o ergo_openai.o ergo_tokenizer.o k3_json.o nc5f_spec_sample.o
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I. -o $@ tests/test_hy41_server.cpp hy41_tokenizer.o hy41_architecture.o ergo_openai.o ergo_tokenizer.o k3_json.o nc5f_spec_sample.o $(ICU_LDLIBS) -lm
 
 tests/test_hy41_rocm_ops: tests/test_hy41_rocm_ops.o hy41_rocm_ops.o hy41_architecture.o
