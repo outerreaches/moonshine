@@ -1669,12 +1669,33 @@ static int test_prefill_layer_tick_keepalive()
 static int test_prefill_chunk_limits()
 {
     const uint32_t cap = NC5F_MAX_PREFILL_CHUNK;
+    uint32_t parsed = 0u;
     CHECK(!is_valid_prefill_chunk(0u), "zero prefill chunk rejected");
     CHECK(is_valid_prefill_chunk(1u) && is_valid_prefill_chunk(cap), "valid prefill chunk bounds accepted");
     CHECK(!is_valid_prefill_chunk(cap + 1u), "oversized prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg(nullptr, &parsed), "null prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg("", &parsed), "empty prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg("0", &parsed), "string 0 prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg("-1", &parsed), "negative prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg("+64", &parsed), "leading plus prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg(" 64", &parsed), "leading whitespace prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg("64 ", &parsed), "trailing whitespace prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg("6144junk", &parsed), "trailing junk prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg("64junk", &parsed), "valid prefix + junk prefill chunk rejected");
+    CHECK(!parse_prefill_chunk_arg("4294967297", &parsed), "uint32 wraparound 2^32+1 rejected");
+    CHECK(!parse_prefill_chunk_arg("18446744073709551617", &parsed), "uint64 wraparound rejected");
+    CHECK(!parse_prefill_chunk_arg("abc", &parsed), "non-numeric prefill chunk rejected");
+    CHECK(parse_prefill_chunk_arg("1", &parsed) && parsed == 1u, "string 1 accepted");
+    CHECK(parse_prefill_chunk_arg("64", &parsed) && parsed == 64u, "string 64 accepted");
+    char cap_str[32], over_str[32];
+    snprintf(cap_str, sizeof cap_str, "%u", cap);
+    snprintf(over_str, sizeof over_str, "%u", cap + 1u);
+    CHECK(parse_prefill_chunk_arg(cap_str, &parsed) && parsed == cap, "cap string accepted");
+    CHECK(!parse_prefill_chunk_arg(over_str, &parsed), "cap+1 string rejected");
 #ifdef NC5F_VARIANT_NANO
     CHECK(cap == 1024u, "Nano retains small prefill buffers");
     CHECK(!is_valid_prefill_chunk(6144u), "Nano rejects Flash 6144 chunk size");
+    CHECK(!parse_prefill_chunk_arg("6144", &parsed), "Nano CLI rejects Flash 6144 chunk string");
 #else
     CHECK(next_prefill_chunk(cap, 4406u, 1u) == 4406u, "single Flash prompt fits in one pass");
 #endif

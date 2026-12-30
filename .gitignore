@@ -139,3 +139,14 @@ tests/test_hy41_*
 !tests/test_hy41_*.cpp
 !tests/test_hy41_*.cu
 !tests/test_hy41_*.py
+/tools/ling33_*
+!/tools/ling33_*.c
+!/tools/ling33_*.cpp
+!/tools/ling33_*.cu
+!/tools/ling33_*.h
+!/tools/ling33_*.py
+tests/test_ling33_*
+!tests/test_ling33_*.c
+!tests/test_ling33_*.cpp
+!tests/test_ling33_*.cu
+!tests/test_ling33_*.py

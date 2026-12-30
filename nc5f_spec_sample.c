@@ -57,6 +57,53 @@ static int cmp_cand_desc(const void *a, const void *b)
     return 0;
 }
 
+/* Stable descending float key with +/-0.0 canonicalized for ascending-ID tie-break. */
+static inline uint32_t descending_float_key(float v)
+{
+    uint32_t bits = 0u;
+    memcpy(&bits, &v, sizeof bits);
+    if ((bits << 1u) == 0u) bits = 0u;
+    return (bits & 0x80000000u) ? bits : (bits ^ 0x7fffffffu);
+}
+
+/* 3-pass 11-bit stable radix sort matching cmp_cand_desc byte-for-byte when scores are
+ * finite and input IDs are already non-decreasing (true for nc5f_sparse_dist_from_dense). */
+static bool radix_sort_cands_desc(const nc5f_logit_cand *input, size_t n, nc5f_logit_cand *out)
+{
+    uint32_t bins[3][2048];
+    memset(bins, 0, sizeof bins);
+    for (size_t i = 0u; i < n; ++i) {
+        if (!isfinite(input[i].val) || (i > 0u && input[i].id < input[i - 1u].id)) {
+            return false;
+        }
+        const uint32_t key = descending_float_key(input[i].val);
+        ++bins[0][key & 2047u];
+        ++bins[1][(key >> 11u) & 2047u];
+        ++bins[2][key >> 22u];
+    }
+    nc5f_logit_cand *tmp = (nc5f_logit_cand *)malloc(n * sizeof *tmp);
+    if (!tmp) return false;
+    for (unsigned pass = 0u; pass < 3u; ++pass) {
+        uint32_t *offset = bins[pass];
+        uint32_t sum = 0u;
+        const unsigned nb = (pass == 2u) ? 1024u : 2048u;
+        for (unsigned j = 0u; j < nb; ++j) {
+            const uint32_t count = offset[j];
+            offset[j] = sum;
+            sum += count;
+        }
+        const nc5f_logit_cand *src = (pass == 0u) ? input : ((pass == 1u) ? out : tmp);
+        nc5f_logit_cand *dst       = (pass == 1u) ? tmp : out;
+        const unsigned shift = pass * 11u;
+        for (size_t i = 0u; i < n; ++i) {
+            const uint32_t key = descending_float_key(src[i].val);
+            dst[offset[(key >> shift) & 2047u]++] = src[i];
+        }
+    }
+    free(tmp);
+    return true;
+}
+
 bool nc5f_sparse_dist_from_cands(const nc5f_logit_cand *cands,
                                  size_t                 cand_count,
                                  float                  max_logit,
@@ -92,8 +139,10 @@ bool nc5f_sparse_dist_from_cands(const nc5f_logit_cand *cands,
         if (!work) return false;
         heap = true;
     }
-    memcpy(work, cands, cand_count * sizeof(nc5f_logit_cand));
-    qsort(work, cand_count, sizeof(nc5f_logit_cand), cmp_cand_desc);
+    if (cand_count < 2048u || cand_count > UINT32_MAX || !radix_sort_cands_desc(cands, cand_count, work)) {
+        memcpy(work, cands, cand_count * sizeof(nc5f_logit_cand));
+        qsort(work, cand_count, sizeof(nc5f_logit_cand), cmp_cand_desc);
+    }
 
     size_t keep = cand_count;
     if (top_k > 0u && top_k < keep) keep = top_k;
@@ -250,13 +299,35 @@ bool nc5f_spec_accept_or_resample(const nc5f_sparse_dist *p_target,
         }
         heap = true;
     }
+    /* Large supports make an O(n * q_count) linear search expensive (up to ~1 s at T=1.5).
+     * Build a bounded direct-ID probability lookup only when scan work exceeds table init cost;
+     * preserves exact p_target iteration order, duplicate-ID precedence, and all RNG draws. */
+    float *q_by_id = NULL;
+    uint32_t max_id = 0u;
+    if (q_draft && q_draft->count >= 64u && n >= 64u && n > 65536u / q_draft->count) {
+        for (size_t i = 0u; i < q_draft->count; ++i) {
+            if (q_draft->ids[i] > max_id) max_id = q_draft->ids[i];
+        }
+        const uint64_t work = (uint64_t)n * (uint64_t)q_draft->count;
+        if (max_id < (1u << 20) && work > ((uint64_t)max_id + 1u) * 4u) {
+            q_by_id = (float *)calloc((size_t)max_id + 1u, sizeof(float));
+            if (q_by_id) {
+                for (size_t i = q_draft->count; i > 0u; --i) {
+                    q_by_id[q_draft->ids[i - 1u]] = q_draft->probs[i - 1u];
+                }
+            }
+        }
+    }
     for (size_t i = 0u; i < n; ++i) {
         const double pv = (double)p_target->probs[i];
-        const double qv = (double)nc5f_sparse_dist_prob(q_draft, p_target->ids[i]);
+        const uint32_t id = p_target->ids[i];
+        const double qv = q_by_id ? ((id <= max_id) ? (double)q_by_id[id] : 0.0)
+                                  : (double)nc5f_sparse_dist_prob(q_draft, id);
         const double r = (pv > qv) ? (pv - qv) : 0.0;
         res[i] = r;
         res_sum += r;
     }
+    free(q_by_id);
 
     if (res_sum <= 1e-12) {
         if (heap) free(res);

@@ -79,6 +79,30 @@ SGLang's `hunyuan_v4_flash.py` reference. No SGLang source is vendored or import
 runtime. Model weights and packed/quantized `HY41PACK` bundles are not included and
 remain governed by Tencent's upstream model license.
 
+### inclusionAI Ling-3.3-Flash (`inclusionAI/Ling-3.3-flash`, `Ling-3.3-flash-dspark`)
+
+The Ling 3.3 lane (`make ling33`) implements the 72-layer 7:1 hybrid architecture
+(63 KDA + 9 absorbed MLA with CSA ratio-4 top-512 Lightning Indexer, 4 dense + 68
+routed MoE layers with 512 experts `top-8` and `L64..71` SwiGLU clamp), native
+Bailing V3 tokenizer, and companion 3-layer MoE `SWA-2048` DSpark (`B = 5`)
+speculative drafter of the official inclusionAI checkpoints:
+
+- [`inclusionAI/Ling-3.3-flash`](https://huggingface.co/inclusionAI/Ling-3.3-flash)
+  (native OCP FP8 E4M3FN block `128×128` + BF16), pinned at revision
+  `dc830a57e4d00d675978946b7a48f33115a6af6c` (53 SafeTensors shards).
+- [`inclusionAI/Ling-3.3-flash-dspark`](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark)
+  (BF16 companion drafter), pinned at revision
+  `75169994ab632375fed7c84011b090390ab04abc`.
+
+Architecture equations and DSpark contracts (`sample_from_anchor`, post-layer
+captures `{55, 63, 71}`, interleaved RoPE, `swiglu_limit = 10.0` on `L64..71`,
+pre-norm confidence head) were cross-checked against upstream SGLang
+(`bailing_moe_v3.py`, `ling_v3_dspark.py`, `dspark.py`, `dspark_config.py`,
+`dspark_draft.py`) and verified against an independent CPU FP8 reference oracle
+(`tools/ling33_ref_oracle.py`). No SGLang source is vendored or imported at
+runtime. Model weights and `LING33PACK` bundles remain separate from this
+repository under their upstream MIT licenses.
+
 ### Amazon Ergo (`Amazon-FMR/Ergo`)
 
 The Ergo lane implements the tensor layout, precision contract, and `<ctrl0>..<ctrl100>`

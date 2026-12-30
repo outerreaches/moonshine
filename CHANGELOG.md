@@ -11,6 +11,79 @@ context, SDK, MZG2, or performance evidence.
 
 ### Added
 
+- **A new model lane: inclusionAI Ling-3.3-Flash (`inclusionAI/Ling-3.3-flash` +
+  `inclusionAI/Ling-3.3-flash-dspark`)**, built via `make ling33` and documented in
+  `docs/ling33-flash.md` and `docs/moonshine-ling33.service.example` (Qwen3-VL
+  vision planned next; multimodal inputs currently fail closed with `400`):
+  - Full 72-layer native ROCm `gfx1151` worker & OpenAI HTTP/SSE server
+    (`ling33_architecture.{h,c}`, `ling33_rocm_ops.{h,cu}`, `ling33_dspark.{h,cu}`,
+    `ling33_worker.{h,cu}`, `ling33_tokenizer.{h,c}`, `tools/ling33_server.cu`):
+    63× KDA (`no_kda_lora`, `kda_safe_gate`, `conv=4`) + 9× absorbed MLA with CSA
+    ratio-4 top-512 Lightning Indexer (`1M` native context, `10,944 B/tok` lossless
+    BF16 KV), 4 dense + 68 routed MoE layers (`512` experts `top-8`, SwiGLU clamp
+    `10.0` on `L64..71`), native Bailing V3 tokenizer, OpenAI chat/tools template
+    & incremental XML `<tool_call>` stream parser, `O_DIRECT` + `io_uring`
+    wave-pipelined expert streaming, and zero-swap `POSIX_FADV_DONTNEED` static
+    upload (`VmSwap = 0 KiB`).
+  - **Production OpenAI server (`tools/ling33_server`) & host-RAM session caching:**
+    `/v1/chat/completions` (JSON + SSE with prefill `: keepalive` comments),
+    `/v1/models`, `/health` (telemetry + `VmRSS`/`VmSwap`), constant-time Bearer
+    auth (`--api-key` / `MOONSHINE_API_KEY`), strict CLI/HTTP/framing validation
+    (`400`/`401`/`413`/`431`/`501`), schema-aware XML `<tool_call>` string typing
+    (incl. nullable `type`/`anyOf`/`oneOf` unions), fail-closed validation of
+    historical assistant tool arguments (`400`, zero leaks), completion-scoped
+    tool call IDs (`call_<completion_id>_<index>` across shared JSON/SSE
+    serializers in `ergo_openai.c`), inline `<think>...</think>` history handling
+    for `preserve_thinking`, optional `--no-prefix-reuse` for controlled seeded evaluations, hot GPU exact prefix
+    reuse + bounded host-RAM LRU session snapshots (`ling33_worker_export_session`/
+    `import_session`, `~277 MiB + 10.7 KiB/tok`, bit-exact restore, zero extra GPU
+    VRAM or NVMe writes), automatic recovery on any fault, and portable CPU mock
+    server suite (`tests/test_ling33_server`, run under `make test-cpu`).
+  - **Shared speculative sampler optimizations & CI coverage (`nc5f_spec_sample.c`, `Makefile`):**
+    Added a bounded direct-ID probability lookup (`O(N + M)`, gated by work vs.
+    table-init crossover so small supports retain the fast linear path) for
+    broad-distribution speculative rejections, plus a 3-pass 11-bit stable radix
+    sort (`cand_count >= 2,048`, finite scores & ascending IDs, `±0.0` tie-break
+    canonicalized) matching `qsort` byte-for-byte across `ling33`, `hy41`, `ds41`,
+    and `nc5f`/`nc5n`, and wired `tests/test_nc5f_spec_sample` into `make test-cpu`.
+  - **Lossless native OCP FP8 & optional MXFP4 routed tiers (`LING33PACK`):**
+    Zero-PyTorch `tools/ling33_pack.py` (`static.ling33` `16.77 GiB`, `vision.ling33`
+    `0.84 GiB`, 68 FP8 expert slabs `510.1 GiB`), multi-threaded `tools/ling33_dspark_pack`
+    (`3.71 GiB` MXFP4 / `11.97 GiB` BF16 drafter), and `tools/ling33_fp8_to_mxfp4`
+    (`270.9 GiB` MXFP4 routed store, SHA-256 verified). 72-layer FP8 matches the
+    independent CPU FP8 oracle (`cos = 0.999989`, exact top-1); 100-token teacher-forced
+    FP8 vs MXFP4 KLD measured `median = 0.00228`, `mean = 0.06615`, `top1 = 92.0%`.
+  - **Native `DSpark` `B = 5` speculative decoding (greedy & lossless `T > 0`) & deterministic state recovery:**
+    Resident 3-layer MoE SWA-2048 drafter (`15.4 ms/rnd` MXFP4) supporting both
+    bit-exact greedy and mathematically lossless Leviathan et al. `T > 0` rejection
+    sampling (`ling33_dspark_draft_sampled`, `ling33_worker_spec_step_ex`), fused
+    in-register KDA verify snapshots (eliminating `1.26 GiB`/round D2D copies),
+    stop-token early-break preserving exact Turn-2 prefix reuse, ascending-ID
+    deterministic MoE reduction (4/4 byte-exact SHA-256 across cache sizes), full
+    target + drafter wraparound `snapshot_state` / `restore_state`, checked HIP
+    rollback copies with `needs_recovery` latch, and strict CLI/config/logit
+    validation (`tools/ling33_bench`, `tools/ling33_kld_eval.py`,
+    `tests/test_ling33_worker_state`).
+  - **Bit-exact long-context & prefill optimizations on `128 GiB` `gfx1151` (`VmSwap = 0`):**
+    - Paired 1,024-row expert reads (`--chunk 1024`, splitting per-expert token lists
+      at row 512 and routing `513..1,023` remainders through `512` splits): **+28–36%**
+      faster prefill (`FP8` `6.30 -> 8.51 t/s` prose / `7.75 -> 12.12 t/s` code;
+      `MXFP4` `19.54 -> 25.02 t/s` prose, up to `28.85 t/s` on 1K) saving `70–206 GiB`
+      NVMe reads with **100% byte-exact** logits and DSpark emissions vs `--chunk 512`.
+    - Coalesced query-transposed `rocPRIM` CSA block selector (`T <= 1024`, zero extra
+      VRAM): `65–70×` at `524K T=1`, `16.5×` at `131K T=6`, `3.1–3.2×` at `T=512..1024`.
+    - 4-key grouped MLA attention (`1.22×` at `131K` for `T=1` & `T=512`, `0` diffs
+      across `39.26M` FP32 outputs) and Wave-0/shared-expert overlap.
+    - Sparky `128 GiB` DSpark decode (`VmSwap = 0`): FP8 `0.87–1.86 t/s` (`slots=80`);
+      MXFP4 `3.12–8.22 t/s` (`slots=136`, up to `8.22 t/s` math `AL=5.67`, `5.86 t/s` code);
+      live `tools/ling33_server` E2E verified (`85.88%` DSpark acceptance across
+      greedy, `T=0.7` SSE, XML tool calls, hot GPU prefix hit, and host-RAM reload).
+
+- **Mistral 5 Flash & Nano CLI validation (`tools/nc5f_server.cu`, `tests/test_nc5f_server.cpp`):**
+  - Replaced permissive `strtoul` parsing of `--prefill-chunk` with strict decimal
+    range validation (`1..6144` Flash, `1..1024` Nano), rejecting wrapped, negative,
+    fractional, and trailing-junk arguments with exit code `2` before model load.
+
 - **A new model lane: Tencent Hy4.1-Flash (`tencent/Hy4.1-flash`, `tencent/Hy4.1-flash-INT4`)**,
   built via `make hy41` and documented in `docs/hy41-flash.md` and
   `docs/moonshine-hy41.service.example`:

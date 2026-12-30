@@ -1579,6 +1579,20 @@ bool is_valid_prefill_chunk(uint32_t chunk)
     return chunk >= 1u && chunk <= NC5F_MAX_PREFILL_CHUNK;
 }
 
+bool parse_prefill_chunk_arg(const char *s, uint32_t *out)
+{
+    if (!s || !s[0] || !out) return false;
+    uint64_t val = 0u;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        val = val * 10u + static_cast<uint64_t>(*p - '0');
+        if (val > static_cast<uint64_t>(NC5F_MAX_PREFILL_CHUNK)) return false;
+    }
+    if (!is_valid_prefill_chunk(static_cast<uint32_t>(val))) return false;
+    *out = static_cast<uint32_t>(val);
+    return true;
+}
+
 uint32_t next_prefill_chunk(uint32_t limit, size_t remaining, size_t live_requests)
 {
     /* Reuse each loaded expert across a large prompt when alone. Once another
@@ -2309,7 +2323,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--static-q8") == 0) cfg.worker.static_q8 = true;
         else if (strcmp(argv[i], "--disk-embed") == 0) cfg.worker.disk_embed = true;
         else if (strcmp(argv[i], "--mtp-draft-q4") == 0) cfg.worker.mtp_draft_q4 = true;
-        else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.worker.prefill_chunk_size = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) {
+            const char *raw_chunk = argv[++i];
+            if (!parse_prefill_chunk_arg(raw_chunk, &cfg.worker.prefill_chunk_size)) {
+                fprintf(stderr, "invalid --prefill-chunk '%s' (expected integer 1..%u for %s)\n",
+                        raw_chunk, NC5F_MAX_PREFILL_CHUNK, NC5F_VARIANT_NAME);
+                return 2;
+            }
+        }
         else if (strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) cfg.reasoning_effort = argv[++i];
         else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) cfg.model_id = argv[++i];
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) cfg.host = argv[++i];

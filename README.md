@@ -2,7 +2,7 @@
 
 **Moonshine** is an independent, native C/HIP inference engine for running **95B–1.1T parameter sparse Mixture-of-Experts (MoE) models** on **AMD ROCm unified-memory APUs** — from **128–192 GB Strix Halo / Gorgon Halo** workstations (`gfx1151`) down to **32 GB handhelds** (`gfx1103`).
 
-Instead of forcing every weight into VRAM, Moonshine keeps the dense static spine and KV cache resident in GPU-addressable memory while streaming active routed experts (MZG2 MXFP4 or `HY41PACK` BF16) and SSD Engram tables on demand from local NVMe (`O_DIRECT` + `io_uring`) — with zero swap (`VmSwap = 0`).
+Instead of forcing every weight into VRAM, Moonshine keeps the dense static spine and KV cache resident in GPU-addressable memory while streaming active routed experts (MZG2 MXFP4, `HY41PACK` BF16, or `LING33PACK` FP8/MXFP4) and SSD Engram tables on demand from local NVMe (`O_DIRECT` + `io_uring`) — with zero swap (`VmSwap = 0`).
 
 Built and maintained by [Alex Mazurovsky](https://alexmaz.com/) — [Outer Reaches](https://outerreaches.space/). Independent project; not affiliated with or endorsed by any upstream model creator.
 
@@ -31,20 +31,21 @@ Built and maintained by [Alex Mazurovsky](https://alexmaz.com/) — [Outer Reach
 
 - **Bit-exact MZG2 expert streaming:** Packs routed MXFP4 tensors into 4 KiB-aligned, GPU-decoded wave32 rANS blocks (~9–15% smaller than raw weights, single contiguous `O_DIRECT` read per miss, 100% GPU bit-exact verified).
 - **Global-DLFU caching & bit-exact prefetch:** Decayed-LFU residency paired with Shortcut-MoE / Residual **R-Lens** cross-layer prefetch to overlap NVMe reads with compute at `0.000000` output drift.
-- **Native speculative decoding:** Resident **DSpark 1214** (DeepSeek V4.1-Flash), **DFly2.1** (Tencent Hy4.1-Flash, KV-Share + Index-Share), and native **MTP** (`blk.52` / `blk.40` on Mistral 5) supporting both greedy and mathematically lossless `T > 0` rejection sampling.
-- **Multi-slot serving & preemption:** Cooperative chunk- and decode-boundary preemption, RAM/NVMe-tiered session parking (`ds41_server`), and continuous batched decode up to `B = 4` (`nc5f_server` / `nc5n_server`).
+- **Native speculative decoding:** Resident **DSpark 1214** (DeepSeek V4.1-Flash), **DSpark B=5** (Ling-3.3-Flash), **DFly2.1** (Tencent Hy4.1-Flash, KV-Share + Index-Share), and native **MTP** (`blk.52` / `blk.40` on Mistral 5) supporting greedy and mathematically lossless `T > 0` rejection sampling.
+- **Multi-slot serving & preemption:** Cooperative chunk- and decode-boundary preemption, RAM/NVMe-tiered session parking (`hy41_server`, `ds41_server`), host-RAM LRU session caching (`ling33_server`), and continuous batched decode up to `B = 4` (`nc5f_server` / `nc5n_server`).
 - **Zero-dependency native server:** Standalone C/C++/HIP OpenAI-compatible HTTP + SSE server (`/v1/chat/completions`, `/v1/models`, `/health`) with native tokenizers, thinking channels, tool calling, structured JSON, and streamed multimodal vision.
 
 ---
 
 ## Which model are you running?
 
-Moonshine contains **eight model lanes at different maturities**. Each lane has its own build target and server binary — running plain `make` builds only the default Kimi K3.1 Pro binaries.
+Moonshine contains **nine model lanes at different maturities**. Each lane has its own build target and entry point — running plain `make` builds only the default Kimi K3.1 Pro binaries.
 
-| Model | Size (Total / Active) | Build Target | Server Binary | Target Hardware | Key Capabilities | Guide |
+| Model | Size (Total / Active) | Build Target | Entry Point | Target Hardware | Key Capabilities | Guide |
 |---|---|---|---|---|---|---|
 | **Tencent Hy4.1-Flash** | `220B / 11.3B` *(incl. 63.4B SSD Engram)* | `make hy41` | `tools/hy41_server` | `128–192 GB` `gfx1151` | Official INT4, 100%-resident INT8 g128 (`156 GiB`), streamed lossless BF16, DFly2.1, SigLIP2 vision, 4-layer SSD Engram | [docs/hy41-flash.md](docs/hy41-flash.md) |
 | **DeepSeek V4.1-Flash-1214** | `~475 GiB` native | `make ds41` | `tools/ds41_server` | `192 GB` `gfx1151` | `512K–1M` FP16/compact KV, 4 NVMe-tiered slots, DSpark + R-Lens, streamed vision | [Quick Start ↓](#deepseek-v41-flash-1214) |
+| **inclusionAI Ling-3.3-Flash** | `560B / 25B` | `make ling33` | `tools/ling33_server` | `128–192 GB` `gfx1151` | Lossless native OCP FP8 & optional MXFP4 routed experts, 63× KDA + 9× MLA/CSA `1M` ctx, DSpark `B=5` (greedy + `T>0`), paired-1024 prefill, RAM LRU sessions, XML tool calling | [docs/ling33-flash.md](docs/ling33-flash.md) |
 | **Mistral 5 Flash** | `422B / 24B` | `make nc5f` | `tools/nc5f_server` | `128–192 GB` `gfx1151` | `B=1..4` continuous batching, paged DSA KV, `blk.52` MTP, Pixtral vision | [docs/mistral5-flash.md](docs/mistral5-flash.md) |
 | **Mistral 5 Nano** | `95B / 7B` | `make nc5n` | `tools/nc5n_server` | `32 GB` `gfx1103` handheld / `gfx1151` | `128K` context in `~22 GiB` GTT, `blk.40` MTP, streamed Pixtral vision | [docs/handheld-gfx1103.md](docs/handheld-gfx1103.md) |
 | **Amazon Ergo** | `1.1T / 55B` | `make ergo` | `tools/ergo_server` | `192 GB` or `2× gfx1151` | Single-node & dual-USB4 `TP=2 + EP=2`, 1–4× striped NVMe, disk KV checkpoints | [docs/ergo.md](docs/ergo.md) |
@@ -62,6 +63,7 @@ All measurements below are real-weight runs on AMD ROCm Linux (`VmSwap = 0 KiB`)
 |---|---|---:|---:|---|
 | **Tencent Hy4.1-Flash** (`INT8` / `INT4` / `BF16`) | `192 GB` `gfx1151`, `DFly2.1 k=7`, 4-layer SSD Engram | **`370 t/s`** (`INT8`, 1K) · **`429 t/s`** (`INT4`, 1K) · `21.4 t/s` (`BF16`) | `10.1→27.3 t/s` (`INT8`) · `13.7→42.0 t/s` (`INT4`) · `5.9 t/s` (`BF16`) | `INT8` KLD `0.00506` (`12.3×` vs `INT4`); `5.19M` byte-exact DFly verify scores incl. SWA wrap |
 | **DeepSeek V4.1-Flash-1214** | `192 GB` `gfx1151`, `512K FP16 KV`, `216` slots, DSpark + R-Lens | `206–296 t/s` (`10.7K–27.4K` cold) | `16–28 t/s` warm · `14.3 t/s` @ `512K` · `11.2 t/s` @ `1M` | `40/40` exact vs `llama.cpp`; `0` logit drift w/ DSpark+R-Lens; `1M` depth sweep |
+| **inclusionAI Ling-3.3-Flash** (`FP8` / `MXFP4`) | `128 GB` `gfx1151`, `80` (`FP8`) / `136` (`MXFP4`) slots, DSpark `B=5` | `8.5–12.1 t/s` (`FP8`, paired `1024`) · **`25.0–28.9 t/s`** (`MXFP4`) | `0.87–1.86 t/s` (`FP8`) · **`3.4–8.2 t/s`** (`MXFP4`) | 72L FP8 `cos=0.999989` vs CPU oracle; `0.000000` rollback & byte-exact paired `1024`; live OpenAI SSE + RAM sessions + XML tools verified |
 | **Mistral 5 Flash** (`422B-A24B`) | `192 GB` `gfx1151`, `Q8`, `352–360` slots, `MTP K=2` | `166–238 t/s` cold · `313–329 t/s` warm (`4K–12K`) | `15.4–16.4 t/s` (`B=1`) · **`29.4 t/s`** agg (`B=4`) | `0.000000` bit-exact continuous batch & sparse `>2K` DSA; E2E `12.5K` |
 | **Mistral 5 Nano** (`95B-A7B`) | `32 GB` Legion Go S (`24 GiB` GTT `gfx1103`), `128K`, `151` slots, `MTP K=2` | `181–241 t/s` (`4K`) · `198 t/s` (`16K`) · `55.8 t/s` (`128K`) | `16.9–21.1 t/s` live SSE · `17.9 t/s` @ `128K` | `40/40` exact vs `llama.cpp`; text + streamed vision in `~22 GiB` GTT |
 | **Amazon Ergo** (`1.1T-A55B`) | `192 + 128 GB` `gfx1151`, `TP=2 + EP=2`, dual USB4, `64K` | `19.4 t/s` (`1×` NVMe) → `42.2 t/s` (`4-lane` warm) | `2.07–2.30 t/s` (`1×`) → **`2.86–3.08 t/s`** (`4-lane`) | `24,780`-tok needle retrieval; bit-exact across 1–4× NVMe; `SIGKILL` recovery |
@@ -93,6 +95,7 @@ make -j$(nproc) test-cpu
 # Build the model lane(s) you need:
 make -j$(nproc) hy41   # Tencent Hy4.1-Flash      -> tools/hy41_server, tools/hy41_bench, tools/hy41_quantize_int8
 make -j$(nproc) ds41   # DeepSeek V4.1-Flash-1214 -> tools/ds41_server, tools/ds41_bench
+make -j$(nproc) ling33 # inclusionAI Ling-3.3-Flash -> tools/ling33_server, tools/ling33_bench, tools/ling33_dspark_pack, tools/ling33_fp8_to_mxfp4
 make -j$(nproc) nc5f   # Mistral 5 Flash (422B)   -> tools/nc5f_server, tools/nc5f_bench
 make -j$(nproc) nc5n   # Mistral 5 Nano  (95B)    -> tools/nc5n_server, tools/nc5n_bench
 make -j$(nproc) ergo   # Amazon Ergo     (1.1T)   -> tools/ergo_server, tools/ergo_tp_follower
@@ -157,6 +160,24 @@ python3 tools/ds41_extract_static.py \
 ```
 
 > Omit `--fp16-kv` to use compact `NVFP4+MXFP4` KV (`890 B/tok`), or raise `--ctx 1048576` for `1M` context. Pass `--api-key "$MOONSHINE_API_KEY"` when binding beyond loopback.
+
+### inclusionAI Ling-3.3-Flash
+
+Native single-node `128–192 GB` `gfx1151` lane (`make ling33`): 72-layer 7:1 hybrid (`63×` KDA + `9×` absorbed MLA + CSA ratio-4 top-512), `4` dense + `68` routed MoE (`512` experts `top-8`, SwiGLU clamp on `L64..71`), native OCP `E4M3FN` block-`128×128` FP8 (`510.1 GiB`) with an optional MXFP4 routed tier (`270.9 GiB`), resident `3.71 GiB` MXFP4 **DSpark** `B = 5` drafter (greedy & lossless `T > 0` rejection sampling) with fused in-register KDA verify snapshots, coalesced transposed `rocPRIM` CSA selection (`T <= 1024`), 4-key grouped MLA attention, byte-exact paired-1024 expert reads, and standalone OpenAI HTTP/SSE server (`tools/ling33_server`) with constant-time Bearer auth, XML `<tool_call>` support, thinking channels, and host-RAM LRU session snapshots (`~277 MiB + 10.7 KiB/tok`, zero NVMe writes). Full guide & benchmarks: [docs/ling33-flash.md](docs/ling33-flash.md).
+
+```sh
+# 1. Pack native FP8 bundle + MXFP4 DSpark drafter
+python3 tools/ling33_pack.py --model-dir /path/to/Ling-3.3-flash --out-dir /path/to/ling33-flash-fp8-moonshine
+./tools/ling33_dspark_pack --in /path/to/Ling-3.3-flash-dspark/model.safetensors --out /path/to/dspark-mxfp4.ling33 --mxfp4 --threads $(nproc)
+
+# 2. Serve OpenAI HTTP/SSE API on 128 GB gfx1151 (use MXFP4 bundle + --slots 136 for speed tier)
+./tools/ling33_server \
+  --bundle /path/to/ling33-flash-fp8-moonshine \
+  --dspark /path/to/dspark-mxfp4.ling33 \
+  --slots 80 --ctx 131072 --chunk 1024 \
+  --session-slots 4 --session-ram-mib 2048 \
+  --host 127.0.0.1 --port 8134
+```
 
 ### Mistral 5 Flash & Nano
 
@@ -295,6 +316,7 @@ Full index and conventions: **[docs/README.md](docs/README.md)**
 |---|---|
 | **Tencent Hy4.1-Flash** | [docs/hy41-flash.md](docs/hy41-flash.md) · [moonshine-hy41.service.example](docs/moonshine-hy41.service.example) |
 | **DeepSeek V4.1-Flash-1214** | [moonshine-ds41.service.example](docs/moonshine-ds41.service.example) |
+| **inclusionAI Ling-3.3-Flash** | [docs/ling33-flash.md](docs/ling33-flash.md) · [moonshine-ling33.service.example](docs/moonshine-ling33.service.example) |
 | **Mistral 5 Flash & Handheld Nano** | [docs/mistral5-flash.md](docs/mistral5-flash.md) · [docs/handheld-gfx1103.md](docs/handheld-gfx1103.md) · [moonshine-nc5f.service.example](docs/moonshine-nc5f.service.example) |
 | **Amazon Ergo (1.1T)** | [docs/ergo.md](docs/ergo.md) |
 | **Kimi K3.1 Pro & Core Engine** | [docs/getting-started.md](docs/getting-started.md) · [docs/architecture.md](docs/architecture.md) · [docs/agentic-api.md](docs/agentic-api.md) · [docs/deployment-profiles.md](docs/deployment-profiles.md) · [docs/observability.md](docs/observability.md) |

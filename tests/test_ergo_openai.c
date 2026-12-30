@@ -142,6 +142,8 @@ int main(void)
     size_t jsz = 0u;
     CHECK(ergo_openai_build_completion_json(&comp, &json, &jsz, err, sizeof err),
           "build completion json");
+    CHECK(strstr(json, "\"id\":\"call_chatcmpl-1_0\"") != NULL,
+          "completion JSON tool_call id scoped by completion_id");
     k3_json_document doc;
     memset(&doc, 0, sizeof doc);
     CHECK(k3_json_parse(&doc, json, jsz, err, sizeof err), "completion json parses cleanly");
@@ -162,10 +164,12 @@ int main(void)
     k3_json_document_free(&doc);
     free(sse);
 
-    CHECK(ergo_openai_build_sse_tool_call_chunk("chatcmpl-1", 1700000000,
+    CHECK(ergo_openai_build_sse_tool_call_chunk("chatcmpl-2", 1700000000,
                                                 ERGO_OPENAI_MODEL_ID, "fp", 0u,
                                                 tcs[0], &sse, &ssz, err, sizeof err),
           "build sse tool_call chunk");
+    CHECK(strstr(sse, "\"id\":\"call_chatcmpl-2_0\"") != NULL,
+          "sse tool_call id scoped by completion_id and distinct across turns");
     memset(&doc, 0, sizeof doc);
     CHECK(k3_json_parse(&doc, sse + 6u, ssz - 8u, err, sizeof err), "sse tc json parses cleanly");
     k3_json_document_free(&doc);

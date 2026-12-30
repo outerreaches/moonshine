@@ -1592,10 +1592,12 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 		tests/test_glm53_static_layout tests/test_ds41_architecture \
 		tests/test_ds41_tokenizer tests/test_ds41_server \
 		tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_server \
+		tests/test_ling33_architecture tests/test_ling33_tokenizer tests/test_ling33_server \
+		tests/test_nc5f_spec_sample \
 		tests/test_nc5f_kv_pool tests/test_nc5f_scheduler tests/test_nc5f_server tests/test_nc5n_server \
 		test-cache-analyzer \
 	test-prefill-screen-analyzer test-anchor-recovery-analyzer \
-	test-mzg2-bundle test-k31-checkpoint test-placement test-k31-bundle-roundtrip test-hy41-pack
+	test-mzg2-bundle test-k31-checkpoint test-placement test-k31-bundle-roundtrip test-hy41-pack test-ling33-pack
 	./tests/test_ergo_architecture
 	./tests/test_ergo_config
 	./tests/test_ergo_manifest
@@ -1632,6 +1634,10 @@ test-cpu: $(PORTABLE_CPU_TESTS) $(ERGO_CPU_TESTS) test-glm53-phase4 test-glm53-p
 	./tests/test_hy41_architecture
 	./tests/test_hy41_tokenizer
 	./tests/test_hy41_server
+	./tests/test_ling33_architecture
+	./tests/test_ling33_tokenizer
+	./tests/test_ling33_server
+	./tests/test_nc5f_spec_sample
 	./tests/test_nc5f_kv_pool
 	./tests/test_nc5f_scheduler
 	./tests/test_nc5f_server
@@ -1857,6 +1863,7 @@ clean:
 		tools/ds41_bench tools/ds41_server tools/transcode_ds41_mzg2_layer \
 		tests/test_ds41_architecture tests/test_ds41_tokenizer tests/test_ds41_server tests/test_ds41_rocm_ops \
 		hy41_*.o tools/hy41_*.o tools/hy41_bench tools/hy41_server tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_server tests/test_hy41_rocm_ops \
+		ling33_*.o tools/ling33_*.o tools/ling33_bench tools/ling33_server tools/ling33_dspark_pack tools/ling33_fp8_to_mxfp4 tests/test_ling33_architecture tests/test_ling33_tokenizer tests/test_ling33_server tests/test_ling33_rocm_ops tests/test_ling33_dspark tests/test_ling33_worker_state \
 		$(K3_OBJS) $(GLM53_OBJS) tests/*.o $(ALL_TESTS)
 
 mimo26_tokenizer.o: mimo26_tokenizer.c mimo26_tokenizer.h k3_json.h
@@ -2175,3 +2182,64 @@ test-hy41-pack:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tests/test_hy41_pack.py
 hy41-prep: tests/test_hy41_architecture tests/test_hy41_tokenizer tests/test_hy41_server tools/hy41_quantize_int8 test-hy41-pack
 hy41: hy41-prep tests/test_hy41_rocm_ops tools/hy41_bench tools/hy41_server
+
+# ---- inclusionAI Ling-3.3-flash (ling33) ----
+LING33_CFLAGS   := -O3 -std=gnu11 -D_GNU_SOURCE -fPIC -Wall -Wextra -I.
+LING33_HIPFLAGS := -O3 -std=c++17 --offload-arch=$(ROCM_ARCH) -Wall -Wextra -I. -I$(ROCM_HOME)/include
+
+ling33_architecture.o: ling33_architecture.c ling33_architecture.h
+	$(CC) $(LING33_CFLAGS) -c $< -o $@
+ling33_tokenizer.o: ling33_tokenizer.c ling33_tokenizer.h ling33_architecture.h ergo_tokenizer.h k3_json.h
+	$(CC) $(LING33_CFLAGS) -c $< -o $@
+ling33_rocm_ops.o: ling33_rocm_ops.cu ling33_rocm_ops.h ling33_architecture.h
+	$(HIPCC) $(LING33_HIPFLAGS) -c $< -o $@
+ling33_dspark.o: ling33_dspark.cu ling33_dspark.h ling33_rocm_ops.h ling33_architecture.h nc5f_spec_sample.h
+	$(HIPCC) $(LING33_HIPFLAGS) -c $< -o $@
+ling33_worker.o: ling33_worker.cu ling33_worker.h ling33_dspark.h ling33_rocm_ops.h ling33_architecture.h ergo_expert_cache.h k3_io_uring.h nc5f_spec_sample.h
+	$(HIPCC) $(LING33_HIPFLAGS) -c $< -o $@
+tools/ling33_bench.o: tools/ling33_bench.cu ling33_worker.h ling33_tokenizer.h ling33_architecture.h
+	$(HIPCC) $(LING33_HIPFLAGS) -c $< -o $@
+tools/ling33_server.o: tools/ling33_server.cu ling33_worker.h ling33_tokenizer.h ling33_architecture.h ergo_openai.h k3_json.h nc5f_spec_sample.h
+	$(HIPCC) $(LING33_HIPFLAGS) -c $< -o $@
+tests/test_ling33_rocm_ops.o: tests/test_ling33_rocm_ops.cu ling33_rocm_ops.h ling33_architecture.h
+	$(HIPCC) $(LING33_HIPFLAGS) -c $< -o $@
+tests/test_ling33_dspark.o: tests/test_ling33_dspark.cu ling33_dspark.h ling33_architecture.h
+	$(HIPCC) $(LING33_HIPFLAGS) -c $< -o $@
+tests/test_ling33_worker_state.o: tests/test_ling33_worker_state.cu ling33_worker.h ling33_tokenizer.h ling33_architecture.h
+	$(HIPCC) $(LING33_HIPFLAGS) -c $< -o $@
+
+tools/ling33_dspark_pack: tools/ling33_dspark_pack.cpp ling33_architecture.o k3_json.o k3_sha256.o
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -pthread -I. -o $@ $^ -lm
+
+tools/ling33_fp8_to_mxfp4: tools/ling33_fp8_to_mxfp4.cpp ling33_architecture.o k3_sha256.o
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -pthread -I. -o $@ $^ -lm
+
+tests/test_ling33_architecture: tests/test_ling33_architecture.c ling33_architecture.o ling33_architecture.h
+	$(CC) $(LING33_CFLAGS) -o $@ $(filter %.c %.o,$^) -lm
+
+tests/test_ling33_tokenizer: tests/test_ling33_tokenizer.c ling33_tokenizer.o ergo_tokenizer.o k3_json.o
+	$(CC) $(LING33_CFLAGS) -o $@ $^ $(ICU_LDLIBS) -lm
+
+tests/test_ling33_server: tests/test_ling33_server.cpp tools/ling33_server.cu ling33_tokenizer.o ling33_architecture.o ergo_openai.o ergo_tokenizer.o k3_json.o nc5f_spec_sample.o
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -pthread -I. -o $@ tests/test_ling33_server.cpp ling33_tokenizer.o ling33_architecture.o ergo_openai.o ergo_tokenizer.o k3_json.o nc5f_spec_sample.o $(ICU_LDLIBS) -lm
+
+tests/test_ling33_rocm_ops: tests/test_ling33_rocm_ops.o ling33_rocm_ops.o ling33_architecture.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+tests/test_ling33_dspark: tests/test_ling33_dspark.o ling33_dspark.o ling33_rocm_ops.o ling33_architecture.o nc5f_spec_sample.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ -lpthread -lm
+
+tests/test_ling33_worker_state: tests/test_ling33_worker_state.o ling33_worker.o ling33_dspark.o ling33_rocm_ops.o ling33_architecture.o ling33_tokenizer.o ergo_tokenizer.o ergo_expert_cache.o k3_io_uring.o k3_json.o nc5f_spec_sample.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ $(ICU_LDLIBS) -lpthread -lm
+
+tools/ling33_bench: tools/ling33_bench.o ling33_worker.o ling33_dspark.o ling33_rocm_ops.o ling33_architecture.o ling33_tokenizer.o ergo_tokenizer.o ergo_expert_cache.o k3_io_uring.o k3_json.o nc5f_spec_sample.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ $(ICU_LDLIBS) -lpthread -lm
+
+tools/ling33_server: tools/ling33_server.o ling33_worker.o ling33_dspark.o ling33_rocm_ops.o ling33_architecture.o ling33_tokenizer.o ergo_openai.o ergo_tokenizer.o ergo_expert_cache.o k3_io_uring.o k3_json.o nc5f_spec_sample.o
+	$(HIPCC) -O3 --offload-arch=$(ROCM_ARCH) -o $@ $^ $(ICU_LDLIBS) -lpthread -lm
+
+.PHONY: test-ling33-pack ling33-prep ling33
+test-ling33-pack:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m unittest -v tests/test_ling33_pack.py
+ling33-prep: tests/test_ling33_architecture tests/test_ling33_tokenizer tests/test_ling33_server tools/ling33_dspark_pack tools/ling33_fp8_to_mxfp4 test-ling33-pack
+ling33: ling33-prep tests/test_ling33_rocm_ops tests/test_ling33_dspark tests/test_ling33_worker_state tools/ling33_bench tools/ling33_server

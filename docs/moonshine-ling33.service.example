@@ -1,0 +1,69 @@
+# Moonshine inclusionAI Ling-3.3-flash — Example systemd User Unit
+#
+# Install as ~/.config/systemd/user/moonshine-ling33-server.service (or /etc/systemd/system/),
+# adjust paths, bundle, slots, and bind host, then run:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now moonshine-ling33-server.service
+#
+# Verified deployment profiles on AMD gfx1151 unified-memory APUs (NVMe SSD, VmSwap=0 KiB):
+#   1. 128 GiB APU — MXFP4 routed experts + MXFP4 DSpark (speed tier; 100-tok TF median KLD 0.00228, mean 0.06615):
+#      --bundle /srv/modelstore/ling33-flash-mxfp4-moonshine
+#      --dspark /srv/modelstore/Ling-3.3-flash-dspark/dspark-mxfp4.ling33
+#      --slots 136 --ctx 131072 --chunk 1024 --session-slots 4 --session-ram-mib 2048
+#      (~97 GiB GPU GTT; 25.0-28.9 t/s paired-1024 prefill, 3.4-8.2 t/s decode w/ DSpark B=5)
+#   2. 128 GiB APU — Native lossless FP8 routed experts + MXFP4 DSpark (primary accuracy baseline):
+#      --bundle /srv/modelstore/ling33-flash-fp8-moonshine
+#      --dspark /srv/modelstore/Ling-3.3-flash-dspark/dspark-mxfp4.ling33
+#      --slots 80 --ctx 131072 --chunk 1024 --session-slots 4 --session-ram-mib 2048
+#      (~105 GiB GPU GTT; 8.5-12.1 t/s paired-1024 prefill, 0.87-1.86 t/s decode w/ DSpark B=5)
+#   3. 192 GiB APU — Higher expert residency & 512K context + deep host-RAM session cache (estimated sizing):
+#      FP8:   --slots 140 --ctx 524288 --chunk 1024 --session-slots 8 --session-ram-mib 8192
+#      MXFP4: --slots 256 --ctx 524288 --chunk 1024 --session-slots 8 --session-ram-mib 8192
+#
+# Security: default bind is 127.0.0.1:8134. If binding --host 0.0.0.0 on a LAN, set
+# Environment=MOONSHINE_API_KEY=<secret> (or EnvironmentFile=%h/.config/moonshine/ling33.env)
+# to enforce constant-time Bearer token auth on /v1/models and /v1/chat/completions.
+
+[Unit]
+Description=Moonshine Ling-3.3-flash OpenAI Server (Hybrid KDA+MLA+CSA + DSpark B=5)
+Wants=network-online.target
+After=network-online.target local-fs.target
+StartLimitIntervalSec=3600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=ROCM_PATH=/opt/rocm
+Environment=LD_LIBRARY_PATH=/opt/rocm/lib
+Environment=HSA_ENABLE_SDMA=0
+# Uncomment to enforce Bearer auth:
+# EnvironmentFile=%h/.config/moonshine/ling33.env
+ExecStart=%h/Workspace/moonshine/tools/ling33_server \
+    --bundle /srv/modelstore/ling33-flash-mxfp4-moonshine \
+    --dspark /srv/modelstore/Ling-3.3-flash-dspark/dspark-mxfp4.ling33 \
+    --dspark-pmin 0.0 \
+    --slots 136 \
+    --ctx 131072 \
+    --chunk 1024 \
+    --session-slots 4 \
+    --session-ram-mib 2048 \
+    --max-tokens 8192 \
+    --host 127.0.0.1 \
+    --port 8134
+
+# Guardrails: zero swap, unlimited memlock for pinned HIP/io_uring buffers, clean SIGINT shutdown
+MemorySwapMax=0
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+OOMScoreAdjust=1000
+KillSignal=SIGINT
+TimeoutStartSec=180
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

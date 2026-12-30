@@ -87,6 +87,17 @@ static bool sb_append_json_str(strbuf *sb, const char *s, size_t n)
     return ok;
 }
 
+/* Scope tool call IDs by completion_id + index consistently across JSON and SSE responses. */
+static bool sb_append_call_id(strbuf *sb, const char *completion_id, size_t index)
+{
+    strbuf id = { NULL, 0u, 0u };
+    const char *cid = (completion_id && completion_id[0]) ? completion_id : "0";
+    const bool ok = sb_printf(&id, "call_%s_%zu", cid, index) &&
+                    sb_append_json_str(sb, id.data, id.len);
+    free(id.data);
+    return ok;
+}
+
 static bool req_track_str(ergo_openai_request *req, char *s)
 {
     if (!s) return true;
@@ -697,7 +708,9 @@ bool ergo_openai_build_completion_json(const ergo_openai_completion *comp,
                 break;
             }
             if (i > 0u) ok = sb_puts(&sb, ",");
-            ok = ok && sb_printf(&sb, "{\"id\":\"call_%zu\",\"type\":\"function\",\"function\":{\"name\":", i) &&
+            ok = ok && sb_puts(&sb, "{\"id\":") &&
+                 sb_append_call_id(&sb, comp->completion_id, i) &&
+                 sb_puts(&sb, ",\"type\":\"function\",\"function\":{\"name\":") &&
                  sb_append_json_str(&sb, name, strlen(name)) &&
                  sb_puts(&sb, ",\"arguments\":") &&
                  sb_append_json_str(&sb, args, strlen(args)) &&
@@ -816,9 +829,10 @@ bool ergo_openai_build_sse_tool_call_chunk(const char *completion_id,
               sb_append_json_str(&sb, system_fingerprint, strlen(system_fingerprint)) &&
               sb_printf(&sb,
                         ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
-                        "[{\"index\":%zu,\"id\":\"call_%zu\",\"type\":\"function\","
-                        "\"function\":{\"name\":",
-                        tool_index, tool_index) &&
+                        "[{\"index\":%zu,\"id\":",
+                        tool_index) &&
+              sb_append_call_id(&sb, completion_id, tool_index) &&
+              sb_puts(&sb, ",\"type\":\"function\",\"function\":{\"name\":") &&
               sb_append_json_str(&sb, name, strlen(name)) &&
               sb_puts(&sb, ",\"arguments\":") &&
               sb_append_json_str(&sb, args, strlen(args)) &&

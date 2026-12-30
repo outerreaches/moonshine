@@ -3,7 +3,7 @@
 Start with [getting-started.md](getting-started.md), then
 [architecture.md](architecture.md). The rest is grouped by what it is for.
 [The README's lane table](../README.md#which-model-are-you-running) decides which
-of these apply to the binary you are running — the eight lanes do not share an
+of these apply to the binary you are running — the nine lanes do not share an
 entry point.
 
 ## Using it
@@ -48,6 +48,13 @@ documentation; where one disagrees with the code, the code is newer.
 | Doc | What it covers |
 |---|---|
 | [moonshine-ds41.service.example](moonshine-ds41.service.example) | Example `systemd` user unit for single-node 192 GiB `gfx1151` (`512K` FP16 KV, 4 NVMe-tiered slots, DSpark + R-Lens, streamed vision, zero swap) |
+
+## inclusionAI Ling-3.3-Flash (`inclusionAI/Ling-3.3-flash`, `Ling-3.3-flash-dspark`)
+
+| Doc | What it covers |
+|---|---|
+| [ling33-flash.md](ling33-flash.md) | 72-layer 7:1 KDA + MLA/CSA contracts, `LING33PACK` native FP8 & optional MXFP4 routed packing (`tools/ling33_pack.py`, `tools/ling33_dspark_pack`, `tools/ling33_fp8_to_mxfp4`), DSpark `B=5` fused rollback & lossless `T > 0` sampling, paired-1024 byte-exact prefill, KLD gates, host-RAM session caching, and OpenAI HTTP/SSE serving (`tools/ling33_server`, `tools/ling33_bench`) |
+| [moonshine-ling33.service.example](moonshine-ling33.service.example) | Example `systemd` user unit covering `128 GiB` MXFP4/FP8 and `192 GiB` `512K` profiles with zero-swap, optional Bearer auth, and `SIGINT` guardrails |
 
 ## Mistral 5 Flash (`422B-A24B`) & Nano (`95B-A7B`)
 
